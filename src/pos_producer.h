@@ -297,6 +297,16 @@ private:
     //! regtest equivocation fault-injection to split the committee.
     void FloodProposalSplit(const CBlock& a, const CBlock& b);
     void FloodShare(const PosShare& share);
+    //! The seats (off the public committee: members) holding a collected share.
+    int CollectedSeats(const CBlockIndex* tip, int height) const;
+    //! `backed` with a certificate from the collected shares, or nullptr.
+    std::shared_ptr<CBlock> AssembleCollected(const CBlock& backed, const CBlockIndex* tip, int height, size_t& members_n);
+    //! Submit an assembled block and flood its certificate.
+    void SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
+    //! The round in which this member signed `block` has ended without a
+    //! quorum: assemble it below quorum if the stall release allows it. Returns
+    //! true if a block was submitted. Takes m_gossip_mutex internally.
+    bool AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index);
     //! Flood a certified block's header (the certificate) to all peers.
     void BroadcastCertificate(const CBlockHeader& header);
     //! If we hold both a certificate and the proposal body for the same block,

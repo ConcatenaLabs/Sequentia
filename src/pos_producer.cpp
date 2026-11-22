@@ -458,6 +458,10 @@ bool ProducePosBlock(ChainstateManager& chainman, CTxMemPool& mempool,
     }
 
     std::unique_ptr<CBlockTemplate> pblocktemplate;
+    // A rebuild where this node signed or certified a block whose anchor Bitcoin
+    // replaced anchors at the best tip: only a block on another Bitcoin branch
+    // can pass the signing gate below.
+    const AnchorAtBestTipScope at_best_tip(PosSigningLostAnchorAt(tip->nHeight + 1));
     try {
         pblocktemplate = BlockAssembler(chainman.ActiveChainstate(), mempool, chainparams)
             .CreateNewBlock(feeDestinationScript, std::chrono::seconds(0), nullptr,
@@ -1466,6 +1470,11 @@ static int64_t GossipStampFloor(const Consensus::Params& cparams, const CBlockIn
 bool PosProducer::ProposeGossip(const CKey& leader_key)
 {
     int height = 0;
+    const int next_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height()) + 1;
+    // A member that signed or certified a block here whose anchor Bitcoin
+    // replaced can sign only a block on another Bitcoin branch, so its own
+    // rebuild anchors at the best tip, past any contest back-off.
+    const AnchorAtBestTipScope at_best_tip(PosSigningLostAnchorAt(next_height));
     auto block = BuildUnsignedBlsBlock(m_chainman, m_mempool, m_chainparams, leader_key, height);
     if (!block) {
         LogPrint(BCLog::VALIDATION, "PoS gossip: failed to build a proposal\n");
@@ -1626,6 +1635,111 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     return true;
 }
 
+//! The seats (or, off the public committee, the members) holding a share in
+//! the collection. m_gossip_mutex held.
+int PosProducer::CollectedSeats(const CBlockIndex* tip, int height) const
+{
+    if (!g_pos_public_committee) return (int)m_collected.size();
+    std::set<CPubKey> signers;
+    for (const auto& [pub, sh] : m_collected) signers.insert(pub);
+    return PublicSeatsOf(StakeRegistry::GetInstance(), PosSeedForChild(tip), height, signers);
+}
+
+//! The block `backed` with a certificate from the shares collected for it, or
+//! nullptr. On success the collection is emptied, so it is not assembled
+//! twice. m_gossip_mutex held.
+std::shared_ptr<CBlock> PosProducer::AssembleCollected(const CBlock& backed, const CBlockIndex* tip, int height, size_t& members_n)
+{
+    CScript::const_iterator pc = backed.proof.solution.begin();
+    opcodetype op;
+    std::vector<unsigned char> leader_sig;
+    if (!backed.proof.solution.GetOp(pc, op, leader_sig) || leader_sig.empty()) return nullptr;
+    std::vector<PosBlsMember> members;
+    std::vector<std::vector<unsigned char>> shares;
+    for (const auto& [pub, sh] : m_collected) {
+        PosBlsMember m;
+        m.pubkey = pub;
+        m.proof = sh.vrf_proof;
+        m.bls_pubkey = sh.bls_pubkey;
+        m.bls_pop = sh.bls_pop;
+        members.push_back(std::move(m));
+        shares.push_back(sh.bls_share);
+    }
+    auto agg = BlsAggregate(shares);
+    if (!agg) return nullptr;
+    auto final_block = std::make_shared<CBlock>(backed);
+    if (g_pos_public_committee) {
+        // Bitfield certificate (impl spec Option A phase 2).
+        const StakeRegistry& reg = StakeRegistry::GetInstance();
+        std::set<CPubKey> signers;
+        for (const PosBlsMember& m : members) signers.insert(m.pubkey);
+        final_block->proof.solution = BuildPublicCertificate(leader_sig, *agg, reg, PosSeedForChild(tip), height, signers);
+    } else {
+        final_block->proof.solution = BuildPosBlsSolution(leader_sig, *agg, members);
+    }
+    members_n = members.size();
+    m_collected.clear();   // assembled; do not re-assemble until the tip advances
+    m_backed_hash.SetNull();
+    return final_block;
+}
+
+//! Submit an assembled block and flood its certificate.
+void PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n)
+{
+    const uint256 final_hash = final_block->GetHash();
+    if (m_chainman.ProcessNewBlock(m_chainparams, final_block, /*force_processing=*/true, nullptr)) {
+        LogPrintf("PoS gossip: certified block %s at height %d (round %d, %d committee member(s))\n",
+                  final_hash.GetHex(), height, round_index, (int)members_n);
+        // The signing check learned this certificate when the block
+        // connected (PosNoteVerifiedCertificate, ConnectTip).
+        // Flood the certificate (the certified header) as its own small
+        // object (3A Tier 1): the full block can be lost to a partition
+        // or a slow flood; the ~few-hundred-byte certificate crosses on
+        // any surviving path and pins every member that share-signed
+        // the proposal — they already hold the body and connect on
+        // receipt, so no rival is ever minted at this height.
+        {
+            std::lock_guard<std::mutex> lock(m_gossip_mutex);
+            m_recent_certs[final_hash] = final_block->GetBlockHeader();
+            if (m_recent_certs.size() > 100) m_recent_certs.erase(m_recent_certs.begin());
+        }
+        BroadcastCertificate(final_block->GetBlockHeader());
+    } else {
+        LogPrint(BCLog::VALIDATION, "PoS gossip: assembled block %s was not accepted\n", final_hash.GetHex());
+    }
+}
+
+bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index)
+{
+    // Escaping stall (paper §i.5): when the chain has stalled — the parent
+    // anchor advanced >= POS_ESCAPING_STALL_ANCHOR_GAP since the block's parent
+    // — consensus accepts a sub-quorum (down to 1-member) block (validation.cpp).
+    // The producer uses that relaxation only for a block that had its round and
+    // did not reach a quorum: a block assembled from the first share would go
+    // out on one signature with the whole committee online, which is what a
+    // rebuild anchored at the tip after a deep Bitcoin reorganization would
+    // otherwise do. This also lets a lone genesis founder bring up the chain
+    // from a single staking output, one round later than a quorum would.
+    if (!g_con_bitcoin_anchor || !PosEscapingStallAllowed(tip->m_anchor_height, block->m_anchor_height)) return false;
+    // Consensus also requires the parent-chain median-time gap (anchor.h,
+    // incident 2026-07-17), or the block is rejected network-wide. Below the
+    // activation height CheckEscapingStallMtpGap returns ALLOWED itself.
+    if (CheckEscapingStallMtpGap(tip->m_anchor_hash, block->m_anchor_hash, height,
+                                 /*record_unverified=*/false) != EscapeStallTimeVerdict::ALLOWED) {
+        return false;
+    }
+    std::shared_ptr<CBlock> final_block;
+    size_t members_n = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_round_height != height || m_backed_hash != block->GetHash() || m_collected.empty()) return false;
+        final_block = AssembleCollected(*block, tip, height, members_n);
+    }
+    if (!final_block) return false;
+    SubmitAssembled(final_block, height, round_index, members_n);
+    return true;
+}
+
 int64_t PosProducer::DriveRound()
 {
     // Proposals are collected for WINDOW_MS, then we sign round 0's backed leader
@@ -1716,6 +1830,7 @@ int64_t PosProducer::DriveRound()
     // Determine the current round index and the proposal it backs.
     int round_index;
     std::shared_ptr<const CBlock> backed;
+    std::shared_ptr<const CBlock> ended_round;
     std::vector<uint256> restart_lock;
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
@@ -1725,9 +1840,32 @@ int64_t PosProducer::DriveRound()
         const int64_t elapsed = now - *anchor_ms;
         if (elapsed < WINDOW_MS) return 150;                        // still collecting proposals
         round_index = (int)((elapsed - WINDOW_MS) / ROUND_MS);
+        // The round this member last signed in has ended: before it signs the
+        // next one or the collection restarts (either drops the shares), see
+        // whether that block may go out below a quorum.
+        if (!m_backed_hash.IsNull() && m_signed_round >= 0 && round_index > m_signed_round) {
+            for (const auto& [leader, cand] : m_candidates) {
+                if (cand.block->GetHash() == m_backed_hash) {
+                    ended_round = cand.block;
+                    break;
+                }
+            }
+        }
+        if (!ended_round) {
+            if (round_index >= RoundsPerCollection()) {
+                // The collection ran all its rounds without certifying. Restart
+                // it so producers re-seed candidates.
+                restart_lock = RestartCollection(height, now);
+            } else {
+                backed = BackedForRound(round_index);
+            }
+        }
+    }
+    if (ended_round) {
+        if (AssembleEndedRound(ended_round, tip, height, round_index)) return 150;
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_round_height != height) return POS_PRODUCER_POLL_MS;
         if (round_index >= RoundsPerCollection()) {
-            // The collection ran all its rounds without certifying. Restart it
-            // so producers re-seed candidates.
             restart_lock = RestartCollection(height, now);
         } else {
             backed = BackedForRound(round_index);
@@ -1916,107 +2054,20 @@ int64_t PosProducer::DriveRound()
     // certificate and submits — the leader's authorising signature is in the
     // proposal, so no single aggregator can stall the round. Competing assemblies
     // share the same block hash, so duplicates are dropped by ProcessNewBlock.
-    std::shared_ptr<CBlock> final_block;
-    uint256 final_hash;
-    size_t members_n = 0;
+    // Below a quorum nothing is assembled here, whatever the anchor gap: that
+    // is AssembleEndedRound, once the round has ended without one.
     {
-        std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        // Escaping stall (paper §i.5): when the chain has stalled — the parent
-        // anchor advanced >= POS_ESCAPING_STALL_ANCHOR_GAP since the backed
-        // block's parent — consensus accepts a sub-quorum (down to 1-member)
-        // block (validation.cpp). Honor the same relaxation here so the
-        // autonomous producer can self-certify under stall, including a lone
-        // genesis founder bringing up the chain from a single staking output
-        // (otherwise it would be stranded in the gossip path, unable to reach a
-        // full quorum). In steady state Bitcoin is slower than the slot, so the
-        // gap is never met and this stays a strict quorum.
-        const int quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
-        // Collected shares weighed in seats under the public committee.
-        int collected = (int)m_collected.size();
-        if (g_pos_public_committee) {
-            std::set<CPubKey> signers;
-            for (const auto& [pub, sh] : m_collected) signers.insert(pub);
-            collected = PublicSeatsOf(StakeRegistry::GetInstance(), PosSeedForChild(tip), height, signers);
-        }
-        bool escaping_stall = g_con_bitcoin_anchor &&
-            PosEscapingStallAllowed(tip->m_anchor_height, backed->m_anchor_height);
-        // Escaping-stall real-time evidence (anchor.h, incident 2026-07-17):
-        // consensus additionally requires a parent-chain MTP gap for sub-quorum
-        // blocks, so honor it here too or the produced block is rejected
-        // network-wide. Only consulted when the relaxation would actually be
-        // used (shares below quorum) — a rare, genuinely-stalled situation —
-        // and the MTP lookups are cached, so the parent-daemon RPC under the
-        // gossip lock is a one-shot.
-        // Below the activation height consensus does not check the MTP gap;
-        // CheckEscapingStallMtpGap applies that gate itself and returns ALLOWED
-        // there, so demanding it here would never refuse a block the network
-        // accepts. record_unverified=false: this is the producer weighing its
-        // own options, not a block being accepted.
-        if (escaping_stall && collected < quorum &&
-            CheckEscapingStallMtpGap(tip->m_anchor_hash, backed->m_anchor_hash, height,
-                                     /*record_unverified=*/false) != EscapeStallTimeVerdict::ALLOWED) {
-            escaping_stall = false;
-        }
-        const int min_members = escaping_stall ? 1 : quorum;
-        if (m_round_height == height && m_backed_hash == backed->GetHash() &&
-            collected >= min_members) {
-            CScript::const_iterator pc = backed->proof.solution.begin();
-            opcodetype op;
-            std::vector<unsigned char> leader_sig;
-            if (backed->proof.solution.GetOp(pc, op, leader_sig) && !leader_sig.empty()) {
-                std::vector<PosBlsMember> members;
-                std::vector<std::vector<unsigned char>> shares;
-                for (const auto& [pub, sh] : m_collected) {
-                    PosBlsMember m;
-                    m.pubkey = pub;
-                    m.proof = sh.vrf_proof;
-                    m.bls_pubkey = sh.bls_pubkey;
-                    m.bls_pop = sh.bls_pop;
-                    members.push_back(std::move(m));
-                    shares.push_back(sh.bls_share);
-                }
-                auto agg = BlsAggregate(shares);
-                if (agg) {
-                    final_block = std::make_shared<CBlock>(*backed);
-                    if (g_pos_public_committee) {
-                        // Bitfield certificate (impl spec Option A phase 2).
-                        const StakeRegistry& reg = StakeRegistry::GetInstance();
-                        std::set<CPubKey> signers;
-                        for (const PosBlsMember& m : members) signers.insert(m.pubkey);
-                        final_block->proof.solution = BuildPublicCertificate(leader_sig, *agg, reg, PosSeedForChild(tip),
-                                                                             height, signers);
-                    } else {
-                        final_block->proof.solution = BuildPosBlsSolution(leader_sig, *agg, members);
-                    }
-                    final_hash = backed->GetHash();
-                    members_n = members.size();
-                    m_collected.clear();   // assembled; do not re-assemble until the tip advances
-                    m_backed_hash.SetNull();
-                }
+        std::shared_ptr<CBlock> final_block;
+        size_t members_n = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_gossip_mutex);
+            const int quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
+            if (m_round_height == height && m_backed_hash == backed->GetHash() &&
+                CollectedSeats(tip, height) >= quorum) {
+                final_block = AssembleCollected(*backed, tip, height, members_n);
             }
         }
-    }
-    if (final_block) {
-        if (m_chainman.ProcessNewBlock(m_chainparams, final_block, /*force_processing=*/true, nullptr)) {
-            LogPrintf("PoS gossip: certified block %s at height %d (round %d, %d committee member(s))\n",
-                      final_hash.GetHex(), height, round_index, (int)members_n);
-            // The signing check learned this certificate when the block
-            // connected (PosNoteVerifiedCertificate, ConnectTip).
-            // Flood the certificate (the certified header) as its own small
-            // object (3A Tier 1): the full block can be lost to a partition
-            // or a slow flood; the ~few-hundred-byte certificate crosses on
-            // any surviving path and pins every member that share-signed
-            // the proposal — they already hold the body and connect on
-            // receipt, so no rival is ever minted at this height.
-            {
-                std::lock_guard<std::mutex> lock(m_gossip_mutex);
-                m_recent_certs[final_hash] = final_block->GetBlockHeader();
-                if (m_recent_certs.size() > 100) m_recent_certs.erase(m_recent_certs.begin());
-            }
-            BroadcastCertificate(final_block->GetBlockHeader());
-        } else {
-            LogPrint(BCLog::VALIDATION, "PoS gossip: assembled block %s was not accepted\n", final_hash.GetHex());
-        }
+        if (final_block) SubmitAssembled(final_block, height, round_index, members_n);
     }
 
     // Poll fast while a round for the current height is still in progress.

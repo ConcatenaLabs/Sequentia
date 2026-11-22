@@ -259,6 +259,24 @@ bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_ancho
                           uint32_t& anchor_height, uint256& anchor_hash,
                           bool* parent_anchor_replaced = nullptr);
 
+/** While one of these is alive on this thread with `at_tip` true,
+ *  GetAnchorForNewBlock anchors at the parent chain's best tip: neither
+ *  -anchorminconf nor the contest back-off steps it down. A leader uses it for
+ *  a rebuild at a height where it signed, or holds a certificate for, a block
+ *  whose anchor Bitcoin replaced: the fork block below it could share a history
+ *  with that block, and nobody bound by it can sign there. */
+class AnchorAtBestTipScope
+{
+public:
+    explicit AnchorAtBestTipScope(bool at_tip);
+    ~AnchorAtBestTipScope();
+    AnchorAtBestTipScope(const AnchorAtBestTipScope&) = delete;
+    AnchorAtBestTipScope& operator=(const AnchorAtBestTipScope&) = delete;
+
+private:
+    bool m_previous;
+};
+
 /** Scheduler task: poll the parent chain for new tips. On a parent chain
  *  reorganization, invalidate blocks of this chain whose anchors were
  *  reorganized away (the chain then reorganizes onto the last validly

@@ -802,6 +802,11 @@ block stays a valid aggregate-committee block (every named member
 sortition-eligible, `aggkey` equal to the aggregate of the named set) - only the
 *count* relaxes. Otherwise the full strict-majority quorum is required.
 
+A producer uses the relaxation only for a block that has had its round: it
+assembles below quorum once the round in which it signed the block has ended
+without a quorum, so a block with the whole committee online goes out at quorum
+even with a `+3` gap.
+
 The path is self-limiting and abuse-proof: a `+3` anchor gap requires Bitcoin to
 have genuinely produced three blocks (~30 minutes), which a healthy
 60-second chain never permits, and each further sub-threshold block needs

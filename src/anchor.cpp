@@ -1003,11 +1003,21 @@ int AnchorUncontestedHeight(int active_tip_height, int window,
 
 std::atomic<bool> g_anchor_watch_wake{false};
 
+static thread_local bool g_anchor_at_best_tip{false};
+
+AnchorAtBestTipScope::AnchorAtBestTipScope(bool at_tip) : m_previous(g_anchor_at_best_tip)
+{
+    g_anchor_at_best_tip = g_anchor_at_best_tip || at_tip;
+}
+
+AnchorAtBestTipScope::~AnchorAtBestTipScope() { g_anchor_at_best_tip = m_previous; }
+
 bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_anchor_hash,
                           uint32_t& anchor_height, uint256& anchor_hash, bool* parent_anchor_replaced)
 {
     if (parent_anchor_replaced) *parent_anchor_replaced = false;
-    const int min_conf = std::max<int64_t>(1, gArgs.GetIntArg("-anchorminconf", DEFAULT_ANCHOR_MIN_CONF));
+    const bool at_best_tip = g_anchor_at_best_tip;
+    const int min_conf = at_best_tip ? 1 : std::max<int64_t>(1, gArgs.GetIntArg("-anchorminconf", DEFAULT_ANCHOR_MIN_CONF));
     int count = 0;
     // Set when the daemon answered but the target it yielded is not above this
     // block's parent anchor, so monotonicity forbids moving onto it. The
@@ -1054,7 +1064,7 @@ bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_ancho
         // the branch it is committed to for as long as that branch is the
         // parent chain's best chain: the parent anchor must still be the
         // daemon's block at its height, otherwise every rival counts as before.
-        if (gArgs.GetBoolArg("-anchoravoidcontested", DEFAULT_ANCHOR_AVOID_CONTESTED)) {
+        if (!at_best_tip && gArgs.GetBoolArg("-anchoravoidcontested", DEFAULT_ANCHOR_AVOID_CONTESTED)) {
             int committed = -1;
             if (have_prev && active_at_prev == prev_anchor_hash) {
                 committed = (int)prev_anchor_height;
