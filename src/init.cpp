@@ -256,6 +256,7 @@ void Shutdown(NodeContext& node)
     // the connection manager does.
     PosSigningSetNetwork(nullptr, nullptr);
     PosSigningSetAnchorJudge(nullptr);
+    PosSigningSetAncestorReader(nullptr);
     PosSigningSetIndexJudge(nullptr);
     SetMainchainMoveListener(nullptr);
 
@@ -1810,6 +1811,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                 }
             }
             return out;
+        });
+        PosSigningSetAncestorReader([](uint32_t height, const uint256& hash, uint32_t ancestor_height) {
+            return GetMainchainAncestorHash(height, hash, ancestor_height, PosSigningDaemonBudgetMs());
         });
         SetMainchainMoveListener(PosSigningParentMoved);
         // The certificate query lives with the check, so that every signing

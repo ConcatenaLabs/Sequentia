@@ -1204,8 +1204,15 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
 
 - the anchor stands: X binds as above;
 - Bitcoin replaced it, or the anchor of a block below X (the anchor watcher
-  then drops X with that block): X binds nothing from the moment the node
-  learns it, and any escape X had is void;
+  then drops X with that block): any escape X had is void, and from the moment
+  the node learns it X binds nothing **for a block that cannot share a Bitcoin
+  history with X**: one anchored at least as high as the replaced anchor, whose
+  Bitcoin chain holds a different block at that height. No block can stand on
+  one chain with X then, whatever Bitcoin does next. A block on the fork, or on
+  any chain that still holds the replaced anchor, stays refused, with no timer:
+  were Bitcoin to return, it and X would both be valid on one history. The test
+  reads only the new block's ancestry, so it needs no header the member's
+  daemon may never have received;
 - Bitcoin returns to it later: X binds again, so the next rival waits for a new
   query and a new round. An escape counts only while the anchor stood unbroken
   (a Bitcoin block that only extends Bitcoin's chain breaks nothing);
@@ -1213,8 +1220,8 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
   until it does (see "The signing record" for what ends that wait).
 
 A member may hold signatures for X and for Y at one height on two Bitcoin
-branches: that is following Bitcoin, never a fault. The same block again is
-always free.
+branches that share no history: that is following Bitcoin, never a fault. The
+same block again is always free.
 
 A block the node holds a full certificate for binds its height for good while
 this node could still accept it, whether or not this member signed it, and
@@ -1236,8 +1243,9 @@ not failed for any reason (on the block or on any block below it) and its
 Bitcoin anchor stands. Otherwise:
 
 - Bitcoin replaced its anchor, or the anchor of a block below it (the anchor
-  watcher then drops that block and everything above it): it binds nothing
-  from the moment the node learns it. "Replaced" is the parent chain's verdict
+  watcher then drops that block and everything above it): from the moment the
+  node learns it, it binds nothing for a block that cannot share a Bitcoin
+  history with it, and refuses any other (see above). "Replaced" is the parent chain's verdict
   now, its daemon's answer in the check itself. It is not the watcher's mark
   in the block index, which persists on disk until the watcher revives the
   block, so after a restart it can name an anchor Bitcoin has returned to

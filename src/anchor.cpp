@@ -935,6 +935,56 @@ std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std:
     return out;
 }
 
+std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms)
+{
+    if (hash.IsNull() || ancestor_height > height) return std::nullopt;
+    if (ancestor_height == height) return hash;
+    // What was walked, per starting block. Ancestry never changes, so nothing
+    // here can go stale; a long walk finishes over several calls.
+    static Mutex s_mutex;
+    static std::map<uint256, std::map<uint32_t, uint256>> s_walks GUARDED_BY(s_mutex);
+    uint32_t at = height;
+    uint256 cursor = hash;
+    {
+        LOCK(s_mutex);
+        const auto walk = s_walks.find(hash);
+        if (walk != s_walks.end()) {
+            const auto known = walk->second.lower_bound(ancestor_height);
+            if (known != walk->second.end()) {
+                if (known->first == ancestor_height) return known->second;
+                at = known->first;
+                cursor = known->second;
+            }
+        }
+    }
+    const int64_t deadline = GetTimeMillis() + deadline_ms;
+    while (at > ancestor_height) {
+        const int64_t left = deadline - GetTimeMillis();
+        if (left <= 0) return std::nullopt;
+        UniValue params(UniValue::VARR);
+        params.push_back(cursor.GetHex());
+        uint256 previous;
+        try {
+            const std::vector<UniValue> replies = CallMainChainRPCCalls({{"getblockheader", params}}, left);
+            if (!find_value(replies[0], "error").isNull()) return std::nullopt;
+            const UniValue result = find_value(replies[0], "result");
+            if (!result.isObject()) return std::nullopt;
+            const UniValue reply_height = find_value(result.get_obj(), "height");
+            const UniValue prev = find_value(result.get_obj(), "previousblockhash");
+            if (!reply_height.isNum() || reply_height.get_int64() != (int64_t)at || !prev.isStr()) return std::nullopt;
+            previous = uint256S(prev.get_str());
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        --at;
+        cursor = previous;
+        LOCK(s_mutex);
+        if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
+        s_walks[hash][at] = cursor;
+    }
+    return cursor;
+}
+
 int AnchorUncontestedHeight(int active_tip_height, int window,
                             const std::vector<std::pair<int, int>>& competing_branches,
                             int committed_height)

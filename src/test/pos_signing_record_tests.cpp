@@ -109,6 +109,12 @@ std::set<uint256> g_also_failed;
 //! Failure marks cleared on the node (PosIndexState::revivals).
 uint64_t g_revivals{0};
 
+//! Bitcoin's block tree as the test sets it: (block, height) -> its ancestor
+//! at that height. A pair not named is on another branch.
+std::map<std::pair<uint256, uint32_t>, uint256> g_ancestors;
+//! The daemon gives no answer on ancestry.
+bool g_ancestor_silent{false};
+
 //! How many times the anchor judge was asked, and every anchor it was asked
 //! about, in order (one entry per anchor per call).
 size_t g_judge_calls{0};
@@ -148,6 +154,14 @@ struct AnchoredChain {
         g_revivals = 0;
         g_judge_calls = 0;
         g_asked.clear();
+        g_ancestors.clear();
+        g_ancestor_silent = false;
+        PosSigningSetAncestorReader([](uint32_t height, const uint256& hash, uint32_t ancestor_height) -> std::optional<uint256> {
+            if (g_ancestor_silent) return std::nullopt;
+            if (ancestor_height == height) return hash;
+            const auto it = g_ancestors.find({hash, ancestor_height});
+            return it != g_ancestors.end() ? it->second : Hash32(0xee);
+        });
         PosSigningSetAnchorJudge(PerAnchor([](uint32_t, const uint256& anchor) -> std::optional<PosAnchorStanding> {
             auto it = g_verdicts.find(anchor);
             return it == g_verdicts.end() ? PosAnchorStanding::STANDS : it->second;
@@ -173,6 +187,7 @@ struct AnchoredChain {
     ~AnchoredChain()
     {
         PosSigningSetAnchorJudge(nullptr);
+        PosSigningSetAncestorReader(nullptr);
         PosSigningSetIndexJudge(nullptr);
         g_con_bitcoin_anchor = saved;
     }
@@ -370,11 +385,18 @@ BOOST_AUTO_TEST_CASE(the_check_escapes_after_one_round_and_binds_again_after_a_r
     g_verdicts[Hash32(0xa1)] = PosAnchorStanding::STANDS;
     g_verdicts[Hash32(0xa2)] = PosAnchorStanding::GONE;
     PosSigningParentMoved(499);
-    const PosSigningEntry z = Anchored(PosSignKind::SHARE, 40, 0x03, 0xa1, 500);
+    // Z stands on A at 501: at least as high as Y's replaced anchor, on another branch.
+    g_ancestors[{Hash32(0xa3), 500}] = Hash32(0xa1);
+    const PosSigningEntry z = Anchored(PosSignKind::SHARE, 40, 0x03, 0xa3, 501);
     c = PosSigningCheckNow(z, 30000);
     BOOST_CHECK(!c.ok);
     BOOST_CHECK(c.bound == Hash32(0x01));
     BOOST_CHECK(PosSigningCheckNow(z, 30000 + round).ok);
+    // A new block anchored on A itself is below Y's replaced anchor, so it could
+    // be an ancestor of it: with X's round over, Y still refuses it.
+    c = PosSigningCheckNow(Anchored(PosSignKind::SHARE, 40, 0x0a, 0xa1, 500), 30000 + round);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x02));
     // X itself again is free throughout.
     BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 40, 0x01, 0xa1, 500), 30000).ok);
     // A restart forgets every escape: X binds again after it too.
@@ -405,6 +427,132 @@ BOOST_AUTO_TEST_CASE(the_check_escapes_after_one_round_and_binds_again_after_a_r
     BOOST_CHECK(!PosSigningCheckNow(z, 80000).ok);
     BOOST_CHECK(!PosSigningCheckNow(z, 80000 + round - 1).ok);
     BOOST_CHECK(PosSigningCheckNow(z, 80000 + round).ok);
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(a_replaced_anchor_frees_only_a_block_on_another_branch)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    // X at 200 on Bitcoin block A (height 500), whose parent is F (499).
+    const uint256 A = Hash32(0xa1), F = Hash32(0xaf), B = Hash32(0xb1), C = Hash32(0xc1), D = Hash32(0xd1);
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 200, 0x01, 0xa1, 500)));
+    g_verdicts[A] = PosAnchorStanding::GONE;
+    // B replaces A at 500; C (501) stands on B; D (501) stands on A itself.
+    g_ancestors[{C, 500}] = B;
+    g_ancestors[{D, 500}] = A;
+    g_ancestors[{B, 499}] = F;
+
+    // On the fork block: below A, so it can be A's ancestor. Refused for good,
+    // however long the member waits.
+    const PosSigningEntry on_fork = Anchored(PosSignKind::SHARE, 200, 0x02, 0xaf, 499);
+    PosSignCheck c = PosSigningCheckNow(on_fork, 1000);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x01));
+    BOOST_CHECK(c.why.find("can share a Bitcoin history") != std::string::npos);
+    BOOST_CHECK_EQUAL(StateOf(Hash32(0x01)), "anchor gone");
+    BOOST_CHECK(!PosSigningCheckNow(on_fork, 1000 + 1000 * round).ok);
+
+    // Above A on a chain that holds A: a descendant of A. Refused, no timer.
+    const PosSigningEntry on_a = Anchored(PosSignKind::SHARE, 200, 0x03, 0xd1, 501);
+    BOOST_CHECK(!PosSigningCheckNow(on_a, 2000).ok);
+    BOOST_CHECK(!PosSigningCheckNow(on_a, 2000 + 1000 * round).ok);
+
+    // On A itself: refused.
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 200, 0x04, 0xa1, 500), 3000).ok);
+
+    // The daemon gives no answer on ancestry: refused now, signed once it answers.
+    const PosSigningEntry on_c = Anchored(PosSignKind::SHARE, 200, 0x05, 0xc1, 501);
+    g_ancestor_silent = true;
+    BOOST_CHECK(!PosSigningCheckNow(on_c, 4000).ok);
+    g_ancestor_silent = false;
+
+    // The replacing block, and a block above it: another branch. Free at once.
+    BOOST_CHECK(PosSigningCheckNow(on_c, 4000).ok);
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 200, 0x06, 0xb1, 500), 4000).ok);
+
+    // The same goes for a block this node holds a certificate for.
+    Certify(0x07, 201, 0xa1, 500, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 201, 0x08, 0xaf, 499), 5000).ok);
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 201, 0x09, 0xc1, 501), 5000).ok);
+
+    // A proposal on the fork block is refused at a certified height; the check
+    // made before the proposal is built names no block and is not.
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::PROPOSAL, 201, 0x0a, 0xaf, 499), 6000).ok);
+    PosSigningEntry probe;
+    probe.kind = (uint8_t)PosSignKind::PROPOSAL;
+    probe.height = 201;
+    BOOST_CHECK(PosSigningCheckNow(probe, 6000).ok);
+
+    // Bitcoin returns to A: X binds again, and its timer is what it was.
+    g_verdicts[A] = PosAnchorStanding::STANDS;
+    PosSigningParentMoved(499);
+    BOOST_CHECK(!PosSigningCheckNow(on_c, 7000).ok);
+    BOOST_CHECK(PosSigningCheckNow(on_c, 7000 + round).ok);
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(a_replaced_anchor_is_tested_without_its_header)
+{
+    // The replaced anchor is one this member's daemon never received: only the
+    // new block's ancestry is read, so nothing asks for that header.
+    AnchoredChain anchored;
+    Fresh();
+    const uint256 NEVER = Hash32(0x71), TIP = Hash32(0x72), AT = Hash32(0x73);
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 210, 0x10, 0x71, 600)));
+    g_verdicts[NEVER] = PosAnchorStanding::GONE;
+    g_ancestors[{TIP, 600}] = AT;
+    // Bitcoin's tip has not reached the old height: refused.
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 210, 0x11, 0x74, 599), 1000).ok);
+    // It has: free, though the old header is unknown here.
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 210, 0x12, 0x72, 601), 1000).ok);
+    for (const auto& [key, value] : g_ancestors) BOOST_CHECK(key.first != NEVER);
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(a_block_dropped_for_an_ancestors_anchor_is_tested_on_that_anchor)
+{
+    // X's own anchor still stands, but the anchor watcher dropped it because
+    // Bitcoin replaced the anchor of the block below it. A block on Bitcoin's
+    // chain holds X's own anchor, and still cannot share a history with X,
+    // because X's parent needs the replaced block.
+    AnchoredChain anchored;
+    Fresh();
+    const uint256 PARENT_ANCHOR = Hash32(0x80), OWN = Hash32(0x81), TIP = Hash32(0x82), OTHER = Hash32(0x83);
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::CERTIFIED, 220, 0x20, 0x81, 701)));
+    Certify(0x20, 220, 0x81, 701, PosCertRoute::CONNECTED, Hash32(0x1f));
+    Orphan(0x20, 0x80, 700, PosAnchorStanding::GONE);
+    g_ancestors[{TIP, 701}] = OWN;
+    g_ancestors[{TIP, 700}] = OTHER;
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 220, 0x21, 0x82, 702), 1000).ok);
+    // A chain that holds the replaced block as well shares X's history.
+    g_ancestors[{TIP, 700}] = PARENT_ANCHOR;
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 220, 0x21, 0x82, 702), 1000).ok);
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(a_lost_anchor_at_a_height_is_reported_for_signed_and_certified_blocks)
+{
+    AnchoredChain anchored;
+    Fresh();
+    BOOST_CHECK(!PosSigningLostAnchorAt(230));
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 230, 0x30, 0x90, 800)));
+    BOOST_CHECK(!PosSigningLostAnchorAt(230));
+    g_verdicts[Hash32(0x90)] = PosAnchorStanding::GONE;
+    BOOST_CHECK(PosSigningLostAnchorAt(230));
+    BOOST_CHECK(!PosSigningLostAnchorAt(231));
+    Certify(0x31, 231, 0x91, 801, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(!PosSigningLostAnchorAt(231));
+    g_verdicts[Hash32(0x91)] = PosAnchorStanding::GONE;
+    BOOST_CHECK(PosSigningLostAnchorAt(231));
+    // A proposal alone holds nothing there.
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::PROPOSAL, 232, 0x32, 0x90, 800)));
+    BOOST_CHECK(!PosSigningLostAnchorAt(232));
     fs::remove(RecordFile());
     PosSigningRecordResetForTesting();
 }
@@ -448,9 +596,12 @@ BOOST_AUTO_TEST_CASE(a_bare_hash_is_refused_while_a_block_at_or_above_the_tip_bi
     BOOST_CHECK(c.bound == Hash32(0x07));
     // The block itself, given whole, places the hash at 61: free.
     BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::PARTIAL, 61, 0x08, 0xa8, 701), 1000, 60, Hash32(0x07)).ok);
-    // A certified tip whose anchor Bitcoin replaced binds nothing.
+    // A certified tip whose anchor Bitcoin replaced still refuses a bare hash:
+    // the block must be given, so that its anchor can be judged against it.
     g_verdicts[Hash32(0xa7)] = PosAnchorStanding::GONE;
-    BOOST_CHECK(PosSigningCheckNow(bare, 2000, 60, Hash32(0x07)).ok);
+    c = PosSigningCheckNow(bare, 2000, 60, Hash32(0x07));
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.why.find("another Bitcoin branch") != std::string::npos);
     fs::remove(RecordFile());
     PosSigningRecordResetForTesting();
 }
@@ -522,7 +673,8 @@ BOOST_AUTO_TEST_CASE(a_signature_lost_to_a_certified_sibling_keeps_its_escape)
     BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x30)), 1U);
     // Bitcoin replaces X''s anchor, not Y's: Y binds by its escape again.
     g_verdicts[Hash32(0xc1)] = PosAnchorStanding::GONE;
-    const PosSigningEntry z = Anchored(PosSignKind::SHARE, 90, 0x32, 0xc0, 950);
+    // Z is on another branch than the replaced anchor of X', and at least as high.
+    const PosSigningEntry z = Anchored(PosSignKind::SHARE, 90, 0x32, 0xc2, 951);
     PosSignCheck c = PosSigningCheckNow(z, 1000);
     BOOST_CHECK(!c.ok);
     BOOST_CHECK(c.bound == Hash32(0x30));

@@ -28,8 +28,12 @@
 // (a share, a certified or led block, or a MuSig2 partial signature whose
 // block it knows) is judged against Bitcoin:
 //  - its anchor is gone from Bitcoin's best chain, as the parent chain's
-//    daemon answers in this check (never a remembered answer): it binds
-//    nothing (Bitcoin anchoring is supreme), and any escape it had is void;
+//    daemon answers in this check (never a remembered answer): any escape it
+//    had is void, and it binds nothing for a block that cannot share a
+//    Bitcoin history with it: one anchored at least as high, whose Bitcoin
+//    chain holds a different block at the old anchor's height. Bitcoin may
+//    return to the old anchor, so a block that could stand on the same history
+//    stays refused, with no timer and no Bitcoin release;
 //  - the parent chain's daemon gives no verdict (no answer within the check's
 //    bound, PosSigningDaemonBudgetMs): B is refused until it does;
 //  - its anchor stands: it binds until its escape, which is the protocol's
@@ -39,7 +43,8 @@
 //    anchor and later returns to it, the block binds again and the next rival
 //    waits for a new query and a new round.
 // The same block again is always free, and blocks signed on two Bitcoin
-// branches never refuse each other: that is following Bitcoin, not a fault.
+// branches that share no history never refuse each other: that is following
+// Bitcoin, not a fault.
 // A block this node holds a verified full certificate for binds its height for
 // good, whether or not this member signed it, for as long as this node could
 // still accept it: its block index entry is not failed for any reason, and its
@@ -172,6 +177,14 @@ enum class PosAnchorStanding {
 using PosAnchorJudge = std::function<std::optional<std::vector<PosAnchorStanding>>(
     const std::vector<std::pair<uint32_t, uint256>>& anchors)>;
 void PosSigningSetAnchorJudge(PosAnchorJudge judge);
+
+/** How the signing check reads Bitcoin's block tree: the hash of the block at
+ *  `ancestor_height` on the chain ending at the block `hash` (at `height`), or
+ *  nothing when the daemon gives no answer. It walks that block's own ancestry,
+ *  so its answer does not depend on which chain is best when it is asked, and
+ *  it never needs the header of a block the daemon may not have received. */
+using PosAnchorAncestorReader = std::function<std::optional<uint256>(uint32_t height, const uint256& hash, uint32_t ancestor_height)>;
+void PosSigningSetAncestorReader(PosAnchorAncestorReader reader);
 void PosSigningSetNetwork(std::function<void(const uint256& block_hash)> query_certificate, std::function<int()> peer_count);
 
 /** The parent chain moved (the anchor watcher): every anchor above
@@ -302,6 +315,12 @@ std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except
 /** Whether this node signed a block at `height` whose anchor has not been
  *  replaced (escaped or not): it then never produces alone there. */
 bool PosSigningSignedAt(int height);
+
+/** Whether this node signed, or holds a certificate for, a block at `height`
+ *  whose Bitcoin anchor the parent chain's daemon says now is replaced. Such a
+ *  member can sign there only a block on another Bitcoin branch, so a leader
+ *  in that position anchors its rebuild at the best tip. */
+bool PosSigningLostAnchorAt(int height);
 
 /** A gossip collection restarted at `height`: the grace of every block that
  *  binds there starts again now, so that every locked member's grace ends

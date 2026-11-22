@@ -87,6 +87,7 @@ uint256 g_genesis GUARDED_BY(g_mutex);
 PosSigningDamagedHold g_hold GUARDED_BY(g_mutex);
 std::set<int> g_certified_heights GUARDED_BY(g_mutex);
 PosAnchorJudge g_judge GUARDED_BY(g_mutex);
+PosAnchorAncestorReader g_ancestor GUARDED_BY(g_mutex);
 PosIndexJudge g_index GUARDED_BY(g_mutex);
 std::function<void(const uint256&)> g_query GUARDED_BY(g_mutex);
 std::function<int()> g_peers GUARDED_BY(g_mutex);
@@ -290,6 +291,9 @@ struct Verdict {
     uint32_t undecided_height{0};
     uint256 undecided_hash;
     bool undecided_mark{false};
+    //! GONE: the anchors of this block's history the parent chain says now are
+    //! replaced (its own, or one a watcher's mark names).
+    std::vector<std::pair<uint32_t, uint256>> gone;
 };
 
 //! The parent chain's answer on one anchor in this check: nothing on a node
@@ -333,6 +337,7 @@ Verdict JudgeHeld(const Held& h, const PosIndexState& state, const AnchorAnswer&
                 no_verdict = true;
             } else if (*a == PosAnchorStanding::GONE) {
                 gone = true;
+                v.gone.emplace_back(height, anchor);
             } else if (*a == PosAnchorStanding::UNDECIDED && !undecided) {
                 undecided = true;
                 v.undecided_height = height;
@@ -340,7 +345,9 @@ Verdict JudgeHeld(const Held& h, const PosIndexState& state, const AnchorAnswer&
             }
         }
         if (gone) {
-            // Bitcoin replaced that anchor, now: it binds nothing, at once.
+            // Bitcoin replaced that anchor, now: it binds nothing for a block
+            // that cannot share a history with it.
+            if (own == PosAnchorStanding::GONE) v.gone.emplace_back(h.anchor_height, h.anchor_hash);
             v.anchor = PosAnchorStanding::GONE;
             return v;
         }
@@ -398,6 +405,7 @@ Verdict JudgeHeld(const Held& h, const PosIndexState& state, const AnchorAnswer&
     }
     v.anchor = *own;
     v.anchor_judged = true;
+    if (v.anchor == PosAnchorStanding::GONE) v.gone.emplace_back(h.anchor_height, h.anchor_hash);
     if (v.anchor == PosAnchorStanding::UNDECIDED) {
         v.undecided_height = h.anchor_height;
         v.undecided_hash = h.anchor_hash;
@@ -512,6 +520,24 @@ std::optional<std::string> DamagedHoldRefuses(int height, int64_t now_ms) EXCLUS
                      height, (int)g_hold.bound_ms);
 }
 
+//! Whether the block to sign cannot share a Bitcoin history with a held block,
+//! one of whose anchors (`gone`: its own or an ancestor's) Bitcoin replaced: its
+//! anchor is at least as high as that one and its chain holds a different block
+//! at that height. Then no chain contains both, whatever Bitcoin does next. The
+//! test reads only the ancestry of the block to sign, so it holds for a replaced
+//! anchor this node's daemon never received. No answer counts as "it can".
+bool CannotShareHistory(const PosSigningEntry& entry, const std::vector<std::pair<uint32_t, uint256>>& gone,
+                        const PosAnchorAncestorReader& reader)
+{
+    if (!reader || entry.anchor_hash.IsNull()) return false;
+    for (const auto& [height, anchor] : gone) {
+        if (anchor.IsNull() || entry.anchor_height < height) continue;
+        const std::optional<uint256> at = reader(entry.anchor_height, entry.anchor_hash, height);
+        if (at && *at != anchor) return true;
+    }
+    return false;
+}
+
 PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_height, const uint256& tip_hash, std::vector<uint256>& queries)
 {
     PosSignCheck out;
@@ -525,8 +551,16 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
     // rival of a certified block.
     const bool proposal = entry.kind == (uint8_t)PosSignKind::PROPOSAL;
     const bool bare = entry.height < 0;
+    // The check a producer runs before it has built its proposal names no
+    // block: what it could conflict with is judged when the proposal is made.
+    const bool no_block_yet = !bare && entry.block_hash.IsNull();
+    // A block this member has already signed: its signature exists whatever
+    // is decided here, so a replaced anchor of another block adds nothing
+    // against signing it again.
+    bool already_signed = false;
 
     PosAnchorJudge judge;
+    PosAnchorAncestorReader ancestor;
     PosIndexJudge index;
     std::vector<std::pair<uint256, Held>> held;
     {
@@ -542,10 +576,13 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
             return out;
         }
         judge = g_judge;
+        ancestor = g_ancestor;
         index = g_index;
         if (!bare) {
             auto at = g_held.find(entry.height);
             if (at != g_held.end()) {
+                const auto self = at->second.find(entry.block_hash);
+                already_signed = self != at->second.end() && self->second.signed_here;
                 for (const auto& [hash, h] : at->second) {
                     if (hash == entry.block_hash) continue;
                     if (proposal && !h.certified) continue;
@@ -567,6 +604,14 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
     }
     // Judged from the node's state now, with no record lock held.
     const std::vector<Verdict> verdicts = JudgeAll(judge, index, held);
+    // For each block whose anchor Bitcoin replaced: whether the block to sign
+    // is on a branch that cannot share a history with it. Asked here, with no
+    // record lock held, since it may wait for the daemon.
+    std::vector<bool> other_branch(held.size(), false);
+    for (size_t i = 0; i < held.size(); ++i) {
+        if (verdicts[i].ignored || verdicts[i].anchor != PosAnchorStanding::GONE) continue;
+        other_branch[i] = no_block_yet || already_signed || CannotShareHistory(entry, verdicts[i].gone, ancestor);
+    }
     const int64_t round_ms = PosSigningRoundMs();
     bool refused_for_good = false;
     LOCK(g_mutex);
@@ -581,17 +626,6 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
             h.state = "not judged";
             continue;
         }
-        if (v.anchor == PosAnchorStanding::GONE) {
-            if (h.state != "anchor gone") {
-                LogPrintf("Signing record: %s %s at height %d; Bitcoin replaced its anchor %s at %u, or one below it, so it binds nothing\n",
-                          h.signed_here ? "signed" : "certified", held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height);
-            }
-            h.state = "anchor gone";
-            h.escaped = false;
-            h.grace_start_ms = 0;
-            h.queried = false;
-            continue;
-        }
         // Every block that binds is judged and has its grace started, so that
         // they all escape together; the refusal returned is the first, or the
         // first by a certified block, which binds for good.
@@ -603,6 +637,32 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
             out.height = h.height;
             out.why = std::move(why);
         };
+        if (v.anchor == PosAnchorStanding::GONE) {
+            if (h.state != "anchor gone") {
+                LogPrintf("Signing record: %s %s at height %d; Bitcoin replaced its anchor %s at %u, or one below it: it binds nothing for a block that cannot share a Bitcoin history with it\n",
+                          h.signed_here ? "signed" : "certified", held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height);
+            }
+            h.state = "anchor gone";
+            h.escaped = false;
+            h.grace_start_ms = 0;
+            h.queried = false;
+            if (!other_branch[i]) {
+                // Bitcoin may return to that anchor, and this block could then
+                // stand on one history with it. Neither Bitcoin's replacement
+                // nor the timer frees the member for such a block.
+                refuse(bare ? strprintf("msg is a block this node does not know, and %s %s at height %d lost its Bitcoin anchor: "
+                                        "give the block (the block argument) so that the signing record can check it is on "
+                                        "another Bitcoin branch", h.signed_here ? "this member signed" : "the certified block",
+                                        held[i].first.GetHex(), h.height)
+                           : strprintf("%s %s at height %d, whose Bitcoin anchor %s at %u was replaced; the block to sign, "
+                                       "anchored at %u, can share a Bitcoin history with it, and is signed only on a chain "
+                                       "holding another block at %u",
+                                       h.signed_here ? "this member signed" : "this node holds a full certificate for",
+                                       held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height,
+                                       entry.anchor_height, h.anchor_height));
+            }
+            continue;
+        }
         const auto bare_refusal = [&](const std::string& what) {
             return strprintf("msg is a block this node does not know, and %s %s at height %d binds that height%s: give "
                              "the block (the block argument) so that the signing record can check its height",
@@ -1035,6 +1095,12 @@ void PosSigningSetAnchorJudge(PosAnchorJudge judge)
     g_judge = std::move(judge);
 }
 
+void PosSigningSetAncestorReader(PosAnchorAncestorReader reader)
+{
+    LOCK(g_mutex);
+    g_ancestor = std::move(reader);
+}
+
 void PosSigningSetIndexJudge(PosIndexJudge judge)
 {
     LOCK(g_mutex);
@@ -1206,6 +1272,27 @@ bool PosSigningSignedAt(int height)
     }
     for (const Verdict& v : JudgeAll(judge, index, held)) {
         if (v.anchor != PosAnchorStanding::GONE && !v.ignored) return true;
+    }
+    return false;
+}
+
+bool PosSigningLostAnchorAt(int height)
+{
+    PosAnchorJudge judge;
+    PosIndexJudge index;
+    std::vector<std::pair<uint256, Held>> held;
+    {
+        LOCK(g_mutex);
+        judge = g_judge;
+        index = g_index;
+        auto at = g_held.find(height);
+        if (at == g_held.end()) return false;
+        for (const auto& [hash, h] : at->second) {
+            if (h.signed_here || h.certified) held.emplace_back(hash, h);
+        }
+    }
+    for (const Verdict& v : JudgeAll(judge, index, held)) {
+        if (!v.ignored && v.anchor == PosAnchorStanding::GONE) return true;
     }
     return false;
 }
