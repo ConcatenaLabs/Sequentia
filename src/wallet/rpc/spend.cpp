@@ -264,7 +264,10 @@ RPCHelpMan registerstake()
                 "On a chain with the public fixed-size committee (-pospubliccommittee), a staker also needs a\n"
                 "committee BLS key registered in its staking output, or the committee can never certify the\n"
                 "blocks it leads. When this wallet holds the staker key and no blspubkey is given, that\n"
-                "registration is derived from the key and included automatically.\n",
+                "registration is derived from the key and included automatically. A registration carries the\n"
+                "staker key's own authorization, so a wallet that does not hold the key cannot make one for it;\n"
+                "it replaces any key an older output of this staker carries. The call fails, and nothing is\n"
+                "sent, if the node refuses the transaction.\n",
                 {
                     {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The staker public key (hex)."},
                     {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount of Sequence (SEQ) to stake (at or above the chain's minimum stake)."},
@@ -340,17 +343,24 @@ RPCHelpMan registerstake()
     // registry admits one BLS key per staker, and the derivation is a pure
     // function of the key, so a later output always matches an earlier one.
     std::string bls_note;
-    if (!has_bls && g_pos_public_committee) {
-        CKey staker_key;
-        bool held = false;
-        {
-            LOCK(pwallet->cs_wallet);
-            held = WalletControlsStakerKey(*pwallet, pubkey);
-            if (held && pwallet->IsLocked()) {
-                throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, "Error: Please enter the wallet passphrase with walletpassphrase first: the committee BLS registration is derived from the staker key");
-            }
-            if (held) held = GetStakerKey(*pwallet, pubkey, staker_key);
+    // Included whenever the chain has an activation height, even below it: the
+    // authorization is inert until then, and a transaction built just before
+    // the height may be mined after it.
+    const bool auth_rule = g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0;
+    CKey staker_key;
+    bool held = false;
+    if (g_pos_public_committee && (!has_bls || auth_rule)) {
+        LOCK(pwallet->cs_wallet);
+        held = WalletControlsStakerKey(*pwallet, pubkey);
+        if (held && pwallet->IsLocked()) {
+            throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, "Error: Please enter the wallet passphrase with walletpassphrase first: the committee BLS registration is authorized by the staker key");
         }
+        if (held) held = GetStakerKey(*pwallet, pubkey, staker_key);
+    }
+    if (has_bls && auth_rule && !held) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "this wallet does not hold the staker key, and a BLS registration must be authorized by that key: register from the wallet that holds it, or have its holder sign with getblsauthorization");
+    }
+    if (!has_bls && g_pos_public_committee) {
         if (held) {
             const std::vector<unsigned char> seed = PosBlsSeedFromKey(staker_key);
             auto pub = BlsDerivePubKey(seed);
@@ -373,14 +383,62 @@ RPCHelpMan registerstake()
     LOCK(pwallet->cs_wallet);
     EnsureWalletIsUnlocked(*pwallet);
 
-    CRecipient recipient = {stake_script, amount, Params().GetConsensus().pegged_asset, CPubKey(), false};
-    std::vector<CRecipient> recipients = {recipient};
+    if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: Private keys are disabled for this wallet");
+    }
+    const CAsset& stake_asset = Params().GetConsensus().pegged_asset;
+    std::vector<CRecipient> recipients = {{stake_script, amount, stake_asset, CPubKey(), false}};
+    // The authorization commits to the transaction's first input, which is known
+    // only once the coins are chosen: build with a placeholder of the same size,
+    // fill it in, and sign again over the final outputs.
+    const bool needs_auth = auth_rule && !bls_pubkey.empty();
+    const CScript auth_placeholder = BuildStakeAuthScript(0, std::vector<unsigned char>(64, 0));
+    if (needs_auth) recipients.push_back({auth_placeholder, 0, stake_asset, CPubKey(), false});
     CCoinControl coin_control;
-    mapValue_t mapValue;
-    UniValue txid = SendMoney(*pwallet, coin_control, recipients, mapValue, /*verbose=*/false, /*ignore_blind_fail=*/true);
+    CAmount fee_required = 0;
+    int change_pos = -1;
+    bilingual_str create_error;
+    CTransactionRef tx;
+    FeeCalculation fee_calc;
+    auto blind_details = g_con_elementsmode ? std::make_unique<BlindDetails>() : nullptr;
+    if (blind_details) blind_details->ignore_blind_failure = true;
+    if (!CreateTransaction(*pwallet, recipients, tx, fee_required, change_pos, create_error, coin_control, fee_calc,
+                           /*sign=*/true, blind_details.get())) {
+        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, create_error.original);
+    }
+    if (needs_auth) {
+        CMutableTransaction mtx(*tx);
+        std::optional<uint32_t> stake_n, auth_n;
+        for (uint32_t n = 0; n < mtx.vout.size(); ++n) {
+            if (mtx.vout[n].scriptPubKey == stake_script) stake_n = n;
+            if (mtx.vout[n].scriptPubKey == auth_placeholder) auth_n = n;
+        }
+        std::vector<unsigned char> auth_sig;
+        if (!stake_n || !auth_n ||
+            !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, bls_pubkey, mtx.vin[0].prevout, auth_sig)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the BLS registration with the staker key");
+        }
+        mtx.vout[*auth_n].scriptPubKey = BuildStakeAuthScript(*stake_n, auth_sig);
+        // The signatures over the placeholder are void, and a signer reuses any
+        // signature it finds on an input.
+        for (size_t i = 0; i < mtx.vin.size(); ++i) {
+            mtx.vin[i].scriptSig.clear();
+            if (i < mtx.witness.vtxinwit.size()) mtx.witness.vtxinwit[i].scriptWitness.SetNull();
+        }
+        if (!pwallet->SignTransaction(mtx)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the staking transaction");
+        }
+        tx = MakeTransactionRef(std::move(mtx));
+    }
+    // Ask the node before anything is recorded or sent: a stake it refuses must
+    // not come back as a txid and committee_ready.
+    if (const auto refusal = pwallet->chain().checkMempoolAccept(tx)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this stake (%s); nothing was sent", refusal->reason));
+    }
+    CommitTransactionUnderFeeList(*pwallet, tx, {}, blind_details.get());
 
     UniValue result(UniValue::VOBJ);
-    result.pushKV("txid", txid);
+    result.pushKV("txid", tx->GetHash().GetHex());
     result.pushKV("script", HexStr(stake_script));
     result.pushKV("csv", (int64_t)csv);
     if (lock) result.pushKV("unbonding_seconds", (int64_t)*lock);
@@ -1030,6 +1088,42 @@ RPCHelpMan withdrawstake()
             FormatMoney(want_amt), FormatMoney(restake_amt), FormatMoney(stake_floor), FormatMoney(selected_total)));
     }
 
+    // A staker's key is the one on its newest registering output. If this spends
+    // that output and an older one with another key stays, the older key comes
+    // back into force: possibly a key the staker rotated away from, or one a
+    // stranger registered before the chain required the staker's authorization.
+    // A remainder re-registers the key in force, so only a withdrawal without
+    // one can do this, and it matters only if the staker keeps a seat.
+    {
+        const StakeRegistry& reg = StakeRegistry::GetInstance();
+        std::map<CPubKey, std::map<int, uint32_t>> spent_regs;
+        std::map<CPubKey, uint64_t> spent_weight;
+        for (const StakeUtxo& s : selected) {
+            spent_weight[s.parsed.pubkey] += (uint64_t)s.amount;
+            if (!s.parsed.bls_pubkey.empty()) ++spent_regs[s.parsed.pubkey][s.fund_height];
+        }
+        const auto weights = reg.ControllerWeights();
+        for (const auto& [pk, spent] : spent_regs) {
+            if (!reg.GetConfigBls(pk).empty()) continue;
+            const std::vector<unsigned char> now = reg.GetBls(pk), after = reg.GetBlsWithout(pk, spent);
+            if (after.empty() || after == now) continue;
+            const bool remainder_keeps = restake_amt > 0 && selected.back().parsed.pubkey == pk &&
+                std::any_of(selected.begin(), selected.end(), [&](const StakeUtxo& s) {
+                    return s.parsed.pubkey == pk && s.parsed.bls_pubkey == now;
+                });
+            if (remainder_keeps) continue;
+            const auto w = weights.find(pk);
+            const uint64_t before = w == weights.end() ? 0 : w->second;
+            const uint64_t left = before > spent_weight[pk] ? before - spent_weight[pk] : 0;
+            if (!PosIsEligibleStake(left)) continue;
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+                "this withdrawal would spend the output carrying staker %s's current BLS key while an older output "
+                "with a different key stays, and that older key would be in force again. Withdraw a smaller amount, "
+                "so the remainder keeps the current key, or register the current key in another output first",
+                HexStr(pk)));
+        }
+    }
+
     // 3) The destination: a fresh address of this wallet unless one was given.
     //    None under two-step unbonding, where the coins go to an unbonding
     //    output and claimunbonded takes the address.
@@ -1093,11 +1187,33 @@ RPCHelpMan withdrawstake()
     }
     if (restake_amt > 0) {
         const StakeUtxo& src = selected.back(); // the output whose split created the remainder
-        // Same key, same unbonding delay, same BLS registration (a consensus
-        // rule requires all of a staker's outputs to carry the same BLS key).
-        // No vesting lock: it was already served, or there was none.
+        // Same key and unbonding delay. No vesting lock: it was already served,
+        // or there was none. The remainder is the staker's newest output, so it
+        // carries the BLS key in force, taken from a spent output that has it,
+        // and never an older key that output happens to carry; with none among
+        // them the key in force lives on elsewhere and the remainder needs none.
+        const std::vector<unsigned char> in_force = StakeRegistry::GetInstance().GetBls(src.parsed.pubkey);
+        const StakeUtxo* carrier = nullptr;
+        for (const StakeUtxo& s : selected) {
+            if (s.parsed.pubkey == src.parsed.pubkey && !s.parsed.bls_pubkey.empty() && s.parsed.bls_pubkey == in_force) {
+                carrier = &s;
+                break;
+            }
+        }
         mtx.vout.push_back(CTxOut(asset, restake_amt,
-            BuildStakeScript(src.parsed.pubkey, src.parsed.csv, src.parsed.bls_pubkey, src.parsed.bls_pop, 0)));
+            carrier ? BuildStakeScript(src.parsed.pubkey, src.parsed.csv, carrier->parsed.bls_pubkey, carrier->parsed.bls_pop, 0)
+                    : BuildStakeScript(src.parsed.pubkey, src.parsed.csv, {}, {}, 0)));
+        if (carrier && g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0) {
+            CKey staker_key;
+            std::vector<unsigned char> auth_sig;
+            if (!GetStakerKey(*pwallet, src.parsed.pubkey, staker_key) ||
+                !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, carrier->parsed.bls_pubkey,
+                                  mtx.vin[0].prevout, auth_sig)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the remainder's BLS registration with the staker key");
+            }
+            const uint32_t stake_n = (uint32_t)mtx.vout.size() - 1;
+            mtx.vout.push_back(CTxOut(asset, 0, BuildStakeAuthScript(stake_n, auth_sig)));
+        }
     }
     // 5) The fee: the node's fee rate over the final transaction's size with
     //    worst-case signatures (a staking spend's scriptSig is a single ECDSA
@@ -1595,6 +1711,7 @@ RPCHelpMan bumpwithdrawstakefee()
     CAmount old_fee = 0;
     CAsset old_fee_asset;
     bool fee_seen = false;
+    std::map<uint32_t, uint32_t> stake_index;
     for (size_t i = 0; i < old_tx.vout.size(); ++i) {
         const CTxOut& out = old_tx.vout[i];
         if (out.IsFee()) {
@@ -1605,7 +1722,21 @@ RPCHelpMan bumpwithdrawstakefee()
         }
         // The re-staked remainder must not shrink, which would silently change
         // how much stays staked; it is kept as it is.
-        if (ParseStakeScript(out.scriptPubKey)) { mtx.vout.push_back(out); continue; }
+        if (ParseStakeScript(out.scriptPubKey)) {
+            stake_index[(uint32_t)i] = (uint32_t)mtx.vout.size();
+            mtx.vout.push_back(out);
+            continue;
+        }
+        // The remainder's BLS authorization stays valid, since the first input
+        // does not change; it follows its output to its new position.
+        if (const auto auth = ParseStakeAuthScript(out.scriptPubKey)) {
+            const auto moved = stake_index.find(auth->first);
+            if (moved == stake_index.end()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "the pending withdrawal does not look like one this wallet built");
+            }
+            mtx.vout.push_back(CTxOut(out.nAsset, out.nValue, BuildStakeAuthScript(moved->second, auth->second)));
+            continue;
+        }
         // The payout: an unbonding output, or the destination, which
         // withdrawstake puts first.
         if (ParseUnbondScript(out.scriptPubKey) || i == 0) {
