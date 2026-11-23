@@ -295,6 +295,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "signopenamptransfer", 1, "inputs" }, // SEQUENTIA: OpenAMP enclave inputs to sign
     { "getopenampaccount", 0, "pubkeys" },
     { "getsupervisionunfreezehash", 1, "vout" },
+    { "signsupervisionhash", 5, "vout" },
     { "setsupervisionunfreezesig", 1, "vin" },
     { "reissueasset", 1, "assetamount" },
     { "initpegoutwallet", 1, "bip32_counter"},

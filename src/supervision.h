@@ -380,6 +380,17 @@ CScript BuildSupervisionRecordScript(const SupervisionRecord& record);
 /** Parse a record output, or nullopt if it is not one. */
 std::optional<SupervisionRecord> ParseSupervisionRecordScript(const CScript& script);
 
+/** The record a set of operation fields describes, without its signature: what
+ *  getsupervisionrecordhash reports, what buildsupervisionrecord assembles and
+ *  what signsupervisionhash signs, so the three cannot drift apart. `kind` is
+ *  freeze, pause, rotateoperational or rotaterecovery; `target` is an address or
+ *  scriptPubKey for a freeze, the new x-only key for a rotation, and ignored for
+ *  a pause; `old_key` is read for a rotation only. On failure returns false with
+ *  `error` set, and `bad_address` true when the target could not be decoded. */
+bool SupervisionRecordFromFields(const std::string& kind, const std::string& asset, const std::string& target,
+                                 const std::string& old_key, SupervisionRecord& record, std::string& error,
+                                 bool& bad_address);
+
 /** The message an admission signature covers.
  *
  *  Binds the record's contents AND the first outpoint the creating transaction

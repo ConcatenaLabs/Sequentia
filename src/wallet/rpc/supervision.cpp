@@ -5,6 +5,7 @@
 #include <key_io.h>
 #include <rpc/util.h>
 #include <script/standard.h>
+#include <supervision.h>
 #include <util/strencodings.h>
 #include <wallet/rpc/util.h>
 #include <wallet/scriptpubkeyman.h>
@@ -26,6 +27,11 @@
  * otherwise be blocked on a signature the wallet was perfectly able to make but had
  * no way to be asked for -- BIP340 over a bare 32-byte message is not something any
  * existing wallet RPC does (signmessage is ECDSA over a prefixed, hashed string).
+ *
+ * It never signs bytes it is handed. A wallet key may also be a staking key or a
+ * script's key, and a signature over a digest the caller chose can be any of those
+ * things. So it takes the operation's fields, computes the tagged supervision hash
+ * itself, and signs only with the key the chain names for that asset and role.
  */
 
 namespace wallet {
@@ -59,56 +65,101 @@ static bool GetSupervisionKey(const CWallet& wallet, const XOnlyPubKey& xonly, C
 RPCHelpMan signsupervisionhash()
 {
     return RPCHelpMan{"signsupervisionhash",
-        "\nSign a supervision message with a key this wallet holds.\n"
-        "\nTakes the sighash from getsupervisionrecordhash or getsupervisionunfreezehash and signs it\n"
-        "with BIP340 Schnorr under the named x-only key, which must be one this wallet can spend with.\n"
+        "\nSign a supervision operation with the key the chain names for it, if this wallet holds that key.\n"
+        "\nTakes the operation's fields, the same ones getsupervisionrecordhash or getsupervisionunfreezehash\n"
+        "takes, computes the message itself and signs it with BIP340 Schnorr. It never signs a message it\n"
+        "is handed, and it signs only with the asset's CURRENT operational key (freeze, pause, unfreeze) or\n"
+        "recovery key (rotation).\n"
         "\nThis is for the issuer whose supervision keys were derived from this wallet at issuance. An\n"
-        "issuer whose keys live in an HSM, or behind a FROST quorum, signs the sighash there instead and\n"
+        "issuer whose keys live in an HSM, or behind a FROST quorum, signs the message there instead and\n"
         "never calls this: no supervision RPC has ever needed a private key, and none takes one.\n",
         {
-            {"sighash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 32-byte message to sign."},
-            {"xonlykey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The x-only public key that must sign it, as getsupervisionrecordhash's signwith field indicates."},
+            {"kind", RPCArg::Type::STR, RPCArg::Optional::NO, "freeze, pause, rotateoperational, rotaterecovery, or unfreeze."},
+            {"asset", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The supervised asset."},
+            {"target", RPCArg::Type::STR, RPCArg::Optional::NO, "For freeze: the address or scriptPubKey. For a rotation: the new x-only key. For unfreeze: the record's target hash. Ignored for pause."},
+            {"oldkey", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Rotations only: the x-only key being replaced, which must be the current one."},
+            {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "txid of the first input the record's transaction will spend; for unfreeze, of the freeze record."},
+            {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "vout of that outpoint."},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::STR_HEX, "signature", "The 64-byte BIP340 signature."},
+            {RPCResult::Type::STR_HEX, "sighash", "The 32-byte message this wallet computed and signed."},
+            {RPCResult::Type::STR_HEX, "key", "The x-only key that signed."},
         }},
         RPCExamples{
-            HelpExampleCli("signsupervisionhash", "\"<sighash>\" \"<operationalkey>\"")
-          + HelpExampleRpc("signsupervisionhash", "\"<sighash>\", \"<operationalkey>\"")
+            HelpExampleCli("signsupervisionhash", "\"freeze\" \"<asset>\" \"<address>\" null \"<txid>\" 0")
+          + HelpExampleRpc("signsupervisionhash", "\"freeze\", \"<asset>\", \"<address>\", null, \"<txid>\", 0")
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
     {
         std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
         if (!wallet) return NullUniValue;
+        if (g_supervision_height <= 0) {
+            throw JSONRPCError(RPC_MISC_ERROR, "supervised assets are not scheduled on this chain (supervised_assets_height is 0)");
+        }
 
-        const std::string sighash_hex = request.params[0].get_str();
-        if (!IsHex(sighash_hex) || sighash_hex.size() != 64) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "sighash must be 32 bytes of hex");
-        }
-        const std::string key_hex = request.params[1].get_str();
-        if (!IsHex(key_hex) || key_hex.size() != 64) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "xonlykey must be 32 bytes of hex (a BIP340 x-only public key)");
-        }
-        const XOnlyPubKey xonly(ParseHex(key_hex));
-        if (!xonly.IsFullyValid()) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "xonlykey is not a valid x-only public key");
-        }
-        // The sighash is a message, not a hash to be displayed: take the bytes in
-        // the order the supervision RPCs hand them out (HexStr, not GetHex), or
-        // every signature made here would be rejected for reasons that look like
-        // anything but a reversed message.
+        const std::string kind = request.params[0].get_str();
+        const COutPoint outpoint(ParseHashV(request.params[4], "txid"), request.params[5].get_int());
+        const SupervisionRegistry& registry = SupervisionRegistry::GetInstance();
+
         uint256 sighash;
-        const std::vector<unsigned char> raw = ParseHex(sighash_hex);
-        std::copy(raw.begin(), raw.end(), sighash.begin());
+        CAsset asset;
+        bool rotation_of_recovery{false}, rotation{false};
+        if (kind == "unfreeze") {
+            const std::string asset_hex = request.params[1].get_str();
+            if (!IsHex(asset_hex) || asset_hex.size() != 64) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "asset must be 32 bytes of hex");
+            }
+            asset = CAsset(uint256S(asset_hex));
+            const uint256 target = ParseHashV(request.params[2], "target");
+            // Only a real freeze record of this asset and target can be released.
+            std::map<COutPoint, Coin> coins;
+            coins[outpoint];
+            wallet->chain().findCoins(coins);
+            const Coin& coin = coins.at(outpoint);
+            const auto record = coin.IsSpent() ? std::nullopt : ParseSupervisionRecordScript(coin.out.scriptPubKey);
+            if (!record || record->kind != SupervisionRecordKind::FREEZE || record->asset != asset || record->target != target) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "that outpoint is not an unspent freeze record of this asset and target");
+            }
+            sighash = SupervisionUnfreezeSigHash(outpoint, asset, target);
+        } else {
+            const bool rotating = kind == "rotateoperational" || kind == "rotaterecovery";
+            const std::string target = kind == "pause" ? std::string() : request.params[2].get_str();
+            const std::string old_key = rotating ? request.params[3].get_str() : std::string();
+            SupervisionRecord record;
+            std::string error;
+            bool bad_address{false};
+            if (!SupervisionRecordFromFields(kind, request.params[1].get_str(), target, old_key, record, error, bad_address)) {
+                throw JSONRPCError(bad_address ? RPC_INVALID_ADDRESS_OR_KEY : RPC_INVALID_PARAMETER, error);
+            }
+            asset = record.asset;
+            rotation = record.IsRotation();
+            rotation_of_recovery = record.kind == SupervisionRecordKind::ROTATE_RECOVERY;
+            if (rotation) {
+                const auto current = rotation_of_recovery ? registry.RecoveryKey(asset) : registry.OperationalKey(asset);
+                if (current && !(*current == record.old_key)) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "oldkey is not the key this rotation replaces");
+                }
+            }
+            sighash = SupervisionRecordSigHash(record, outpoint);
+        }
+
+        // The key is the chain's answer for this asset and role, never the
+        // caller's: an x-only key of this wallet that is not this asset's
+        // supervision key signs nothing here.
+        const auto authority = rotation ? registry.RecoveryKey(asset) : registry.OperationalKey(asset);
+        if (!authority) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "this chain knows no supervised asset with that id");
+        }
 
         LOCK(wallet->cs_wallet);
         EnsureWalletIsUnlocked(*wallet);
 
         CKey key;
-        if (!GetSupervisionKey(*wallet, xonly, key)) {
-            throw JSONRPCError(RPC_WALLET_ERROR,
-                "this wallet does not hold the private key for that x-only key; sign the sighash "
-                "wherever the key lives and pass the signature to buildsupervisionrecord");
+        if (!GetSupervisionKey(*wallet, *authority, key)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+                "this wallet does not hold the asset's current %s key; sign the message wherever that key lives "
+                "and pass the signature to buildsupervisionrecord", rotation ? "recovery" : "operational"));
         }
 
         std::vector<unsigned char> sig(64);
@@ -118,6 +169,9 @@ RPCHelpMan signsupervisionhash()
 
         UniValue result(UniValue::VOBJ);
         result.pushKV("signature", HexStr(sig));
+        // HexStr, not GetHex: the order the supervision RPCs hand a message out in.
+        result.pushKV("sighash", HexStr(sighash));
+        result.pushKV("key", HexStr(*authority));
         return result;
     }};
 }

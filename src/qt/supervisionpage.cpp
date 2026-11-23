@@ -816,21 +816,21 @@ bool SupervisionPage::firstInput(const QString& tx_hex, QString& txid, int& vout
 }
 
 QString SupervisionPage::requestSignature(const QString& sighash, const QString& key, const QString& role,
-                                          const QString& what)
+                                          const QString& what, const UniValue& operation)
 {
     // The automatic path: the keys came out of this wallet at issuance, so the
-    // wallet is asked for the signature. Nothing about the record changes -- the
-    // node still says what to sign and still assembles the result -- and the
-    // message being signed is the same one the manual path shows.
+    // wallet is asked for the signature. It is given the operation and works out
+    // the message itself, because a wallet that signs whatever 32 bytes it is
+    // handed can be made to sign something else; the message it reports must be
+    // the one the manual path would show.
     if (walletHoldsKey(key)) {
         bool ok; QString err;
-        UniValue params(UniValue::VARR);
-        params.push_back(sighash.toStdString());
-        params.push_back(key.toStdString());
-        UniValue signed_value = callWalletRpc("signsupervisionhash", params, ok, err);
-        if (ok && signed_value.exists("signature")) {
+        UniValue signed_value = callWalletRpc("signsupervisionhash", operation, ok, err);
+        if (ok && signed_value.exists("signature") && signed_value.exists("sighash") &&
+            QString::fromStdString(signed_value["sighash"].get_str()) == sighash) {
             return QString::fromStdString(signed_value["signature"].get_str());
         }
+        if (ok) err = tr("the wallet computed a different message from the node's");
         setStatus(tr("This wallet holds the %1 key but could not sign with it: %2").arg(role, err), true);
         // Fall through to the manual path rather than giving up: a locked wallet or
         // a key that has moved is exactly when an issuer reaches for the offline one.
@@ -934,7 +934,7 @@ QString SupervisionPage::sendRecord(const QString& kind, const QString& asset, c
     const QString key = recovery ? selected->recovery_key : selected->operational_key;
 
     // 3. Sign it, here or elsewhere.
-    const QString signature = requestSignature(sighash, key, role, kind);
+    const QString signature = requestSignature(sighash, key, role, kind, hash_params);
     if (signature.isEmpty()) return QString();
 
     // 4. Fund it again, this time round the real record and with that first input
@@ -1012,8 +1012,15 @@ QString SupervisionPage::sendUnfreeze(const QString& asset, const Record& record
     // The current operational key, never the one the record was made under: a
     // rotation retires the old key for unfreezing too, which is what stops a stolen
     // key from lifting the freezes it was used to place.
+    UniValue operation(UniValue::VARR);
+    operation.push_back("unfreeze");
+    operation.push_back(asset.toStdString());
+    operation.push_back(record.target_hash.toStdString());
+    operation.push_back(UniValue());
+    operation.push_back(record.txid.toStdString());
+    operation.push_back(record.vout);
     const QString signature = requestSignature(sighash, selected->operational_key, tr("operational"),
-                                               tr("lift a freeze"));
+                                               tr("lift a freeze"), operation);
     if (signature.isEmpty()) return QString();
 
     UniValue inputs(UniValue::VARR);

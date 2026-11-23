@@ -195,11 +195,12 @@ private:
     //! admission signature has to cover.
     bool firstInput(const QString& tx_hex, QString& txid, int& vout, QString& error);
 
-    //! Ask for the BIP340 signature over `sighash` under `key`. Signs with the wallet
-    //! when it holds that key; otherwise shows the message and takes a signature back.
-    //! Empty when the user cancels or signing fails.
+    //! Ask for the BIP340 signature over `sighash` under `key`. When the wallet holds
+    //! that key it is given `operation`, the fields of what is being signed, and
+    //! computes the message itself; otherwise the page shows the message and takes a
+    //! signature back. Empty when the user cancels or signing fails.
     QString requestSignature(const QString& sighash, const QString& key, const QString& role,
-                             const QString& what);
+                             const QString& what, const UniValue& operation);
 
     //! The whole three-step flow for a record that CREATES something: freeze, pause,
     //! or a rotation. Returns the txid, empty on failure or cancellation.

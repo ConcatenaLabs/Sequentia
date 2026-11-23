@@ -259,6 +259,7 @@ BASE_SCRIPTS = [
     'feature_pos_bls_registration.py',
     'feature_pos_stake_bls_auth.py',
     'feature_pos_record_auth.py',
+    'feature_supervised_signer.py',
     'feature_pos_stake_vesting.py',
     'feature_pos_delegation.py',
     'feature_pos_pools.py',

@@ -7,6 +7,7 @@
 #include <coins.h>
 #include <hash.h>
 #include <issuance.h>
+#include <key_io.h>
 #include <logging.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -179,6 +180,72 @@ static const size_t SUPERVISION_SIG_SIZE = 64;
 uint256 SupervisionTargetHash(const CScript& script)
 {
     return Hash(script);
+}
+
+static bool ParseXOnlyField(const std::string& hex, const std::string& name, XOnlyPubKey& key, std::string& error)
+{
+    if (!IsHex(hex) || hex.size() != 64) {
+        error = name + " must be 32 bytes of hex (a BIP340 x-only public key)";
+        return false;
+    }
+    key = XOnlyPubKey(ParseHex(hex));
+    if (!key.IsFullyValid()) {
+        error = name + " is not a valid x-only public key";
+        return false;
+    }
+    return true;
+}
+
+bool SupervisionRecordFromFields(const std::string& kind, const std::string& asset, const std::string& target,
+                                 const std::string& old_key, SupervisionRecord& record, std::string& error,
+                                 bool& bad_address)
+{
+    bad_address = false;
+    // "pause" is not a record type. It is a FREEZE naming the wildcard target,
+    // which is the whole reason pause costs no new machinery: signed admission,
+    // the registry, unfreeze-as-spend, reorg handling and mempool eviction all
+    // apply to it unchanged.
+    if (kind == "freeze" || kind == "pause") {
+        record.kind = SupervisionRecordKind::FREEZE;
+    } else if (kind == "rotateoperational") {
+        record.kind = SupervisionRecordKind::ROTATE_OPERATIONAL;
+    } else if (kind == "rotaterecovery") {
+        record.kind = SupervisionRecordKind::ROTATE_RECOVERY;
+    } else {
+        error = "kind must be one of freeze, pause, rotateoperational, rotaterecovery";
+        return false;
+    }
+    if (!IsHex(asset) || asset.size() != 64) {
+        error = "asset must be 32 bytes of hex";
+        return false;
+    }
+    record.asset = CAsset(uint256S(asset));
+
+    if (record.IsRotation()) {
+        XOnlyPubKey new_key;
+        if (!ParseXOnlyField(target, "newkey", new_key, error)) return false;
+        record.SetNewKey(new_key);
+        if (!ParseXOnlyField(old_key, "oldkey", record.old_key, error)) return false;
+        if (record.NewKey() == record.old_key) {
+            error = "newkey and oldkey are the same key";
+            return false;
+        }
+    } else if (kind == "pause") {
+        // Every script for this asset, so there is no target to name.
+        record.target = SUPERVISION_PAUSE_TARGET;
+    } else if (IsHex(target)) {
+        const std::vector<unsigned char> raw = ParseHex(target);
+        record.target = SupervisionTargetHash(CScript(raw.begin(), raw.end()));
+    } else {
+        const CTxDestination dest = DecodeDestination(target);
+        if (!IsValidDestination(dest)) {
+            error = "target is neither an address nor a scriptPubKey";
+            bad_address = true;
+            return false;
+        }
+        record.target = SupervisionTargetHash(GetScriptForDestination(dest));
+    }
+    return true;
 }
 
 uint256 SupervisionRecordSigHash(const SupervisionRecord& record, const COutPoint& first_input)

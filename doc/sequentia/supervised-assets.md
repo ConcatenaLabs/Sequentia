@@ -207,7 +207,8 @@ built, attached, signed and broadcast in one action.
 
 Where the two keys were derived from the wallet at issuance (the Assets page offers
 that to an issuer without a signing setup of their own), the wallet signs the record
-itself through `signsupervisionhash`, and the whole flow is one confirmation. Where
+itself through `signsupervisionhash`, which takes the operation's fields and works out
+the message on its own, and the whole flow is one confirmation. Where
 they live anywhere else — an HSM, a FROST quorum, an offline signer — the page shows
 the message to sign and the key that must sign it, and takes the signature back by
 hand. The transaction is identical either way, and no private key is ever on the node.
@@ -261,8 +262,11 @@ All of these live under the `supervision` help category.
 | `decodesupervisionscript` | Read a declaration or record out of an output script |
 | `submitsupervisionrecord` | Submit a record straight to a producer, bypassing the public mempool |
 | `getsupervisionsubmissions` | The records a producer is holding privately |
-| `signsupervisionhash` | Sign a sighash with a supervision key **this wallet holds** (wallet RPC) |
+| `signsupervisionhash` | Sign an operation, given its fields, with the asset's current key if **this wallet holds it** (wallet RPC) |
 
 Only the last one touches a key, and only one the wallet already has — for the issuer
-whose keys came out of the wallet at issuance. An issuer signing in an HSM or behind a
-FROST quorum never calls it, and nothing else here can be given a private key at all.
+whose keys came out of the wallet at issuance. It computes the message from the
+operation's fields and refuses any key but the asset's current operational or recovery
+key, so it cannot be used to sign bytes that mean something else. An issuer signing in an
+HSM or behind a FROST quorum never calls it, and nothing else here can be given a private
+key at all.
