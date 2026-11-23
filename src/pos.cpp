@@ -2125,7 +2125,7 @@ void PosApplyBlockStake(const CBlock& block, const CBlockUndo& undo, int height)
                 std::vector<unsigned char> bls_pubkey;
                 if (auto reg = ParseStakeBlsRegistration(out.scriptPubKey)) bls_pubkey = reg->first;
                 registry.AddUtxoStake(stake->first, stake->second, bls_pubkey, height);
-                LogPrintf("PoS: staking output adds %llu to %s\n", (unsigned long long)stake->second, HexStr(stake->first));
+                if (!StakeRegistry::t_scratch) LogPrintf("PoS: staking output adds %llu to %s\n", (unsigned long long)stake->second, HexStr(stake->first));
             }
             if (auto pot = PotFromTxOut(out)) {
                 registry.AddUtxoPot(pot->signer, COutPoint(tx->GetHash(), n), pot->asset, pot->value, height, tx->IsCoinBase());
@@ -2147,7 +2147,7 @@ void PosApplyBlockStake(const CBlock& block, const CBlockUndo& undo, int height)
             if (auto stake = StakeFromTxOut(coin.out)) {
                 registry.SubUtxoStake(stake->first, stake->second, (int)coin.nHeight,
                                       ParseStakeBlsRegistration(coin.out.scriptPubKey).has_value());
-                LogPrintf("PoS: staking output spend removes %llu from %s\n", (unsigned long long)stake->second, HexStr(stake->first));
+                if (!StakeRegistry::t_scratch) LogPrintf("PoS: staking output spend removes %llu from %s\n", (unsigned long long)stake->second, HexStr(stake->first));
             }
             if (auto pot = PotFromTxOut(coin.out)) {
                 registry.SubUtxoPot(pot->signer, tx->vin[j].prevout);
@@ -2183,7 +2183,7 @@ void PosApplyBlockStake(const CBlock& block, const CBlockUndo& undo, int height)
         for (const CTxOut& out : tx->vout) {
             if (auto deleg = DelegationFromTxOut(out)) {
                 registry.AddUtxoDelegation(deleg->first, deleg->second, height);
-                LogPrintf("PoS: %s delegates its stake weight to %s\n", HexStr(deleg->first), HexStr(deleg->second));
+                if (!StakeRegistry::t_scratch) LogPrintf("PoS: %s delegates its stake weight to %s\n", HexStr(deleg->first), HexStr(deleg->second));
             }
             if (auto payout = PayoutFromTxOut(out)) {
                 // A split record below its flag day is exactly as inert here as
@@ -2191,7 +2191,7 @@ void PosApplyBlockStake(const CBlock& block, const CBlockUndo& undo, int height)
                 // it would diverge from that node before the flag day.
                 if (PayoutRecordRecognized(payout->second, height)) {
                     registry.AddUtxoPayout(payout->first, payout->second);
-                    LogPrintf("PoS: %s announces a payout policy effective at height %d\n",
+                    if (!StakeRegistry::t_scratch) LogPrintf("PoS: %s announces a payout policy effective at height %d\n",
                               HexStr(payout->first), (int)payout->second.activation);
                 }
             }

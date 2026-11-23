@@ -995,11 +995,24 @@ accept time to activation time, `FindMostWorkChain`), and a monitor in the
 watcher thread releases the finalized point only for a rival that carries a
 full-quorum certificate strictly above the local finalized height (never a
 same-height comparison), anchored at/below the currently uncontested parent
-height, after the local branch has received no certified extension for
-`-posreconcilepatience`. The local blocks are not invalidated - they become
-valid-but-inactive history. Forging the release evidence requires a committee
-quorum (a stake majority), so no new attacker class; the majority side never
-releases, so convergence is one-way. Relatedly, the escaping-stall relaxation
+height and above the Bitcoin checkpoint floor, after the local branch has
+received no certified extension for `-posreconcilepatience`. The local blocks
+are not invalidated - they become valid-but-inactive history. A seat count in a
+header proves nothing, and a certificate means something only against the stake
+state its parent leaves, which the blocks below it determine. So before it
+releases, the monitor runs the ordinary block validation over the rival branch,
+from the fork up to the first block at the required depth with a full quorum and
+more work than the node's tip, on scratch copies of the coins and the stake and
+supervision registries. It holds the main lock for one block at a time and spends
+at most a second per watcher poll; how far the rival is ahead of that block costs
+nothing. A refused body is dropped, and can arrive again with its real
+certificate; the block is not marked invalid. A peer with no stake cannot cause a
+release, but it can delay a heal in proportion to the forged or corrupted blocks
+it has stored. A branch the monitor cannot judge (a body or undo data missing, as
+on a node pruned below the fork, or more coins to hold than `-dbcache` allows)
+releases nothing, and the node stays where it is. Forging the release evidence therefore requires a committee quorum
+(a stake majority), so no new attacker class; the majority side never releases,
+so convergence is one-way. Relatedly, the escaping-stall relaxation
 now also requires one parent-chain block interval of *median-time-past*
 between the sub-quorum block's anchor and its parent's
 (`-posescapestallmtpgap`): an anchor *height* gap alone is met within seconds

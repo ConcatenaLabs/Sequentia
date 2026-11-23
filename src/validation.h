@@ -351,6 +351,31 @@ void PosStampFinalAdvanceNow();
  *  branch (the finalized point then recomputes on the new chain). */
 void PosSetReconcileRelease(int height, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+/** The most time one call of PosVerifyRivalBranches spends. */
+static constexpr int64_t POS_RECONCILE_TICK_MS = 1000;
+
+/** What PosVerifyRivalBranches has established so far. */
+struct PosRivalVerdict {
+    //! The lowest block at or above the required height, on a branch off the
+    //! finalized block and above the checkpoint floor, that carries a full
+    //! quorum and more work than the active tip, with every block from the fork
+    //! up to it having passed ConnectBlock. nullptr until there is one.
+    const CBlockIndex* certified{nullptr};
+    //! A rival branch exists at the required height, verified or not.
+    bool rival_seen{false};
+    //! Why there is no answer yet, for the log.
+    std::string why;
+};
+
+/** Look for the evidence a finality reconciliation may release on, by running
+ *  the ordinary block validation over rival branches on scratch copies of the
+ *  coins and of the stake and supervision registries. Resumes where the last
+ *  call stopped, spends at most `budget_ms`, and holds cs_main for one block at
+ *  a time. Changes nothing but this: a body whose certificate fails is dropped,
+ *  as at connect, so that the block's real certificate can still arrive. */
+PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_height, const uint256& final_hash,
+                                       int required_height, int64_t budget_ms) LOCKS_EXCLUDED(::cs_main);
+
 /** Documentation for argument 'checklevel'. */
 extern const std::vector<std::string> CHECKLEVEL_DOC;
 
@@ -870,11 +895,15 @@ public:
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! scratch_undo: judge the block as a real connect does, certificate
+    //! included, on a view and registries that are not the node's, writing
+    //! nothing: no undo file, no index change. The undo is handed back here.
     //! check_pos_rules: enforce the SEQUENTIA PoS stake-registry rules; false
     //! only for VerifyDB's reconnect pass, where the registry is still at the
     //! tip rather than the reconnected block's parent.
     bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                      CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck = false, bool check_pos_rules = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+                      CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck = false, bool check_pos_rules = true,
+                      CBlockUndo* scratch_undo = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // Apply the effects of a block disconnection on the UTXO set.
     bool DisconnectTip(BlockValidationState& state, DisconnectedBlockTransactions* disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
@@ -989,6 +1018,7 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     //! Forget a stored block body that turned out not to match its hash (a bad
     //! PoS certificate), so the block is downloaded again instead of failed.
     void DiscardBlockData(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    friend class PosRivalVerifier;
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** SEQUENTIA: does the immediate-finality gate refuse to ACTIVATE this

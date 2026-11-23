@@ -453,16 +453,19 @@ static const int64_t DEFAULT_POS_ESCAPE_STALL_MTP_GAP = 600;
 // a node abandons its finalized point ONLY for a rival branch that
 //   (1) carries a full-quorum-certified block STRICTLY ABOVE the local
 //       finalized height (never a same-height certificate comparison, which
-//       would reopen the posterior-corruption channel),
+//       would reopen the posterior-corruption channel), that block and every
+//       block from the fork up to it having passed ConnectBlock here against
+//       the state its own parent leaves (PosVerifyRivalBranches), never read
+//       from a header's seat count,
 //   (2) is anchor-valid on the local parent best chain, with the certifying
 //       block anchored at/below the currently uncontested parent height (so a
 //       release can never fire into a live parent-chain fork),
-//   (3) forks no lower than the Bitcoin checkpoint floor (enforced at accept
-//       time by the checkpoint gates), and
+//   (3) forks no lower than the Bitcoin checkpoint floor, as it stands when the
+//       release is decided (a branch stored before the floor rose included), and
 //   (4) has provably superseded the local branch: no quorum-certified block
 //       has extended the local chain for -posreconcilepatience seconds.
-// Forging that evidence requires a committee quorum (a stake majority), which
-// already controls the chain going forward — no new attack surface. The
+// Forging that evidence therefore requires a committee quorum (a stake
+// majority), which already controls the chain going forward. The
 // majority side never releases (a minority branch cannot quorum-advance), so
 // convergence is one-way. This is fork-choice/release behavior, not block
 // validity: local clocks are fine and nodes may release at different moments.

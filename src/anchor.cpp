@@ -1560,40 +1560,62 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
             if (!pf || (pf->nStatus & BLOCK_FAILED_MASK) || !chainman.ActiveChain().Contains(pf)) {
                 inactive = true; // the Bitcoin valve (sections 1-2) owns this case
             } else {
+                // What the best header's branch claims, for the status only:
+                // the seat count in a header proves nothing.
                 const CBlockIndex* best = pindexBestHeader;
-                if (!best || best->nHeight <= final_height) {
-                    inactive = true;
-                } else {
-                    const CBlockIndex* anc = best->GetAncestor(final_height);
-                    if (anc && anc->GetBlockHash() == final_hash) {
-                        inactive = true; // best known header extends our own finalized chain
-                    } else {
-                        // Rival branch: its highest quorum-certified, non-failed
-                        // block strictly above our finalized height, each judged
-                        // against its own parent's quorum, as finality judges.
-                        for (const CBlockIndex* p = best; p && p->nHeight > final_height; p = p->pprev) {
-                            if ((p->nStatus & BLOCK_FAILED_MASK) || !p->PosCarriesQuorum()) continue;
-                            cert_height = p->nHeight;
-                            cert_hash = p->GetBlockHash();
-                            cert_anchor_height = p->m_anchor_height;
-                            cert_anchor_hash = p->m_anchor_hash;
-                            break;
-                        }
+                if (best && best->nHeight > final_height && best->GetAncestor(final_height) != pf) {
+                    for (const CBlockIndex* p = best; p && p->nHeight > final_height; p = p->pprev) {
+                        if ((p->nStatus & BLOCK_FAILED_MASK) || !p->PosCarriesQuorum()) continue;
+                        cert_height = p->nHeight;
+                        cert_hash = p->GetBlockHash();
+                        break;
                     }
                 }
             }
         }
     }
-    if (inactive || cert_height < final_height + g_pos_reconcile_min_depth) {
+    if (inactive) {
         set_status("inactive", -1, uint256(), 0);
         return;
     }
+    const bool claimed = cert_height >= final_height + g_pos_reconcile_min_depth;
     // Condition 4: our branch is provably abandoned — no quorum-certified
     // block has extended it for the whole patience window.
     const int64_t elapsed = steady_now() - PosGetFinalAdvanceSteadyTime();
     if (elapsed < g_pos_reconcile_patience) {
-        set_status("tracking", cert_height, cert_hash, g_pos_reconcile_patience - elapsed);
+        if (claimed) {
+            set_status("tracking", cert_height, cert_hash, g_pos_reconcile_patience - elapsed);
+        } else {
+            set_status("inactive", -1, uint256(), 0);
+        }
         return;
+    }
+    // Condition 1: a full-quorum certificate at the required depth, verified
+    // here with the rules that accept blocks, against the stake state its own
+    // parent leaves. The best header is not where to look: a forged branch can
+    // be made the best header, or to extend our own block, for as long as a
+    // peer likes.
+    const PosRivalVerdict verdict = PosVerifyRivalBranches(chainman, final_height, final_hash,
+                                                           final_height + g_pos_reconcile_min_depth, POS_RECONCILE_TICK_MS);
+    if (!verdict.certified) {
+        static std::string s_logged;
+        if (!verdict.why.empty() && verdict.why != s_logged) {
+            s_logged = verdict.why;
+            LogPrintf("PoS finality reconciliation: no verified rival certificate yet: %s\n", verdict.why);
+        }
+        if (verdict.rival_seen || claimed) {
+            set_status("tracking", cert_height, cert_hash, 0);
+        } else {
+            set_status("inactive", -1, uint256(), 0);
+        }
+        return;
+    }
+    {
+        LOCK(cs_main);
+        cert_height = verdict.certified->nHeight;
+        cert_hash = verdict.certified->GetBlockHash();
+        cert_anchor_height = verdict.certified->m_anchor_height;
+        cert_anchor_hash = verdict.certified->m_anchor_hash;
     }
     // Condition 2, outside cs_main: the rival's certifying block must be
     // anchored on OUR parent best chain, at/below the currently uncontested
