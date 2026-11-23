@@ -1034,6 +1034,7 @@ RPCHelpMan withdrawstake()
                     {RPCResult::Type::NUM, "unbond_depth", /*optional=*/true, "parent-chain (Bitcoin) blocks the unbonding output must wait"},
                     {RPCResult::Type::STR_AMOUNT, "unstaked", "stake weight removed from the staker key (amount + fee)"},
                     {RPCResult::Type::STR_AMOUNT, "restaked", /*optional=*/true, "remainder re-staked into a fresh output (its unbonding clock restarts)"},
+                    {RPCResult::Type::STR, "note", /*optional=*/true, "why the remainder does not carry the BLS key in force"},
                     {RPCResult::Type::ARR, "withdrawn_outputs", "the staking outputs this withdrawal spends", {
                         {RPCResult::Type::OBJ, "", "", {
                             {RPCResult::Type::STR_HEX, "txid", "funding transaction id"},
@@ -1175,13 +1176,28 @@ RPCHelpMan withdrawstake()
             FormatMoney(want_amt), FormatMoney(restake_amt), FormatMoney(stake_floor), FormatMoney(selected_total)));
     }
 
+    // Which BLS key a remainder may carry. Where the chain has an activation
+    // height the wallet signs a statement for it, so only a key the wallet can
+    // derive from the staking key: the key in force may be a stranger's, and
+    // signing for it would turn a capture into a registration the staker made.
+    const bool auth_scheduled = g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0;
+    const bool newest_wins = Params().GetConsensus().PosStakeAuthActiveAt(pwallet->GetLastBlockHeight() + 1);
+    const auto may_reregister = [&](const CPubKey& pk, const std::vector<unsigned char>& bls) {
+        if (bls.empty()) return false;
+        if (!auth_scheduled) return true;
+        CKey key;
+        if (!GetStakerKey(*pwallet, pk, key)) return false;
+        const auto derived = BlsDerivePubKey(PosBlsSeedFromKey(key));
+        return derived && *derived == bls;
+    };
+
     // A staker's key is the one on its newest registering output. If this spends
     // that output and an older one with another key stays, the older key comes
     // back into force: possibly a key the staker rotated away from, or one a
     // stranger registered before the chain required the staker's authorization.
-    // A remainder re-registers the key in force, so only a withdrawal without
-    // one can do this, and it matters only if the staker keeps a seat.
-    const bool newest_wins = Params().GetConsensus().PosStakeAuthActiveAt(pwallet->GetLastBlockHeight() + 1);
+    // It matters only to a key that keeps a seat, so what is weighed is the
+    // weight it signs with: stake delegated to another signer holds no seat of
+    // its own, and weight delegated to this key does.
     if (newest_wins) {
         const StakeRegistry& reg = StakeRegistry::GetInstance();
         std::map<CPubKey, std::map<int, uint32_t>> spent_regs;
@@ -1190,20 +1206,18 @@ RPCHelpMan withdrawstake()
             spent_weight[s.parsed.pubkey] += (uint64_t)s.amount;
             if (!s.parsed.bls_pubkey.empty()) ++spent_regs[s.parsed.pubkey][s.fund_height];
         }
-        const auto weights = reg.ControllerWeights();
         for (const auto& [pk, spent] : spent_regs) {
             if (!reg.GetConfigBls(pk).empty()) continue;
             const std::vector<unsigned char> now = reg.GetBls(pk, /*newest_wins=*/true), after = reg.GetBlsWithout(pk, spent);
             if (after.empty() || after == now) continue;
-            const bool remainder_keeps = restake_amt > 0 && selected.back().parsed.pubkey == pk &&
+            const bool remainder_keeps = restake_amt > 0 && selected.back().parsed.pubkey == pk && may_reregister(pk, now) &&
                 std::any_of(selected.begin(), selected.end(), [&](const StakeUtxo& s) {
                     return s.parsed.pubkey == pk && s.parsed.bls_pubkey == now;
                 });
             if (remainder_keeps) continue;
-            const auto w = weights.find(pk);
-            const uint64_t before = w == weights.end() ? 0 : w->second;
-            const uint64_t left = before > spent_weight[pk] ? before - spent_weight[pk] : 0;
-            if (!PosIsEligibleStake(left)) continue;
+            const uint64_t before = reg.GetWeight(pk);
+            const uint64_t leaves = reg.SignerFor(pk) == pk ? std::min(before, spent_weight[pk]) : 0;
+            if (!PosIsEligibleStake(before - leaves)) continue;
             throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
                 "this withdrawal would spend the output carrying staker %s's current BLS key while an older output "
                 "with a different key stays, and that older key would be in force again. Withdraw a smaller amount, "
@@ -1273,6 +1287,7 @@ RPCHelpMan withdrawstake()
     } else {
         mtx.vout.push_back(CTxOut(asset, want_amt, dest_script)); // fee patched out below
     }
+    std::string remainder_note;
     if (restake_amt > 0) {
         const StakeUtxo& src = selected.back(); // the output whose split created the remainder
         // Same key and unbonding delay. No vesting lock: it was already served,
@@ -1288,10 +1303,15 @@ RPCHelpMan withdrawstake()
                 break;
             }
         }
+        if (carrier && !may_reregister(src.parsed.pubkey, carrier->parsed.bls_pubkey)) {
+            carrier = nullptr;
+            remainder_note = "the BLS key in force is not one this wallet derives from the staking key, so the "
+                             "remainder does not register it; registerstake names the wallet's own key";
+        }
         mtx.vout.push_back(CTxOut(asset, restake_amt,
             carrier ? BuildStakeScript(src.parsed.pubkey, src.parsed.csv, carrier->parsed.bls_pubkey, carrier->parsed.bls_pop, 0)
                     : BuildStakeScript(src.parsed.pubkey, src.parsed.csv, {}, {}, 0)));
-        if (carrier && g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0) {
+        if (carrier && auth_scheduled) {
             CKey staker_key;
             std::vector<unsigned char> auth_sig;
             const uint32_t expiry = WalletAuthExpiry(*pwallet);
@@ -1411,6 +1431,7 @@ RPCHelpMan withdrawstake()
     }
     result.pushKV("unstaked", ValueFromAmount(unstaked));
     if (restake_amt > 0) result.pushKV("restaked", ValueFromAmount(restake_amt));
+    if (!remainder_note.empty()) result.pushKV("note", remainder_note);
     UniValue ins(UniValue::VARR);
     for (const StakeUtxo& s : selected) {
         UniValue o(UniValue::VOBJ);
