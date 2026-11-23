@@ -1678,7 +1678,9 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         # whose watcher has not looked yet. The proof's link must be the first
         # block recording that hash.
         self.disconnect_nodes(0, 1)
-        self.restart_node(0, self.seq_args(["-poshardeningheight=0", "-anchorpollinterval=600"]))
+        # This node builds on the crafted block, whose anchor Bitcoin does not have at that height.
+        self.restart_node(0, self.seq_args(["-poshardeningheight=0", "-anchorpollinterval=600",
+                                            "-anchorstaleparentcheck=0"]))
         node = self.nodes[0]
         node.loadwallet("w")
         node.setfeeexchangerates(self.nodes[1].getfeeexchangerates())

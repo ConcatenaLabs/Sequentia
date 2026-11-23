@@ -244,6 +244,18 @@ class BtcPaymentProofPosTest(BtcPaymentProofTest):
         body = ser_compact_size(len(vtx)) + b"".join(t.serialize() for t in vtx)
         return (head + ser_string(b"") + body).hex(), hash256(head).hex()
 
+    def partial_sign(self, sid, wif, members, nonces, signhash, hexblk):
+        """One member's partial signature. A member that signed a block this node
+        found invalid holds that height for a moment before it signs another."""
+        for _ in range(100):
+            try:
+                return self.nodes[0].musigpartialsign(sid, wif, members, nonces, signhash, hexblk)["partialsig"]
+            except JSONRPCException as e:
+                if "signs no other block there" not in e.error["message"]:
+                    raise
+                time.sleep(0.1)
+        raise AssertionError("the member never signed")
+
     def sign_and_submit(self, tmpl, leader, hexblk, signhash):
         """The members' MuSig2 signature over `signhash`, then submitposblock."""
         node = self.nodes[0]
@@ -254,7 +266,7 @@ class BtcPaymentProofPosTest(BtcPaymentProofTest):
         # One node holds every member's key here, and a session id is the node's:
         # one per member.
         nonces = [node.musignonce(sid + pk, wif_of[pk], members, signhash)["pubnonce"] for pk in members]
-        parts = [node.musigpartialsign(sid + pk, wif_of[pk], members, nonces, signhash)["partialsig"] for pk in members]
+        parts = [self.partial_sign(sid + pk, wif_of[pk], members, nonces, signhash, hexblk) for pk in members]
         sig = node.musigaggregate(members, nonces, parts, signhash)["signature"]
         assert node.musigverify(members, signhash, sig)["valid"]
         return node.submitposblock(hexblk, leader, sig)
