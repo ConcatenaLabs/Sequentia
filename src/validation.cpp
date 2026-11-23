@@ -2914,7 +2914,7 @@ int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* 
     int signed_seats = 0;
     for (size_t i = 0; i < committee.members.size(); ++i) {
         if (!PosBitfieldTest(cert->bitfield, i)) continue;
-        std::vector<unsigned char> bls = registry.GetBls(committee.members[i]);
+        std::vector<unsigned char> bls = registry.GetBls(committee.members[i], Params().GetConsensus().PosStakeAuthActiveAt(height));
         if (bls.size() != BLS_PK_SIZE) { reason = "bad-posbls-member-unregistered"; return -1; }
         bls_pubkeys.push_back(std::move(bls));
         signed_seats += committee.seats[i];
@@ -2946,12 +2946,12 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
     PosRecordState next = st;
 
     const bool hardening = params.PosHardeningActiveAt(height);
-    std::optional<std::map<uint32_t, std::vector<unsigned char>>> stake_auths;
+    std::optional<PosAuthMap> stake_auths;
     bool stake_auths_read{false};
     // From pos_stake_auth_height a record needs its key's own statement, and
     // must stay spendable by that key: see the same rule in ConnectBlock.
     const bool record_auth = params.PosStakeAuthActiveAt(height);
-    std::optional<std::map<uint32_t, std::vector<unsigned char>>> record_auths;
+    std::optional<PosAuthMap> record_auths;
     bool record_auths_read{false};
     const auto record_refusal = [&](const CTxOut& out, const CPubKey& key) -> const char* {
         if (!record_auth) return nullptr;
@@ -2960,10 +2960,13 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
             record_auths = PosRecordAuths(tx);
             record_auths_read = true;
         }
-        if (!record_auths || !PosVerifyRecordAuth(tx, *record_auths, (uint32_t)(&out - tx.vout.data()), key, params.hashGenesisBlock)) {
-            return "bad-record-auth";
+        if (!record_auths) return "bad-record-auth";
+        switch (PosVerifyRecordAuth(tx, *record_auths, (uint32_t)(&out - tx.vout.data()), key, params.hashGenesisBlock, height)) {
+        case PosAuthCheck::VALID: return nullptr;
+        case PosAuthCheck::EXPIRED: return "bad-record-auth-expired";
+        case PosAuthCheck::INVALID: break;
         }
-        return nullptr;
+        return "bad-record-auth";
     };
 
     // Records this transaction spends free their slot for a replacement, exactly
@@ -3073,14 +3076,16 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
                     stake_auths = PosStakeAuths(tx);
                     stake_auths_read = true;
                 }
-                if (!stake_auths || !PosVerifyStakeAuth(tx, *stake_auths, (uint32_t)(&out - tx.vout.data()), *full, params.hashGenesisBlock)) {
-                    reason = "bad-stake-bls-auth";
+                const PosAuthCheck auth = stake_auths ? PosVerifyStakeAuth(tx, *stake_auths, (uint32_t)(&out - tx.vout.data()), *full, params.hashGenesisBlock, height)
+                                                      : PosAuthCheck::INVALID;
+                if (auth != PosAuthCheck::VALID) {
+                    reason = auth == PosAuthCheck::EXPIRED ? "bad-stake-bls-auth-expired" : "bad-stake-bls-auth";
                     return false;
                 }
             }
             const std::vector<unsigned char> existing = params.PosStakeAuthActiveAt(height)
                                                             ? registry.GetConfigBls(full->pubkey)
-                                                            : registry.GetBls(full->pubkey);
+                                                            : registry.GetBls(full->pubkey, /*newest_wins=*/false);
             if (!existing.empty() && existing != full->bls_pubkey) {
                 reason = "bad-stake-bls-conflict";
                 return false;
@@ -3206,7 +3211,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
         const bool auth_rule = consensus.PosStakeAuthActiveAt(pindexPrev->nHeight + 1);
         std::map<CPubKey, std::vector<unsigned char>> block_keys;
         for (const CTransactionRef& tx : block.vtx) {
-            std::optional<std::map<uint32_t, std::vector<unsigned char>>> auths;
+            std::optional<PosAuthMap> auths;
             bool auths_read{false};
             for (size_t n = 0; n < tx->vout.size(); ++n) {
                 const CTxOut& out = tx->vout[n];
@@ -3218,7 +3223,12 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                         auths = PosStakeAuths(*tx);
                         auths_read = true;
                     }
-                    if (!auths || !PosVerifyStakeAuth(*tx, *auths, (uint32_t)n, *full, consensus.hashGenesisBlock)) {
+                    const PosAuthCheck auth = auths ? PosVerifyStakeAuth(*tx, *auths, (uint32_t)n, *full, consensus.hashGenesisBlock, pindexPrev->nHeight + 1)
+                                                    : PosAuthCheck::INVALID;
+                    if (auth == PosAuthCheck::EXPIRED) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-auth-expired", "staking output BLS authorization is past its expiry height");
+                    }
+                    if (auth != PosAuthCheck::VALID) {
                         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-auth", "staking output BLS registration is not authorized by its staking key");
                     }
                 }
@@ -3226,7 +3236,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-pop", "staking output BLS proof-of-possession does not verify");
                 }
                 const std::vector<unsigned char> existing = auth_rule ? registry.GetConfigBls(full->pubkey)
-                                                                      : registry.GetBls(full->pubkey);
+                                                                      : registry.GetBls(full->pubkey, /*newest_wins=*/false);
                 if (!existing.empty() && existing != full->bls_pubkey) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-conflict", "staking output BLS key conflicts with the staker's registered key");
                 }
@@ -4224,7 +4234,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             const uint256& genesis = m_params.GetConsensus().hashGenesisBlock;
             for (const CTransactionRef& tx : block.vtx) {
                 if (!state.IsValid()) break;
-                std::optional<std::map<uint32_t, std::vector<unsigned char>>> auths;
+                std::optional<PosAuthMap> auths;
                 bool auths_read{false};
                 for (uint32_t n = 0; n < tx->vout.size(); ++n) {
                     const CTxOut& out = tx->vout[n];
@@ -4244,7 +4254,14 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                         auths = PosRecordAuths(*tx);
                         auths_read = true;
                     }
-                    if (!auths || !PosVerifyRecordAuth(*tx, *auths, n, deleg ? deleg->first : payout->first, genesis)) {
+                    const PosAuthCheck auth = auths ? PosVerifyRecordAuth(*tx, *auths, n, deleg ? deleg->first : payout->first, genesis, pindex->nHeight)
+                                                    : PosAuthCheck::INVALID;
+                    if (auth == PosAuthCheck::EXPIRED) {
+                        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-record-auth-expired",
+                                      "delegation or payout record's authorization is past its expiry height");
+                        break;
+                    }
+                    if (auth != PosAuthCheck::VALID) {
                         state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-record-auth",
                                       "delegation or payout record without its key's authorization");
                         break;
@@ -5639,6 +5656,13 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
                 m_mempool->removeStaleSupervision(mempool_view);
             }
         }
+    }
+    // A stake statement names the last height it is valid in, so a transaction
+    // waiting past it can never be mined here: drop it, or it is reconsidered
+    // and skipped by every template until it ages out, holding its coins.
+    if (g_con_pos && m_mempool) {
+        LOCK(m_mempool->cs);
+        m_mempool->removeExpiredStakeAuth(pindexNew->nHeight + 1, m_params.GetConsensus());
     }
 
     int64_t nTime6 = GetTimeMicros(); nTimePostConnect += nTime6 - nTime5; nTimeTotal += nTime6 - nTime1;

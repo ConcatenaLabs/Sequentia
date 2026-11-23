@@ -3555,6 +3555,8 @@ static RPCHelpMan getstakerinfo()
     const bool bycontroller = !request.params[1].isNull() && request.params[1].get_bool();
     const StakeRegistry& reg = StakeRegistry::GetInstance();
     const std::map<CPubKey, uint64_t> weights = bycontroller ? reg.ControllerWeights() : reg.Weights();
+    const int next_height = WITH_LOCK(cs_main, return EnsureAnyChainman(request.context).ActiveChain().Height()) + 1;
+    const bool newest_wins = Params().GetConsensus().PosStakeAuthActiveAt(next_height);
     UniValue result(UniValue::VOBJ);
     for (const auto& entry : weights) {
         if (!verbose) {
@@ -3562,7 +3564,7 @@ static RPCHelpMan getstakerinfo()
         } else {
             UniValue o(UniValue::VOBJ);
             o.pushKV("weight", (uint64_t)entry.second);
-            o.pushKV("blspubkey", HexStr(reg.GetBls(entry.first)));
+            o.pushKV("blspubkey", HexStr(reg.GetBls(entry.first, newest_wins)));
             if (bycontroller) {
                 const CPubKey signer = reg.SignerFor(entry.first);
                 const bool delegated = signer.IsValid() && signer != entry.first;

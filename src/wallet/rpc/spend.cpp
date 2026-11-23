@@ -251,6 +251,17 @@ bool WalletControlsStakerKey(const CWallet& wallet, const CPubKey& pubkey) EXCLU
 bool GetStakerKey(const CWallet& wallet, const CPubKey& pubkey, CKey& key_out);
 } // namespace
 
+//! The expiry height of a stake statement this wallet signs now: the last block
+//! it can be mined in. -posauthexpiry sets the window.
+static uint32_t WalletAuthExpiry(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    const int64_t window = gArgs.GetIntArg("-posauthexpiry", DEFAULT_POS_AUTH_EXPIRY_BLOCKS);
+    if (window < 1 || window > MAX_POS_AUTH_EXPIRY_BLOCKS) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("-posauthexpiry must be between 1 and %d blocks", MAX_POS_AUTH_EXPIRY_BLOCKS));
+    }
+    return (uint32_t)(std::max(wallet.GetLastBlockHeight(), 0) + window);
+}
+
 //! Fund and send a transaction creating `record_script`, a delegation or payout
 //! record, with the statement of `key`, the key it names. Whenever the chain has
 //! an activation height the statement is included, even below it: it is inert
@@ -270,7 +281,8 @@ static UniValue SendAuthorizedRecord(CWallet& wallet, const CCoinControl& coin_c
     if (!GetStakerKey(wallet, key, signing_key)) {
         throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the private key for %s is not available in this wallet, and a record must be authorized by it", HexStr(key)));
     }
-    const CScript placeholder = BuildRecordAuthScript(0, std::vector<unsigned char>(64, 0));
+    const uint32_t expiry = WalletAuthExpiry(wallet);
+    const CScript placeholder = BuildRecordAuthScript(0, expiry, std::vector<unsigned char>(64, 0));
     recipients.push_back({placeholder, 0, Params().GetConsensus().pegged_asset, CPubKey(), false});
 
     CAmount fee = 0;
@@ -290,10 +302,10 @@ static UniValue SendAuthorizedRecord(CWallet& wallet, const CCoinControl& coin_c
         if (mtx.vout[n].scriptPubKey == placeholder) auth_n = n;
     }
     std::vector<unsigned char> sig;
-    if (!record_n || !auth_n || !PosSignRecordAuth(signing_key, Params().GetConsensus().hashGenesisBlock, record_script, mtx.vin[0].prevout, sig)) {
+    if (!record_n || !auth_n || !PosSignRecordAuth(signing_key, Params().GetConsensus().hashGenesisBlock, record_script, mtx.vin[0].prevout, expiry, sig)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the record with its key");
     }
-    mtx.vout[*auth_n].scriptPubKey = BuildRecordAuthScript(*record_n, sig);
+    mtx.vout[*auth_n].scriptPubKey = BuildRecordAuthScript(*record_n, expiry, sig);
     // The signatures over the placeholder are void, and a signer reuses any
     // signature it finds on an input.
     for (size_t i = 0; i < mtx.vin.size(); ++i) {
@@ -452,7 +464,8 @@ RPCHelpMan registerstake()
     // only once the coins are chosen: build with a placeholder of the same size,
     // fill it in, and sign again over the final outputs.
     const bool needs_auth = auth_rule && !bls_pubkey.empty();
-    const CScript auth_placeholder = BuildStakeAuthScript(0, std::vector<unsigned char>(64, 0));
+    const uint32_t auth_expiry = needs_auth ? WalletAuthExpiry(*pwallet) : 0;
+    const CScript auth_placeholder = needs_auth ? BuildStakeAuthScript(0, auth_expiry, std::vector<unsigned char>(64, 0)) : CScript();
     if (needs_auth) recipients.push_back({auth_placeholder, 0, stake_asset, CPubKey(), false});
     CCoinControl coin_control;
     CAmount fee_required = 0;
@@ -475,10 +488,10 @@ RPCHelpMan registerstake()
         }
         std::vector<unsigned char> auth_sig;
         if (!stake_n || !auth_n ||
-            !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, bls_pubkey, mtx.vin[0].prevout, auth_sig)) {
+            !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, bls_pubkey, mtx.vin[0].prevout, auth_expiry, auth_sig)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the BLS registration with the staker key");
         }
-        mtx.vout[*auth_n].scriptPubKey = BuildStakeAuthScript(*stake_n, auth_sig);
+        mtx.vout[*auth_n].scriptPubKey = BuildStakeAuthScript(*stake_n, auth_expiry, auth_sig);
         // The signatures over the placeholder are void, and a signer reuses any
         // signature it finds on an input.
         for (size_t i = 0; i < mtx.vin.size(); ++i) {
@@ -1154,7 +1167,8 @@ RPCHelpMan withdrawstake()
     // stranger registered before the chain required the staker's authorization.
     // A remainder re-registers the key in force, so only a withdrawal without
     // one can do this, and it matters only if the staker keeps a seat.
-    {
+    const bool newest_wins = Params().GetConsensus().PosStakeAuthActiveAt(pwallet->GetLastBlockHeight() + 1);
+    if (newest_wins) {
         const StakeRegistry& reg = StakeRegistry::GetInstance();
         std::map<CPubKey, std::map<int, uint32_t>> spent_regs;
         std::map<CPubKey, uint64_t> spent_weight;
@@ -1165,7 +1179,7 @@ RPCHelpMan withdrawstake()
         const auto weights = reg.ControllerWeights();
         for (const auto& [pk, spent] : spent_regs) {
             if (!reg.GetConfigBls(pk).empty()) continue;
-            const std::vector<unsigned char> now = reg.GetBls(pk), after = reg.GetBlsWithout(pk, spent);
+            const std::vector<unsigned char> now = reg.GetBls(pk, /*newest_wins=*/true), after = reg.GetBlsWithout(pk, spent);
             if (after.empty() || after == now) continue;
             const bool remainder_keeps = restake_amt > 0 && selected.back().parsed.pubkey == pk &&
                 std::any_of(selected.begin(), selected.end(), [&](const StakeUtxo& s) {
@@ -1252,7 +1266,7 @@ RPCHelpMan withdrawstake()
         // carries the BLS key in force, taken from a spent output that has it,
         // and never an older key that output happens to carry; with none among
         // them the key in force lives on elsewhere and the remainder needs none.
-        const std::vector<unsigned char> in_force = StakeRegistry::GetInstance().GetBls(src.parsed.pubkey);
+        const std::vector<unsigned char> in_force = StakeRegistry::GetInstance().GetBls(src.parsed.pubkey, newest_wins);
         const StakeUtxo* carrier = nullptr;
         for (const StakeUtxo& s : selected) {
             if (s.parsed.pubkey == src.parsed.pubkey && !s.parsed.bls_pubkey.empty() && s.parsed.bls_pubkey == in_force) {
@@ -1266,13 +1280,14 @@ RPCHelpMan withdrawstake()
         if (carrier && g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0) {
             CKey staker_key;
             std::vector<unsigned char> auth_sig;
+            const uint32_t expiry = WalletAuthExpiry(*pwallet);
             if (!GetStakerKey(*pwallet, src.parsed.pubkey, staker_key) ||
                 !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, carrier->parsed.bls_pubkey,
-                                  mtx.vin[0].prevout, auth_sig)) {
+                                  mtx.vin[0].prevout, expiry, auth_sig)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the remainder's BLS registration with the staker key");
             }
             const uint32_t stake_n = (uint32_t)mtx.vout.size() - 1;
-            mtx.vout.push_back(CTxOut(asset, 0, BuildStakeAuthScript(stake_n, auth_sig)));
+            mtx.vout.push_back(CTxOut(asset, 0, BuildStakeAuthScript(stake_n, expiry, auth_sig)));
         }
     }
     // 5) The fee: the node's fee rate over the final transaction's size with
@@ -1787,14 +1802,28 @@ RPCHelpMan bumpwithdrawstakefee()
             mtx.vout.push_back(out);
             continue;
         }
-        // The remainder's BLS authorization stays valid, since the first input
-        // does not change; it follows its output to its new position.
+        // The remainder's BLS authorization follows its output to its new
+        // position. The first input does not change, so it stays valid unless
+        // its expiry has passed while the withdrawal waited; then the staking
+        // key signs it again, and only if what it replaces was genuine.
         if (const auto auth = ParseStakeAuthScript(out.scriptPubKey)) {
             const auto moved = stake_index.find(auth->first);
-            if (moved == stake_index.end()) {
+            const auto stake = auth->first < old_tx.vout.size() ? ParseStakeScriptFull(old_tx.vout[auth->first].scriptPubKey) : std::nullopt;
+            const uint256& genesis = Params().GetConsensus().hashGenesisBlock;
+            if (moved == stake_index.end() || !stake || stake->bls_pubkey.empty() ||
+                PosVerifyStakeAuth(old_tx, {{auth->first, auth->second}}, auth->first, *stake, genesis, /*height=*/0) != PosAuthCheck::VALID) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "the pending withdrawal does not look like one this wallet built");
             }
-            mtx.vout.push_back(CTxOut(out.nAsset, out.nValue, BuildStakeAuthScript(moved->second, auth->second)));
+            PosAuthStatement statement = auth->second;
+            if ((int64_t)statement.expiry <= (int64_t)pwallet->GetLastBlockHeight()) {
+                CKey staker_key;
+                statement.expiry = WalletAuthExpiry(*pwallet);
+                if (!GetStakerKey(*pwallet, stake->pubkey, staker_key) ||
+                    !PosSignStakeAuth(staker_key, genesis, stake->bls_pubkey, old_tx.vin[0].prevout, statement.expiry, statement.sig)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the remainder's BLS registration again");
+                }
+            }
+            mtx.vout.push_back(CTxOut(out.nAsset, out.nValue, BuildStakeAuthScript(moved->second, statement.expiry, statement.sig)));
             continue;
         }
         // The payout: an unbonding output, or the destination, which
@@ -2252,11 +2281,12 @@ CTransactionRef SpendDelegationRecords(CWallet& wallet, const std::vector<Delega
     if (rotate_to && Params().GetConsensus().pos_stake_auth_height > 0) {
         CKey key;
         std::vector<unsigned char> auth_sig;
+        const uint32_t expiry = WalletAuthExpiry(wallet);
         if (!GetStakerKey(wallet, records.front().controller, key) ||
-            !PosSignRecordAuth(key, Params().GetConsensus().hashGenesisBlock, *rotate_to, mtx.vin[0].prevout, auth_sig)) {
+            !PosSignRecordAuth(key, Params().GetConsensus().hashGenesisBlock, *rotate_to, mtx.vin[0].prevout, expiry, auth_sig)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the new record with the controller key");
         }
-        mtx.vout.push_back(CTxOut(asset, 0, BuildRecordAuthScript(0, auth_sig)));
+        mtx.vout.push_back(CTxOut(asset, 0, BuildRecordAuthScript(0, expiry, auth_sig)));
     }
     mtx.vout.push_back(CTxOut(asset, 0, CScript())); // explicit fee output, patched below
 
@@ -6688,20 +6718,22 @@ static void RefreshStakeAuthorizations(const CWallet& wallet, const CTransaction
             const auto payout = deleg ? std::nullopt : ParsePayoutScript(record);
             if (!deleg && !payout) continue;
             const uint32_t n = new_index(record);
-            if (!PosSignRecordAuth(signing_key(deleg ? deleg->first : payout->first), genesis, record, mtx.vin[0].prevout, sig)) {
+            const uint32_t expiry = WalletAuthExpiry(wallet);
+            if (!PosSignRecordAuth(signing_key(deleg ? deleg->first : payout->first), genesis, record, mtx.vin[0].prevout, expiry, sig)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the record's authorization again");
             }
-            out.scriptPubKey = BuildRecordAuthScript(n, sig);
+            out.scriptPubKey = BuildRecordAuthScript(n, expiry, sig);
         } else if (const auto stake_auth = ParseStakeAuthScript(out.scriptPubKey)) {
             if (stake_auth->first >= old_tx.vout.size()) continue;
             const CScript stake_script = old_tx.vout[stake_auth->first].scriptPubKey;
             const auto stake = ParseStakeScriptFull(stake_script);
             if (!stake || stake->bls_pubkey.empty()) continue;
             const uint32_t n = new_index(stake_script);
-            if (!PosSignStakeAuth(signing_key(stake->pubkey), genesis, stake->bls_pubkey, mtx.vin[0].prevout, sig)) {
+            const uint32_t expiry = WalletAuthExpiry(wallet);
+            if (!PosSignStakeAuth(signing_key(stake->pubkey), genesis, stake->bls_pubkey, mtx.vin[0].prevout, expiry, sig)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the BLS authorization again");
             }
-            out.scriptPubKey = BuildStakeAuthScript(n, sig);
+            out.scriptPubKey = BuildStakeAuthScript(n, expiry, sig);
         }
     }
 }
@@ -6877,7 +6909,6 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
         if (!feebumper::SignTransaction(*pwallet, mtx)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "Can't sign transaction.");
         }
-
         uint256 txid;
         if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid) != feebumper::Result::OK) {
             throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);

@@ -1666,25 +1666,43 @@ static RPCHelpMan getblsregistration()
     };
 }
 
+//! The expiry height of a statement signed here: the one asked for, or the
+//! default window from the current height. Refuses a height no block can reach
+//! in time and one further ahead than a node will sign for.
+static uint32_t ParseAuthExpiry(const JSONRPCRequest& request, const UniValue& value)
+{
+    const int tip = WITH_LOCK(cs_main, return EnsureAnyChainman(request.context).ActiveChain().Height());
+    if (value.isNull()) return (uint32_t)(tip + DEFAULT_POS_AUTH_EXPIRY_BLOCKS);
+    const int64_t expiry = value.get_int64();
+    if (expiry <= tip) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("expiry_height %d is not above the current height %d", expiry, tip));
+    if (expiry > (int64_t)tip + MAX_POS_AUTH_EXPIRY_BLOCKS) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("expiry_height may be at most %d blocks ahead", MAX_POS_AUTH_EXPIRY_BLOCKS));
+    }
+    return (uint32_t)expiry;
+}
+
 static RPCHelpMan getblsauthorization()
 {
     return RPCHelpMan{"getblsauthorization",
                 "\nSEQUENTIA: sign, with a staking key, the authorization a BLS registration needs, for a transaction "
                 "assembled by hand. It holds for this chain, this staking key and BLS key, and a transaction whose FIRST "
-                "input spends the given outpoint, so it can be used once. Add the returned script as a zero-value output "
-                "of that transaction. registerstake does all of this by itself.\n",
+                "input spends the given outpoint, in a block at or below its expiry height, so it can be used once and dies "
+                "if it is not. Add the returned script as a zero-value output of that transaction. registerstake does all "
+                "of this by itself.\n",
                 {
                     {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "WIF staking private key."},
                     {"blspubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 48-byte BLS public key being registered."},
                     {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The txid of the transaction's first input."},
                     {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output index of the transaction's first input."},
                     {"stake_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The index of the staking output this authorizes."},
+                    {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"the current height + 144"}, "The last block height this authorization is valid in. At most 10080 blocks ahead."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
                     {
                         {RPCResult::Type::STR_HEX, "signature", "the 64-byte BIP340 signature"},
                         {RPCResult::Type::STR_HEX, "script", "the OP_RETURN scriptPubKey of the authorization output"},
+                        {RPCResult::Type::NUM, "expiry_height", "the last block height it is valid in"},
                     }},
                 RPCExamples{HelpExampleCli("getblsauthorization", "\"cV...\" \"8531...\" \"ab12...\" 0 1")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
@@ -1696,13 +1714,15 @@ static RPCHelpMan getblsauthorization()
     const COutPoint first_input(ParseHashV(request.params[2], "txid"), (uint32_t)request.params[3].get_int());
     const int stake_vout = request.params[4].get_int();
     if (stake_vout < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "stake_vout must not be negative");
+    const uint32_t expiry = ParseAuthExpiry(request, request.params[5]);
     std::vector<unsigned char> sig;
-    if (!PosSignStakeAuth(key, Params().GetConsensus().hashGenesisBlock, bls, first_input, sig)) {
+    if (!PosSignStakeAuth(key, Params().GetConsensus().hashGenesisBlock, bls, first_input, expiry, sig)) {
         throw JSONRPCError(RPC_MISC_ERROR, "signing failed");
     }
     UniValue result(UniValue::VOBJ);
     result.pushKV("signature", HexStr(sig));
-    result.pushKV("script", HexStr(BuildStakeAuthScript((uint32_t)stake_vout, sig)));
+    result.pushKV("script", HexStr(BuildStakeAuthScript((uint32_t)stake_vout, expiry, sig)));
+    result.pushKV("expiry_height", (int64_t)expiry);
     return result;
 },
     };
@@ -1713,21 +1733,23 @@ static RPCHelpMan getrecordauthorization()
     return RPCHelpMan{"getrecordauthorization",
                 "\nSEQUENTIA: sign, with the key a delegation or payout record names, the authorization that record "
                 "needs, for a transaction assembled by hand. It holds for this chain, this exact record and a "
-                "transaction whose FIRST input spends the given outpoint, so it can be used once. Add the returned "
-                "script as a zero-value output of that transaction. delegatestake and announcepayout do all of this "
-                "by themselves.\n",
+                "transaction whose FIRST input spends the given outpoint, in a block at or below its expiry height, so "
+                "it can be used once and dies if it is not. Add the returned script as a zero-value output of that "
+                "transaction. delegatestake and announcepayout do all of this by themselves.\n",
                 {
                     {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "WIF private key of the record's controller (delegation) or signer (payout)."},
                     {"record_script", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The record's scriptPubKey (getdelegationscript, getpayoutscript)."},
                     {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The txid of the transaction's first input."},
                     {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output index of the transaction's first input."},
                     {"record_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The index of the record's output."},
+                    {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"the current height + 144"}, "The last block height this authorization is valid in. At most 10080 blocks ahead."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
                     {
                         {RPCResult::Type::STR_HEX, "signature", "the 64-byte BIP340 signature"},
                         {RPCResult::Type::STR_HEX, "script", "the OP_RETURN scriptPubKey of the authorization output"},
+                        {RPCResult::Type::NUM, "expiry_height", "the last block height it is valid in"},
                     }},
                 RPCExamples{HelpExampleCli("getrecordauthorization", "\"cV...\" \"06534551...\" \"ab12...\" 0 1")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
@@ -1749,13 +1771,15 @@ static RPCHelpMan getrecordauthorization()
     const COutPoint first_input(ParseHashV(request.params[2], "txid"), (uint32_t)request.params[3].get_int());
     const int record_vout = request.params[4].get_int();
     if (record_vout < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "record_vout must not be negative");
+    const uint32_t expiry = ParseAuthExpiry(request, request.params[5]);
     std::vector<unsigned char> sig;
-    if (!PosSignRecordAuth(key, Params().GetConsensus().hashGenesisBlock, record, first_input, sig)) {
+    if (!PosSignRecordAuth(key, Params().GetConsensus().hashGenesisBlock, record, first_input, expiry, sig)) {
         throw JSONRPCError(RPC_MISC_ERROR, "signing failed");
     }
     UniValue result(UniValue::VOBJ);
     result.pushKV("signature", HexStr(sig));
-    result.pushKV("script", HexStr(BuildRecordAuthScript((uint32_t)record_vout, sig)));
+    result.pushKV("script", HexStr(BuildRecordAuthScript((uint32_t)record_vout, expiry, sig)));
+    result.pushKV("expiry_height", (int64_t)expiry);
     return result;
 },
     };
