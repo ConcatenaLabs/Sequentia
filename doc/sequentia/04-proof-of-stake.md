@@ -107,35 +107,68 @@ staking key agreed. So a registering output needs, in the same transaction, an
 **authorization output** naming its index:
 
 ```
-OP_RETURN <"SEQBLS"> <stake_vout> <signature(64)>
+OP_RETURN <"SEQBLS"> <stake_vout> <expiry_height> <signature(64)>
 ```
 
 The signature is a BIP340 signature by the staking key over the tagged hash
 (tag `Sequentia/stake-bls-auth/v1`) of the genesis hash, the staking key, the
-BLS key and the outpoint of the transaction's **first input**. That outpoint can
-be spent only once, so an authorization cannot be copied into another
-transaction, on this chain or any other, and a key the staker has left cannot be
-put back. It is a statement by the key and not merely a signature on a
-transaction, because whoever assembles a transaction chooses its outputs: a key
-signing a swap must not thereby choose a BLS key. A failure is
-`bad-stake-bls-auth`, in the mempool, in a template and in a block; a coinbase
-cannot carry a registration. `registerstake` does all of this, and
-`getblsauthorization` signs one for a transaction assembled by hand. Under
+BLS key, the outpoint of the transaction's **first input** and the expiry
+height. That outpoint can be spent only once, so an authorization cannot be
+copied into another transaction, on this chain or any other. The expiry is the
+last block height the authorization is valid in, and it is what bounds one
+that a third party funds and never mines: the signer may not control that
+outpoint, so nothing else it does can void the statement. It is a statement by
+the key and not merely a signature on a transaction, because whoever assembles a
+transaction chooses its outputs: a key signing a swap must not thereby choose a
+BLS key. A failure is `bad-stake-bls-auth`, and an authorization past its expiry
+is `bad-stake-bls-auth-expired`, in the mempool, in a template and in a block; a
+coinbase cannot carry a registration. A transaction whose authorization has
+expired leaves the mempool, and a fee bump signs it again. `registerstake` does
+all of this, and `getblsauthorization` signs one for a transaction assembled by
+hand. The wallet signs for 144 blocks by default (`-posauthexpiry`, up to 10,080):
+long enough to outlast an ordinary wait in the mempool, short enough that a
+withheld statement dies within hours, and counted in blocks so that a chain stall
+does not use it up. A standard transaction holds one `OP_RETURN` and so one
+authorization: registering several stakers takes one transaction each. Under
 delegation the key that signs is the one the output names: a pool's operator
 registers the signer's key, and neither a delegator nor the operator can set
 the other's.
 
-**The newest registration decides.** A staker's BLS key is the one on its
-registering output with the greatest creation height, and one block may hold
-only one key per staker (`bad-stake-bls-conflict`). A staker therefore replaces
-its key in one transaction, with no moment without a key, whatever an older
-output carries and however long that output is locked. Registrations made
-before the activation height stay in force until their staker replaces them.
-If a staker spends its newest registering output while an older one with
-another key stays unspent, the older key is in force again; `withdrawstake`
-refuses to do that while the stake would keep a seat. A registration that was
-signed and never mined stays valid until its first input is spent, like any
-signed transaction.
+A staker already bonded at the minimum registers its key without a second
+minimum stake: `registerstake` accepts any amount that relays when the wallet
+holds the key, the key already commands eligible weight, and the output carries a
+registration.
+
+**The newest registration decides, from the activation height.** A staker's BLS
+key is the one on its registering output with the greatest creation height, and
+one block may hold only one key per staker (`bad-stake-bls-conflict`). A staker
+therefore replaces its key in one transaction, with no moment without a key,
+whatever an older output carries and however long that output is locked.
+Registrations made before the activation height stay in force until their
+staker replaces them. Below the height a key resolves exactly as it does on a
+node without this rule, whatever the UTXO set holds, so the two cannot disagree
+before activation.
+
+What this does and does not promise about a key the staker has left:
+
+- A stranger's key cannot return: every registration from the height carries the
+  staker's statement.
+- A statement cannot be copied to another transaction or chain, and one past its
+  expiry can never be mined.
+- A statement **the staker itself signed**, still inside its window and with its
+  first input unspent, can be mined after a later registration and then decides,
+  because "newest" means last mined and not last signed. A reorganization can do
+  this to two of the staker's own registrations, and so can whoever holds a
+  statement they funded and withheld. The returning key is always one the staker
+  signed for, and the exposure ends at that statement's expiry. A statement does
+  not name the key it replaces, so that a valid recovery is not voided when a
+  reorganization changes the key beneath it. A staker rotating away from a
+  compromised key should wait out the expiry of anything it signed for that key,
+  and register again if the old key returned.
+- If a staker spends its newest registering output while an older one with
+  another key stays unspent, the older key is in force again; `withdrawstake`
+  refuses to do that while the key would keep a seat, and a remainder re-registers
+  only a key the wallet derives from the staking key.
 
 **Two-step unbonding** (`Consensus::Params::pos_unbond_height`; the mainnet and
 custom chains from their first block, the testnet from height 159,000;
@@ -249,21 +282,26 @@ Two rules keep the map well-defined:
   needs, in the same transaction, an output
 
   ```
-  OP_RETURN <"SEQREC"> <record_vout> <signature(64)>
+  OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <signature(64)>
   ```
 
   holding a BIP340 signature by the controller (delegation) or the signer
   (payout) over the tagged hash (tag `Sequentia/stake-record-auth/v1`) of the
-  genesis hash, the SHA256 of the record's whole script, and the outpoint of the
-  transaction's first input. It therefore covers everything the record says and
-  can be used once, on this chain only. A failure is `bad-record-auth`, in the
-  mempool, in a template and in a block. `delegatestake` and `announcepayout` do
-  all of this; `getrecordauthorization` signs one for a transaction assembled by
-  hand.
+  genesis hash, the SHA256 of the record's whole script, the outpoint of the
+  transaction's first input and the expiry height, the last block it is valid
+  in. It therefore covers everything the record says and can be used once, on
+  this chain only, and one that is withheld dies at its expiry; until then it
+  can still be mined after the key has moved on, as with a BLS authorization. A
+  failure is `bad-record-auth`, and a statement past its expiry is
+  `bad-record-auth-expired`, in the mempool, in a template and in a block.
+  `delegatestake` and `announcepayout` do all of this; `getrecordauthorization`
+  signs one for a transaction assembled by hand.
 - **A record is an explicit output** (`bad-record-blinded`, from the same
   height). Its key leaves by spending it, and a blinded output can be spent only
   by someone holding its blinding factors, so whoever assembled the transaction
-  could otherwise make a record its key could never take back.
+  could otherwise make a record its key could never take back. A split record
+  created below the split mode's flag day needs neither this nor a statement: it
+  is recognised by the height that created it, so it stays inert for good.
 - **Taking back a record made in the key's name.** `reclaimstakerecord` spends a
   delegation or payout record whose key the wallet holds, including one the
   wallet did not create; `scantxoutset` over the record's script gives its
