@@ -456,7 +456,9 @@ struct Params {
     //! SEQUENTIA: from this height a staking output's BLS registration needs the
     //! staking key's own authorization (PosStakeAuthHash), and a staker's newest
     //! registering output decides its key, so an authorized registration
-    //! replaces whatever an older output carries. 0 = off.
+    //! replaces whatever an older output carries. From the same height a
+    //! delegation or payout record needs its key's own statement
+    //! (PosRecordAuthHash) and must be an explicit output. 0 = off.
     int pos_stake_auth_height{0};
     bool PosStakeAuthActiveAt(int height) const
     {

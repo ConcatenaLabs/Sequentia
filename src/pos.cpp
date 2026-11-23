@@ -1981,20 +1981,33 @@ ParseStakeBlsRegistration(const CScript& script)
 static const std::vector<unsigned char> STAKE_AUTH_MARKER = {'S', 'E', 'Q', 'B', 'L', 'S'};
 static const size_t STAKE_AUTH_SIG_SIZE = 64;
 
-CScript BuildStakeAuthScript(uint32_t stake_vout, const std::vector<unsigned char>& sig)
+static const std::vector<unsigned char> RECORD_AUTH_MARKER = {'S', 'E', 'Q', 'R', 'E', 'C'};
+
+//! An authorization output: OP_RETURN <marker> <output index> <signature(64)>.
+static CScript BuildAuthScript(const std::vector<unsigned char>& marker, uint32_t vout, const std::vector<unsigned char>& sig)
 {
     CScript s;
-    s << OP_RETURN << STAKE_AUTH_MARKER << (int64_t)stake_vout << sig;
+    s << OP_RETURN << marker << (int64_t)vout << sig;
     return s;
 }
 
-std::optional<std::pair<uint32_t, std::vector<unsigned char>>> ParseStakeAuthScript(const CScript& script)
+CScript BuildStakeAuthScript(uint32_t stake_vout, const std::vector<unsigned char>& sig)
+{
+    return BuildAuthScript(STAKE_AUTH_MARKER, stake_vout, sig);
+}
+
+CScript BuildRecordAuthScript(uint32_t record_vout, const std::vector<unsigned char>& sig)
+{
+    return BuildAuthScript(RECORD_AUTH_MARKER, record_vout, sig);
+}
+
+static std::optional<std::pair<uint32_t, std::vector<unsigned char>>> ParseAuthScript(const CScript& script, const std::vector<unsigned char>& marker)
 {
     CScript::const_iterator pc = script.begin();
     opcodetype opcode;
     std::vector<unsigned char> data;
     if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return std::nullopt;
-    if (!script.GetOp(pc, opcode, data) || data != STAKE_AUTH_MARKER) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data) || data != marker) return std::nullopt;
     if (!script.GetOp(pc, opcode, data)) return std::nullopt;
     int64_t n = -1;
     if (opcode == OP_0) {
@@ -2012,8 +2025,18 @@ std::optional<std::pair<uint32_t, std::vector<unsigned char>>> ParseStakeAuthScr
     if (!script.GetOp(pc, opcode, data) || data.size() != STAKE_AUTH_SIG_SIZE) return std::nullopt;
     if (pc != script.end()) return std::nullopt;
     // One encoding only: the bytes must be exactly what the builder writes.
-    if (script != BuildStakeAuthScript((uint32_t)n, data)) return std::nullopt;
+    if (script != BuildAuthScript(marker, (uint32_t)n, data)) return std::nullopt;
     return std::make_pair((uint32_t)n, data);
+}
+
+std::optional<std::pair<uint32_t, std::vector<unsigned char>>> ParseStakeAuthScript(const CScript& script)
+{
+    return ParseAuthScript(script, STAKE_AUTH_MARKER);
+}
+
+std::optional<std::pair<uint32_t, std::vector<unsigned char>>> ParseRecordAuthScript(const CScript& script)
+{
+    return ParseAuthScript(script, RECORD_AUTH_MARKER);
 }
 
 uint256 PosStakeAuthHash(const uint256& genesis_hash, const CPubKey& staker,
@@ -2059,6 +2082,51 @@ bool PosVerifyStakeAuth(const CTransaction& tx, const std::map<uint32_t, std::ve
     if (it == auths.end()) return false;
     const uint256 hash = PosStakeAuthHash(genesis_hash, stake.pubkey, stake.bls_pubkey, tx.vin[0].prevout);
     return XOnlyPubKey(stake.pubkey).VerifySchnorr(hash, it->second);
+}
+
+uint256 PosRecordAuthHash(const uint256& genesis_hash, const CScript& record, const COutPoint& first_input)
+{
+    static const CHashWriter HASHER = TaggedHash("Sequentia/stake-record-auth/v1");
+    uint256 script_hash;
+    CSHA256().Write(record.data(), record.size()).Finalize(script_hash.begin());
+    CHashWriter h = HASHER;
+    h.write(AsBytes(Span{genesis_hash.begin(), genesis_hash.size()}));
+    h.write(AsBytes(Span{script_hash.begin(), script_hash.size()}));
+    h.write(AsBytes(Span{first_input.hash.begin(), first_input.hash.size()}));
+    unsigned char n[4];
+    WriteLE32(n, first_input.n);
+    h.write(AsBytes(Span{n, sizeof(n)}));
+    return h.GetSHA256();
+}
+
+bool PosSignRecordAuth(const CKey& key, const uint256& genesis_hash, const CScript& record,
+                       const COutPoint& first_input, std::vector<unsigned char>& sig)
+{
+    const uint256 hash = PosRecordAuthHash(genesis_hash, record, first_input);
+    sig.resize(STAKE_AUTH_SIG_SIZE);
+    uint256 aux;
+    GetStrongRandBytes(aux.begin(), aux.size());
+    return key.SignSchnorr(hash, sig, /*merkle_root=*/nullptr, aux);
+}
+
+std::optional<std::map<uint32_t, std::vector<unsigned char>>> PosRecordAuths(const CTransaction& tx)
+{
+    std::map<uint32_t, std::vector<unsigned char>> auths;
+    for (const CTxOut& out : tx.vout) {
+        auto auth = ParseRecordAuthScript(out.scriptPubKey);
+        if (auth && !auths.emplace(auth->first, std::move(auth->second)).second) return std::nullopt;
+    }
+    return auths;
+}
+
+bool PosVerifyRecordAuth(const CTransaction& tx, const std::map<uint32_t, std::vector<unsigned char>>& auths,
+                         uint32_t record_vout, const CPubKey& key, const uint256& genesis_hash)
+{
+    if (tx.IsCoinBase() || tx.vin.empty() || record_vout >= tx.vout.size()) return false;
+    const auto it = auths.find(record_vout);
+    if (it == auths.end()) return false;
+    const uint256 hash = PosRecordAuthHash(genesis_hash, tx.vout[record_vout].scriptPubKey, tx.vin[0].prevout);
+    return XOnlyPubKey(key).VerifySchnorr(hash, it->second);
 }
 
 //! The effective slot interval in seconds (>=1), used to put height- and

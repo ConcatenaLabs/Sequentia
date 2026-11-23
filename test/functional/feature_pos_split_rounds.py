@@ -81,6 +81,9 @@ class PosSplitRoundsTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.a_wif, self.a_pub = make_staker()
         self.extra_args = [[
+            # Builds records by hand with no authorization, the form below
+            # -posstakeauthheight (feature_pos_record_auth covers the rule).
+            "-posstakeauthheight=0",
             "-con_pos=1",
             "-poshardeningheight=0",   # the split record is funded from an OP_TRUE coin
             "-posvrf=1", "-posunbonding=%d" % UNBONDING, "-posslotinterval=1",

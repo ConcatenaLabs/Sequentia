@@ -63,6 +63,9 @@ class PosDelegationTest(BitcoinTestFramework):
         self.p2_key, self.p2_wif, self.p2_pub = make_key()  # pool 2
 
         self.extra_args = [[
+            # Builds records by hand with no authorization, the form below
+            # -posstakeauthheight (feature_pos_record_auth covers the rule).
+            "-posstakeauthheight=0",
             "-con_pos=1",
             # Records here are funded from OP_TRUE coins, which the audit hardening
             # rejects (feature_pos_hardening covers it); this test is about other rules.

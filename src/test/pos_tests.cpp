@@ -1079,6 +1079,99 @@ BOOST_AUTO_TEST_CASE(pos_stake_bls_registration)
 
 // The staking key's authorization of a BLS registration: its codec, what it
 // commits to, and the rule that a staker's newest registering output decides.
+BOOST_AUTO_TEST_CASE(pos_record_authorization)
+{
+    CKey key, other;
+    key.MakeNewKey(/*fCompressed=*/true);
+    other.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey controller = key.GetPubKey(), signer = other.GetPubKey();
+    const CScript record = BuildDelegationScript(controller, signer);
+    const CScript other_record = BuildDelegationScript(controller, controller);
+    const uint256 genesis = uint256S("0x01"), other_genesis = uint256S("0x02");
+    const COutPoint first(uint256S("0x0a"), 3), other_first(uint256S("0x0a"), 4);
+
+    // The codec is canonical, and is not the BLS authorization's.
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(PosSignRecordAuth(key, genesis, record, first, sig));
+    BOOST_REQUIRE_EQUAL(sig.size(), 64U);
+    const CScript auth = BuildRecordAuthScript(1, sig);
+    BOOST_CHECK_EQUAL(auth.size(), 74U);
+    const auto parsed = ParseRecordAuthScript(auth);
+    BOOST_REQUIRE(parsed);
+    BOOST_CHECK_EQUAL(parsed->first, 1U);
+    BOOST_CHECK(parsed->second == sig);
+    BOOST_CHECK(!ParseStakeAuthScript(auth));
+    BOOST_CHECK(!ParseRecordAuthScript(BuildStakeAuthScript(1, sig)));
+    CScript padded = auth;
+    padded << OP_0;
+    BOOST_CHECK(!ParseRecordAuthScript(padded));
+
+    // The message commits to the chain, the record's bytes and the outpoint, and
+    // lives in its own domain.
+    const uint256 h = PosRecordAuthHash(genesis, record, first);
+    BOOST_CHECK(h != PosRecordAuthHash(other_genesis, record, first));
+    BOOST_CHECK(h != PosRecordAuthHash(genesis, other_record, first));
+    BOOST_CHECK(h != PosRecordAuthHash(genesis, record, other_first));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, controller, std::vector<unsigned char>(48, 0x11), first));
+
+    const auto tx_with = [&](const COutPoint& in, const CScript& rec, const CScript& a) {
+        CMutableTransaction m;
+        m.vin.emplace_back(in);
+        m.vout.emplace_back(CAsset(), 1, CScript() << OP_TRUE);
+        m.vout.emplace_back(CAsset(), 1, rec);
+        m.vout.emplace_back(CAsset(), 0, a);
+        return CTransaction(m);
+    };
+    {
+        const CTransaction tx = tx_with(first, record, auth);
+        const auto auths = PosRecordAuths(tx);
+        BOOST_REQUIRE(auths);
+        BOOST_CHECK(PosVerifyRecordAuth(tx, *auths, 1, controller, genesis));
+        BOOST_CHECK(!PosVerifyRecordAuth(tx, *auths, 1, signer, genesis));         // the other key
+        BOOST_CHECK(!PosVerifyRecordAuth(tx, *auths, 0, controller, genesis));     // names another output
+        BOOST_CHECK(!PosVerifyRecordAuth(tx, *auths, 9, controller, genesis));     // past the end
+        BOOST_CHECK(!PosVerifyRecordAuth(tx, *auths, 1, controller, other_genesis)); // another chain
+    }
+    {
+        // Copied to a transaction with another first input, or to another record.
+        const CTransaction moved = tx_with(other_first, record, auth);
+        BOOST_CHECK(!PosVerifyRecordAuth(moved, *PosRecordAuths(moved), 1, controller, genesis));
+        const CTransaction changed = tx_with(first, other_record, auth);
+        BOOST_CHECK(!PosVerifyRecordAuth(changed, *PosRecordAuths(changed), 1, controller, genesis));
+    }
+    {
+        // Two statements naming one output void them both.
+        CMutableTransaction m(tx_with(first, record, auth));
+        m.vout.emplace_back(CAsset(), 0, auth);
+        BOOST_CHECK(!PosRecordAuths(CTransaction(m)));
+    }
+    {
+        // A coinbase has no outpoint to bind to.
+        CMutableTransaction m(tx_with(COutPoint(), record, auth));
+        m.vin[0].prevout.SetNull();
+        const CTransaction cb(m);
+        BOOST_REQUIRE(cb.IsCoinBase());
+        BOOST_CHECK(!PosVerifyRecordAuth(cb, *PosRecordAuths(cb), 1, controller, genesis));
+    }
+    {
+        // A payout record: the signature covers every field.
+        PosPayoutPolicy policy;
+        policy.mode = PosPayoutMode::DIRECT;
+        policy.activation = 5000;
+        policy.script = CScript() << OP_TRUE;
+        PosPayoutPolicy redirected = policy;
+        redirected.script = CScript() << OP_FALSE;
+        const CScript payout = BuildPayoutScript(signer, policy);
+        std::vector<unsigned char> payout_sig;
+        BOOST_REQUIRE(PosSignRecordAuth(other, genesis, payout, first, payout_sig));
+        const CScript payout_auth = BuildRecordAuthScript(1, payout_sig);
+        const CTransaction ok = tx_with(first, payout, payout_auth);
+        BOOST_CHECK(PosVerifyRecordAuth(ok, *PosRecordAuths(ok), 1, signer, genesis));
+        const CTransaction bad = tx_with(first, BuildPayoutScript(signer, redirected), payout_auth);
+        BOOST_CHECK(!PosVerifyRecordAuth(bad, *PosRecordAuths(bad), 1, signer, genesis));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(pos_stake_bls_authorization)
 {
     CKey key, other;

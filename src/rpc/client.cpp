@@ -215,6 +215,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "recertifyposblock", 2, "committeekeys"},
     { "getblsauthorization", 3, "vout"},
     { "getblsauthorization", 4, "stake_vout"},
+    { "getrecordauthorization", 3, "vout"},
+    { "getrecordauthorization", 4, "record_vout"},
     { "getstakescript", 1, "csv_blocks"},
     { "getstakescript", 2, "csv_seconds"},
     { "getstakescript", 5, "liquid_locktime"},

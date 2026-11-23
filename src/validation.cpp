@@ -2948,6 +2948,23 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
     const bool hardening = params.PosHardeningActiveAt(height);
     std::optional<std::map<uint32_t, std::vector<unsigned char>>> stake_auths;
     bool stake_auths_read{false};
+    // From pos_stake_auth_height a record needs its key's own statement, and
+    // must stay spendable by that key: see the same rule in ConnectBlock.
+    const bool record_auth = params.PosStakeAuthActiveAt(height);
+    std::optional<std::map<uint32_t, std::vector<unsigned char>>> record_auths;
+    bool record_auths_read{false};
+    const auto record_refusal = [&](const CTxOut& out, const CPubKey& key) -> const char* {
+        if (!record_auth) return nullptr;
+        if (!out.nValue.IsExplicit() || !out.nAsset.IsExplicit()) return "bad-record-blinded";
+        if (!record_auths_read) {
+            record_auths = PosRecordAuths(tx);
+            record_auths_read = true;
+        }
+        if (!record_auths || !PosVerifyRecordAuth(tx, *record_auths, (uint32_t)(&out - tx.vout.data()), key, params.hashGenesisBlock)) {
+            return "bad-record-auth";
+        }
+        return nullptr;
+    };
 
     // Records this transaction spends free their slot for a replacement, exactly
     // as a spend anywhere in the block does at connect.
@@ -3000,6 +3017,10 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
                 reason = "bad-delegation-unauthorized";
                 return false;
             }
+            if (const char* refusal = record_refusal(out, deleg->first)) {
+                reason = refusal;
+                return false;
+            }
             if (!next.created_delegations.insert(deleg->first).second) {
                 reason = "bad-delegation-conflict";
                 return false;
@@ -3019,6 +3040,10 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
             }
             if (hardening && !PosTxSpendsKey(p->first, spent)) {
                 reason = "bad-payout-unauthorized";
+                return false;
+            }
+            if (const char* refusal = record_refusal(out, p->first)) {
+                reason = refusal;
                 return false;
             }
             if (p->second.activation < height + (int64_t)g_pos_payout_notice) {
@@ -4178,6 +4203,50 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                         state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
                                       deleg ? "bad-delegation-unauthorized" : "bad-payout-unauthorized",
                                       "stake record created without spending a coin of the key it binds");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // From pos_stake_auth_height a record needs its key's own statement.
+        // Spending a coin of the key does not show the key chose the record: a
+        // signature may not cover it (SIGHASH_SINGLE, NONE), and one that does
+        // covers whatever the transaction's assembler put there. The statement
+        // names the record's whole script and an outpoint the transaction
+        // spends, so it cannot be moved to another record or used twice.
+        //
+        // And the record must be explicit. Its key leaves by spending it, and a
+        // blinded output can be spent only by someone holding its blinding
+        // factors, so whoever assembled the transaction could otherwise make a
+        // record its key can never take back.
+        if (state.IsValid() && m_params.GetConsensus().PosStakeAuthActiveAt(pindex->nHeight)) {
+            const uint256& genesis = m_params.GetConsensus().hashGenesisBlock;
+            for (const CTransactionRef& tx : block.vtx) {
+                if (!state.IsValid()) break;
+                std::optional<std::map<uint32_t, std::vector<unsigned char>>> auths;
+                bool auths_read{false};
+                for (uint32_t n = 0; n < tx->vout.size(); ++n) {
+                    const CTxOut& out = tx->vout[n];
+                    const auto deleg = DelegationFromTxOut(out);
+                    const auto payout = deleg ? std::nullopt : PayoutFromTxOut(out);
+                    if (!deleg && !payout) continue;
+                    if (payout && payout->second.mode == PosPayoutMode::SPLIT &&
+                        !m_params.GetConsensus().SplitPayoutActiveAt(pindex->nHeight)) {
+                        continue; // inert below its flag day, as above
+                    }
+                    if (!out.nValue.IsExplicit() || !out.nAsset.IsExplicit()) {
+                        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-record-blinded",
+                                      "a delegation or payout record in a blinded output, which its key could not spend");
+                        break;
+                    }
+                    if (!auths_read) {
+                        auths = PosRecordAuths(*tx);
+                        auths_read = true;
+                    }
+                    if (!auths || !PosVerifyRecordAuth(*tx, *auths, n, deleg ? deleg->first : payout->first, genesis)) {
+                        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-record-auth",
+                                      "delegation or payout record without its key's authorization");
                         break;
                     }
                 }

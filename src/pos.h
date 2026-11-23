@@ -1475,8 +1475,10 @@ std::optional<std::pair<CPubKey, CPubKey>> ParseDelegationScript(const CScript& 
  *  output, or a delegation or payout record it controls. From
  *  pos_hardening_height a delegation record may only be created by a
  *  transaction that spends such a coin of its controller, and a payout record
- *  by one that spends such a coin of its signer: both records direct what the
- *  key's stake earns or decides, and anyone could otherwise create them. */
+ *  by one that spends such a coin of its signer. This does not show that the
+ *  key chose the record, since a signature need not cover it: from
+ *  pos_stake_auth_height the record also needs the key's own statement
+ *  (PosRecordAuthHash). */
 bool PosTxSpendsKey(const CPubKey& key, const std::vector<Coin>& spent);
 
 /** The (controller, signer) a txout registers, or nullopt if it is not a
@@ -1550,6 +1552,38 @@ std::optional<std::map<uint32_t, std::vector<unsigned char>>> PosStakeAuths(cons
  *  staking key. A coinbase never is: it has no outpoint to bind to. */
 bool PosVerifyStakeAuth(const CTransaction& tx, const std::map<uint32_t, std::vector<unsigned char>>& auths,
                         uint32_t stake_vout, const ParsedStake& stake, const uint256& genesis_hash);
+
+/** The authorizing key's statement for a delegation or payout record, carried
+ *  beside the record in the same transaction:
+ *      OP_RETURN <"SEQREC"> <record_vout> <BIP340 signature(64)>
+ *  From Consensus::Params::pos_stake_auth_height every record a transaction
+ *  creates needs exactly one, by the record's controller (delegation) or signer
+ *  (payout), and must be an explicit output: its key must always be able to
+ *  spend it, and a blinded output opens only to whoever blinded it. */
+CScript BuildRecordAuthScript(uint32_t record_vout, const std::vector<unsigned char>& sig);
+
+/** (record_vout, signature) of a canonical record authorization, or nullopt. */
+std::optional<std::pair<uint32_t, std::vector<unsigned char>>> ParseRecordAuthScript(const CScript& script);
+
+/** What the record's key signs: a tagged hash of the chain's genesis hash, the
+ *  SHA256 of the record's whole script (so everything the record says) and the
+ *  outpoint of the transaction's first input, which can be spent once. A
+ *  signature on a transaction is not this statement: whoever assembles a
+ *  transaction chooses its outputs, and a signature may not cover them at all. */
+uint256 PosRecordAuthHash(const uint256& genesis_hash, const CScript& record, const COutPoint& first_input);
+
+/** Sign PosRecordAuthHash with the record's key. */
+bool PosSignRecordAuth(const CKey& key, const uint256& genesis_hash, const CScript& record,
+                       const COutPoint& first_input, std::vector<unsigned char>& sig);
+
+/** The record authorizations of `tx` by the output each names, or nullopt if
+ *  two name the same output. */
+std::optional<std::map<uint32_t, std::vector<unsigned char>>> PosRecordAuths(const CTransaction& tx);
+
+/** Whether output `record_vout` of `tx` carries `key`'s statement. A coinbase
+ *  never does: it has no outpoint to bind to. */
+bool PosVerifyRecordAuth(const CTransaction& tx, const std::map<uint32_t, std::vector<unsigned char>>& auths,
+                         uint32_t record_vout, const CPubKey& key, const uint256& genesis_hash);
 
 /** The wall-clock lock duration (seconds) a staking CSV value enforces:
  *  time-based CSV in 512-second units, height-based CSV times the slot

@@ -67,6 +67,9 @@ class PosSplitTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.a_wif, self.a_pub = make_staker()  # the pool: config staker AND producer
         self.extra_args = [[
+            # Builds records by hand with no authorization, the form below
+            # -posstakeauthheight (feature_pos_record_auth covers the rule).
+            "-posstakeauthheight=0",
             "-con_pos=1",
             # First-generation split claims (all pots in one claim);
             # feature_pos_split_rounds covers the second generation.
