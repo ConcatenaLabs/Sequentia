@@ -241,6 +241,36 @@ Two rules keep the map well-defined:
   authorisation applies to payout records and their signer
   (`bad-payout-unauthorized`): without it anyone could have announced a DIRECT
   policy paying themselves from any producer's blocks.
+- **The record carries its key's own statement** (from
+  `pos_stake_auth_height`, the height of the BLS authorization above). Spending
+  a coin of the key does not show that the key chose the record: a signature
+  may leave the outputs open (`SIGHASH_SINGLE`, `SIGHASH_NONE`), and one that
+  covers them covers whatever the transaction's assembler put there. So a record
+  needs, in the same transaction, an output
+
+  ```
+  OP_RETURN <"SEQREC"> <record_vout> <signature(64)>
+  ```
+
+  holding a BIP340 signature by the controller (delegation) or the signer
+  (payout) over the tagged hash (tag `Sequentia/stake-record-auth/v1`) of the
+  genesis hash, the SHA256 of the record's whole script, and the outpoint of the
+  transaction's first input. It therefore covers everything the record says and
+  can be used once, on this chain only. A failure is `bad-record-auth`, in the
+  mempool, in a template and in a block. `delegatestake` and `announcepayout` do
+  all of this; `getrecordauthorization` signs one for a transaction assembled by
+  hand.
+- **A record is an explicit output** (`bad-record-blinded`, from the same
+  height). Its key leaves by spending it, and a blinded output can be spent only
+  by someone holding its blinding factors, so whoever assembled the transaction
+  could otherwise make a record its key could never take back.
+- **Taking back a record made in the key's name.** `reclaimstakerecord` spends a
+  delegation or payout record whose key the wallet holds, including one the
+  wallet did not create; `scantxoutset` over the record's script gives its
+  outpoint. A delegation returns to its controller at that confirmation. A payout
+  record not yet in force is withdrawn. One already in force waits like any other
+  change: the signer announces its own policy and reclaims the old record once
+  that binds.
 - **At most one unspent record per controller**, enforced in `ConnectBlock`
   (`bad-delegation-conflict`, `bad-delegation-exists`). Two live records would
   make the resolved signer depend on iteration order, and so on the node. This
