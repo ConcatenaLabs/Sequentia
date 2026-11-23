@@ -271,8 +271,10 @@ the question.
 
 **A node whose Bitcoin daemon is behind** gives no verdict it cannot reach. A
 block recording an anchor its daemon has not reached yet is left aside under
-R3 without being marked invalid, and taken when it is announced again after the
-daemon catches up, in practice with the next block. Until then its mempool
+R3 without being marked invalid. Once the daemon reaches that anchor, the node
+asks its peers for the block again and takes it, within about one
+`anchorpollinterval`, without waiting for the next block (doc 03, "Validation in
+`ContextualCheckBlockHeader`"). Until then its mempool
 refuses a claim whose payment is above its tip's anchor
 (`btcpay-not-in-anchor-chain`), and a claim it holds for re-attachment waits;
 once its daemon has the payment's block, it links a fresh proof itself.
@@ -433,8 +435,13 @@ covenants whose next fill a later payment can make.
 
 **Size.** A proof is 128 bytes, plus 64 bytes per tree level (12 to 13 levels on
 a full block today, about 800 bytes), plus 80 bytes per linking header, plus the
-payment, typically 200 to 400 bytes. A claim completed as soon as its payment is
-recorded needs no links: about 1.2 kilobytes. A claim completed later links to
+payment, typically 200 to 400 bytes. A swap's wallet makes a payment of at most
+400 bytes without its witness (seven ordinary inputs and two outputs), and the
+claim's fee tiers (section 8.5) are priced for its proof: 1,584 bytes, at 14
+tree levels (a Bitcoin block of up to 16,384 transactions) and two linking
+headers. A heavier payment's claim pays a lower fee rate than its tiers were
+priced for, so a wallet pays from fewer inputs instead. A claim completed as
+soon as its payment is recorded needs no links: about 1.2 kilobytes. A claim completed later links to
 the lowest anchor recorded at or above its payment, typically a few headers. It
 is witness data, so it counts one weight unit per byte toward the block's weight
 limit and the transaction's virtual size, paid at the fee rate of whichever
@@ -813,14 +820,28 @@ through `BtcPaymentActiveAt(height)` in the shape of `SimplicityBudget4ActiveAt`
 
 - every chain not yet started (mainnet, regtest, every custom chain) has it from
   genesis; a custom chain can move it with `-con_btc_payment_height`, which the
-  functional tests use to show the behaviour before activation;
+  functional tests use to show the behaviour before activation. The value is a
+  block height from 0 to 2147483647, and the node refuses to start on anything
+  else;
 - the running testnet gets a height bound to its genesis hash, chosen by the
   owner, together with the version bump, the release notes and an all-at-once
   cutover of every node. Until then the testnet does not have it;
 - the running chains that are not this project's (Bitcoin's `main` and `signet`,
   and the Liquid chains) never have it. On them 0xe5 to 0xe7 stay `OP_SUCCESS`.
+  `liquidtestnet` is built on the custom-chain parameters, and refuses to start
+  with `-con_btc_payment_height` rather than let it turn the rule on.
 
 `src/test/sequentia_chainparams_tests.cpp` pins each of these.
+
+**How a wallet reads it.** `getdeploymentinfo` lists the rule as `btc_payment`,
+a buried deployment: `active` says whether the next block is under it, and
+`height` is its first block (0 from genesis). On a chain of this project that has
+not chosen a height yet, such as the running testnet before its flag day, the
+entry is listed not active and without a height; on chains that are not this
+project's it is absent. A wallet builds the payment lock only where its own node
+reports `btc_payment` active, and otherwise keeps the swap it had; an absent entry
+means not active. `feature_sequentia_deployments.py` and
+`feature_btc_payment_activation.py` test the report and the gate.
 
 ## 8. The swap
 
@@ -914,26 +935,31 @@ accepted assets the claim can draw on, like any other.
      unburied ancestry holds no transaction a Bitcoin reorganization can make
      fail for good (a payment-proof claim, a peg-in, a stake record).
 
-     There is no wait on either chain, for any amount: the buyer pays as soon as
-     these checks pass. A lock certified just before a Bitcoin reorganization
-     that replaces `L` comes back first in the chain that replaces it, under the
-     rule for the transactions of a lost block (`03-bitcoin-anchoring.md`,
-     "Transactions of a lost block"), so a seller who leads the next heights
-     cannot respend it. A wallet may offer a wait as a setting a person turns on.
+     No wait is imposed on either chain: the buyer pays as soon as these checks
+     pass. A Bitcoin reorganization that replaces `L` takes the lock out of the
+     chain, and a seller who leads a height of the chain that replaces it can
+     then mine a respend of the lock's inputs, so that the buyer's payment buys
+     nothing (section 9.4). A buyer covers a reorganization of `d` blocks by
+     paying only once `d` Bitcoin blocks are on top of `L`, which a wallet may
+     offer as a setting a person turns on.
 4. **The buyer signs the claim, and a cancel, before it pays.** The claim pays
    the asset to the buyer, its fee in an accepted asset (section 8.1). It signs
    two tiers of the same claim (section 8.5): the going rate with headroom, and
    a top tier sized so that keeping the claim out costs more than the swap is
    worth. The cancel spends the payment's own inputs back to the buyer
-   at a high fee. The wallet hands all of them to its completion service and to
-   the counterparty.
+   at a high fee. The wallet hands the claims and the cancel to the
+   counterparty, and the claims, the cancel and the signed payment to its
+   completion service, which it does before it broadcasts the payment
+   (section 8.5).
 5. **The buyer pays** the seller's address at least the amount, with an ordinary
    Bitcoin transaction, at a fee for the next block.
 6. **Anyone completes the claim** once the payment is mined at `h` and a
    Sequentia block has anchored at `h` or above, usually one Sequentia block
    later: attaches the proof, linked to that anchor, and the coin anchor, and
-   submits it. It is mined in the next block, so the claim lands about two
-   Sequentia blocks after the payment confirms. The completion service keeps it
+   submits it. The payment proven is one whose completed claim the node
+   accepts, preferring the buyer's (section 8.5). It is mined in the next
+   block, so the claim lands about two Sequentia blocks after the payment
+   confirms. The completion service keeps it
    alive across reorganizations until its block is final, and every node that
    watches Bitcoin helps (sections 6.3, 8.5). **A wallet shows the claim as
    complete only once its block is final** (certified, and its anchor buried),
@@ -941,9 +967,13 @@ accepted assets the claim can draw on, like any other.
    of Bitcoin beneath it, can still disconnect it.
 7. **Or the seller refunds**: if no claim has been mined by the time the refund
    is valid (60 blocks after the first block anchored at `R` or above), and the
-   seller's wallet sees no payment to its address mined at a height above `F`
-   and at most `D`. The seller's wallet, too, shows the refund as
-   complete only once its block is final.
+   seller's wallet sees no provable payment to its address (section 4.1) mined
+   at a height above `F` and at most `D`. The seller's wallet holds back for any
+   such payment, not only for one whose claim the node accepts: it cannot tell
+   whether a claim proving it is still to come, and the payment pays the seller
+   the price, so holding back costs the seller nothing it is owed. The
+   seller's wallet, too, shows the refund as complete only once its block is
+   final.
 
 The same steps serve both directions of a trade. Whoever holds the asset locks it
 and whoever holds the bitcoin pays: when a maker sells an asset the maker locks
@@ -995,14 +1025,78 @@ is acceptable or ruled out.
 
 ### 8.5 The completion service and the cancel as a service
 
-A portal operator runs a service that holds no key. It receives each buyer's
-signed claims, signed cancel and the payment's transaction id, and then:
+A portal operator runs a service that holds no key. A buyer's wallet hands it
+the signed claims, the signed payment and the signed cancels before it
+broadcasts the payment, and the service:
 
 - completes the claim as soon as a Sequentia block has anchored at the
-  payment's block or above;
+  payment's block or above. **The payment is a payment whose completed claim
+  the node accepts, preferring the buyer's**: a transaction Bitcoin mines above
+  `F` and at or below `D` paying the seller's address at least the amount,
+  whoever made it and whatever coins it spends, since that is what a claim can
+  carry, so completing the claim needs nothing handed over but the claims.
+  Every such transaction a proof can carry is a candidate. Provable means what
+  section 4.1 accepts (not a coinbase, and without its witness neither 64 bytes
+  long nor above 100,000 bytes); a miner can mine a paying transaction outside
+  those bounds, and it opens nothing. The service tries the candidates in turn
+  across the whole window: one handed over first, then the rest by the lightest
+  proof they make, each at every tier the buyer signed, cheapest first within
+  each fee asset, the assets in the order the buyer signed them. It keeps as
+  candidates every payment handed over and the 32 lightest others: a candidate
+  beyond those makes a heavier proof than all 32, counting no linking header, so a
+  claim on it is refused wherever theirs are, up to the headers a proof links (80
+  bytes each, which a later block needs fewer of: a block or two on a live chain). A claim
+  is refused for its weight alone when its fee rate falls below the node's
+  floor or its size passes the standard limit, the only refusals that depend
+  on which payment it proves (the fee is fixed by the transaction id, the proof
+  is not). Refused so at every tier, the candidate is passed over, with every
+  candidate whose proof would be as heavy, and the next is tried at once. It
+  comes back only once what refused it can have changed. Each tier's refusal keeps
+  the node's floors read before that tier's claim was sent (for the first tier just
+  before it, for each later one once the tier before it was refused, which is also
+  before its own claim goes out) and again once it was refused: the relay floor (the
+  higher of the mempool's minimum and the relay minimum) and every accepted fee
+  asset with its rate. When the two reads agree,
+  that is the reading the claim was refused at, and the candidate comes back as
+  soon as a read differs from it in any way (a floor up or down, any asset's rate,
+  an asset accepted or dropped). When they differ, or one could not be made, the
+  reading that refused it is not known, and the candidate comes back at the next
+  read; that try's refusal records a reading of its own. No arithmetic on the
+  refusal's figures decides a retry: the node rounds the worth it states down (at a
+  low rate a fee of thousands of atoms reads `0`), and a rate that moves between
+  the two reads makes any figure misleading, so the figures only order the
+  retries. A claim is never tried again at the very reading that refused it, when
+  that reading is known, so it costs one try for each change of the floors. A tier
+  refused for want of room (`mempool full`: taken, then evicted as the lowest paying
+  while the mempool was over its size) depends on what else the mempool holds, not
+  on the floors, so it also comes back once Sequentia blocks are mined, whatever
+  the floors read: at the first block after the refusal, then after 2 blocks, then
+  every 4 while the mempool stays full. That costs at most one try a block for each
+  such tier, and only while a node is full, which takes transactions paying at least
+  its floor, mined and paid for, so nobody keeps a node full for free. It also comes
+  back once an asset the node did not accept, in which a tier is signed, is
+  accepted. A claim refused for its size at every tier never comes back, and when
+  no tier is in an asset the node accepts every candidate waits for one that is. A
+  block arriving changes no floor, so it brings back nothing refused for its fee
+  rate alone; a reorganization of either chain (of Bitcoin below the blocks read,
+  or a Sequentia block replaced at a height already seen) drops everything passed
+  over. So does one while the service is stopped: each candidate passed over keeps
+  the Sequentia block it was passed over at (read once its tiers were refused), and
+  the first round after the service starts tries again every one whose block is no
+  longer on the node's best chain, or is not known; with more blocks to look up than
+  a bound, every one, once.
+  Whatever else stops a claim depends on the
+  chain, not on the payment (no block anchored at the payment yet, the Bitcoin
+  daemon and the recorded anchors not agreeing, a branch switch between
+  reading a block and its headers, links beyond 2,016, the lock not yet
+  confirmed or a conflicting spend pooled); the service waits on it and tries
+  again, and never passes a payment over for it. So nothing a third party mines,
+  relays or reorganizes fixes the swap on a payment whose claim cannot land, and
+  a payment never stands in for the buyer's, and withholds the buyer's cancel
+  only while a claim proving it is pooled or mined;
 - **watches the claim until its block is final** (certified, and its anchor
   buried as the swap requires), not merely mined; after every reorganization
-  that disconnects it, resubmits a fresh proof of the **buyer's own** payment,
+  that disconnects it, resubmits a fresh proof of the payment,
   linked to the lowest anchor the active chain recorded at or above it, and
   keeps doing so, at a rising tier, until the refund is valid. Nodes re-link proofs themselves
   (section 6.3), but the service never relies on what they kept: this duty is
@@ -1013,10 +1107,111 @@ signed claims, signed cancel and the payment's transaction id, and then:
   seller the blocks before it to fill against a cheap tier. The cost is that a
   buyer whose claim misses one block in ordinary congestion pays the top tier,
   about 0.03 % of the value;
-- if the payment is still unconfirmed two blocks before `D`, broadcasts the
-  cancel. Under Bitcoin Core's full replacement the cancel replaces the payment
-  if its fee is higher; the template of section 8.3 keeps anyone from making that
+- sends every claim with no fee ceiling (`sendrawtransaction` with `maxfeerate`
+  0), and sends and checks the Bitcoin payments and cancels it holds the same
+  way. Each carries a fee its signer fixed, which the service cannot lower, so
+  the RPC's default ceiling (0.1 per 1,000 virtual bytes, 10,000 `rfa` a virtual
+  byte) would only refuse what the node takes: the top tier pays a share of the
+  swap's value and the ceiling is a fixed rate, so the top tier of any swap worth
+  more than a few dozen reference units would be refused, leaving a buyer whose
+  going tier cannot land with no tier that can;
+- if two blocks before `D` no claim proving a payment confirmed in the lock's
+  heights is pooled or mined, broadcasts the cancels of every payment it holds
+  that is not confirmed. A claim the node accepted once and no longer holds
+  (it left the mempool, and every tier is refused now) withholds nothing. The
+  sends take turns by payment, known by its coins, so every job holding one
+  payment shares one send, and the clients that handed the payments over take
+  turns among them, found by a map, so a pass is linear in its cancels however many
+  clients there are. Locks the node has not answered for are looked up after the
+  sends, never before one. Under Bitcoin Core's full replacement the
+  cancel replaces the payment if its fee is higher; the template of section 8.3 keeps anyone from making that
   replacement costlier.
+
+**What the service holds, and from whom.** The counterparty holds the buyer's
+claims (section 8.2, step 4) and can post them first, so nothing anyone posts
+may take what the buyer's handover needs:
+
+- **One job per lock.** A job is named by the lock alone. Every post for the
+  lock merges into it, whoever sends it and in whatever order; none takes a
+  place of its own, and a payment's transaction id named in a post is only a
+  hint to find the payment in the Bitcoin daemon's mempool.
+- **Payments by their coins.** The service holds each signed payment handed
+  over that pays the seller's address the amount, known by the coins it spends,
+  with the cancels of it: a cancel spends exactly the coins of a payment held.
+  The Bitcoin daemon judges each payment. One it accepts is broadcast at once
+  (the buyer is about to), so a payment held as vouched for is one Bitcoin
+  pools or has mined: real coins paying the seller, which open the lock if they
+  are mined in time. A handover carrying one is never refused for a limit. A
+  payment the daemon cannot check yet (its parent unbroadcast) is held within a
+  bound (eight in a job, two from one client, 64 KiB with the unchecked cancels
+  below) and checked again as the chains move until Bitcoin vouches for it.
+  Each signed payment is held once, however many jobs it vouches for; once the
+  daemon vouches for it, once per transaction id, whatever the witness of the
+  copies handed over (a mined payment is vouched for by its id alone, so a copy
+  with another witness costs nothing more, and a copy replaced by the one held, or
+  handed over and then dropped, is let go at once). Until then each copy is its own, since
+  an unchecked witness may be bad. A copy of a payment whose signatures fail never
+  takes its cancels with it.
+- **Several cancels, by witness id.** A cancel is kept if the daemon accepts it,
+  pools it or has mined it: up to four for a payment, the cheapest giving way to
+  one that pays more. One whose coins the daemon does not know yet is kept
+  unchecked (up to 16 for a payment, two from one client) and checked again
+  as the chains move. A payment's checked cancels take at most 32 KiB in a job,
+  the cheapest giving way. A cancel is known by its witness transaction id, since a
+  transaction id does not cover the witness: a copy of the buyer's cancel with
+  a bad signature is held beside it and never in its place. Only the payment's
+  signer can make a valid cancel of it, so nobody crowds the buyer's out.
+- **Caps.** A transaction handed over is at most 32 KiB, a job holds at most
+  eight claims of at most 16 KiB each, and a lock spans at most 1,008 Bitcoin
+  blocks from `F` to `D`.
+  A new job needs a real lock (an unspent output paying the terms). The
+  service's live jobs and those each client starts are capped, except a job
+  whose payment Bitcoin vouches for.
+
+**The work follows the chains, not the jobs.** No count cap can tell a real
+buyer's job from an attacker's own (it can lock dust on terms of its own), so the
+service bounds the work instead. It reads each Bitcoin block once for every job,
+keeping which scripts it pays and which coins it spends, so a job whose script and
+coins a block does not touch costs a lookup for it; a block read whole is kept
+indexed the same way, so a job it touches reads only its own transactions, and one
+block touching many jobs costs a lookup for each, not a pass over the block for
+each, and a proof reads its payment's block once for every claim proving a payment
+in it, not once a claim. It reads the node's fee floors once a round. It works a job only when something the job waits on can
+have changed: first the jobs that something new on the chains asks a claim of (a
+block paying their script or spending their coins, a candidate a Sequentia block
+now anchors, their claim gone) whose claims are worth at least what the floor asks
+for the lightest proof their payment can make (read from the blocks it holds, so
+before they are first tried), taking turns by receiving script; then the upkeep of
+claims made (pooled by someone, left out of a block, mined); then three kinds of
+work taking turns, one of each in this order: candidates passed over that are due
+again, the claims to make whose claims are all worth less than the floor asks, and
+what intake changed. So however many jobs an attacker pays under the floor or
+floods with intake, a refused claim is tried again in the first background turns of
+the round after what refused it changes (among the retries, those whose signed fee
+clears the node's ask by the most go first: to go ahead, a claim must pay more, and
+then it lands and its job leaves). Then the jobs whose last round failed, and the
+rest once per Bitcoin block. All but the first, the claims worth the floor, is
+background, the upkeep and the claims under the floor included: while it runs the
+service looks at both chains' tips, and a move ends the round and starts the next
+at once, so a buyer whose payment was just mined or anchored waits for one job's
+work at most. A candidate refused for its fee rate never comes back because a block
+arrived, so a job whose claims cannot land, priced under the floor or in assets the
+node does not accept, is tried once and then costs a lookup, however many there are
+and on however many scripts. A buyer whose payment
+is mined is worked in the first turns of the round after a block anchors it,
+behind only jobs whose claims worth the floor must be made in that round, each of which cost
+whoever made it an output in a new Bitcoin block or a claim the node takes, whose
+fee it pays once the claim is mined. Measured on regtest against 750 to 40,000 such jobs, each on its own
+receiving script with claims under the floor, the buyer's claim was pooled within
+2 seconds of its anchoring block and its cancel sent within a second of `D - 2`.
+Memory follows the jobs by a bound per job, not by what a payment weighs: each
+signed payment is held once however many jobs it vouches for, and once vouched
+for, once per transaction id; its coins are held once with it, and a job's record
+names them only by a digest while the payment's own file holds the transaction.
+
+A post refused for a limit is answered `429`. **The wallet posts again**, at
+the latest once its payment's parent is broadcast: the payment and its cancels
+are then checked, and taken whatever else the job holds.
 
 The buyer's wallet does the same while it is open. Every node that watches
 Bitcoin does the first part as policy (section 6.3). Every tier pays its fee in
@@ -1032,8 +1227,9 @@ the claim's virtual size, divided by the virtual size of all those blocks:
 
     top fee = V × v_claim / (B × N)
 
-with `V` the asset amount locked, `v_claim` the claim's virtual size, `B` a
-block's virtual-size limit and `N` the Sequentia blocks the claim can be mined in
+with `V` the asset amount locked, `v_claim` the claim's virtual size with the
+heaviest proof the swap's wallets allow (section 5), `B` a block's virtual-size
+limit and `N` the Sequentia blocks the claim can be mined in
 at the top tier before the refund is valid. Section 4.4 gives 59 blocks a
 mempool can feed whatever the anchor does: the 59 after the first block anchored
 at or above the payment (that block itself is made before anyone can complete
@@ -1115,8 +1311,8 @@ remains:* neither the payment nor the cancel confirms by `D`, and the payment
 confirms later. Then only the seller's goodwill returns it.
 
 **9.2 The buyer never pays.** The asset is parked until the refund is valid,
-60 blocks after the first block anchored at `D`: about `k + 13` Bitcoin blocks
-after the lock. Then it goes home.
+60 blocks after the first block anchored at `D`: about 13 Bitcoin blocks after
+the lock (6 to `D`, then 60 Sequentia blocks). Then it goes home.
 
 **9.3 A reorganization with the payment double-spent.** The payment's block leaves
 Bitcoin's best chain. Every Sequentia block anchored at or above it leaves too,
@@ -1127,8 +1323,8 @@ or later. The buyer keeps its bitcoin; the seller refunds. Nobody loses.
 is unchanged; a node or the service attaches the new block's proof, and the claim
 is mined again, if the payment's new height is above `F` and at most `D`. The
 floor is absolute, so a reorganization that also reaches the lock's block changes
-nothing: the lock is mined again, the coin anchor changes, the node fills it in,
-and the swap completes at any depth. What can still cost the buyer its payment:
+nothing once the lock is mined again: the coin anchor changes, the node fills it
+in, and the swap completes at any depth. What can still cost the buyer its payment:
 
 - the payment is mined again above `D` (as in 9.1);
 - the reorganization reaches below `F` and the payment is mined again at or
@@ -1136,15 +1332,20 @@ and the swap completes at any depth. What can still cost the buyer its payment:
   the lock was built;
 - a dishonest seller **respends the lock's inputs** after a Bitcoin
   reorganization reaching the lock's anchor block. The lock does not signal
-  replacement, so honest mempools refuse the respend; under the rule for the
-  transactions of a lost block (`03-bitcoin-anchoring.md`, "Transactions of a
-  lost block") the nodes that hold the lock's lost block carry it first into the
-  chain that replaces it and refuse a block that respends it, so the seller needs
-  a dishonest quorum of committee seats as well as the producer.
+  replacement, so honest mempools refuse the respend, but a producer chooses what
+  its block carries: a seller who leads a height of the chain that replaces it
+  can mine the respend, and nothing brings the lock back first. A lock with `d`
+  Bitcoin blocks on top of `L` when the buyer pays is out of reach of a
+  reorganization of `d` blocks or fewer.
 
-So the buyer's risk after paying is a Bitcoin reorganization combined with a
-dishonest quorum. Without one, no reorganization of any depth costs the buyer
-anything.
+So the buyer's risk after paying is a Bitcoin reorganization that mines the
+payment again outside the lock's heights (above `D`, which the deadline and the
+cancel of 9.1 bound, or at or below `F`, which needs a reorganization deeper
+than every block since the lock was built), or one that reaches the lock's anchor
+block while the seller leads a height of the chain that replaces it. A
+reorganization that leaves the lock's anchor block in place and mines the payment
+again above `F` and at most `D` costs the buyer nothing, unless a quorum is
+dishonest.
 
 **9.5 A seller who fills the blocks.** The seller pays higher fees than the
 claim's on every block from the payment's first anchor until the refund is valid,
@@ -1228,20 +1429,20 @@ equivalent one-to-one pairing.
 
 ## 11. What a user sees
 
-In a wallet's default mode, buying an asset with bitcoin is a payment with a wait,
-and selling one is choosing an amount. No protocol, rail, lock or proof is named,
+In a wallet's default mode, buying an asset with bitcoin is a payment, and
+selling one is choosing an amount. No protocol, rail, lock or proof is named,
 and nothing is offered as a choice.
 
-- **Buying.** "Buy 100 XYZ for 0.0123 BTC." One button. While the wallet waits for
-  the seller's side: "Getting your purchase ready. This usually takes a few
-  minutes." Then "Paying 0.0123 BTC. Your XYZ arrives a minute or two after Bitcoin
+- **Buying.** "Buy 100 XYZ for 0.0123 BTC." One button. The wallet pays as soon
+  as the seller's lock is in a final block, with no step of its own on the page
+  (section 8.2): "Paying 0.0123 BTC. Your XYZ arrives a minute or two after Bitcoin
   confirms the payment, usually within 20 minutes." Then "Bitcoin confirmed your
   payment. Receiving 100 XYZ", and the purchase shows as done, with the balance,
   only once the claim's block is final.
 - **Paying from another wallet:** an address, an amount and a time: "Send exactly
   0.0123 BTC to this address within the next hour."
 - **Selling.** "Sell 100 XYZ." The wallet shows the price and "Waiting for the
-  buyer's bitcoin. This usually takes 20 to 30 minutes." Then the bitcoin balance.
+  buyer's bitcoin. This usually takes about 20 minutes." Then the bitcoin balance.
   A refund shows as done only once its block is final.
 - **A payment that did not confirm in time, cancelled:** "The payment did not
   confirm in time, so your wallet cancelled it. Nothing was spent."
@@ -1266,8 +1467,8 @@ It replaces the hash-locked swap against on-chain bitcoin wherever one is built:
 - the node wallet's convert (`src/wallet/xchainconvert.cpp`);
 - the Sequentia Wallet Kit and the wallets built on it (the web wallet, Ambra
   browser, Ambra mobile);
-- the restricted-asset swap against bitcoin, whose claim leaf keeps the issuer's
-  co-signature beside the buyer's.
+- the restricted-asset swap against bitcoin, whose claim leaf keeps the asset's
+  policy-key co-signature beside the buyer's.
 
 Hash-locked swaps over Lightning are unaffected: they settle without waiting for a
 Bitcoin confirmation.
