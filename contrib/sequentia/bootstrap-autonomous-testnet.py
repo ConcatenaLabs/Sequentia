@@ -26,8 +26,10 @@ Either way the bootstrap is identical in shape:
   2. The founder is below quorum, so it can only produce ESCAPING-STALL blocks
      (sub-quorum, leader-only), and only once the Bitcoin anchor has advanced
      >= POS_ESCAPING_STALL_ANCHOR_GAP (3) since the previous block.
-  3. The founder spends its genesis remainder into one CSV-locked staking output
-     per new staker (getstakescript) — funding+registering them on-chain — and
+  3. The founder splits its genesis remainder into one coin per new staker, and
+     each staker gets a transaction of its own spending that coin into a
+     CSV-locked staking output (getstakescript), with its staking key's
+     authorization (getblsauthorization) under --public-committee. The founder
      solo-mines ONE escaping-stall block (generateposblock) to confirm them.
   4. The N-1 new staker nodes come online (one key each, -posproducer); a quorum
      of registered stakers now exists, so the committee certifies full blocks
@@ -308,7 +310,7 @@ def main():
         # capped at --committee-cap (250), so we pass the CAP as the size (the actual
         # committee is min(#stakers, cap)) and turn on -pospubliccommittee.
         cap = args.committee_cap if args.public_committee else N
-        consensus = ["poscommitteesize=%d" % cap, "acceptnonstdtxn=1"]
+        consensus = ["poscommitteesize=%d" % cap, "acceptnonstdtxn=1", "limitdescendantcount=%d" % max(25, N + 1)]
         # Pass -pospubliccommittee EXPLICITLY either way: chain=test now defaults it
         # ON, so a non-public local bootstrap must set =0 to stay on VRF sortition
         # rather than inherit the binary's (live-testnet) default.
@@ -323,7 +325,7 @@ def main():
             "con_max_block_sig_size=%d" % (280 * N + 2000),
             "signblockscript=51",
             "con_blocksubsidy=5000000000", "anyonecanspendaremine=1", "validatepegin=0",
-            "acceptnonstdtxn=1",
+            "acceptnonstdtxn=1", "limitdescendantcount=%d" % max(25, N + 1),
             "con_bitcoin_anchor=1",
             "con_genesis_stake=%s:%d:%d" % (founder_pub, stake_atoms, genesis_csv_seq),
             "con_connect_genesis_outputs=1", "initialfreecoins=%d" % fund_total,
@@ -377,7 +379,8 @@ def main():
     asset.setToAsset(asset_raw)
     in_atoms = to_atoms(fund["value"])
     fee_atoms = to_atoms("0.001")
-    change = in_atoms - (N - 1) * stake_atoms - fee_atoms
+    member_fee = to_atoms("0.0001")
+    change = in_atoms - (N - 1) * (stake_atoms + member_fee) - fee_atoms
     if change < 0:
         stop_all(base, sequentiad)
         sys.exit("founder funding output (%s SEQ) too small for %d x %s SEQ" % (fund["value"], N - 1, stake_seq))
@@ -390,37 +393,59 @@ def main():
             return []
         reg, _ = jcli(ec, fdir, rb, ["getblsregistration", wif])
         return [reg["blspubkey"], reg["pop"]]
-    tx = CTransaction()
-    tx.nVersion = 2
-    tx.vin = [CTxIn(COutPoint(int(fund["txid"], 16), fund["vout"]))]
-    for wif, pub in members:
-        ss, _ = jcli(ec, fdir, rb, ["getstakescript", pub, "null", str(args.csv_seconds)] + bls_args(wif))
-        tx.vout.append(CTxOut(stake_atoms, bytes.fromhex(ss["script"]), nAsset=asset))
-    change_spk = bytes.fromhex(fund["spk"]) if is_test else CScript([0x51])   # back to founder / OP_TRUE
-    tx.vout.append(CTxOut(change, change_spk, nAsset=asset))
-    tx.vout.append(CTxOut(fee_atoms, b"", nAsset=asset))               # explicit fee
-    if is_test:
-        # P2WPKH input must be signed by the founder key.
-        amount_commit = "01" + in_atoms.to_bytes(8, "big").hex()
-        prevtxs = [{"txid": fund["txid"], "vout": fund["vout"],
-                    "scriptPubKey": fund["spk"], "amountcommitment": amount_commit}]
-        signed, rc = jcli(ec, fdir, rb, ["signrawtransactionwithkey", tx.serialize().hex(),
-                                         json.dumps([founder_wif]), json.dumps(prevtxs)], check=False)
-        if not signed or not signed.get("complete"):
+
+    fund_spk = bytes.fromhex(fund["spk"]) if is_test else bytes(CScript([0x51]))  # founder key / OP_TRUE
+
+    def broadcast(tx, spent):
+        """Sign `tx` where its coins need it and send it; `spent` is (txid, vout, atoms)."""
+        if is_test:
+            # P2WPKH input must be signed by the founder key.
+            amount_commit = "01" + spent[2].to_bytes(8, "big").hex()
+            prevtxs = [{"txid": spent[0], "vout": spent[1],
+                        "scriptPubKey": fund["spk"], "amountcommitment": amount_commit}]
+            signed, rc = jcli(ec, fdir, rb, ["signrawtransactionwithkey", tx.serialize().hex(),
+                                             json.dumps([founder_wif]), json.dumps(prevtxs)], check=False)
+            if not signed or not signed.get("complete"):
+                stop_all(base, sequentiad)
+                sys.exit("registration tx signing failed: %s" % (signed.get("errors") if signed else "rc=%d" % rc))
+            tx_hex = signed["hex"]
+        else:
+            tx_hex = tx.serialize().hex()                               # OP_TRUE: empty scriptSig
+        _cmd = [ec, "-datadir=%s" % fdir, "-chain=%s" % chain, "-rpcconnect=127.0.0.1",
+                "-rpcport=%d" % rb, "-rpcuser=%s" % args.rpcuser, "-rpcpassword=%s" % args.rpcpassword,
+                "-rpcwait", "sendrawtransaction", tx_hex]
+        _r = subprocess.run(_cmd, capture_output=True, text=True)
+        if _r.returncode != 0:
             stop_all(base, sequentiad)
-            sys.exit("registration tx signing failed: %s" % (signed.get("errors") if signed else "rc=%d" % rc))
-        tx_hex = signed["hex"]
-    else:
-        tx_hex = tx.serialize().hex()                                   # OP_TRUE: empty scriptSig
-    _cmd = [ec, "-datadir=%s" % fdir, "-chain=%s" % chain, "-rpcconnect=127.0.0.1",
-            "-rpcport=%d" % rb, "-rpcuser=%s" % args.rpcuser, "-rpcpassword=%s" % args.rpcpassword,
-            "-rpcwait", "sendrawtransaction", tx_hex]
-    _r = subprocess.run(_cmd, capture_output=True, text=True)
-    txid, rc = _r.stdout.strip(), _r.returncode
-    if rc != 0:
-        stop_all(base, sequentiad)
-        sys.exit("registration tx rejected: %s" % ((_r.stderr or _r.stdout).strip()))
-    print("  registration tx broadcast: %s" % txid)
+            sys.exit("registration tx rejected: %s" % ((_r.stderr or _r.stdout).strip()))
+        return _r.stdout.strip()
+
+    # One coin per member first. A registration carries its staking key's
+    # authorization in an OP_RETURN, a standard transaction holds one OP_RETURN,
+    # and the authorization commits to its transaction's first input: so each
+    # member registers in a transaction of its own, spending a coin of its own.
+    fan = CTransaction()
+    fan.nVersion = 2
+    fan.vin = [CTxIn(COutPoint(int(fund["txid"], 16), fund["vout"]))]
+    for _ in members:
+        fan.vout.append(CTxOut(stake_atoms + member_fee, fund_spk, nAsset=asset))
+    fan.vout.append(CTxOut(change, fund_spk, nAsset=asset))
+    fan.vout.append(CTxOut(fee_atoms, b"", nAsset=asset))              # explicit fee
+    fan_txid = broadcast(fan, (fund["txid"], fund["vout"], in_atoms))
+
+    for i, (wif, pub) in enumerate(members):
+        bls = bls_args(wif)
+        ss, _ = jcli(ec, fdir, rb, ["getstakescript", pub, "null", str(args.csv_seconds)] + bls)
+        tx = CTransaction()
+        tx.nVersion = 2
+        tx.vin = [CTxIn(COutPoint(int(fan_txid, 16), i))]
+        tx.vout.append(CTxOut(stake_atoms, bytes.fromhex(ss["script"]), nAsset=asset))
+        if bls:
+            auth, _ = jcli(ec, fdir, rb, ["getblsauthorization", wif, bls[0], fan_txid, str(i), "0"])
+            tx.vout.append(CTxOut(0, bytes.fromhex(auth["script"]), nAsset=asset))
+        tx.vout.append(CTxOut(member_fee, b"", nAsset=asset))           # explicit fee
+        broadcast(tx, (fan_txid, i, stake_atoms + member_fee))
+    print("  %d registration transactions broadcast" % len(members))
 
     # ---- Phase 3: solo-mine ONE escaping-stall block to confirm them ---------
     print("=== Phase 3: escaping-stall block (founder solo-mines the registrations) ===")
