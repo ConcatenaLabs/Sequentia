@@ -6686,17 +6686,47 @@ RPCHelpMan signrawtransactionwithwallet()
 }
 
 //! A fee bump rebuilds a transaction and may reorder its inputs and outputs. A
-//! staking authorization names an output by its index and commits to the first
-//! input, so each one the transaction carries is signed again for the new
-//! layout; left alone it would void the replacement, which the wallet would
-//! then record as sent. Needs the key each authorization is by.
+//! stake statement names an output by index and commits to the first input and
+//! an expiry height, so each one is carried over for the new layout:
+//!  - only a statement that verifies against the transaction being replaced is
+//!    carried at all, since re-signing a mere placeholder would have this wallet
+//!    author a record someone else wrote;
+//!  - outputs sharing a script keep their identities, by order of occurrence;
+//!  - the old first input goes back in front, so that a statement stays valid
+//!    without its key and a watch-only or external signer can still bump;
+//!  - its key signs again only where the statement could not survive, because
+//!    the first input is gone or its expiry has passed.
 static void RefreshStakeAuthorizations(const CWallet& wallet, const CTransaction& old_tx, CMutableTransaction& mtx)
     EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
+    const bool carries = std::any_of(mtx.vout.begin(), mtx.vout.end(), [](const CTxOut& out) {
+        return ParseRecordAuthScript(out.scriptPubKey) || ParseStakeAuthScript(out.scriptPubKey);
+    });
+    if (!carries) return;
+
     const uint256& genesis = Params().GetConsensus().hashGenesisBlock;
-    const auto new_index = [&](const CScript& script) -> uint32_t {
+    const COutPoint old_first = old_tx.vin.at(0).prevout;
+    const bool all_explicit = std::all_of(mtx.vout.begin(), mtx.vout.end(), [](const CTxOut& out) {
+        return out.nValue.IsExplicit() && out.nAsset.IsExplicit();
+    });
+    if (all_explicit && mtx.vin.at(0).prevout != old_first) {
+        for (size_t i = 1; i < mtx.vin.size(); ++i) {
+            if (mtx.vin[i].prevout != old_first) continue;
+            std::swap(mtx.vin[0], mtx.vin[i]);
+            if (i < mtx.witness.vtxinwit.size()) std::swap(mtx.witness.vtxinwit[0], mtx.witness.vtxinwit[i]);
+            break;
+        }
+    }
+    const bool same_first = mtx.vin.at(0).prevout == old_first;
+    const int64_t tip = wallet.GetLastBlockHeight();
+
+    // The new position of an old output: the same occurrence of the same script.
+    const auto new_index = [&](uint32_t old_n) -> uint32_t {
+        const CScript& script = old_tx.vout[old_n].scriptPubKey;
+        size_t occurrence = 0;
+        for (uint32_t n = 0; n < old_n; ++n) occurrence += old_tx.vout[n].scriptPubKey == script;
         for (uint32_t n = 0; n < mtx.vout.size(); ++n) {
-            if (mtx.vout[n].scriptPubKey == script) return n;
+            if (mtx.vout[n].scriptPubKey == script && occurrence-- == 0) return n;
         }
         throw JSONRPCError(RPC_WALLET_ERROR, "the replacement lost the output a staking authorization names");
     };
@@ -6704,36 +6734,56 @@ static void RefreshStakeAuthorizations(const CWallet& wallet, const CTransaction
         CKey key;
         if (!GetStakerKey(wallet, pubkey, key)) {
             throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
-                "this transaction carries an authorization by %s, which this wallet cannot sign again, and a fee "
-                "bump changes what it must cover", HexStr(pubkey)));
+                "this transaction carries an authorization by %s that must be signed again for the replacement, "
+                "and this wallet does not hold that key", HexStr(pubkey)));
         }
         return key;
     };
+    const auto keeps = [&](const PosAuthStatement& statement) {
+        return same_first && (int64_t)statement.expiry > tip;
+    };
+    const auto refuse_unverified = [] {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "this transaction carries a staking authorization that does not verify, so this wallet will not sign one "
+            "in its place");
+    };
+
     for (CTxOut& out : mtx.vout) {
-        std::vector<unsigned char> sig;
         if (const auto auth = ParseRecordAuthScript(out.scriptPubKey)) {
             if (auth->first >= old_tx.vout.size()) continue; // names nothing: inert
             const CScript record = old_tx.vout[auth->first].scriptPubKey;
             const auto deleg = ParseDelegationScript(record);
             const auto payout = deleg ? std::nullopt : ParsePayoutScript(record);
             if (!deleg && !payout) continue;
-            const uint32_t n = new_index(record);
-            const uint32_t expiry = WalletAuthExpiry(wallet);
-            if (!PosSignRecordAuth(signing_key(deleg ? deleg->first : payout->first), genesis, record, mtx.vin[0].prevout, expiry, sig)) {
-                throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the record's authorization again");
+            const CPubKey& key = deleg ? deleg->first : payout->first;
+            if (PosVerifyRecordAuth(old_tx, {{auth->first, auth->second}}, auth->first, key, genesis, /*height=*/0) != PosAuthCheck::VALID) {
+                refuse_unverified();
             }
-            out.scriptPubKey = BuildRecordAuthScript(n, expiry, sig);
+            const uint32_t n = new_index(auth->first);
+            PosAuthStatement statement = auth->second;
+            if (!keeps(statement)) {
+                statement.expiry = WalletAuthExpiry(wallet);
+                if (!PosSignRecordAuth(signing_key(key), genesis, record, mtx.vin[0].prevout, statement.expiry, statement.sig)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the record's authorization again");
+                }
+            }
+            out.scriptPubKey = BuildRecordAuthScript(n, statement.expiry, statement.sig);
         } else if (const auto stake_auth = ParseStakeAuthScript(out.scriptPubKey)) {
             if (stake_auth->first >= old_tx.vout.size()) continue;
-            const CScript stake_script = old_tx.vout[stake_auth->first].scriptPubKey;
-            const auto stake = ParseStakeScriptFull(stake_script);
+            const auto stake = ParseStakeScriptFull(old_tx.vout[stake_auth->first].scriptPubKey);
             if (!stake || stake->bls_pubkey.empty()) continue;
-            const uint32_t n = new_index(stake_script);
-            const uint32_t expiry = WalletAuthExpiry(wallet);
-            if (!PosSignStakeAuth(signing_key(stake->pubkey), genesis, stake->bls_pubkey, mtx.vin[0].prevout, expiry, sig)) {
-                throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the BLS authorization again");
+            if (PosVerifyStakeAuth(old_tx, {{stake_auth->first, stake_auth->second}}, stake_auth->first, *stake, genesis, /*height=*/0) != PosAuthCheck::VALID) {
+                refuse_unverified();
             }
-            out.scriptPubKey = BuildStakeAuthScript(n, expiry, sig);
+            const uint32_t n = new_index(stake_auth->first);
+            PosAuthStatement statement = stake_auth->second;
+            if (!keeps(statement)) {
+                statement.expiry = WalletAuthExpiry(wallet);
+                if (!PosSignStakeAuth(signing_key(stake->pubkey), genesis, stake->bls_pubkey, mtx.vin[0].prevout, statement.expiry, statement.sig)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the BLS authorization again");
+                }
+            }
+            out.scriptPubKey = BuildStakeAuthScript(n, statement.expiry, statement.sig);
         }
     }
 }
@@ -6909,6 +6959,12 @@ static RPCHelpMan bumpfee_helper(std::string method_name)
         if (!feebumper::SignTransaction(*pwallet, mtx)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "Can't sign transaction.");
         }
+        // Asked before anything is recorded: the wallet commits a replacement
+        // whatever the node makes of it, and would report a refused one as sent.
+        if (const auto refusal = pwallet->chain().checkMempoolAccept(MakeTransactionRef(mtx))) {
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this replacement (%s); nothing was sent", refusal->reason));
+        }
+
         uint256 txid;
         if (feebumper::CommitTransaction(*pwallet, hash, std::move(mtx), errors, txid) != feebumper::Result::OK) {
             throw JSONRPCError(RPC_WALLET_ERROR, errors[0].original);
