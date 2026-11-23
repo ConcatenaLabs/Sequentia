@@ -342,7 +342,7 @@ RPCHelpMan registerstake()
                 "sent, if the node refuses the transaction.\n",
                 {
                     {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The staker public key (hex)."},
-                    {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount of Sequence (SEQ) to stake (at or above the chain's minimum stake)."},
+                    {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount of Sequence (SEQ) to stake: at or above the chain's minimum stake, or any amount that relays when the key already commands eligible weight and this output registers its BLS key."},
                     {"csv_blocks", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Height-based unbonding delay in blocks (default: the chain minimum)."},
                     {"csv_seconds", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Time-based unbonding delay in seconds (mutually exclusive with csv_blocks)."},
                     {"blspubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "SEQUENTIA: committee BLS public key to register with this stake (from getblsregistration), so the staker can join the public fixed-size committee. Requires pop. Omit it when this wallet holds the staker key: on a public-committee chain the registration is derived and included by itself."},
@@ -449,8 +449,22 @@ RPCHelpMan registerstake()
     // Enforce the chain's minimum-stake floor: a sub-floor output is silently
     // dropped from the schedule/committee by PosIsEligibleStake and would never
     // count, so refuse it here rather than fund a stake that does nothing.
-    if (g_pos_min_stake > 0 && (uint64_t)amount < g_pos_min_stake)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("amount is below the chain's minimum stake of %d SEQ; it would not count as stake", g_pos_min_stake / 100000000ULL));
+    // The one exception: a key of this wallet that already commands eligible
+    // weight and is naming its BLS key. The output's job is the registration,
+    // not more stake, and a staker whose whole stake is bonded must be able to
+    // take back a seat without finding a second minimum stake. It still has to
+    // relay.
+    if (g_pos_min_stake > 0 && (uint64_t)amount < g_pos_min_stake) {
+        const bool holds_key = WITH_LOCK(pwallet->cs_wallet, return WalletControlsStakerKey(*pwallet, pubkey));
+        const bool registers_bonded_key = holds_key && !bls_pubkey.empty() &&
+                                          PosIsEligibleStake(StakeRegistry::GetInstance().GetWeight(pubkey));
+        if (!registers_bonded_key) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("amount is below the chain's minimum stake of %d SEQ; it would not count as stake", g_pos_min_stake / 100000000ULL));
+        }
+        if (IsDust(CTxOut(Params().GetConsensus().pegged_asset, amount, stake_script), pwallet->chain().relayDustFee())) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "amount is below the relay floor for this output, so the registration would not relay");
+        }
+    }
 
     LOCK(pwallet->cs_wallet);
     EnsureWalletIsUnlocked(*pwallet);
