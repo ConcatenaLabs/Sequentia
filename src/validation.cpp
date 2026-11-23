@@ -10406,7 +10406,11 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
     BtcPayAttacher& a = g_btcpay_attacher;
     // A waiting claim whose lock coin is spent on the active chain can never be
     // mined on it: forgotten at once, whenever the chain tip moves. In chunks,
-    // the chain lock released between them. A displaced claim is kept while its
+    // the chain lock released between them. A lock coin that another waiting
+    // claim creates is not spent but not made yet, so a chain of claims a
+    // reorganization evicted waits together; the child of a displaced claim
+    // does not, since that claim cannot be mined while the block that displaced
+    // it stands. A displaced claim is kept while its
     // lock coin is spent, and is not tried while any coin it spends (a lock
     // coin or another: a branch that replaced the displacing block may have
     // spent one) is spent on the active chain. Once every one is unspent, or
@@ -10421,12 +10425,17 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
         std::vector<std::pair<uint256, std::vector<COutPoint>>> held;
         //! Displaced claims -> the coins they spend without a record.
         std::map<uint256, std::vector<COutPoint>> displaced;
+        //! Waiting claims that are not displaced: what a chained claim waits on.
+        std::set<uint256> may_return;
         {
             LOCK(g_btcpay_pending_mutex);
             held.reserve(g_btcpay_pending.size());
             for (const auto& [txid, p] : g_btcpay_pending) {
                 held.emplace_back(txid, p.locks);
-                if (!p.displaced_by_block) continue;
+                if (!p.displaced_by_block) {
+                    may_return.insert(txid);
+                    continue;
+                }
                 std::vector<COutPoint>& others = displaced[txid];
                 const auto v = g_btcpay_variants.find(txid);
                 if (v == g_btcpay_variants.end()) continue;
@@ -10458,7 +10467,7 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
                 for (size_t k = at; k < std::min(held.size(), at + SWEEP_CHUNK); ++k) {
                     bool any_spent = false;
                     for (const COutPoint& lock : held[k].second) {
-                        if (gone(lock)) {
+                        if (gone(lock) && !may_return.count(lock.hash)) {
                             spent.emplace_back(held[k].first, lock);
                             any_spent = true;
                             break;

@@ -508,6 +508,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.neg_below_anchor()
         self.reorg_double_spend()
         self.reorg_remined()
+        self.chained_claims_return()
         self.same_txid_replacement()
         self.records_nobody_reads()
         self.every_variant_kept()
@@ -1030,6 +1031,86 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         blk2 = self.mine(1)[0]
         assert c.hash in node.getblock(blk2)["tx"]
         self.results.append((self.current, "claim %s re-mined with a fresh proof (wtxid %s -> %s)" % (c.hash, old_wtxid[:16], new_wtxid[:16])))
+
+    def chained_claim_locks(self, n):
+        """A chain of n claims, each mined in its own block and paying the next one's lock, every
+        payment in one Bitcoin block. Returns (locks, claims, payments, that block)."""
+        node = self.nodes[0]
+        first = self.fresh_lock(deadline_in=40)
+        # Only the scripts of these are used: each is funded by the claim before it.
+        locks = [first] + [self.new_lock(first["amount"], first["floor"], first["deadline"], first["refund_at"],
+                                         asset_amount=1) for _ in range(n - 1)]
+        self.mine(1)
+        payments = [self.pay(lock["addr"], lock["amount"]) for lock in locks]
+        bh = self.btc_mine(1)[0]
+        self.mine_anchored(self.btc_rpc().getblockheader(bh)["height"])
+        claims = []
+        for k, lock in enumerate(locks):
+            if k:
+                parent = claims[-1]
+                lock.update(txid=parent.hash, vout=0, txout=parent.vout[0], asset_amount=parent.vout[0].nValue.getAmount())
+                lock["C"] = self.lock_coin_anchor(lock)
+            pr = self.proof_for(payments[k], lock["C"], bh)
+            out = bytes(locks[k + 1]["tap"].scriptPubKey) if k + 1 < n else None
+            c = self.claim(lock, pr["record"], self.vout_paying(payments[k], lock["addr"], bh), out_spk=out)
+            node.sendrawtransaction(c.serialize().hex())
+            assert c.hash in node.getblock(self.mine(1)[0])["tx"]
+            claims.append(c)
+        return locks, claims, payments, bh
+
+    def chained_claims_return(self):
+        self.step("N58 a chain of claims a reorganization evicts returns by itself, none forgotten as spent; "
+                  "a chained claim whose parent cannot return does not")
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        mined = lambda c: node.getrawtransaction(c.hash, True).get("confirmations", 0) > 0 if self.known(c) else False
+        for n in (2, 3):
+            _, claims, _, bh = self.chained_claim_locks(n)
+            forgotten_before = len(self.debug_lines(node, "no longer waits"))
+            tip = node.getbestblockhash()
+            b.invalidateblock(bh)
+            self.btc_mine(2)  # the payments are in the first new block
+            self.wait_for(lambda: node.getblockheader(tip)["confirmations"] < 0, "the claims' blocks are disconnected")
+            assert not any(mined(c) for c in claims)
+            self.mine_anchored(b.getblockcount())
+            blocks = 0
+            while not all(mined(c) for c in claims):
+                assert blocks < n + 12, "only %d of %d claims came back" % (sum(mined(c) for c in claims), n)
+                # Two re-attach ticks (-anchorpollinterval, 1 s here), then a block.
+                time.sleep(2.2)
+                self.mine(1)
+                blocks += 1
+            forgotten = [line for line in self.debug_lines(node, "no longer waits")[forgotten_before:]
+                         if any(c.hash in line for c in claims)]
+            assert_equal(forgotten, [])
+            self.log.info("    a chain of %d claims returned in %d blocks, nobody resubmitting", n, blocks)
+            self.results.append((self.current, "chain of %d returned in %d blocks" % (n, blocks)))
+
+        locks, claims, payments, bh = self.chained_claim_locks(2)
+        tip = node.getbestblockhash()
+        b.invalidateblock(bh)
+        self.btc_mine(2)
+        self.wait_for(lambda: node.getblockheader(tip)["confirmations"] < 0, "the claims' blocks are disconnected")
+        self.mine_anchored(b.getblockcount())
+        new_bh = self.bbuyer.gettransaction(payments[0])["blockhash"]
+        pr = self.proof_for(payments[0], locks[0]["C"], new_bh)
+        spk = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
+        other = self.claim(locks[0], pr["record"], self.vout_paying(payments[0], locks[0]["addr"], new_bh), out_spk=spk)
+        assert other.hash != claims[0].hash
+        assert other.hash in node.getblock(self.force([other]))["tx"]
+        for _ in range(3):
+            time.sleep(1.2)
+            self.mine(1)
+        assert claims[1].hash not in node.getrawmempool()
+        assert not mined(claims[1])
+        self.results.append((self.current, "the child of a claim whose lock another spend took did not return"))
+
+    def known(self, tx):
+        try:
+            self.nodes[0].getrawtransaction(tx.hash)
+            return True
+        except JSONRPCException:
+            return False
 
     def same_txid_replacement(self):
         self.step("N15 a heavier proof of another qualifying payment is displaced by the lighter one")

@@ -668,11 +668,16 @@ and is lost if both stay offline until the refund is valid.
     replacement rules at the try;
   - **forgotten at once when its lock coin is spent** on the active chain
     (checked whenever the chain tip moves, in chunks that release the chain
-    lock between them): such a claim can never be mined on that chain. A claim
-    a block displaced is the exception: it waits, untried, while its lock coin
-    stays spent, or while another coin it spends is spent, and is tried again
-    once the block that spent it is disconnected and every coin it spends is
-    unspent, which a Bitcoin reorganization can bring about at any depth;
+    lock between them): such a claim can never be mined on that chain. A lock
+    coin that another waiting claim creates is not spent, only not made yet, so
+    a chain of claims a reorganization evicted waits together and returns from
+    its first claim on, about one claim a block; the child of a claim a block
+    displaced does not wait, since its parent cannot be mined while that block
+    stands. A claim a block displaced is itself the other exception: it waits,
+    untried, while its lock coin stays spent, or while another coin it spends is
+    spent, and is tried again once the block that spent it is disconnected and
+    every coin it spends is unspent, which a Bitcoin reorganization can bring
+    about at any depth;
   - **forgotten after one window:** a claim not re-attached within 144 Bitcoin
     blocks of being held is dropped with its variants. By then the search has
     covered the window below the height it was held at and every block mined
