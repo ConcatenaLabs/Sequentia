@@ -1666,6 +1666,48 @@ static RPCHelpMan getblsregistration()
     };
 }
 
+static RPCHelpMan getblsauthorization()
+{
+    return RPCHelpMan{"getblsauthorization",
+                "\nSEQUENTIA: sign, with a staking key, the authorization a BLS registration needs, for a transaction "
+                "assembled by hand. It holds for this chain, this staking key and BLS key, and a transaction whose FIRST "
+                "input spends the given outpoint, so it can be used once. Add the returned script as a zero-value output "
+                "of that transaction. registerstake does all of this by itself.\n",
+                {
+                    {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "WIF staking private key."},
+                    {"blspubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 48-byte BLS public key being registered."},
+                    {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The txid of the transaction's first input."},
+                    {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output index of the transaction's first input."},
+                    {"stake_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The index of the staking output this authorizes."},
+                },
+                RPCResult{
+                    RPCResult::Type::OBJ, "", "",
+                    {
+                        {RPCResult::Type::STR_HEX, "signature", "the 64-byte BIP340 signature"},
+                        {RPCResult::Type::STR_HEX, "script", "the OP_RETURN scriptPubKey of the authorization output"},
+                    }},
+                RPCExamples{HelpExampleCli("getblsauthorization", "\"cV...\" \"8531...\" \"ab12...\" 0 1")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    CKey key = DecodeSecret(request.params[0].get_str());
+    if (!key.IsValid()) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key");
+    const std::vector<unsigned char> bls = ParseHexV(request.params[1], "blspubkey");
+    if (bls.size() != BLS_PK_SIZE) throw JSONRPCError(RPC_INVALID_PARAMETER, "blspubkey must be 48 bytes");
+    const COutPoint first_input(ParseHashV(request.params[2], "txid"), (uint32_t)request.params[3].get_int());
+    const int stake_vout = request.params[4].get_int();
+    if (stake_vout < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "stake_vout must not be negative");
+    std::vector<unsigned char> sig;
+    if (!PosSignStakeAuth(key, Params().GetConsensus().hashGenesisBlock, bls, first_input, sig)) {
+        throw JSONRPCError(RPC_MISC_ERROR, "signing failed");
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("signature", HexStr(sig));
+    result.pushKV("script", HexStr(BuildStakeAuthScript((uint32_t)stake_vout, sig)));
+    return result;
+},
+    };
+}
+
 static RPCHelpMan vrfverify()
 {
     return RPCHelpMan{"vrfverify",
@@ -2700,6 +2742,7 @@ static const CRPCCommand commands[] =
     { "util",               &vrfprove,                 },
     { "util",               &vrfverify,                },
     { "util",               &getblsregistration,       },
+    { "util",               &getblsauthorization,      },
     { "util",               &musigaggregatepubkey,     },
     { "util",               &musignonce,               },
     { "util",               &musigpartialsign,         },

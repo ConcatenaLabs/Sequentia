@@ -98,6 +98,45 @@ never needs renewing. Holding ordinary (non-staking-output) SEQ confers no
 weight; staking is opt-in. The `OP_CHECKSEQUENCEVERIFY` lock - the
 whitepaper's stake locktime - is enforced by the script itself.
 
+**A BLS registration is the staking key's to make**
+(`Consensus::Params::pos_stake_auth_height`; the mainnet and custom chains from
+their first block, the testnet from the height set for it;
+`-posstakeauthheight` moves it on a custom chain, and 0 turns it off). The
+proof-of-possession shows that the sender holds the BLS key, not that the
+staking key agreed. So a registering output needs, in the same transaction, an
+**authorization output** naming its index:
+
+```
+OP_RETURN <"SEQBLS"> <stake_vout> <signature(64)>
+```
+
+The signature is a BIP340 signature by the staking key over the tagged hash
+(tag `Sequentia/stake-bls-auth/v1`) of the genesis hash, the staking key, the
+BLS key and the outpoint of the transaction's **first input**. That outpoint can
+be spent only once, so an authorization cannot be copied into another
+transaction, on this chain or any other, and a key the staker has left cannot be
+put back. It is a statement by the key and not merely a signature on a
+transaction, because whoever assembles a transaction chooses its outputs: a key
+signing a swap must not thereby choose a BLS key. A failure is
+`bad-stake-bls-auth`, in the mempool, in a template and in a block; a coinbase
+cannot carry a registration. `registerstake` does all of this, and
+`getblsauthorization` signs one for a transaction assembled by hand. Under
+delegation the key that signs is the one the output names: a pool's operator
+registers the signer's key, and neither a delegator nor the operator can set
+the other's.
+
+**The newest registration decides.** A staker's BLS key is the one on its
+registering output with the greatest creation height, and one block may hold
+only one key per staker (`bad-stake-bls-conflict`). A staker therefore replaces
+its key in one transaction, with no moment without a key, whatever an older
+output carries and however long that output is locked. Registrations made
+before the activation height stay in force until their staker replaces them.
+If a staker spends its newest registering output while an older one with
+another key stays unspent, the older key is in force again; `withdrawstake`
+refuses to do that while the stake would keep a seat. A registration that was
+signed and never mined stays valid until its first input is spent, like any
+signed transaction.
+
 **Two-step unbonding** (`Consensus::Params::pos_unbond_height`; the mainnet and
 custom chains from their first block, the testnet from height 159,000;
 `-posunbondheight` moves it on a custom chain, and 0 turns it off). Because the lock runs from the

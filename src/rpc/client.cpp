@@ -213,6 +213,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "setfeeexchangerates", 1, "persist"},
     { "generateposblock", 1, "committeekeys"},
     { "recertifyposblock", 2, "committeekeys"},
+    { "getblsauthorization", 3, "vout"},
+    { "getblsauthorization", 4, "stake_vout"},
     { "getstakescript", 1, "csv_blocks"},
     { "getstakescript", 2, "csv_seconds"},
     { "getstakescript", 5, "liquid_locktime"},

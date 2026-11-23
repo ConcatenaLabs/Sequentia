@@ -2946,6 +2946,8 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
     PosRecordState next = st;
 
     const bool hardening = params.PosHardeningActiveAt(height);
+    std::optional<std::map<uint32_t, std::vector<unsigned char>>> stake_auths;
+    bool stake_auths_read{false};
 
     // Records this transaction spends free their slot for a replacement, exactly
     // as a spend anywhere in the block does at connect.
@@ -3034,12 +3036,26 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
             }
             next.created_record_scripts.insert(out.scriptPubKey);
         }
-        // CheckPosStakeRules: a BLS registration must prove possession, and a
-        // staker has one key, against its registered key and within the block.
+        // CheckPosStakeRules: a BLS registration must prove possession and,
+        // from pos_stake_auth_height, carry its staking key's authorization. A
+        // staker has one key within a block; below that height, also against
+        // its registered key.
         if (g_pos_public_committee && StakeFromTxOut(out)) {
             auto full = ParseStakeScriptFull(out.scriptPubKey);
             if (!full || full->bls_pubkey.empty()) continue;
-            const std::vector<unsigned char> existing = registry.GetBls(full->pubkey);
+            if (params.PosStakeAuthActiveAt(height)) {
+                if (!stake_auths_read) {
+                    stake_auths = PosStakeAuths(tx);
+                    stake_auths_read = true;
+                }
+                if (!stake_auths || !PosVerifyStakeAuth(tx, *stake_auths, (uint32_t)(&out - tx.vout.data()), *full, params.hashGenesisBlock)) {
+                    reason = "bad-stake-bls-auth";
+                    return false;
+                }
+            }
+            const std::vector<unsigned char> existing = params.PosStakeAuthActiveAt(height)
+                                                            ? registry.GetConfigBls(full->pubkey)
+                                                            : registry.GetBls(full->pubkey);
             if (!existing.empty() && existing != full->bls_pubkey) {
                 reason = "bad-stake-bls-conflict";
                 return false;
@@ -3153,17 +3169,39 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
     // (against the staker's parent-state registration and within this block).
     // A bad PoP or a conflicting key invalidates the block, so the UTXO set
     // never holds an unverified or ambiguous committee key.
+    //
+    // From pos_stake_auth_height a registration also needs its staking key's
+    // authorization (PosStakeAuthHash), and may replace the key of an older
+    // output: the newest registering output is the one in force. That is how a
+    // staker takes back a seat a stranger registered before the rule, and how
+    // it rotates a key with no moment without one. Only one key per staker
+    // within a block, so "newest" has one answer.
     if (g_pos_public_committee) {
+        const Consensus::Params& consensus = Params().GetConsensus();
+        const bool auth_rule = consensus.PosStakeAuthActiveAt(pindexPrev->nHeight + 1);
         std::map<CPubKey, std::vector<unsigned char>> block_keys;
         for (const CTransactionRef& tx : block.vtx) {
-            for (const CTxOut& out : tx->vout) {
+            std::optional<std::map<uint32_t, std::vector<unsigned char>>> auths;
+            bool auths_read{false};
+            for (size_t n = 0; n < tx->vout.size(); ++n) {
+                const CTxOut& out = tx->vout[n];
                 if (!StakeFromTxOut(out)) continue;
                 auto full = ParseStakeScriptFull(out.scriptPubKey);
                 if (!full || full->bls_pubkey.empty()) continue;
+                if (auth_rule) {
+                    if (!auths_read) {
+                        auths = PosStakeAuths(*tx);
+                        auths_read = true;
+                    }
+                    if (!auths || !PosVerifyStakeAuth(*tx, *auths, (uint32_t)n, *full, consensus.hashGenesisBlock)) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-auth", "staking output BLS registration is not authorized by its staking key");
+                    }
+                }
                 if (!BlsVerifyPossession(full->bls_pubkey, full->bls_pop)) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-pop", "staking output BLS proof-of-possession does not verify");
                 }
-                const std::vector<unsigned char> existing = registry.GetBls(full->pubkey);
+                const std::vector<unsigned char> existing = auth_rule ? registry.GetConfigBls(full->pubkey)
+                                                                      : registry.GetBls(full->pubkey);
                 if (!existing.empty() && existing != full->bls_pubkey) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-conflict", "staking output BLS key conflicts with the staker's registered key");
                 }

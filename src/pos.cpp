@@ -14,8 +14,11 @@
 #include <undo.h>
 #include <vrf.h>
 #include <bls.h>
+#include <crypto/common.h>
 #include <crypto/sha256.h>
 #include <hash.h>
+#include <key.h>
+#include <random.h>
 #include <util/strencodings.h>
 
 #include <algorithm>
@@ -1975,6 +1978,89 @@ ParseStakeBlsRegistration(const CScript& script)
     return std::make_pair(full->bls_pubkey, full->bls_pop);
 }
 
+static const std::vector<unsigned char> STAKE_AUTH_MARKER = {'S', 'E', 'Q', 'B', 'L', 'S'};
+static const size_t STAKE_AUTH_SIG_SIZE = 64;
+
+CScript BuildStakeAuthScript(uint32_t stake_vout, const std::vector<unsigned char>& sig)
+{
+    CScript s;
+    s << OP_RETURN << STAKE_AUTH_MARKER << (int64_t)stake_vout << sig;
+    return s;
+}
+
+std::optional<std::pair<uint32_t, std::vector<unsigned char>>> ParseStakeAuthScript(const CScript& script)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data) || data != STAKE_AUTH_MARKER) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data)) return std::nullopt;
+    int64_t n = -1;
+    if (opcode == OP_0) {
+        n = 0;
+    } else if (opcode >= OP_1 && opcode <= OP_16) {
+        n = (int)opcode - (int)(OP_1 - 1);
+    } else if (!data.empty() && data.size() <= 4) {
+        try {
+            n = CScriptNum(data, /*fRequireMinimal=*/true).getint();
+        } catch (const scriptnum_error&) {
+            return std::nullopt;
+        }
+    }
+    if (n < 0) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data) || data.size() != STAKE_AUTH_SIG_SIZE) return std::nullopt;
+    if (pc != script.end()) return std::nullopt;
+    // One encoding only: the bytes must be exactly what the builder writes.
+    if (script != BuildStakeAuthScript((uint32_t)n, data)) return std::nullopt;
+    return std::make_pair((uint32_t)n, data);
+}
+
+uint256 PosStakeAuthHash(const uint256& genesis_hash, const CPubKey& staker,
+                         const std::vector<unsigned char>& bls_pubkey, const COutPoint& first_input)
+{
+    static const CHashWriter HASHER = TaggedHash("Sequentia/stake-bls-auth/v1");
+    CHashWriter h = HASHER;
+    h.write(AsBytes(Span{genesis_hash.begin(), genesis_hash.size()}));
+    h.write(AsBytes(Span{staker.begin(), staker.size()}));
+    h.write(AsBytes(Span{bls_pubkey.data(), bls_pubkey.size()}));
+    h.write(AsBytes(Span{first_input.hash.begin(), first_input.hash.size()}));
+    unsigned char n[4];
+    WriteLE32(n, first_input.n);
+    h.write(AsBytes(Span{n, sizeof(n)}));
+    return h.GetSHA256();
+}
+
+bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const std::vector<unsigned char>& bls_pubkey,
+                      const COutPoint& first_input, std::vector<unsigned char>& sig)
+{
+    const uint256 hash = PosStakeAuthHash(genesis_hash, key.GetPubKey(), bls_pubkey, first_input);
+    sig.resize(STAKE_AUTH_SIG_SIZE);
+    uint256 aux;
+    GetStrongRandBytes(aux.begin(), aux.size());
+    return key.SignSchnorr(hash, sig, /*merkle_root=*/nullptr, aux);
+}
+
+std::optional<std::map<uint32_t, std::vector<unsigned char>>> PosStakeAuths(const CTransaction& tx)
+{
+    std::map<uint32_t, std::vector<unsigned char>> auths;
+    for (const CTxOut& out : tx.vout) {
+        auto auth = ParseStakeAuthScript(out.scriptPubKey);
+        if (auth && !auths.emplace(auth->first, std::move(auth->second)).second) return std::nullopt;
+    }
+    return auths;
+}
+
+bool PosVerifyStakeAuth(const CTransaction& tx, const std::map<uint32_t, std::vector<unsigned char>>& auths,
+                        uint32_t stake_vout, const ParsedStake& stake, const uint256& genesis_hash)
+{
+    if (tx.IsCoinBase() || tx.vin.empty()) return false;
+    const auto it = auths.find(stake_vout);
+    if (it == auths.end()) return false;
+    const uint256 hash = PosStakeAuthHash(genesis_hash, stake.pubkey, stake.bls_pubkey, tx.vin[0].prevout);
+    return XOnlyPubKey(stake.pubkey).VerifySchnorr(hash, it->second);
+}
+
 //! The effective slot interval in seconds (>=1), used to put height- and
 //! time-based locks on one comparable axis.
 static int64_t EffectiveSlotSeconds()
@@ -2278,8 +2364,7 @@ void PosRevertBlockStake(const CBlock& block, const CBlockUndo& undo, int height
 bool RebuildUtxoStake(CCoinsView& view)
 {
     std::map<CPubKey, uint64_t> utxo_stake;
-    std::map<CPubKey, std::vector<unsigned char>> utxo_bls;
-    std::map<CPubKey, uint32_t> utxo_bls_outputs;
+    std::map<CPubKey, PosBlsByHeight> utxo_bls;
     std::map<CPubKey, CPubKey> utxo_deleg;
     std::map<CPubKey, std::map<int64_t, PosPayoutPolicy>> utxo_payout;
     std::map<CPubKey, std::map<int, uint64_t>> utxo_tranches;
@@ -2303,13 +2388,14 @@ bool RebuildUtxoStake(CCoinsView& view)
         if (auto stake = StakeFromTxOut(coin.out)) {
             utxo_stake[stake->first] += stake->second;
             utxo_tranches[stake->first][(int)coin.nHeight] += stake->second;
-            // A staking output's BLS registration (its PoP was verified when the
-            // output's block connected; the UTXO set is trusted here). All of a
-            // staker's outputs carry the same key (a consensus rule at connect),
-            // so any one is authoritative.
+            // A staking output's BLS registration (its PoP and authorization
+            // were verified when the output's block connected; the UTXO set is
+            // trusted here), by creation height: the newest is the one in force,
+            // and one block holds one key per staker (a consensus rule).
             if (auto reg = ParseStakeBlsRegistration(coin.out.scriptPubKey)) {
-                utxo_bls[stake->first] = reg->first;
-                ++utxo_bls_outputs[stake->first];
+                auto& entry = utxo_bls[stake->first][(int)coin.nHeight];
+                entry.first = reg->first;
+                ++entry.second;
             }
         }
         // Unspent delegation records re-point weight onto signers. A consensus
@@ -2338,10 +2424,10 @@ bool RebuildUtxoStake(CCoinsView& view)
         }
         pcursor->Next();
     }
-    StakeRegistry::GetInstance().SetUtxoStake(std::move(utxo_stake), std::move(utxo_bls),
+    StakeRegistry::GetInstance().SetUtxoStake(std::move(utxo_stake), {},
                                               std::move(utxo_deleg), std::move(utxo_payout),
                                               std::move(utxo_tranches), std::move(deleg_height),
-                                              std::move(pot_utxo), std::move(utxo_bls_outputs));
+                                              std::move(pot_utxo), std::move(utxo_bls));
     return true;
 }
 

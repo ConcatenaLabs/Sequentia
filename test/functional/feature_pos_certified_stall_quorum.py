@@ -73,6 +73,9 @@ class PosCertifiedStallQuorumTest(BitcoinTestFramework):
         return [
             "-port=%d" % p2p_port(i), "-rpcport=%d" % rpc_port(i),
             "-validatepegin=0", "-anyonecanspendaremine=1", "-signblockscript=51",
+            # Registers a staker with a hand-built output and no authorization, the
+            # form below -posstakeauthheight (feature_pos_stake_bls_auth covers the rule).
+            "-posstakeauthheight=0",
             "-con_pos=1", "-posvrf=1", "-posbls=1", "-pospubliccommittee=1", "-poscommitteesize=5",
             "-posslotinterval=1", "-con_max_block_sig_size=8000",
             "-con_blocksubsidy=0", "-initialfreecoins=1000000000000", "-con_connect_genesis_outputs=1",

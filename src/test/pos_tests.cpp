@@ -1077,6 +1077,125 @@ BOOST_AUTO_TEST_CASE(pos_stake_bls_registration)
     reg.Clear();
 }
 
+// The staking key's authorization of a BLS registration: its codec, what it
+// commits to, and the rule that a staker's newest registering output decides.
+BOOST_AUTO_TEST_CASE(pos_stake_bls_authorization)
+{
+    CKey key, other;
+    key.MakeNewKey(/*fCompressed=*/true);
+    other.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey staker = key.GetPubKey();
+    const std::vector<unsigned char> bls(48, 0x11), bls2(48, 0x22), pop(96, 0x33);
+    const uint256 genesis = uint256S("0x01"), other_genesis = uint256S("0x02");
+    const COutPoint first(uint256S("0x0a"), 3), other_first(uint256S("0x0a"), 4);
+
+    // The codec is canonical: one encoding, and nothing else parses.
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(PosSignStakeAuth(key, genesis, bls, first, sig));
+    BOOST_REQUIRE_EQUAL(sig.size(), 64U);
+    for (uint32_t n : {0U, 1U, 16U, 17U, 300U}) {
+        const auto parsed = ParseStakeAuthScript(BuildStakeAuthScript(n, sig));
+        BOOST_REQUIRE(parsed.has_value());
+        BOOST_CHECK_EQUAL(parsed->first, n);
+        BOOST_CHECK(parsed->second == sig);
+    }
+    BOOST_CHECK(BuildStakeAuthScript(16, sig).size() <= MAX_OP_RETURN_RELAY);
+    const std::vector<unsigned char> marker{'S', 'E', 'Q', 'B', 'L', 'S'};
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << std::vector<unsigned char>{1} << sig)); // not minimal
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << std::vector<unsigned char>(63, 1)));
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << sig << OP_1));
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << marker << 1 << sig));
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << -1 << sig));
+
+    // The hash commits to every field.
+    const uint256 h = PosStakeAuthHash(genesis, staker, bls, first);
+    BOOST_CHECK(h != PosStakeAuthHash(other_genesis, staker, bls, first));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, other.GetPubKey(), bls, first));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, staker, bls2, first));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, staker, bls, other_first));
+
+    ParsedStake parsed;
+    parsed.pubkey = staker;
+    parsed.bls_pubkey = bls;
+    parsed.bls_pop = pop;
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(first);
+    mtx.vout.emplace_back(Params().GetConsensus().pegged_asset, 1000, BuildStakeScript(staker, 10, bls, pop));
+    mtx.vout.emplace_back(Params().GetConsensus().pegged_asset, 0, BuildStakeAuthScript(0, sig));
+    {
+        const CTransaction tx(mtx);
+        const auto auths = PosStakeAuths(tx);
+        BOOST_REQUIRE(auths.has_value());
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *auths, 0, parsed, genesis));
+        BOOST_CHECK(!PosVerifyStakeAuth(tx, *auths, 1, parsed, genesis));         // names another output
+        BOOST_CHECK(!PosVerifyStakeAuth(tx, *auths, 0, parsed, other_genesis));   // another chain
+        ParsedStake other_bls = parsed;
+        other_bls.bls_pubkey = bls2;
+        BOOST_CHECK(!PosVerifyStakeAuth(tx, *auths, 0, other_bls, genesis));      // another BLS key
+        ParsedStake other_key = parsed;
+        other_key.pubkey = other.GetPubKey();
+        BOOST_CHECK(!PosVerifyStakeAuth(tx, *auths, 0, other_key, genesis));      // another staker
+    }
+    {
+        CMutableTransaction moved = mtx;                                          // another first input
+        moved.vin[0].prevout = other_first;
+        const CTransaction tx(moved);
+        BOOST_CHECK(!PosVerifyStakeAuth(tx, *PosStakeAuths(tx), 0, parsed, genesis));
+    }
+    {
+        CMutableTransaction twice = mtx;                                          // two naming one output
+        twice.vout.push_back(mtx.vout[1]);
+        BOOST_CHECK(!PosStakeAuths(CTransaction(twice)).has_value());
+    }
+    {
+        // A coinbase has no outpoint to bind to, even with a signature over its null one.
+        CMutableTransaction cb = mtx;
+        cb.vin[0].prevout.SetNull();
+        std::vector<unsigned char> cb_sig;
+        BOOST_REQUIRE(PosSignStakeAuth(key, genesis, bls, cb.vin[0].prevout, cb_sig));
+        cb.vout[1].scriptPubKey = BuildStakeAuthScript(0, cb_sig);
+        const CTransaction tx(cb);
+        BOOST_REQUIRE(tx.IsCoinBase());
+        BOOST_CHECK(!PosVerifyStakeAuth(tx, *PosStakeAuths(tx), 0, parsed, genesis));
+    }
+
+    // The newest registering output decides, and a spend gives way to the next.
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    reg.AddUtxoStake(staker, 1000);
+    reg.AddUtxoStake(staker, 38, bls, /*height=*/10);       // an older registration
+    BOOST_CHECK(reg.GetBls(staker) == bls);
+    reg.AddUtxoStake(staker, 500, bls2, /*height=*/20);     // a newer one replaces it
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{20, 1}}) == bls);
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{10, 1}}) == bls2);
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{10, 1}, {20, 1}}).empty());
+    reg.AddUtxoStake(staker, 500, bls2, /*height=*/20);     // a second output at that height
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{20, 1}}) == bls2);
+    reg.SubUtxoStake(staker, 500, 20, true);
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+    reg.SubUtxoStake(staker, 500, 20, true);                // the newest is gone
+    BOOST_CHECK(reg.GetBls(staker) == bls);
+    reg.AddUtxoStake(staker, 500, bls2, /*height=*/20);     // a reorg puts it back
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+
+    // A rebuild from the UTXO set agrees, whatever order the coins come in.
+    PosBlsByHeight by_height;
+    by_height[20] = {bls2, 1};
+    by_height[10] = {bls, 1};
+    std::map<CPubKey, PosBlsByHeight> rebuilt{{staker, by_height}};
+    std::map<CPubKey, uint64_t> weights{{staker, 2038}};
+    reg.Clear();
+    reg.SetUtxoStake(std::move(weights), {}, {}, {}, {}, {}, {}, std::move(rebuilt));
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+
+    // A configured key is the operator's and outranks every output.
+    reg.SetBls(staker, std::vector<unsigned char>(48, 0x44));
+    BOOST_CHECK(reg.GetBls(staker) == std::vector<unsigned char>(48, 0x44));
+    BOOST_CHECK(reg.GetConfigBls(staker) == std::vector<unsigned char>(48, 0x44));
+    reg.Clear();
+}
+
 // The bitfield certificate codec (impl spec Option A phase 2): the signer
 // bitfield round-trips through a proof solution, indexes members by their
 // committee position, and rejects malformed solutions.

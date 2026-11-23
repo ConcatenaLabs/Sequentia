@@ -453,6 +453,15 @@ struct Params {
     {
         return pos_records_v2_height > 0 && height >= pos_records_v2_height;
     }
+    //! SEQUENTIA: from this height a staking output's BLS registration needs the
+    //! staking key's own authorization (PosStakeAuthHash), and a staker's newest
+    //! registering output decides its key, so an authorized registration
+    //! replaces whatever an older output carries. 0 = off.
+    int pos_stake_auth_height{0};
+    bool PosStakeAuthActiveAt(int height) const
+    {
+        return pos_stake_auth_height > 0 && height >= pos_stake_auth_height;
+    }
     //! SEQUENTIA: the one-time UTXO-set rewrite this chain applies, if any.
     //! Empty (height 0) on every chain but the one it was written for -- see the
     //! UtxoRecovery comment above and CTestNetParams in chainparams.cpp.

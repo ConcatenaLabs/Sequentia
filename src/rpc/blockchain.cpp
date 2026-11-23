@@ -4447,7 +4447,9 @@ static RPCHelpMan getstakescript()
                 "\nFor Proof-of-Stake chains: returns the canonical staking-output script for a staker public key. "
                 "Sending an explicit Sequence (SEQ) amount to this (bare) script registers that amount as the key's "
                 "on-chain stake while the output remains unspent. Spending it (unbonding) requires the staker's "
-                "signature and csv_blocks of relative-height maturity, enforced by the script itself.\n",
+                "signature and csv_blocks of relative-height maturity, enforced by the script itself. A transaction "
+                "creating a script that carries blspubkey also needs the staker key's authorization output "
+                "(getblsauthorization); registerstake adds it.\n",
                 {
                     {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The staker public key (hex)."},
                     {"csv_blocks", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Height-based unbonding delay, in blocks (BIP68 relative-height CSV, max 65535)."},
