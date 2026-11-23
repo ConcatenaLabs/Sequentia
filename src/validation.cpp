@@ -3580,7 +3580,8 @@ static void SetPosForkChoiceKeys(ChainstateManager& chainman, CBlockIndex* pinde
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                  CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck, bool check_pos_rules)
+                  CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck, bool check_pos_rules,
+                  CBlockUndo* scratch_undo)
 {
     AssertLockHeld(cs_main);
     assert(pindex);
@@ -3624,7 +3625,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     // re-enforce that rule here (at least until we make it impossible for
     // GetAdjustedTime() to go backward).
     if (!CheckBlock(block, state, m_params.GetConsensus(), !fJustCheck, !fJustCheck)) {
-        if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
+        if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED && !scratch_undo) {
             // We don't write down blocks to disk if they may have been
             // corrupted, so this should be impossible unless we're having hardware
             // problems.
@@ -3881,7 +3882,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         if (!tx.IsCoinBase())
         {
             std::vector<CCheck*> vChecks;
-            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
+            bool fCacheResults = fJustCheck || scratch_undo; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
             TxValidationState tx_state;
             if (!Consensus::CheckTxInputs(tx, tx_state, view, pindex->nHeight, fee_map,
                         setPeginsSpent == NULL ? setPeginsSpentDummy : *setPeginsSpent,
@@ -3953,7 +3954,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         if (!tx.IsCoinBase())
         {
             std::vector<CCheck*> vChecks;
-            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
+            bool fCacheResults = fJustCheck || scratch_undo; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
             TxValidationState tx_state;
             if (fScriptChecks && !CheckInputScripts(tx, tx_state, view, flags, fCacheResults, fCacheResults, txsdata[i], g_parallel_script_checks ? &vChecks : nullptr)) {
                 // Any transaction validation failure in ConnectBlock is a block consensus failure
@@ -4270,6 +4271,12 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
 
     if (fJustCheck)
         return true;
+
+    if (scratch_undo) {
+        *scratch_undo = std::move(blockundo);
+        view.SetBestBlock(pindex->GetBlockHash());
+        return true;
+    }
 
     if (!m_blockman.WriteUndoDataForBlock(blockundo, state, pindex, m_params)) {
         return false;
@@ -4849,6 +4856,311 @@ static void PosAnnounceStallEscapeCertificate(const CChainState& chainstate, con
     if (chainstate.IsInitialBlockDownload()) return;
     if (!PosMayEscapeStall(pindex) || !pindex->PosCarriesQuorum()) return;
     GetMainSignals().PosCertificateToRelay(header);
+}
+
+//! SEQUENTIA PoS: finds the evidence a finality reconciliation may release on
+//! (anchor.h). A certificate is judged against the stake state its parent
+//! leaves, and that state is what the blocks below it make it, so the whole
+//! branch from the fork up to the counted block goes through ConnectBlock, on
+//! scratch coins and scratch registries: there is no second copy of any rule.
+//!
+//! One pass takes the rival branches present when it starts, highest fork
+//! first, so the base state only moves down the active chain and the active
+//! blocks are undone once per pass. Each branch is then walked from its fork.
+//! cs_main is held for one block at a time. Runs in the watcher thread.
+//!
+//! A peer with no stake can delay a heal, by what it has stored: a forged block
+//! on a real prefix costs one walk of that prefix, and a branch sent with bad
+//! certificates costs one pass per block, since each real body has to arrive
+//! before the next bad one is reached. It cannot make a release happen.
+class PosRivalVerifier
+{
+    static constexpr int64_t RESCAN_SECONDS{5};
+    static constexpr int64_t OVER_MEMORY_BACKOFF_SECONDS{300};
+    static constexpr size_t MAX_BLOCKS_PER_PASS{4096};
+
+    struct ScratchScope {
+        ScratchScope(StakeRegistry& stake, SupervisionRegistry& supervision)
+        {
+            StakeRegistry::t_scratch = &stake;
+            SupervisionRegistry::t_scratch = &supervision;
+        }
+        ~ScratchScope()
+        {
+            StakeRegistry::t_scratch = nullptr;
+            SupervisionRegistry::t_scratch = nullptr;
+        }
+    };
+    struct Branch {
+        CBlockIndex* tip;
+        const CBlockIndex* fork;
+    };
+
+    // The pass.
+    const CBlockIndex* m_active_tip{nullptr};
+    uint256 m_final_hash;
+    std::deque<Branch> m_queue;
+    std::unique_ptr<CCoinsViewCache> m_base;  //!< the coins m_base_at leaves
+    const CBlockIndex* m_base_at{nullptr};
+    StakeRegistry m_base_stake;
+    SupervisionRegistry m_base_supervision;
+    // The branch being walked, on top of the base.
+    std::unique_ptr<CCoinsViewCache> m_view;
+    std::unique_ptr<StakeRegistry> m_stake;
+    std::unique_ptr<SupervisionRegistry> m_supervision;
+    int m_next_height{0};
+    // What outlives a pass.
+    const CBlockIndex* m_verified{nullptr};
+    size_t m_scan_skip{0};             //!< where the next scan resumes when one pass cannot take them all
+    int64_t m_next_scan{0};
+    bool m_rival_seen{false};
+    std::string m_why;
+
+    static int64_t SteadySeconds()
+    {
+        return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void DropWalk()
+    {
+        m_view.reset();
+        m_stake.reset();
+        m_supervision.reset();
+    }
+    void NextBranch()
+    {
+        m_queue.pop_front();
+        DropWalk();
+    }
+    void DropPass()
+    {
+        m_queue.clear();
+        DropWalk();
+        m_base.reset();
+        m_base_at = nullptr;
+    }
+
+    //! The checkpoint floor binds a branch stored before the floor rose too. As
+    //! at accept time, a floor whose own block has failed no longer holds.
+    static bool AboveFloor(ChainstateManager& chainman, const CBlockIndex* p) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        int height = -1;
+        uint256 hash;
+        if (!GetPosFinalizedCheckpoint(height, hash)) return true;
+        const CBlockIndex* const floor = chainman.m_blockman.LookupBlockIndex(hash);
+        if (floor && (floor->nStatus & BLOCK_FAILED_MASK)) return true;
+        const CBlockIndex* const at = p->GetAncestor(height);
+        return at && at->GetBlockHash() == hash;
+    }
+
+    void Scan(ChainstateManager& chainman, CChainState& chainstate, int final_height, const uint256& final_hash, int required_height)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        const CBlockIndex* const finalized = chainman.m_blockman.LookupBlockIndex(final_hash);
+        std::vector<CBlockIndex*> found;
+        std::set<const CBlockIndex*> parents;
+        size_t seen{0};
+        m_rival_seen = false;
+        for (const auto& [hash, p] : chainman.m_blockman.m_block_index) {
+            if (p->nHeight < required_height || (p->nStatus & BLOCK_FAILED_MASK) || !p->HaveTxsDownloaded()) continue;
+            if (chainstate.m_chain.Contains(p) || p->GetAncestor(final_height) == finalized) continue;
+            if (!AboveFloor(chainman, p)) continue;
+            m_rival_seen = true;
+            if (seen++ < m_scan_skip || found.size() >= MAX_BLOCKS_PER_PASS) continue;
+            found.push_back(p);
+            parents.insert(p->pprev);
+        }
+        // A peer can store more than a pass takes: the next scan goes on from here.
+        m_scan_skip = found.size() < MAX_BLOCKS_PER_PASS ? 0 : m_scan_skip + found.size();
+        for (CBlockIndex* p : found) {
+            if (!parents.count(p)) m_queue.push_back({p, chainstate.m_chain.FindFork(p)});
+        }
+        std::sort(m_queue.begin(), m_queue.end(), [](const Branch& a, const Branch& b) { return a.fork->nHeight > b.fork->nHeight; });
+        if (!m_queue.empty()) {
+            m_base = std::make_unique<CCoinsViewCache>(&chainstate.CoinsTip());
+            m_base_at = chainstate.m_chain.Tip();
+            m_base_stake.CopyStateFrom(StakeRegistry::GetInstance());
+            m_base_supervision.CopyStateFrom(SupervisionRegistry::GetInstance());
+        }
+    }
+
+    //! One active block off the base. False if the pass cannot go on.
+    bool LowerBase(CChainState& chainstate, const Consensus::Params& consensus) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        CBlock block;
+        CBlockUndo undo;
+        if (!ReadBlockFromDisk(block, m_base_at, consensus) || !UndoReadFromDisk(undo, m_base_at)) {
+            m_why = strprintf("active block %s cannot be read back", m_base_at->GetBlockHash().ToString());
+            return false;
+        }
+        ScratchScope scope(m_base_stake, m_base_supervision);
+        if (chainstate.DisconnectBlock(block, m_base_at, *m_base) == DISCONNECT_FAILED) {
+            m_why = strprintf("active block %s cannot be undone", m_base_at->GetBlockHash().ToString());
+            return false;
+        }
+        PosRevertBlockStake(block, undo, m_base_at->nHeight);
+        if (SupervisionActive(m_base_at->nHeight)) SupervisionRevertBlock(block, undo);
+        m_base_at = m_base_at->pprev;
+        return true;
+    }
+
+    //! Connect the walked branch's next block. Returns the block if it is the
+    //! evidence: at the required height or above, with a full quorum.
+    CBlockIndex* ConnectNext(CChainState& chainstate, const Consensus::Params& consensus, int required_height)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        CBlockIndex* const tip = m_queue.front().tip;
+        CBlockIndex* const p = tip->GetAncestor(m_next_height);
+        const uint256 hash = p->GetBlockHash();
+        CBlock block;
+        if (!(p->nStatus & BLOCK_HAVE_DATA) || !ReadBlockFromDisk(block, p, consensus)) {
+            m_why = strprintf("the body of block %s is not here", hash.ToString());
+            NextBranch();
+            return nullptr;
+        }
+        // The quorum of the stake state this block's parent leaves.
+        const int quorum = PosSlotQuorumAt(*m_stake, p->nHeight);
+        BlockValidationState state;
+        CBlockUndo undo;
+        bool connected{false};
+        // CheckPosStakeRules verifies every BLS registration in a block before
+        // it looks at the leader, so a block from a key with no stake could
+        // still buy hundreds of pairings under cs_main. Refuse that one first.
+        const std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(block.proof.challenge);
+        if (parts && m_stake->GetWeight(parts->leader) == 0) {
+            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pos-leader-not-staker", "block leader has no registered stake");
+        } else {
+            ScratchScope scope(*m_stake, *m_supervision);
+            connected = chainstate.ConnectBlock(block, state, p, *m_view, nullptr, /*fJustCheck=*/false, /*check_pos_rules=*/true, &undo);
+            if (connected) {
+                PosApplyBlockStake(block, undo, p->nHeight);
+                if (SupervisionActive(p->nHeight)) SupervisionApplyBlock(block, undo);
+            }
+        }
+        if (!connected) {
+            m_why = strprintf("block %s at height %d: %s", hash.ToString(), p->nHeight, state.ToString());
+            // Refused: the body goes, as ConnectTip drops a bad certificate, so
+            // the branch stops being a candidate and nothing needs remembering.
+            // The hash is not marked failed: this walk decides no block's
+            // validity. The peer that sent it answers for it, as at connect.
+            if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE) {
+                chainstate.DiscardBlockData(p);
+                GetMainSignals().BlockChecked(block, state);
+            }
+            NextBranch();
+            return nullptr;
+        }
+        // More work than the tip as well: the release then moves the node at
+        // once. One that stood while the node stayed put would outlive a
+        // checkpoint floor or a finalized block that rose in the meantime.
+        const int signers = PosCertificateMembers(block);
+        if (p->nHeight >= required_height && (signers > 0 ? signers : (int)p->m_pos_countersigs) >= quorum &&
+            p->nChainWork > chainstate.m_chain.Tip()->nChainWork) {
+            return p;
+        }
+        if (++m_next_height > tip->nHeight) NextBranch();
+        return nullptr;
+    }
+
+    //! One block's work. False when this call has nothing more to do.
+    bool Step(ChainstateManager& chainman, int final_height, const uint256& final_hash, int required_height, PosRivalVerdict& out)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        CChainState& chainstate = chainman.ActiveChainstate();
+        const Consensus::Params& consensus = Params().GetConsensus();
+        if (m_final_hash != final_hash) {
+            DropPass();
+            m_final_hash = final_hash;
+            m_verified = nullptr;
+            m_next_scan = 0;
+        }
+        if (m_verified) {
+            // Still the evidence only while every block under it still stands.
+            const CBlockIndex* v = m_verified;
+            while (v && !chainstate.m_chain.Contains(v) && (v->nStatus & BLOCK_HAVE_DATA) && !(v->nStatus & BLOCK_FAILED_MASK)) v = v->pprev;
+            if (v && chainstate.m_chain.Contains(v) && m_verified->nChainWork > chainstate.m_chain.Tip()->nChainWork &&
+                AboveFloor(chainman, m_verified)) {
+                out.certified = m_verified;
+                return false;
+            }
+            m_verified = nullptr;
+        }
+        if (m_active_tip != chainstate.m_chain.Tip()) {
+            DropPass();
+            m_active_tip = chainstate.m_chain.Tip();
+        }
+        if (m_queue.empty()) {
+            m_base.reset();
+            const int64_t now = SteadySeconds();
+            if (now < m_next_scan) return false;
+            m_next_scan = now + RESCAN_SECONDS;
+            Scan(chainman, chainstate, final_height, final_hash, required_height);
+            return !m_queue.empty();
+        }
+        if (m_base->DynamicMemoryUsage() + (m_view ? m_view->DynamicMemoryUsage() : 0) > chainstate.m_coinstip_cache_size_bytes) {
+            m_why = "the walk needs more memory than the coins cache (-dbcache) allows";
+            m_next_scan = SteadySeconds() + OVER_MEMORY_BACKOFF_SECONDS;
+            DropPass();
+            return false;
+        }
+        if (!m_view) {
+            if (m_base_at != m_queue.front().fork) {
+                if (LowerBase(chainstate, consensus)) return true;
+                DropPass();
+                return false;
+            }
+            m_view = std::make_unique<CCoinsViewCache>(m_base.get());
+            m_stake = std::make_unique<StakeRegistry>();
+            m_stake->CopyStateFrom(m_base_stake);
+            m_supervision = std::make_unique<SupervisionRegistry>();
+            m_supervision->CopyStateFrom(m_base_supervision);
+            m_next_height = m_queue.front().fork->nHeight + 1;
+            return true;
+        }
+        if (CBlockIndex* const evidence = ConnectNext(chainstate, consensus, required_height)) {
+            m_verified = evidence;
+            DropPass();
+            out.certified = evidence;
+            return false;
+        }
+        return true;
+    }
+
+public:
+    PosRivalVerdict Run(ChainstateManager& chainman, int final_height, const uint256& final_hash, int required_height, int64_t budget_ms)
+        LOCKS_EXCLUDED(::cs_main)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{budget_ms};
+        PosRivalVerdict out;
+        int steps{0};
+        int64_t longest_hold_us{0};
+        while (!ShutdownRequested()) {
+            bool more;
+            {
+                LOCK(::cs_main);
+                const int64_t start{GetTimeMicros()};
+                more = Step(chainman, final_height, final_hash, required_height, out);
+                longest_hold_us = std::max(longest_hold_us, GetTimeMicros() - start);
+            }
+            ++steps;
+            if (!more || std::chrono::steady_clock::now() >= deadline) break;
+            // Let whoever waits for cs_main have it.
+            UninterruptibleSleep(std::chrono::milliseconds{1});
+        }
+        LogPrint(BCLog::VALIDATION, "PoS reconciliation walk: %d steps, longest cs_main hold %d us, %u branches queued\n",
+                 steps, longest_hold_us, (unsigned)m_queue.size());
+        out.rival_seen = out.certified != nullptr || m_rival_seen;
+        if (!out.certified) out.why = m_why;
+        return out;
+    }
+};
+
+PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_height, const uint256& final_hash,
+                                       int required_height, int64_t budget_ms)
+{
+    static Mutex s_mutex;
+    static PosRivalVerifier s_verifier GUARDED_BY(s_mutex);
+    LOCK(s_mutex);
+    return s_verifier.Run(chainman, final_height, final_hash, required_height, budget_ms);
 }
 
 // Recompute the immediate-finality point from `tip`: the highest active-chain
