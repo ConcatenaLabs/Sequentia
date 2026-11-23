@@ -5,10 +5,10 @@
 """A delegation or payout record needs its key's own statement.
 
 From -posstakeauthheight a record needs, in the same transaction,
-    OP_RETURN <"SEQREC"> <record_vout> <BIP340 signature>
+    OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <BIP340 signature>
 by the record's controller (delegation) or signer (payout), over a tagged hash of the
-genesis hash, the SHA256 of the record's script and the transaction's first input, and
-it must be an explicit output.
+genesis hash, the SHA256 of the record's script, the transaction's first input and the
+expiry height, and it must be an explicit output.
 
 Node 0 enforces the rule. Node 1 does not: it plays a producer on the old rules and
 builds the blocks that force a refused record past every mempool, so what is asserted
@@ -17,7 +17,8 @@ is the block's refusal.
   * below the height a record needs no statement, and one made then stays in force;
   * from the height a record is refused, in the mempool and in a block, with no
     statement, one by the wrong key, for another chain, another first input, another
-    record or another output, with two for one output, and in a blinded output;
+    record or another output, with two for one output, past its expiry or with its
+    expiry moved, and in a blinded output;
   * a record with its key's statement is accepted;
   * the wallet authorizes what it creates, on a first delegation, a re-point and a
     payout announcement, and reports a refusal;
@@ -49,6 +50,7 @@ FEE = 100_000
 RECORD_VALUE = 100_000
 OP_TRUE = CScript([0x51])
 AUTH_ERROR = "bad-record-auth"
+EXPIRED_ERROR = "bad-record-auth-expired"
 BLINDED_ERROR = "bad-record-blinded"
 # The committee's own stake, large beside the stakes under test, so that the keys
 # this test holds keep the seats and every block can be certified.
@@ -63,11 +65,11 @@ class Key:
         self.pub = self.k.get_pubkey().get_bytes().hex()
 
 
-def record_hash(genesis_hex, record, txid_hex, n):
+def record_hash(genesis_hex, record, txid_hex, n, expiry):
     """The specification, written independently of the node."""
     tag = hashlib.sha256(b"Sequentia/stake-record-auth/v1").digest()
     msg = (bytes.fromhex(genesis_hex)[::-1] + hashlib.sha256(bytes(record)).digest() +
-           bytes.fromhex(txid_hex)[::-1] + struct.pack("<I", n))
+           bytes.fromhex(txid_hex)[::-1] + struct.pack("<I", n) + struct.pack("<I", expiry))
     return hashlib.sha256(tag + tag + msg).digest()
 
 
@@ -162,9 +164,10 @@ class PosRecordAuthTest(BitcoinTestFramework):
     def payout(self, signer, activation):
         return bytes.fromhex(self.nodes[0].getpayoutscript(signer.pub, activation, "direct", OP_TRUE.hex())["script"])
 
-    def statement(self, key, record, coin, record_vout=0, genesis=None):
-        h = record_hash(genesis or self.genesis, record, coin[0], coin[1])
-        return CScript([OP_RETURN, b"SEQREC", record_vout, sign_schnorr(key.k.get_bytes(), h)])
+    def statement(self, key, record, coin, record_vout=0, genesis=None, expiry=None, written_expiry=None):
+        expiry = expiry if expiry is not None else self.nodes[0].getblockcount() + 20
+        h = record_hash(genesis or self.genesis, record, coin[0], coin[1], expiry)
+        return CScript([OP_RETURN, b"SEQREC", record_vout, written_expiry or expiry, sign_schnorr(key.k.get_bytes(), h)])
 
     def authorized(self, key, record, coin=None):
         coin = coin or self.coins.pop()
@@ -257,6 +260,13 @@ class PosRecordAuthTest(BitcoinTestFramework):
         coin = self.coins.pop()
         st = self.statement(victim, record, coin)
         self.refused(self.build([(RECORD_VALUE, record), (0, st), (0, st)], coin))
+
+        self.log.info("A statement past its expiry, and one whose expiry was moved")
+        coin = self.coins.pop()
+        tip = n0.getblockcount()
+        self.refused(self.build([(RECORD_VALUE, record), (0, self.statement(victim, record, coin, expiry=tip))], coin), EXPIRED_ERROR)
+        coin = self.coins.pop()
+        self.refused(self.build([(RECORD_VALUE, record), (0, self.statement(victim, record, coin, expiry=tip, written_expiry=tip + 9))], coin))
 
         self.log.info("A true statement cannot make a blinded record")
         self.refused(self.blinded(victim, record), BLINDED_ERROR)

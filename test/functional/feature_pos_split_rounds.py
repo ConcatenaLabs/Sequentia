@@ -81,9 +81,6 @@ class PosSplitRoundsTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.a_wif, self.a_pub = make_staker()
         self.extra_args = [[
-            # Builds records by hand with no authorization, the form below
-            # -posstakeauthheight (feature_pos_record_auth covers the rule).
-            "-posstakeauthheight=0",
             "-con_pos=1",
             "-poshardeningheight=0",   # the split record is funded from an OP_TRUE coin
             "-posvrf=1", "-posunbonding=%d" % UNBONDING, "-posslotinterval=1",
@@ -149,6 +146,7 @@ class PosSplitRoundsTest(BitcoinTestFramework):
             CTxOut(1_000_000, bytes.fromhex(rec["script"])),
             CTxOut(endowment, w0_spk),
             CTxOut(in_amount - 1_000_000 - endowment - fee, CScript([0x51])),
+            CTxOut(0, bytes.fromhex(n0.getrecordauthorization(self.a_wif, rec["script"], txid, voutn, 0)["script"])),
             CTxOut(fee),
         ]
         n0.sendrawtransaction(fund.serialize().hex())

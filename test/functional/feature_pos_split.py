@@ -67,9 +67,6 @@ class PosSplitTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.a_wif, self.a_pub = make_staker()  # the pool: config staker AND producer
         self.extra_args = [[
-            # Builds records by hand with no authorization, the form below
-            # -posstakeauthheight (feature_pos_record_auth covers the rule).
-            "-posstakeauthheight=0",
             "-con_pos=1",
             # First-generation split claims (all pots in one claim);
             # feature_pos_split_rounds covers the second generation.
@@ -150,6 +147,7 @@ class PosSplitTest(BitcoinTestFramework):
             CTxOut(record_value, bytes.fromhex(rec["script"])),
             CTxOut(endowment, w0_spk),
             CTxOut(in_amount - record_value - endowment - fee, CScript([0x51])),
+            CTxOut(0, bytes.fromhex(n0.getrecordauthorization(self.a_wif, rec["script"], txid, voutn, 0)["script"])),
             CTxOut(fee),
         ]
         self.change_txid = n0.sendrawtransaction(fund.serialize().hex())

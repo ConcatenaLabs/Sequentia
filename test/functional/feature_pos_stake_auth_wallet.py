@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Sequentia developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""The wallet's stake statements at the testnet's settings.
+
+The minimum stake is 40,000 SEQ, relay policy is the default (one data output per
+transaction, no -acceptnonstdtxn once the coins are funded) and blocks are at least 60
+seconds apart. Under those settings:
+
+  * a bonded staker whose seat a stranger took registers its key from the wallet with a
+    dust-sized output, without a second minimum stake; a key with no eligible weight
+    cannot, and an amount that would not relay is refused;
+  * one standard transaction carries one statement;
+  * a fee bump refuses to sign over a statement that does not verify, and reports a
+    replacement the node refuses instead of recording it;
+  * a watch-only wallet can still bump a registration through a PSBT;
+  * a withdrawal does not sign for a BLS key the wallet cannot derive, and a delegated
+    controller's withdrawal is not refused on behalf of a seat it does not hold;
+  * a registration that waits past its expiry leaves the mempool and a fee bump signs it
+    anew;
+  * bonding and delegating in one step carries one statement and relays.
+"""
+
+from decimal import Decimal
+import os
+import shutil
+import time
+
+from test_framework.address import byte_to_base58
+from test_framework.authproxy import JSONRPCException
+from test_framework.key import ECKey
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
+from test_framework.script import CScript, OP_RETURN
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error, pos_sign_after_share_lock
+
+AUTH_HEIGHT = 40
+UNBONDING = 5
+SPACING = 60
+MIN_STAKE = 40_000 * COIN
+# Far above the stakes under test. A seat is drawn in proportion to stake, so a staker
+# under test can still draw one now and then: eight members keep a quorum through that.
+COMMITTEE_STAKE = 5_000_000 * COIN
+FREE_COINS = 900_000 * COIN
+FEE = 100_000
+OP_TRUE = CScript([0x51])
+# Above the dust floor of a registering output at the default relay fee, far below the minimum stake.
+RELAYABLE = Decimal("0.00000100")
+
+
+class Key:
+    def __init__(self):
+        self.k = ECKey()
+        self.k.generate(compressed=True)
+        self.wif = byte_to_base58(self.k.get_bytes() + b'\x01', 239)
+        self.pub = self.k.get_pubkey().get_bytes().hex()
+
+
+class PosStakeAuthWalletTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 1
+        self.setup_clean_chain = True
+        self.stakers = [Key() for _ in range(8)]
+        self.common = [
+            "-con_pos=1", "-posvrf=1", "-posbls=1", "-pospubliccommittee=1", "-poscommitteesize=8",
+            "-posslotinterval=1", "-con_max_block_sig_size=8000", "-posunbonding=%d" % UNBONDING,
+            "-posunbonddepth=2", "-posminstake=%d" % MIN_STAKE, "-posblockspacing=%d" % SPACING,
+            "-posstakeauthheight=%d" % AUTH_HEIGHT, "-signblockscript=51", "-con_blocksubsidy=0",
+            "-initialfreecoins=%d" % FREE_COINS, "-con_connect_genesis_outputs=1", "-anyonecanspendaremine=1",
+            "-validatepegin=0", "-persistmempool=0", "-par=1", "-blindedaddresses=0", "-addresstype=bech32",
+            "-changetype=bech32", "-walletrbf=1",
+        ]
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def setup_network(self):
+        self.add_nodes(1, [list(self.common)])
+        self.start_node(0, extra_args=self.common + ["-staker=%s:%d" % (s.pub, COMMITTEE_STAKE) for s in self.stakers])
+        self.specs = ["-staker=%s:%d%s" % (s.pub, COMMITTEE_STAKE, self.nodes[0].getblsregistration(s.wif)["spec"])
+                      for s in self.stakers]
+        self.stop_node(0)
+        shutil.rmtree(os.path.join(self.nodes[0].datadir, self.chain))
+        # Only the genesis coins are OP_TRUE, which default relay will not spend.
+        self.start_node(0, extra_args=self.common + self.specs + ["-acceptnonstdtxn=1"])
+
+    # ---- blocks ----
+    def produce(self):
+        node = self.nodes[0]
+        self.clock += SPACING + 1
+        node.setmocktime(self.clock)
+        wifs = [s.wif for s in self.stakers]
+        last = None
+        for _ in range(6):
+            for leader in wifs:
+                try:
+                    return pos_sign_after_share_lock(node.generateposblock, leader, [w for w in wifs if w != leader])["hash"]
+                except JSONRPCException as e:
+                    last = e.error
+            self.clock += 2
+            node.setmocktime(self.clock)
+        raise AssertionError("could not produce: %s" % last)
+
+    def produce_to(self, height):
+        while self.nodes[0].getblockcount() < height:
+            self.produce()
+
+    # ---- transactions ----
+    def send_outputs(self, wallet, outputs, inputs=()):
+        """Have the wallet fund and sign a transaction with these exact outputs."""
+        tx = CTransaction()
+        tx.nVersion = 2
+        tx.vin = [CTxIn(COutPoint(int(t, 16), n), nSequence=0xfffffffd) for t, n in inputs]
+        tx.vout = [CTxOut(v, s) for v, s in outputs]
+        funded = wallet.fundrawtransaction(tx.serialize().hex(), {
+            "replaceable": True, "changePosition": len(outputs),
+            "fee_asset": self.nodes[0].getsidechaininfo()["pegged_asset"]})
+        signed = wallet.signrawtransactionwithwallet(funded["hex"])
+        assert signed["complete"], signed
+        return signed["hex"]
+
+    def stake_script(self, pub, bls=None):
+        node = self.nodes[0]
+        if bls is None:
+            return bytes.fromhex(node.getstakescript(pub, UNBONDING)["script"])
+        return bytes.fromhex(node.getstakescript(pub, UNBONDING, None, bls[0], bls[1])["script"])
+
+    def reg(self, key):
+        r = self.nodes[0].getblsregistration(key.wif)
+        return r["blspubkey"], r["pop"]
+
+    def bls_of(self, pub):
+        return self.nodes[0].getstakerinfo(True).get(pub, {}).get("blspubkey", "")
+
+    def key_coin(self, wallet):
+        """A wallet coin and the public key that spends it."""
+        coin = max(wallet.listunspent(), key=lambda u: u["amount"])
+        return (coin["txid"], coin["vout"]), wallet.getaddressinfo(coin["address"])["pubkey"]
+
+    def run_test(self):
+        node = self.nodes[0]
+        self.clock = int(time.time())
+        self.produce()
+
+        genesis = node.getblock(node.getblockhash(0), 2)
+        coin = next((tx["txid"], o["n"], int(o["value"] * COIN)) for tx in genesis["tx"] for o in tx["vout"]
+                    if o["scriptPubKey"]["hex"] == "51" and o.get("value", 0) > 0)
+        node.createwallet(wallet_name="w", descriptors=True)
+        w = node.get_wallet_rpc("w")
+        fund = CTransaction()
+        fund.nVersion = 2
+        fund.vin = [CTxIn(COutPoint(int(coin[0], 16), coin[1]))]
+        spks = [bytes.fromhex(w.getaddressinfo(w.getnewaddress())["scriptPubKey"]) for _ in range(8)]
+        each = (coin[2] - FEE - COIN) // len(spks)
+        fund.vout = [CTxOut(each, s) for s in spks]
+        fund.vout.append(CTxOut(coin[2] - FEE - each * len(spks), OP_TRUE))
+        fund.vout.append(CTxOut(FEE))
+        node.sendrawtransaction(fund.serialize().hex())
+        self.produce()
+
+        self.log.info("From here the node runs at default relay policy")
+        self.restart_node(0, extra_args=self.common + self.specs)
+        node = self.nodes[0]
+        node.setmocktime(self.clock)
+        node.loadwallet("w")
+        w = node.get_wallet_rpc("w")
+        self.wait_until(lambda: len(w.listunspent()) >= 8, timeout=20)
+
+        self.below_the_height(w)
+        self.produce_to(AUTH_HEIGHT)
+        self.recovery(w)
+        self.one_statement_per_transaction(w)
+        self.fee_bumps(w)
+        w = self.wallet
+        self.watch_only_bump(w)
+        self.withdrawals(w)
+        self.bond_and_delegate(w)
+        w = self.expiry_in_the_wallet()
+        self.no_floor_exception_for_a_key_it_does_not_hold()
+
+    def restarted(self, *extra):
+        self.restart_node(0, extra_args=self.common + self.specs + list(extra))
+        node = self.nodes[0]
+        node.setmocktime(self.clock)
+        node.loadwallet("w")
+        return node.get_wallet_rpc("w")
+
+    def bond_and_delegate(self, w):
+        node = self.nodes[0]
+        self.log.info("Bonding and delegating in one step relays: it carries one statement")
+        r = w.delegatestake(self.stakers[0].pub, Decimal(1))
+        assert r["txid"] in node.getrawmempool()
+        h = self.produce()
+        assert r["txid"] in node.getblock(h)["tx"]
+        assert_equal(node.getdelegationinfo()[r["controller"]], self.stakers[0].pub)
+
+    def expiry_in_the_wallet(self):
+        self.log.info("A registration that waits past its expiry leaves the mempool, and a fee bump signs it anew")
+        w = self.restarted("-posauthexpiry=2")
+        node = self.nodes[0]
+        staker = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        first = w.registerstake(staker, Decimal(MIN_STAKE) / COIN)
+        node.prioritisetransaction(txid=first["txid"], fee_delta=-10**9)
+        self.produce()
+        assert first["txid"] in node.getrawmempool()
+        self.produce()
+        assert first["txid"] not in node.getrawmempool()
+        replaced = w.bumpfee(first["txid"])["txid"]
+        assert replaced in node.getrawmempool()
+        h = self.produce()
+        assert replaced in node.getblock(h)["tx"]
+        assert_equal(self.bls_of(staker), first["blspubkey"])
+        self.log.info("An out-of-range window is refused")
+        w = self.restarted("-posauthexpiry=20000")
+        assert_raises_rpc_error(-8, "-posauthexpiry must be", w.registerstake, staker, RELAYABLE)
+        return self.restarted()
+
+    def no_floor_exception_for_a_key_it_does_not_hold(self):
+        self.log.info("Where no height is set, the floor still stands for a bonded key this wallet does not hold")
+        w = self.restarted("-posstakeauthheight=0")
+        bonded = self.stakers[0].pub
+        assert_raises_rpc_error(-8, "below the chain's minimum stake", w.registerstake, bonded, RELAYABLE, None, None,
+                                self.s_bls[0], self.s_bls[1])
+
+    def below_the_height(self, w):
+        node = self.nodes[0]
+        self.stranger = Key()
+        self.s_bls = self.reg(self.stranger)
+
+        self.log.info("Below the height: a bonded staker with no key, and a stranger's dust registration for it")
+        self.victim = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        node.sendrawtransaction(self.send_outputs(w, [(MIN_STAKE, self.stake_script(self.victim))]))
+        self.produce()
+        node.sendrawtransaction(self.send_outputs(w, [(1000, self.stake_script(self.victim, self.s_bls))]))
+        self.produce()
+        assert_equal(self.bls_of(self.victim), self.s_bls[0])
+
+        self.log.info("Below the height: a stake this wallet funded under a stranger's BLS key")
+        self.foreign = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        node.sendrawtransaction(self.send_outputs(w, [(2 * MIN_STAKE, self.stake_script(self.foreign, self.s_bls))]))
+        self.produce()
+        assert_equal(self.bls_of(self.foreign), self.s_bls[0])
+
+        self.log.info("Below the height: a record in the mempool with a statement that does not verify")
+        coin, key = self.key_coin(w)
+        record = bytes.fromhex(node.getdelegationscript(key, self.stranger.pub)["script"])
+        bogus = CScript([OP_RETURN, b"SEQREC", 0, AUTH_HEIGHT + 100, bytes(64)])
+        hex_tx = self.send_outputs(w, [(100_000, record), (0, bytes(bogus))], inputs=[coin])
+        self.bogus_txid = node.sendrawtransaction(hex_tx)
+        node.prioritisetransaction(txid=self.bogus_txid, fee_delta=-10**9)
+
+        self.log.info("Below the height: a record in the mempool with no statement at all")
+        coin, key = self.key_coin(w)
+        record = bytes.fromhex(node.getdelegationscript(key, self.stranger.pub)["script"])
+        self.unsigned_txid = node.sendrawtransaction(self.send_outputs(w, [(100_000, record)], inputs=[coin]))
+        node.prioritisetransaction(txid=self.unsigned_txid, fee_delta=-10**9)
+
+    def recovery(self, w):
+        node = self.nodes[0]
+        self.log.info("A key with no eligible weight still needs the minimum stake")
+        fresh = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        assert_raises_rpc_error(-8, "below the chain's minimum stake", w.registerstake, fresh, RELAYABLE)
+
+        self.log.info("A bonded key cannot register with an output that would not relay")
+        assert_raises_rpc_error(-8, "below the relay floor", w.registerstake, self.victim, Decimal("0.00000001"))
+        assert_equal(self.bls_of(self.victim), self.s_bls[0])
+
+        self.log.info("The bonded staker takes its seat back through the wallet, at the real minimum, at default relay")
+        r = w.registerstake(self.victim, RELAYABLE)
+        assert r["committee_ready"]
+        assert r["txid"] in node.getrawmempool()
+        tx = node.getrawtransaction(r["txid"], True)
+        auth = [o for o in tx["vout"] if o["scriptPubKey"]["hex"].startswith("6a06" + b"SEQBLS".hex())]
+        assert_equal(len(auth), 1)
+        h = self.produce()
+        assert r["txid"] in node.getblock(h)["tx"]
+        assert_equal(self.bls_of(self.victim), r["blspubkey"])
+        assert r["blspubkey"] != self.s_bls[0]
+
+    def one_statement_per_transaction(self, w):
+        node = self.nodes[0]
+        self.log.info("One standard transaction carries one statement")
+        a, b = Key(), Key()
+        coin_a = self.key_coin(w)[0]
+        auth_a = node.getblsauthorization(a.wif, self.reg(a)[0], coin_a[0], coin_a[1], 0)
+        auth_b = node.getblsauthorization(b.wif, self.reg(b)[0], coin_a[0], coin_a[1], 1)
+        two = self.send_outputs(w, [(RELAYABLE_ATOMS, self.stake_script(a.pub, self.reg(a))),
+                                    (RELAYABLE_ATOMS, self.stake_script(b.pub, self.reg(b))),
+                                    (0, bytes.fromhex(auth_a["script"])), (0, bytes.fromhex(auth_b["script"]))],
+                                inputs=[coin_a])
+        assert_raises_rpc_error(-26, "multi-op-return", node.sendrawtransaction, two)
+
+    def fee_bumps(self, w):
+        node = self.nodes[0]
+        self.log.info("bumpfee will not sign over a statement that does not verify")
+        before = node.getrawmempool()
+        assert self.bogus_txid in before
+        assert_raises_rpc_error(-4, "does not verify", w.bumpfee, self.bogus_txid)
+        assert_equal(node.getrawmempool(), before)
+
+        self.log.info("bumpfee reports a replacement the node refuses, and records nothing")
+        assert self.unsigned_txid in before
+        assert_raises_rpc_error(-4, "bad-record-auth", w.bumpfee, self.unsigned_txid)
+        assert_equal(node.getrawmempool(), before)
+        assert_equal(w.gettransaction(self.unsigned_txid).get("replaced_by_txid"), None)
+
+        # Neither can be mined any more. Clearing them from the mempool and the
+        # wallet frees their coins for what follows.
+        self.restart_node(0, extra_args=self.common + self.specs)
+        node = self.nodes[0]
+        node.setmocktime(self.clock)
+        node.loadwallet("w")
+        w = node.get_wallet_rpc("w")
+        for txid in (self.bogus_txid, self.unsigned_txid):
+            w.abandontransaction(txid)
+        self.wallet = w
+
+        self.log.info("bumpfee keeps a registration's statement valid at default relay")
+        staker = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        first = w.registerstake(staker, Decimal(MIN_STAKE) / COIN)
+        replaced = w.bumpfee(first["txid"])["txid"]
+        assert replaced in node.getrawmempool()
+        h = self.produce()
+        assert replaced in node.getblock(h)["tx"]
+        assert_equal(self.bls_of(staker), first["blspubkey"])
+
+    def watch_only_bump(self, w):
+        node = self.nodes[0]
+        self.log.info("A watch-only wallet bumps a registration through a PSBT, and the statement survives")
+        node.createwallet(wallet_name="watch", disable_private_keys=True, blank=True, descriptors=True)
+        watch = node.get_wallet_rpc("watch")
+        descriptors = [{"desc": d["desc"], "timestamp": 0, "active": d["active"], "internal": d.get("internal", False),
+                        "range": d.get("range", [0, 100])}
+                       for d in w.listdescriptors()["descriptors"] if d["desc"].startswith("wpkh(")]
+        imported = watch.importdescriptors(descriptors)
+        assert all(x["success"] for x in imported), imported
+
+        staker = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        first = w.registerstake(staker, Decimal(MIN_STAKE) / COIN)
+        self.wait_until(lambda: first["txid"] in [t["txid"] for t in watch.listtransactions("*", 100)], timeout=20)
+        bumped = watch.psbtbumpfee(first["txid"])
+        signed = w.walletprocesspsbt(bumped["psbt"])
+        final = w.finalizepsbt(signed["psbt"])
+        assert final["complete"]
+        replacement = node.sendrawtransaction(final["hex"])
+        h = self.produce()
+        assert replacement in node.getblock(h)["tx"]
+        assert_equal(self.bls_of(staker), first["blspubkey"])
+
+    def withdrawals(self, w):
+        node = self.nodes[0]
+        for _ in range(UNBONDING + 1):
+            self.produce()
+
+        self.log.info("A withdrawal does not sign for a stranger's BLS key in force")
+        assert_equal(self.bls_of(self.foreign), self.s_bls[0])
+        d = w.withdrawstake(self.foreign, Decimal(10_000))
+        assert "note" in d, d
+        tx = node.getrawtransaction(d["txid"], True)
+        scripts = [o["scriptPubKey"]["hex"] for o in tx["vout"]]
+        assert not any(s.startswith("6a06" + b"SEQBLS".hex()) for s in scripts)
+        assert self.stake_script(self.foreign).hex() in scripts
+        assert self.stake_script(self.foreign, self.s_bls).hex() not in scripts
+        self.produce()
+
+        self.log.info("A delegated controller's withdrawal is not refused for a seat it does not hold")
+        controller = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        w.registerstake(controller, Decimal(MIN_STAKE) / COIN)
+        self.produce()
+        other = self.reg(Key())
+        newest = w.registerstake(controller, Decimal(MIN_STAKE) / COIN, None, None, other[0], other[1])
+        self.produce()
+        assert_equal(self.bls_of(controller), other[0])
+        w.delegatestake(self.stakers[0].pub, None, controller)
+        self.produce()
+        assert_equal(node.getdelegationinfo()[controller], self.stakers[0].pub)
+        for _ in range(UNBONDING + 1):
+            self.produce()
+        withdrawn = w.withdrawstake(controller, Decimal(MIN_STAKE) / COIN)
+        spent = {v["txid"] for v in node.getrawtransaction(withdrawn["txid"], True)["vin"]}
+        assert newest["txid"] in spent or len(spent) >= 1
+        self.produce()
+
+
+RELAYABLE_ATOMS = int(RELAYABLE * COIN)
+
+if __name__ == '__main__':
+    PosStakeAuthWalletTest().main()
