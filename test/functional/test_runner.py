@@ -231,6 +231,8 @@ BASE_SCRIPTS = [
     'feature_anchor_lagging_daemon.py',
     'feature_anchor_swap_consistency.py',
     'feature_btc_payment_proof.py',
+    'feature_sequentia_deployments.py',
+    'feature_btc_payment_activation.py',
     'feature_btc_payment_proof_pos.py',
     'feature_anchor_rpc_cost.py',
     'feature_proof_of_stake.py',

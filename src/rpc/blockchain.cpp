@@ -67,6 +67,7 @@
 #include <univalue.h>
 
 #include <condition_variable>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -1858,7 +1859,7 @@ RPCHelpMan getblockchaininfo()
 namespace {
 const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
-    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
+    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status; absent for btc_payment on a chain that has not chosen a height)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
     {RPCResult::Type::OBJ, "bip9", /*optional=*/true, "status of bip9 softforks (only for \"bip9\" type)",
     {
@@ -1881,6 +1882,27 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     }},
 };
 
+// SEQUENTIA: the proof of a bitcoin payment (doc/sequentia/bitcoin-payment-proof.md,
+// section 7), reported as a buried deployment. "height" is the first block under
+// the rule (0 from genesis); a chain of this project that has not chosen one yet
+// (the running testnet) lists the rule as not active, with no height. Chains that
+// are not this project's (Bitcoin's, Liquid's) never have it and do not list it.
+static void BtcPaymentDescPushBack(const CBlockIndex* blockindex, UniValue& softforks, const Consensus::Params& params)
+{
+    const bool from_genesis = params.BtcPaymentActiveAt(0);
+    const bool never = !from_genesis && params.btc_payment_height == std::numeric_limits<int>::max();
+    if (never && !g_con_bitcoin_anchor) return;
+    UniValue rv(UniValue::VOBJ);
+    rv.pushKV("type", "buried");
+    rv.pushKV("active", params.BtcPaymentActiveAt(blockindex ? blockindex->nHeight + 1 : 0));
+    if (from_genesis) {
+        rv.pushKV("height", 0);
+    } else if (!never) {
+        rv.pushKV("height", params.btc_payment_height);
+    }
+    softforks.pushKV("btc_payment", rv);
+}
+
 UniValue DeploymentInfo(const CBlockIndex* blockindex, const Consensus::Params& consensusParams)
 {
     UniValue softforks(UniValue::VOBJ);
@@ -1892,6 +1914,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const Consensus::Params& 
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_DYNA_FED);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_TESTDUMMY);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_TAPROOT);
+    BtcPaymentDescPushBack(blockindex, softforks, consensusParams);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_SIMPLICITY);
     return softforks;
 }
