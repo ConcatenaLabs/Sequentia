@@ -521,19 +521,32 @@ std::optional<std::string> DamagedHoldRefuses(int height, int64_t now_ms) EXCLUS
 }
 
 //! Whether the block to sign cannot share a Bitcoin history with a held block,
-//! one of whose anchors (`gone`: its own or an ancestor's) Bitcoin replaced: its
-//! anchor is at least as high as that one and its chain holds a different block
-//! at that height. Then no chain contains both, whatever Bitcoin does next. The
-//! test reads only the ancestry of the block to sign, so it holds for a replaced
-//! anchor this node's daemon never received. No answer counts as "it can".
+//! one of whose anchors (`gone`: its own or an ancestor's) Bitcoin replaced. Two
+//! anchors share a history only if one is an ancestor of the other, so this
+//! holds when:
+//!  - the block to sign is anchored at least as high as the replaced anchor and
+//!    its chain holds a different block at that height. This reads only the
+//!    ancestry of the block to sign, so it holds for a replaced anchor this
+//!    node's daemon never received;
+//!  - or it is anchored lower, and the replaced anchor's own chain holds a
+//!    different block at that lower height (Bitcoin moved to a shorter branch).
+//!    This reads the replaced anchor's ancestry, so it needs its header; a
+//!    daemon that never received it gives no answer.
+//! Then no chain contains both, whatever Bitcoin does next. No answer counts as
+//! "it can".
 bool CannotShareHistory(const PosSigningEntry& entry, const std::vector<std::pair<uint32_t, uint256>>& gone,
                         const PosAnchorAncestorReader& reader)
 {
     if (!reader || entry.anchor_hash.IsNull()) return false;
     for (const auto& [height, anchor] : gone) {
-        if (anchor.IsNull() || entry.anchor_height < height) continue;
-        const std::optional<uint256> at = reader(entry.anchor_height, entry.anchor_hash, height);
-        if (at && *at != anchor) return true;
+        if (anchor.IsNull()) continue;
+        if (entry.anchor_height >= height) {
+            const std::optional<uint256> at = reader(entry.anchor_height, entry.anchor_hash, height);
+            if (at && *at != anchor) return true;
+        } else {
+            const std::optional<uint256> at = reader(height, anchor, entry.anchor_height);
+            if (at && *at != entry.anchor_hash) return true;
+        }
     }
     return false;
 }
@@ -656,7 +669,7 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
                                         held[i].first.GetHex(), h.height)
                            : strprintf("%s %s at height %d, whose Bitcoin anchor %s at %u was replaced; the block to sign, "
                                        "anchored at %u, can share a Bitcoin history with it, and is signed only on a chain "
-                                       "holding another block at %u",
+                                       "holding another block at %u, or anchored below it off that anchor's ancestry",
                                        h.signed_here ? "this member signed" : "this node holds a full certificate for",
                                        held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height,
                                        entry.anchor_height, h.anchor_height));

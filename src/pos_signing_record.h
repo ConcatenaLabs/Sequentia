@@ -31,7 +31,9 @@
 //    daemon answers in this check (never a remembered answer): any escape it
 //    had is void, and it binds nothing for a block that cannot share a
 //    Bitcoin history with it: one anchored at least as high, whose Bitcoin
-//    chain holds a different block at the old anchor's height. Bitcoin may
+//    chain holds a different block at the old anchor's height, or one
+//    anchored lower at a block the old anchor's own chain does not hold (read
+//    from the old anchor's header when the daemon has it). Bitcoin may
 //    return to the old anchor, so a block that could stand on the same history
 //    stays refused, with no timer and no Bitcoin release;
 //  - the parent chain's daemon gives no verdict (no answer within the check's

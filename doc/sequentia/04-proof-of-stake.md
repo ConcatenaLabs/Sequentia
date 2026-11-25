@@ -1212,12 +1212,16 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
   then drops X with that block): any escape X had is void, and from the moment
   the node learns it X binds nothing **for a block that cannot share a Bitcoin
   history with X**: one anchored at least as high as the replaced anchor, whose
-  Bitcoin chain holds a different block at that height. No block can stand on
-  one chain with X then, whatever Bitcoin does next. A block on the fork, or on
-  any chain that still holds the replaced anchor, stays refused, with no timer:
-  were Bitcoin to return, it and X would both be valid on one history. The test
-  reads only the new block's ancestry, so it needs no header the member's
-  daemon may never have received;
+  Bitcoin chain holds a different block at that height; or one anchored lower,
+  at a block that the replaced anchor's own chain does not hold, as when Bitcoin
+  moves to a shorter branch with more work. No block can stand on one chain with
+  X then, whatever Bitcoin does next. A block on the fork, or on any chain that
+  still holds the replaced anchor, stays refused, with no timer: were Bitcoin to
+  return, it and X would both be valid on one history. The first test reads
+  only the new block's ancestry, so it needs no header the member's daemon may
+  never have received; the second reads the replaced anchor's ancestry, so a
+  daemon that never received that header keeps the member waiting until
+  Bitcoin's chain reaches the replaced anchor's height;
 - Bitcoin returns to it later: X binds again, so the next rival waits for a new
   query and a new round. An escape counts only while the anchor stood unbroken
   (a Bitcoin block that only extends Bitcoin's chain breaks nothing);
