@@ -54,8 +54,9 @@
 // active chain). A certified block invalid here for a reason other than
 // Bitcoin (an operator's invalidateblock, an invalid ancestor) escapes as
 // above, with or without the anchor watcher; one the anchor watcher dropped,
-// through its own anchor or an ancestor's, binds nothing once the parent
-// chain says now that the anchor is replaced (the watcher's mark alone,
+// through its own anchor or an ancestor's, binds nothing for a block that
+// cannot share a Bitcoin history with it once the parent chain says now that
+// the anchor is replaced (the watcher's mark alone,
 // which can be from before a restart, is no verdict). What binds a height is decided in RunCheck, from
 // one map of what this node learned (the record's entries: this member's
 // signatures; and every verified certificate, which comes from the block index

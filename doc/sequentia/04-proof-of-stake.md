@@ -1416,8 +1416,9 @@ member signs nothing else at that height, for as long as that takes. That wait
 ends in every case:
 
 - the daemon answers: the check asks it again at every attempt and never keeps
-  a missing answer, so the first verdict ends the wait (replaced: free at once;
-  standing: the query and the round). Each check asks once, in one request,
+  a missing answer, so the first verdict ends the wait (replaced: free at once
+  for a block that cannot share a Bitcoin history with it; standing: the query
+  and the round). Each check asks once, in one request,
   about every anchor it needs, and waits at most half a round (at least
   500 ms, and never longer than `-mainchainrpctimeout`); an anchor not
   answered by then is undecided. For the same span after a request that ran
