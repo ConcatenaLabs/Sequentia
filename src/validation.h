@@ -349,7 +349,6 @@ void PosStampFinalAdvanceNow();
  *  block. Set by the reconciliation monitor once every release condition
  *  holds; cleared by UpdateTip when the active chain adopts the released
  *  branch (the finalized point then recomputes on the new chain). */
-void PosSetReconcileRelease(int height, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** The most time one call of PosVerifyRivalBranches spends. */
 static constexpr int64_t POS_RECONCILE_TICK_MS = 1000;
@@ -358,9 +357,13 @@ static constexpr int64_t POS_RECONCILE_TICK_MS = 1000;
 struct PosRivalVerdict {
     //! The lowest block at or above the required height, on a branch off the
     //! finalized block and above the checkpoint floor, that carries a full
-    //! quorum and more work than the active tip, with every block from the fork
-    //! up to it having passed ConnectBlock. nullptr until there is one.
+    //! quorum and out-ranks the active tip, with every block from the fork up
+    //! to it having passed ConnectBlock. nullptr until there is one. A
+    //! candidate only: PosTryReconcileRelease decides.
     const CBlockIndex* certified{nullptr};
+    //! The blocks validated, from `certified` down to the fork, each with the
+    //! position of the body that was read.
+    std::vector<std::pair<const CBlockIndex*, FlatFilePos>> path;
     //! A rival branch exists at the required height, verified or not.
     bool rival_seen{false};
     //! Why there is no answer yet, for the log.
@@ -370,11 +373,33 @@ struct PosRivalVerdict {
 /** Look for the evidence a finality reconciliation may release on, by running
  *  the ordinary block validation over rival branches on scratch copies of the
  *  coins and of the stake and supervision registries. Resumes where the last
- *  call stopped, spends at most `budget_ms`, and holds cs_main for one block at
- *  a time. Changes nothing but this: a body whose certificate fails is dropped,
- *  as at connect, so that the block's real certificate can still arrive. */
+ *  call stopped and starts no new step once `budget_ms` has passed. A step,
+ *  taken under cs_main, is one block's validation (for a sub-quorum block that
+ *  includes asking the Bitcoin daemon for two median times, as at connect) or
+ *  one scan of the block index. A refused body is dropped and its sender
+ *  punished, as at connect; no block is marked invalid. */
 PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_height, const uint256& final_hash,
                                        int required_height, int64_t budget_ms) LOCKS_EXCLUDED(::cs_main);
+
+/** The one place a finality reconciliation release is set. In this cs_main
+ *  hold it evaluates every condition again from current state: the finalized
+ *  point is still `judged_final`, active and not failed; the patience has run;
+ *  the evidence is a rival at the required depth; every block from the fork to
+ *  it is the body the walk validated, here and not failed; it is above the
+ *  checkpoint floor as it is now; it out-ranks the tip. The Bitcoin conditions
+ *  on the evidence's anchor are asked before, with no lock held. On success the
+ *  release names (finalized block, evidence) and false is never returned with
+ *  a release set. */
+bool PosTryReconcileRelease(ChainstateManager& chainman, const uint256& judged_final, const PosRivalVerdict& verdict,
+                            std::string& why) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+/** After the activation a release triggered: if it did not reach the evidence
+ *  (a stall included), withdraw the release and return true, so the caller
+ *  activates again under the restored gate. Fork choice then picks among what
+ *  lies above the current finalized point. Once the reorganization has
+ *  disconnected the released block that is no longer it: the node may return
+ *  to its own branch or stay on the part of the rival already connected, and a
+ *  rival block that became final meanwhile holds like any finalized block. */
+bool PosReconcileReleaseUnfinished(ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** Documentation for argument 'checklevel'. */
 extern const std::vector<std::string> CHECKLEVEL_DOC;
@@ -896,8 +921,9 @@ public:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     //! scratch_undo: judge the block as a real connect does, certificate
-    //! included, on a view and registries that are not the node's, writing
-    //! nothing: no undo file, no index change. The undo is handed back here.
+    //! included, on a view and registries that are not the node's. Writes no
+    //! undo data, index entry or chain state; like TestBlockValidity it fills
+    //! the shared script and signature caches. The undo is handed back here.
     //! check_pos_rules: enforce the SEQUENTIA PoS stake-registry rules; false
     //! only for VerifyDB's reconnect pass, where the registry is still at the
     //! tip rather than the reconnected block's parent.

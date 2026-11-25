@@ -4602,8 +4602,9 @@ void ForceUntrimHeader(const CBlockIndex *pindex_) EXCLUSIVE_LOCKS_REQUIRED(::cs
 static int g_pos_immediate_final_height GUARDED_BY(::cs_main) = -1;
 static uint256 g_pos_immediate_final_hash GUARDED_BY(::cs_main);
 // SEQUENTIA finality reconciliation (anchor.h "Change 4b"): the release token.
-// When set, the activation-time finality gate may cross the finalized point
-// for chains that contain this quorum-certified rival block. -1 = no release.
+// It names the finalized block it releases and the evidence it was released
+// for. While it holds (PosReconcileReleaseHolds), the activation-time finality
+// gate lets through chains that contain the evidence. -1 = no release.
 static int g_pos_reconcile_release_height GUARDED_BY(::cs_main) = -1;
 // SEQUENTIA: the last candidate the activation-time finality gate refused, so
 // the refusal is reported once per candidate instead of on every pass of the
@@ -4611,10 +4612,8 @@ static int g_pos_reconcile_release_height GUARDED_BY(::cs_main) = -1;
 // to see WHY a fork was not adopted — but it must not flood the log either.
 static uint256 g_pos_final_gate_logged GUARDED_BY(::cs_main);
 static uint256 g_pos_reconcile_release_hash GUARDED_BY(::cs_main);
-// The finalized height when the release was granted. The release answers "our
-// finalized branch is abandoned"; once that branch is finalized further, it is
-// not, and the release is withdrawn.
-static int g_pos_reconcile_release_final_height GUARDED_BY(::cs_main) = -1;
+// The finalized block the release was granted against.
+static uint256 g_pos_reconcile_release_final_hash GUARDED_BY(::cs_main);
 // Steady-clock seconds at the last advance of the finality point (0 = never).
 static std::atomic<int64_t> g_pos_final_advance_steady{0};
 
@@ -4639,14 +4638,6 @@ void PosStampFinalAdvanceNow()
     g_pos_final_advance_steady.store(now, std::memory_order_relaxed);
 }
 
-void PosSetReconcileRelease(int height, const uint256& hash)
-{
-    AssertLockHeld(::cs_main);
-    g_pos_reconcile_release_height = height;
-    g_pos_reconcile_release_hash = hash;
-    g_pos_reconcile_release_final_height = g_pos_immediate_final_height;
-}
-
 //! Withdraw the reconciliation release, if any.
 static void PosRevokeReconcileRelease(const char* why) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
@@ -4655,7 +4646,93 @@ static void PosRevokeReconcileRelease(const char* why) EXCLUSIVE_LOCKS_REQUIRED(
               g_pos_reconcile_release_hash.ToString(), g_pos_reconcile_release_height, why);
     g_pos_reconcile_release_height = -1;
     g_pos_reconcile_release_hash.SetNull();
-    g_pos_reconcile_release_final_height = -1;
+    g_pos_reconcile_release_final_hash.SetNull();
+}
+
+//! Whether `p` lies above the Bitcoin checkpoint floor as it stands now, with
+//! the accept-time exception: a floor whose own block has failed does not hold.
+static bool PosAboveCheckpointFloor(const BlockManager& blockman, const CBlockIndex* p) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    int height = -1;
+    uint256 hash;
+    if (!GetPosFinalizedCheckpoint(height, hash)) return true;
+    const CBlockIndex* const floor = blockman.LookupBlockIndex(hash);
+    if (floor && (floor->nStatus & BLOCK_FAILED_MASK)) return true;
+    const CBlockIndex* const at = p->GetAncestor(height);
+    return at && at->GetBlockHash() == hash;
+}
+
+//! Whether the standing release still holds: finality has only fallen along the
+//! released block's own history (as the reorganization disconnects it), never
+//! moved anywhere else, and the evidence is above the checkpoint floor as it is now.
+static bool PosReconcileReleaseHolds(const BlockManager& blockman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    if (g_pos_reconcile_release_height < 0) return false;
+    const CBlockIndex* const released = blockman.LookupBlockIndex(g_pos_reconcile_release_final_hash);
+    const CBlockIndex* const evidence = blockman.LookupBlockIndex(g_pos_reconcile_release_hash);
+    if (!released || !evidence) return false;
+    if (g_pos_immediate_final_height >= 0) {
+        const CBlockIndex* const at = released->GetAncestor(g_pos_immediate_final_height);
+        if (!at || at->GetBlockHash() != g_pos_immediate_final_hash) return false;
+    }
+    return PosAboveCheckpointFloor(blockman, evidence);
+}
+
+bool PosTryReconcileRelease(ChainstateManager& chainman, const uint256& judged_final, const PosRivalVerdict& verdict, std::string& why)
+{
+    AssertLockHeld(::cs_main);
+    CChainState& chainstate = chainman.ActiveChainstate();
+    const CBlockIndex* const tip = chainstate.m_chain.Tip();
+    const CBlockIndex* const final_block = chainman.m_blockman.LookupBlockIndex(judged_final);
+    const CBlockIndex* const evidence = verdict.certified;
+    const auto refuse = [&why](const char* reason) {
+        why = reason;
+        return false;
+    };
+    // (1) The finalized point is still the block judged, active and not failed.
+    if (g_pos_immediate_final_height < 0 || g_pos_immediate_final_hash != judged_final || !final_block ||
+        (final_block->nStatus & BLOCK_FAILED_MASK) || !chainstate.m_chain.Contains(final_block)) {
+        return refuse("the finalized point is no longer the block judged");
+    }
+    // (2) No finality advance for the whole patience.
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (PosGetFinalAdvanceSteadyTime() == 0 || now - PosGetFinalAdvanceSteadyTime() < g_pos_reconcile_patience) {
+        return refuse("finality advanced within the patience");
+    }
+    // (3) A rival at the required depth.
+    if (!evidence || chainstate.m_chain.Contains(evidence) || evidence->GetAncestor(final_block->nHeight) == final_block ||
+        evidence->nHeight < final_block->nHeight + g_pos_reconcile_min_depth) {
+        return refuse("the evidence is not a rival at the required depth");
+    }
+    // (4) Every block from the fork to the evidence is the one the walk
+    // validated: same body (by its position on disk), its data here, not failed.
+    size_t i = 0;
+    for (const CBlockIndex* p = evidence; !chainstate.m_chain.Contains(p); p = p->pprev, ++i) {
+        if (i >= verdict.path.size() || verdict.path[i].first != p) return refuse("the evidence's branch is not the one validated");
+        if (!(p->nStatus & BLOCK_HAVE_DATA) || (p->nStatus & BLOCK_FAILED_MASK)) {
+            return refuse("a block of the evidence's branch has failed or lost its data");
+        }
+        if (!(p->GetBlockPos() == verdict.path[i].second)) return refuse("a block of the evidence's branch has another body than the one validated");
+    }
+    if (i != verdict.path.size()) return refuse("the evidence's branch is not the one validated");
+    // (5) Above the checkpoint floor as it is now.
+    if (!PosAboveCheckpointFloor(chainman.m_blockman, evidence)) return refuse("the evidence lies below the checkpoint floor");
+    // (6) It out-ranks the tip, so the release moves the node now.
+    if (!CBlockIndexWorkComparator()(tip, evidence)) return refuse("the evidence does not out-rank the tip");
+    g_pos_reconcile_release_height = evidence->nHeight;
+    g_pos_reconcile_release_hash = evidence->GetBlockHash();
+    g_pos_reconcile_release_final_hash = judged_final;
+    chainstate.ReaddBlockIndexCandidates();
+    return true;
+}
+
+bool PosReconcileReleaseUnfinished(ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    if (g_pos_reconcile_release_height < 0) return false;
+    PosRevokeReconcileRelease("the activation did not reach the evidence");
+    chainman.ActiveChainstate().ReaddBlockIndexCandidates();
+    return true;
 }
 
 int64_t g_pos_finality_delay_ms = DEFAULT_POS_FINALITY_DELAY_MS;
@@ -4867,7 +4944,9 @@ static void PosAnnounceStallEscapeCertificate(const CChainState& chainstate, con
 //! One pass takes the rival branches present when it starts, highest fork
 //! first, so the base state only moves down the active chain and the active
 //! blocks are undone once per pass. Each branch is then walked from its fork.
-//! cs_main is held for one block at a time. Runs in the watcher thread.
+//! cs_main is held for one step at a time: one block, or one scan of the block
+//! index. Runs in the watcher thread. It only proposes evidence; the release is
+//! decided in PosTryReconcileRelease.
 //!
 //! A peer with no stake can delay a heal, by what it has stored: a forged block
 //! on a real prefix costs one walk of that prefix, and a branch sent with bad
@@ -4911,6 +4990,7 @@ class PosRivalVerifier
     int m_next_height{0};
     // What outlives a pass.
     const CBlockIndex* m_verified{nullptr};
+    std::vector<std::pair<const CBlockIndex*, FlatFilePos>> m_verified_path;
     size_t m_scan_skip{0};             //!< where the next scan resumes when one pass cannot take them all
     int64_t m_next_scan{0};
     bool m_rival_seen{false};
@@ -4939,17 +5019,16 @@ class PosRivalVerifier
         m_base_at = nullptr;
     }
 
-    //! The checkpoint floor binds a branch stored before the floor rose too. As
-    //! at accept time, a floor whose own block has failed no longer holds.
-    static bool AboveFloor(ChainstateManager& chainman, const CBlockIndex* p) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    //! Keep the walk's coins out of the node's own coins cache: a scratch view
+    //! reads through it, and every coin read would otherwise stay cached there.
+    static void UncacheBlockCoins(CCoinsViewCache& tip, const CBlock& block)
     {
-        int height = -1;
-        uint256 hash;
-        if (!GetPosFinalizedCheckpoint(height, hash)) return true;
-        const CBlockIndex* const floor = chainman.m_blockman.LookupBlockIndex(hash);
-        if (floor && (floor->nStatus & BLOCK_FAILED_MASK)) return true;
-        const CBlockIndex* const at = p->GetAncestor(height);
-        return at && at->GetBlockHash() == hash;
+        for (const CTransactionRef& tx : block.vtx) {
+            for (const CTxIn& in : tx->vin) {
+                if (!in.m_is_pegin) tip.Uncache(in.prevout);
+            }
+            for (size_t n = 0; n < tx->vout.size(); ++n) tip.Uncache(COutPoint(tx->GetHash(), n));
+        }
     }
 
     void Scan(ChainstateManager& chainman, CChainState& chainstate, int final_height, const uint256& final_hash, int required_height)
@@ -4963,7 +5042,7 @@ class PosRivalVerifier
         for (const auto& [hash, p] : chainman.m_blockman.m_block_index) {
             if (p->nHeight < required_height || (p->nStatus & BLOCK_FAILED_MASK) || !p->HaveTxsDownloaded()) continue;
             if (chainstate.m_chain.Contains(p) || p->GetAncestor(final_height) == finalized) continue;
-            if (!AboveFloor(chainman, p)) continue;
+            if (!PosAboveCheckpointFloor(chainman.m_blockman, p)) continue;
             m_rival_seen = true;
             if (seen++ < m_scan_skip || found.size() >= MAX_BLOCKS_PER_PASS) continue;
             found.push_back(p);
@@ -4999,6 +5078,7 @@ class PosRivalVerifier
         }
         PosRevertBlockStake(block, undo, m_base_at->nHeight);
         if (SupervisionActive(m_base_at->nHeight)) SupervisionRevertBlock(block, undo);
+        UncacheBlockCoins(chainstate.CoinsTip(), block);
         m_base_at = m_base_at->pprev;
         return true;
     }
@@ -5011,6 +5091,11 @@ class PosRivalVerifier
         CBlockIndex* const tip = m_queue.front().tip;
         CBlockIndex* const p = tip->GetAncestor(m_next_height);
         const uint256 hash = p->GetBlockHash();
+        if (p->nStatus & BLOCK_FAILED_MASK) {
+            m_why = strprintf("block %s is marked invalid here", hash.ToString());
+            NextBranch();
+            return nullptr;
+        }
         CBlock block;
         if (!(p->nStatus & BLOCK_HAVE_DATA) || !ReadBlockFromDisk(block, p, consensus)) {
             m_why = strprintf("the body of block %s is not here", hash.ToString());
@@ -5025,6 +5110,13 @@ class PosRivalVerifier
         // CheckPosStakeRules verifies every BLS registration in a block before
         // it looks at the leader, so a block from a key with no stake could
         // still buy hundreds of pairings under cs_main. Refuse that one first.
+        // A peg-in the parent chain has not buried deep enough yet stalls a real
+        // connection without failing it (ConnectTip): not evidence yet either.
+        if (!CheckPeginRipeness(block, GetValidFedpegScripts(p, consensus, false))) {
+            m_why = strprintf("block %s at height %d has a peg-in that is not ripe yet", hash.ToString(), p->nHeight);
+            NextBranch();
+            return nullptr;
+        }
         const std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(block.proof.challenge);
         if (parts && m_stake->GetWeight(parts->leader) == 0) {
             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pos-leader-not-staker", "block leader has no registered stake");
@@ -5036,6 +5128,7 @@ class PosRivalVerifier
                 if (SupervisionActive(p->nHeight)) SupervisionApplyBlock(block, undo);
             }
         }
+        UncacheBlockCoins(chainstate.CoinsTip(), block);
         if (!connected) {
             m_why = strprintf("block %s at height %d: %s", hash.ToString(), p->nHeight, state.ToString());
             // Refused: the body goes, as ConnectTip drops a bad certificate, so
@@ -5049,12 +5142,11 @@ class PosRivalVerifier
             NextBranch();
             return nullptr;
         }
-        // More work than the tip as well: the release then moves the node at
-        // once. One that stood while the node stayed put would outlive a
-        // checkpoint floor or a finalized block that rose in the meantime.
+        // Out-ranking the tip as well, by fork choice's own comparator: the
+        // release then moves the node at once.
         const int signers = PosCertificateMembers(block);
         if (p->nHeight >= required_height && (signers > 0 ? signers : (int)p->m_pos_countersigs) >= quorum &&
-            p->nChainWork > chainstate.m_chain.Tip()->nChainWork) {
+            CBlockIndexWorkComparator()(chainstate.m_chain.Tip(), p)) {
             return p;
         }
         if (++m_next_height > tip->nHeight) NextBranch();
@@ -5077,9 +5169,11 @@ class PosRivalVerifier
             // Still the evidence only while every block under it still stands.
             const CBlockIndex* v = m_verified;
             while (v && !chainstate.m_chain.Contains(v) && (v->nStatus & BLOCK_HAVE_DATA) && !(v->nStatus & BLOCK_FAILED_MASK)) v = v->pprev;
-            if (v && chainstate.m_chain.Contains(v) && m_verified->nChainWork > chainstate.m_chain.Tip()->nChainWork &&
-                AboveFloor(chainman, m_verified)) {
+            const CBlockIndex* const first = m_verified_path.empty() ? nullptr : m_verified_path.back().first;
+            if (v && first && v == first->pprev && CBlockIndexWorkComparator()(chainstate.m_chain.Tip(), m_verified) &&
+                PosAboveCheckpointFloor(chainman.m_blockman, m_verified)) {
                 out.certified = m_verified;
+                out.path = m_verified_path;
                 return false;
             }
             m_verified = nullptr;
@@ -5118,8 +5212,15 @@ class PosRivalVerifier
         }
         if (CBlockIndex* const evidence = ConnectNext(chainstate, consensus, required_height)) {
             m_verified = evidence;
+            m_verified_path.clear();
+            for (const CBlockIndex* q = evidence; !chainstate.m_chain.Contains(q); q = q->pprev) {
+                m_verified_path.emplace_back(q, q->GetBlockPos());
+            }
+            LogPrintf("PoS finality reconciliation: rival block %s (height %d) validated from the fork at height %d\n",
+                      evidence->GetBlockHash().ToString(), evidence->nHeight, evidence->nHeight - (int)m_verified_path.size());
             DropPass();
             out.certified = evidence;
+            out.path = m_verified_path;
             return false;
         }
         return true;
@@ -5133,6 +5234,7 @@ public:
         PosRivalVerdict out;
         int steps{0};
         int64_t longest_hold_us{0};
+        size_t coins_cache{0};
         while (!ShutdownRequested()) {
             bool more;
             {
@@ -5140,14 +5242,16 @@ public:
                 const int64_t start{GetTimeMicros()};
                 more = Step(chainman, final_height, final_hash, required_height, out);
                 longest_hold_us = std::max(longest_hold_us, GetTimeMicros() - start);
+                coins_cache = chainman.ActiveChainstate().CoinsTip().DynamicMemoryUsage();
             }
             ++steps;
             if (!more || std::chrono::steady_clock::now() >= deadline) break;
+            if (g_pos_reconcile_steps_per_poll > 0 && steps >= g_pos_reconcile_steps_per_poll) break;
             // Let whoever waits for cs_main have it.
             UninterruptibleSleep(std::chrono::milliseconds{1});
         }
-        LogPrint(BCLog::VALIDATION, "PoS reconciliation walk: %d steps, longest cs_main hold %d us, %u branches queued\n",
-                 steps, longest_hold_us, (unsigned)m_queue.size());
+        LogPrint(BCLog::VALIDATION, "PoS reconciliation walk: %d steps, longest cs_main hold %d us, %u branches queued, node coins cache %u kB\n",
+                 steps, longest_hold_us, (unsigned)m_queue.size(), (unsigned)(coins_cache / 1000));
         out.rival_seen = out.certified != nullptr || m_rival_seen;
         if (!out.certified) out.why = m_why;
         return out;
@@ -5391,14 +5495,14 @@ void CChainState::UpdateTip(const CBlockIndex* pindexNew)
             if (anc && anc->GetBlockHash() == g_pos_reconcile_release_hash) {
                 g_pos_reconcile_release_height = -1;
                 g_pos_reconcile_release_hash.SetNull();
-                g_pos_reconcile_release_final_height = -1;
+                g_pos_reconcile_release_final_hash.SetNull();
             }
         }
-        // Not consumed, and our own branch was finalized further since the
-        // release: it was not abandoned after all, so finality protects it again.
-        if (g_pos_reconcile_release_height >= 0 &&
-            g_pos_immediate_final_height > g_pos_reconcile_release_final_height) {
-            PosRevokeReconcileRelease("the local finalized branch advanced again");
+        // Not consumed, and finality moved off the released block's history or
+        // the checkpoint floor rose above the evidence's fork: finality protects
+        // this node's branch again.
+        if (g_pos_reconcile_release_height >= 0 && !PosReconcileReleaseHolds(m_blockman)) {
+            PosRevokeReconcileRelease("the finalized point or the checkpoint floor moved");
         }
     }
 
@@ -5877,7 +5981,7 @@ bool CChainState::PosFinalityGateRefuses(const CBlockIndex* pindex) const
     // Finality reconciliation may have released the point for this branch.
     if (g_pos_reconcile_release_height >= 0 && pindex->nHeight >= g_pos_reconcile_release_height) {
         const CBlockIndex* rel = pindex->GetAncestor(g_pos_reconcile_release_height);
-        if (rel && rel->GetBlockHash() == g_pos_reconcile_release_hash) return false;
+        if (rel && rel->GetBlockHash() == g_pos_reconcile_release_hash && PosReconcileReleaseHolds(m_blockman)) return false;
     }
     return true;
 }
@@ -6044,13 +6148,14 @@ bool CChainState::ActivateBestChainStep(BlockValidationState& state, CBlockIndex
         for (CBlockIndex* pindexConnect : reverse_iterate(vpindexToConnect)) {
             if (!ConnectTip(state, pindexConnect, pindexConnect == pindexMostWork ? pblock : std::shared_ptr<const CBlock>(), connectTrace, disconnectpool, fStall, fBlocksDisconnected)) {
                 if (state.IsInvalid()) {
-                    // SEQUENTIA: the released rival branch does not connect. The
-                    // monitor judged it certified from its headers, which a
-                    // forger can fake; now that it has failed, finality must
-                    // protect our branch again, and the monitor wait out its
+                    // SEQUENTIA: a block on the way to the released evidence does
+                    // not connect. The monitor validated that path on scratch
+                    // state, so its body or its context changed since; finality
+                    // protects our branch again, and the monitor waits out its
                     // full patience before it may release anything else.
-                    if (g_pos_reconcile_release_height >= 0 && pindexConnect->nHeight >= g_pos_reconcile_release_height &&
-                        pindexConnect->GetAncestor(g_pos_reconcile_release_height)->GetBlockHash() == g_pos_reconcile_release_hash) {
+                    const CBlockIndex* const released = g_pos_reconcile_release_height >= 0
+                        ? m_blockman.LookupBlockIndex(g_pos_reconcile_release_hash) : nullptr;
+                    if (released && released->GetAncestor(pindexConnect->nHeight) == pindexConnect) {
                         PosRevokeReconcileRelease("a block of the released branch failed to connect");
                         PosStampFinalAdvanceNow();
                     }
