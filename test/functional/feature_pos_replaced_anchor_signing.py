@@ -11,6 +11,10 @@ rebuild skips the contest back-off and anchors at the best tip, on a chain that
 holds another block at A's height, and Bitcoin returning leaves no two
 certificates on one history.
 
+Then Bitcoin moves to a shorter branch. A block anchored below the replaced
+anchor's height is refused while it is that anchor's ancestor, and signed at
+once when the replaced anchor's own chain holds another block there.
+
 Topology: node0 = parent ("Bitcoin"); node1 = the member, holding the three
 stakers; node2 = a builder that never saw X and anchors one block behind the tip.
 """
@@ -154,6 +158,45 @@ class PosReplacedAnchorSigningTest(BitcoinTestFramework):
         parent.reconsiderblock(b_first)
         self.wait_until(lambda: member.getblockcount() >= h and member.getblockhash(h) == x, timeout=60)
         assert not self.on_one_history(self.anchor(member, x), self.anchor(member, y))
+
+        self.log.info("X2 is certified on A2, the second of two new Bitcoin blocks A1, A2")
+        self.mine_parent(2)
+        a2_height = parent.getblockcount()
+        a2 = parent.getbestblockhash()
+        a1 = parent.getblockhash(a2_height - 1)
+        # The builder takes the member's chain, leaving its own block on the fork block.
+        builder.invalidateblock(on_fork)
+        for height in range(1, member.getblockcount() + 1):
+            builder.submitblock(member.getblock(member.getblockhash(height), 0))
+        self.wait_until(lambda: builder.getbestblockhash() == member.getbestblockhash(), timeout=60)
+        x2 = self.mint(member)
+        h2 = member.getblockcount()
+        assert_equal(self.anchor(member, x2), (a2_height, a2))
+        on_a1 = self.mint(builder)
+        assert_equal(builder.getblockcount(), h2)
+        assert_equal(self.anchor(builder, on_a1), (a2_height - 1, a1))
+        raw_on_a1 = builder.getblock(on_a1, 0)
+
+        self.log.info("Negative: A2 removed, nothing replaces it; a block on A1, an ancestor of A2, is refused")
+        parent.invalidateblock(a2)
+        self.wait_until(lambda: member.getblockcount() == h2 - 1, timeout=60)
+        for _ in range(2):
+            try:
+                member.recertifyposblock(raw_on_a1, wif, [wif])
+                raise AssertionError("signed a block anchored on an ancestor of the replaced anchor")
+            except JSONRPCException as e:
+                assert "can share a Bitcoin history" in e.error["message"], e.error["message"]
+            time.sleep(1)
+
+        self.log.info("Positive: A1 and A2 replaced by one block B1, so Bitcoin is shorter; B1 is not on A2's chain")
+        parent.invalidateblock(a1)
+        self.mine_parent(1)
+        assert_equal(parent.getblockcount(), a2_height - 1)
+        b1 = parent.getbestblockhash()
+        y2 = self.mint(member)
+        assert_equal(self.anchor(member, y2), (a2_height - 1, b1))
+        assert member.getblockheader(y2)["poscertified"]
+        assert not self.on_one_history(self.anchor(member, x2), self.anchor(member, y2))
 
 
 if __name__ == '__main__':

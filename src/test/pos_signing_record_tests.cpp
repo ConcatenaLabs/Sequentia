@@ -395,11 +395,17 @@ BOOST_AUTO_TEST_CASE(the_check_escapes_after_one_round_and_binds_again_after_a_r
     BOOST_CHECK(!c.ok);
     BOOST_CHECK(c.bound == Hash32(0x01));
     BOOST_CHECK(PosSigningCheckNow(z, 30000 + round).ok);
-    // A new block anchored on A itself is below Y's replaced anchor, so it could
-    // be an ancestor of it: with X's round over, Y still refuses it.
-    c = PosSigningCheckNow(Anchored(PosSignKind::SHARE, 40, 0x0a, 0xa1, 500), 30000 + round);
+    // A new block anchored on A itself is below Y's replaced anchor. Y was
+    // signed off A's branch (its chain holds B at 500), so A is not Y's
+    // ancestor: Y does not refuse it, and with X's round over it is free. Had
+    // the daemon no header for Y's anchor, Y would refuse it.
+    g_ancestors[{Hash32(0xa2), 500}] = Hash32(0xb2);
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 40, 0x0a, 0xa1, 500), 30000 + round).ok);
+    g_no_header.insert(Hash32(0xa2));
+    c = PosSigningCheckNow(Anchored(PosSignKind::SHARE, 40, 0x0b, 0xa1, 500), 30000 + round);
     BOOST_CHECK(!c.ok);
     BOOST_CHECK(c.bound == Hash32(0x02));
+    g_no_header.clear();
     // X itself again is free throughout.
     BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 40, 0x01, 0xa1, 500), 30000).ok);
     // A restart forgets every escape: X binds again after it too.
