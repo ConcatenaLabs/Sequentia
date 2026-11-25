@@ -997,22 +997,49 @@ full-quorum certificate strictly above the local finalized height (never a
 same-height comparison), anchored at/below the currently uncontested parent
 height and above the Bitcoin checkpoint floor, after the local branch has
 received no certified extension for `-posreconcilepatience`. The local blocks
-are not invalidated - they become valid-but-inactive history. A seat count in a
-header proves nothing, and a certificate means something only against the stake
-state its parent leaves, which the blocks below it determine. So before it
-releases, the monitor runs the ordinary block validation over the rival branch,
-from the fork up to the first block at the required depth with a full quorum and
-more work than the node's tip, on scratch copies of the coins and the stake and
-supervision registries. It holds the main lock for one block at a time and spends
-at most a second per watcher poll; how far the rival is ahead of that block costs
-nothing. A refused body is dropped, and can arrive again with its real
-certificate; the block is not marked invalid. A peer with no stake cannot cause a
-release, but it can delay a heal in proportion to the forged or corrupted blocks
-it has stored. A branch the monitor cannot judge (a body or undo data missing, as
-on a node pruned below the fork, or more coins to hold than `-dbcache` allows)
-releases nothing, and the node stays where it is. Forging the release evidence therefore requires a committee quorum
-(a stake majority), so no new attacker class; the majority side never releases,
-so convergence is one-way. Relatedly, the escaping-stall relaxation
+are not invalidated - they become valid-but-inactive history.
+
+A seat count in a header proves nothing, and a certificate means something only
+against the stake state its parent leaves, which the blocks below it determine.
+So the monitor first runs the ordinary block validation, peg-in ripeness
+included, over the rival branch on scratch copies of the coins and the stake and
+supervision registries, from the fork up to the first block at the required
+depth that carries a full quorum and out-ranks the node's tip by fork choice's
+own comparator: the *evidence*. How far the rival is ahead of the evidence costs
+the walk nothing. The walk holds the main lock for one step at a time - one
+block's validation (which for a block below quorum asks the Bitcoin daemon for
+two median times, as ordinary connection does) or one scan of the block index -
+starts no new step once a poll has spent a second on it, and keeps the coins it
+reads out of the node's own coins cache. A refused body is dropped, and can
+arrive again with its real certificate; the block is not marked invalid.
+
+The settled-anchor conditions are then asked about the evidence's own anchor,
+with no lock held, and every other condition is evaluated again from current
+state in the one lock hold that sets the release: the finalized point is still
+the block judged; the patience has run; every block from the fork to the
+evidence is the body that was validated, still present and not failed; the
+evidence lies above the checkpoint floor as it is now; it out-ranks the tip. The
+release names the finalized block and the evidence. It lets fork choice leave the
+finalized block for a branch through the evidence only while finality has not
+moved off that block's own history and the floor has not risen above the fork,
+and it is withdrawn as soon as either changes, or when the activation it
+triggers does not reach the evidence. Fork choice then settles under the
+restored gate: once the reorganization has disconnected the released block, the
+node may go back to its own branch or stay on the part of the rival already
+connected, and a rival block that became final meanwhile holds like any
+finalized block. Above the evidence, ordinary fork choice and block validation
+decide.
+Because the anchors are judged on the evidence, blocks above it may still sit on
+contested Bitcoin heights; those answer to ordinary fork choice and the anchor
+watcher.
+
+A peer with no stake cannot cause a release, but it can delay a heal in
+proportion to the forged or corrupted blocks it has stored. A branch the monitor
+cannot judge (a body or undo data missing, as on a node pruned below the fork,
+or more coins to hold than `-dbcache` allows) releases nothing, and the node
+stays where it is. Forging the release evidence therefore requires a committee
+quorum (a stake majority), so no new attacker class; the majority side never
+releases, so convergence is one-way. Relatedly, the escaping-stall relaxation
 now also requires one parent-chain block interval of *median-time-past*
 between the sub-quorum block's anchor and its parent's
 (`-posescapestallmtpgap`): an anchor *height* gap alone is met within seconds

@@ -327,6 +327,8 @@ BASE_SCRIPTS = [
     'feature_pos_certified_stall_quorum.py',
     'feature_pos_stall_cert_upgrade.py',
     'feature_pos_reconcile_verified.py',
+    'feature_pos_reconcile_release.py',
+    'feature_pos_reconcile_pruned.py',
     'feature_pos_replaced_anchor_signing.py',
     'feature_pos_ancestry_verified_links.py',
     'feature_pos_below_quorum_after_round.py',
