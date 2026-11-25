@@ -1009,26 +1009,37 @@ own comparator: the *evidence*. How far the rival is ahead of the evidence costs
 the walk nothing. The walk holds the main lock for one step at a time - one
 block's validation (which for a block below quorum asks the Bitcoin daemon for
 two median times, as ordinary connection does) or one scan of the block index -
-starts no new step once a poll has spent a second on it, and keeps the coins it
-reads out of the node's own coins cache. A refused body is dropped, and can
-arrive again with its real certificate; the block is not marked invalid.
+starts no new step once a poll has spent a second on it, and takes the coins it
+reads back out of the node's own coins cache (clean entries only; peg-in
+spentness entries stay, one per peg-in read, which needs a chain with a parent
+chain and so never arises on `test` or `sequentia`). A refused body is dropped,
+and can arrive again with its real certificate; the block is not marked invalid.
 
 The settled-anchor conditions are then asked about the evidence's own anchor,
 with no lock held, and every other condition is evaluated again from current
-state in the one lock hold that sets the release: the finalized point is still
-the block judged; the patience has run; every block from the fork to the
+state in the one lock hold that sets the release. The Bitcoin answers can go
+stale in between: if Bitcoin replaces the evidence's anchor then, the node leaves
+its finalized block for the evidence anyway and can end final on a rival block,
+until the anchor watcher's next pass drops whatever lost its anchor.
+The conditions read in the hold are: the finalized point is still the block
+judged; the patience has run; every block from the fork to the
 evidence is the body that was validated, still present and not failed; the
 evidence lies above the checkpoint floor as it is now; it out-ranks the tip. The
 release names the finalized block and the evidence. It lets fork choice leave the
 finalized block for a branch through the evidence only while finality has not
 moved off that block's own history and the floor has not risen above the fork,
 and it is withdrawn as soon as either changes, or when the activation it
-triggers does not reach the evidence. Fork choice then settles under the
-restored gate: once the reorganization has disconnected the released block, the
-node may go back to its own branch or stay on the part of the rival already
-connected, and a rival block that became final meanwhile holds like any
-finalized block. Above the evidence, ordinary fork choice and block validation
-decide.
+triggers does not reach the evidence; the monitor withdraws it on every exit
+from the call that set it. The gate does not read the path's failure flags:
+candidate selection refuses a failed block on the path, and the release is
+refused if one is failed when it is set. When the activation stops short of the
+evidence, fork choice settles under the restored gate. Once the reorganization
+has disconnected the released block, finality has fallen with it, so the node
+may go back to its own branch (which re-finalizes it and restarts the
+patience), stay on the part of the rival already connected, or take another
+valid branch that out-ranks both; a rival block that became final meanwhile
+holds like any finalized block. Above the evidence, ordinary fork choice and
+block validation decide.
 Because the anchors are judged on the evidence, blocks above it may still sit on
 contested Bitcoin heights; those answer to ordinary fork choice and the anchor
 watcher.
