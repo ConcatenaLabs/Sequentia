@@ -1312,7 +1312,12 @@ signed until the escaping-stall evidence holds for that parent - the Bitcoin
 anchor gap of §5 together with the median-time-past gap of §6, the same
 evidence consensus accepts for a sub-quorum block - and it asks its peers for
 X's certificate while it waits. The cut-off minority waits out the partition; the
-majority side never waits.
+majority side never waits. If Bitcoin replaced X's anchor, the arm frees the
+member as the lock does at X's own height: only for a block at H+1 that cannot
+stand on a Bitcoin history where X stands, anchored at least as high as the
+replaced anchor on a chain holding another block there. A block at H+1 that
+could share that history waits like any other, for the parent's finality or the
+escaping-stall evidence.
 
 That wait applies only to a parent that is not final. A quorum-certified parent
 is final on the node once its observation window has passed (§6), and from then

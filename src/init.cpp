@@ -1793,8 +1793,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // The signing check judges each signed block's Bitcoin anchor, on a
         // node that watches Bitcoin (g_validate_anchor can be turned off later
         // in the start, so it is read at each judgement). A replaced anchor
-        // releases at once, so it is believed only from the daemon's answer in
-        // this check (CheckMainchainAnchorsFresh), within the check's bound.
+        // releases at once, for a block on another Bitcoin branch, so it is
+        // believed only from the daemon's answer in this check
+        // (CheckMainchainAnchorsFresh), within the check's bound.
         PosSigningSetAnchorJudge([](const std::vector<std::pair<uint32_t, uint256>>& anchors)
                                      -> std::optional<std::vector<PosAnchorStanding>> {
             if (!g_validate_anchor) return std::nullopt;

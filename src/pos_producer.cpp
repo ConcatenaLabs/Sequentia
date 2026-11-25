@@ -1140,7 +1140,8 @@ int64_t PosProducer::Step()
     // block there (and has since lost its peers), in this run or before its
     // restart (the signing record), must not now certify a different block of
     // its own at the same height: its seats would have signed two blocks at one
-    // height. A block whose Bitcoin anchor was replaced holds nothing.
+    // height. A block whose Bitcoin anchor was replaced is left to the signing
+    // gate below, which frees it only for a block on another Bitcoin branch.
     if (PosSigningSignedAt(tip->nHeight + 1)) return POS_PRODUCER_POLL_MS;
 
     // Due now: assemble, sign, submit. The remaining keys serve as committee
@@ -1906,7 +1907,8 @@ int64_t PosProducer::DriveRound()
         // The block this member signed at the parent's height, other than the
         // parent, that still binds (the signing check, pos_signing_record.h):
         // its anchor stands or is not judged yet, and it has not escaped.
-        const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(), now);
+        const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(),
+                                                                     PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), now);
         // Read before the gossip lock is taken: finality takes cs_main.
         const bool parent_final = rival && !rival->undecided && PosIsImmediatelyFinal(m_chainman, tip);
         bool ancestry_hold = false;
@@ -1956,8 +1958,8 @@ int64_t PosProducer::DriveRound()
     // round-trip away) and waits ONE grace round; only silence releases the
     // re-vote. With every signer of X held this way, a rival cannot reach
     // quorum while X can still certify. A block whose anchor Bitcoin replaced
-    // holds nothing; one whose anchor returned holds again, with a new query
-    // and a new round.
+    // holds only a block that could stand on a Bitcoin history with it; one
+    // whose anchor returned holds again, with a new query and a new round.
     if (want_sign) {
         const PosSignCheck check = PosSigningCheckNow(
             PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), now);

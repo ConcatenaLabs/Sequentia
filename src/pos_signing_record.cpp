@@ -1194,14 +1194,16 @@ bool PosSigningGate::Record()
     return ok;
 }
 
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, int64_t now_ms)
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms)
 {
     PosAnchorJudge judge;
+    PosAnchorAncestorReader ancestor;
     PosIndexJudge index;
     std::vector<std::pair<uint256, Held>> held;
     {
         LOCK(g_mutex);
         judge = g_judge;
+        ancestor = g_ancestor;
         index = g_index;
         auto at = g_held.find(height);
         if (at == g_held.end()) return std::nullopt;
@@ -1210,6 +1212,15 @@ std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except
         }
     }
     const std::vector<Verdict> verdicts = JudgeAll(judge, index, held);
+    // As at the block's own height (RunCheck): a block whose anchor Bitcoin
+    // replaced frees the member only for a block to sign that cannot share a
+    // Bitcoin history with it. Asked with no record lock held: it may wait for
+    // the daemon.
+    std::vector<bool> other_branch(held.size(), false);
+    for (size_t i = 0; i < held.size(); ++i) {
+        if (verdicts[i].ignored || verdicts[i].anchor != PosAnchorStanding::GONE) continue;
+        other_branch[i] = CannotShareHistory(to_sign, verdicts[i].gone, ancestor);
+    }
     std::optional<PosBoundBlock> out;
     std::vector<uint256> queries;
     {
@@ -1222,7 +1233,7 @@ std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except
             Held& h = it->second;
             const Verdict& v = verdicts[i];
             if (v.ignored) continue;
-            if (v.anchor == PosAnchorStanding::GONE) {
+            if (v.anchor == PosAnchorStanding::GONE && other_branch[i]) {
                 h.state = "anchor gone";
                 h.escaped = false;
                 h.grace_start_ms = 0;

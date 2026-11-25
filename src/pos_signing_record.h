@@ -167,7 +167,8 @@ enum class PosAnchorStanding {
  *  entries loaded from the disk bind nothing: such a node cannot tell a
  *  replaced anchor from a standing one. An entry invalid on the node escapes
  *  after one round either way.
- *  GONE releases a block at once, so it must be the daemon's answer in this
+ *  GONE releases a block at once for a block that cannot share a Bitcoin
+ *  history with it, so it must be the daemon's answer in this
  *  check, never a remembered one (init: CheckMainchainAnchorsFresh); STANDS
  *  may come from what the node remembers, since it only ever holds more (a
  *  remembered STANDS lasts until the anchor watcher's next tick, so that is
@@ -300,17 +301,19 @@ private:
  *  runs it again. */
 PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t now_ms, int tip_height = -1, const uint256& tip_hash = uint256());
 
-/** A block this node signed at `height`, other than `except`, that binds now
- *  (anchor standing or undecided, not escaped). Starts its grace and its
- *  certificate query when they have not started. For the producer's ancestry
- *  arm. */
+/** A block this node signed at `height`, other than `except`, that binds the
+ *  signing of `to_sign` at the next height now: its anchor stands or is
+ *  undecided and it has not escaped, or its anchor was replaced and `to_sign`
+ *  can still stand on a Bitcoin history where it stands (the same test as at
+ *  its own height). Starts its grace and its certificate query when they have
+ *  not started. For the producer's ancestry arm. */
 struct PosBoundBlock {
     uint256 hash;
     int64_t grace_start_ms{0};
     bool undecided{false};
     bool certified{false};
 };
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, int64_t now_ms);
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms);
 
 /** Whether this node signed a block at `height` whose anchor has not been
  *  replaced (escaped or not): it then never produces alone there. */
