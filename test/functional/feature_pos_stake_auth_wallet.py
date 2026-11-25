@@ -20,8 +20,9 @@ seconds apart. Under those settings:
     someone else's for 12;
   * a withdrawal does not sign for a BLS key the wallet cannot derive, and a delegated
     controller's withdrawal is not refused on behalf of a seat it does not hold;
-  * a registration or withdrawal that waits past its expiry leaves the mempool, cannot be
-    bumped, and is issued again;
+  * a registration or withdrawal that waits past its expiry leaves the mempool and cannot
+    be bumped; the wallet says why, gives its coins back without an abandon, and the
+    operation is issued again;
   * bonding and delegating in one step carries one statement and relays.
 """
 
@@ -136,6 +137,18 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
     def bls_of(self, pub):
         return self.nodes[0].getstakerinfo(True).get(pub, {}).get("blspubkey", "")
 
+    def spendable(self, wallet):
+        trusted = wallet.getbalances()["mine"]["trusted"]
+        return trusted.get("bitcoin", trusted.get(self.nodes[0].getsidechaininfo()["pegged_asset"], 0))
+
+    def wait_for_refusal(self, wallet, txid, reason):
+        """The wallet rechecks a transaction the node no longer holds every 20 seconds of node time."""
+        def refused():
+            self.clock += 21
+            self.nodes[0].setmocktime(self.clock)
+            return wallet.gettransaction(txid).get("refused", "").startswith(reason)
+        self.wait_until(refused, timeout=30)
+
     def carried_bytes(self, txid, marker):
         """What a statement signed: its expiry and signature, without the output index."""
         scripts = [o["scriptPubKey"]["hex"] for o in self.nodes[0].getrawtransaction(txid, True)["vout"]]
@@ -208,7 +221,9 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         w = self.restarted("-posauthexpiry=2")
         node = self.nodes[0]
         staker = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        balance_before = self.spendable(w)
         first = w.registerstake(staker, Decimal(3 * MIN_STAKE) / COIN)
+        assert self.spendable(w) < balance_before
         node.prioritisetransaction(txid=first["txid"], fee_delta=-10**9)
         self.produce()
         assert first["txid"] in node.getrawmempool()
@@ -217,8 +232,11 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         assert_raises_rpc_error(-4, "issue the operation again", w.bumpfee, first["txid"])
         assert_raises_rpc_error(-4, "issue the operation again", w.psbtbumpfee, first["txid"])
         assert_equal(w.gettransaction(first["txid"]).get("replaced_by_txid"), None)
+        self.log.info("The wallet says what happened and gives the coins back, with no abandon")
+        self.wait_for_refusal(w, first["txid"], "bad-stake-bls-auth-expired")
+        assert "issued again" in w.gettransaction(first["txid"])["refused"]
+        assert_equal(self.spendable(w), balance_before)
         self.log.info("Issued again, it confirms")
-        w.abandontransaction(first["txid"])
         again = w.registerstake(staker, Decimal(3 * MIN_STAKE) / COIN)
         h = self.produce()
         assert again["txid"] in node.getblock(h)["tx"]
@@ -234,7 +252,8 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         self.produce()
         assert pending["txid"] not in node.getrawmempool()
         assert_raises_rpc_error(-4, "run withdrawstake again", w.bumpwithdrawstakefee)
-        w.abandontransaction(pending["txid"])
+        self.wait_for_refusal(w, pending["txid"], "bad-stake-bls-auth-expired")
+        assert_raises_rpc_error(-4, "run withdrawstake again", w.bumpwithdrawstakefee)
         redone = w.withdrawstake(staker, Decimal(MIN_STAKE) / COIN)
         h = self.produce()
         assert redone["txid"] in node.getblock(h)["tx"]
@@ -314,16 +333,16 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         self.log.info("One standard transaction carries one statement")
         a, b = Key(), Key()
         coin_a = self.key_coin(w)[0]
-        auth_a = node.getblsauthorization(a.wif, self.reg(a)[0], coin_a[0], coin_a[1], 0)
-        auth_b = node.getblsauthorization(b.wif, self.reg(b)[0], coin_a[0], coin_a[1], 1)
+        script_a, script_b = self.stake_script(a.pub, self.reg(a)), self.stake_script(b.pub, self.reg(b))
+        auth_a = node.getblsauthorization(a.wif, script_a.hex(), coin_a[0], coin_a[1], 0)
+        auth_b = node.getblsauthorization(b.wif, script_b.hex(), coin_a[0], coin_a[1], 1)
         self.log.info("A statement signed for someone else's transaction defaults to 12 blocks")
         assert_equal(auth_a["expiry_height"], node.getblockcount() + 12)
         record = bytes.fromhex(node.getdelegationscript(a.pub, b.pub)["script"]).hex()
         assert_equal(node.getrecordauthorization(a.wif, record, coin_a[0], coin_a[1], 0)["expiry_height"], node.getblockcount() + 12)
-        assert_equal(node.getblsauthorization(a.wif, self.reg(a)[0], coin_a[0], coin_a[1], 0, node.getblockcount() + 500)["expiry_height"],
+        assert_equal(node.getblsauthorization(a.wif, script_a.hex(), coin_a[0], coin_a[1], 0, node.getblockcount() + 500)["expiry_height"],
                      node.getblockcount() + 500)
-        two = self.send_outputs(w, [(RELAYABLE_ATOMS, self.stake_script(a.pub, self.reg(a))),
-                                    (RELAYABLE_ATOMS, self.stake_script(b.pub, self.reg(b))),
+        two = self.send_outputs(w, [(RELAYABLE_ATOMS, script_a), (RELAYABLE_ATOMS, script_b),
                                     (0, bytes.fromhex(auth_a["script"])), (0, bytes.fromhex(auth_b["script"]))],
                                 inputs=[coin_a])
         assert_raises_rpc_error(-26, "multi-op-return", node.sendrawtransaction, two)

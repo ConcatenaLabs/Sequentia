@@ -2,22 +2,21 @@
 # Copyright (c) 2026 The Sequentia developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Below -posstakeauthheight a staker's BLS key resolves as it does without the rule.
+"""Below -posstakeauthheight every node names the same BLS key for a staker.
 
-"The newest registering output decides" is part of the rule, so it must do nothing
-before the height, whatever the UTXO set holds: otherwise an upgraded node and one
-without the rule could name different keys for a committee member before activation.
+A staker's key is the one on its newest registering output, at every height. That is
+safe below the height only because a block there may not give a staker a second key
+(bad-stake-bls-conflict), so the newest key is the only one, which is what a node
+without the rule names. This test holds the rule to that across the case that matters,
+a reorganization back across the height after take-backs:
 
-A UTXO set with two BLS keys for one staker cannot be made under the old rules, so it is
-made here on a chain where the rule is on from the first block, and the node is then
-restarted with the activation height moved above the tip. That is a chain whose history
-is below the height and whose UTXO set holds the conflict.
-
-  * below the height the key is the one a rebuild without the rule finds, the last
-    registering output in coin-database order, for every staker;
-  * with --masterbin, a binary built without the rule reports identical keys;
-  * from the height the newest registering output decides;
-  * a reorganization back below the height, and a restart, restore the old resolution.
+  * below the height a second key for a staker is refused, in the mempool and in a
+    certified block, so each staker has one key there;
+  * above it, captured stakers take their seats back with a newer key;
+  * reorganized back below the height, the running node names each staker's remaining
+    key, a restarted node names the same, and with --masterbin so does a binary built
+    without the rule, on a copy of the same data;
+  * reconsidered, the newest keys are in force again.
 """
 
 import os
@@ -28,16 +27,18 @@ from test_framework.address import byte_to_base58
 from test_framework.authproxy import JSONRPCException
 from test_framework.key import ECKey
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
+from test_framework.pos_forge import forged_block, restore
 from test_framework.script import CScript
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.test_node import TestNode
-from test_framework.util import assert_equal, pos_sign_after_share_lock
+from test_framework.util import assert_equal, assert_raises_rpc_error, pos_sign_after_share_lock
 
+AUTH_HEIGHT = 25
 UNBONDING = 5
 FEE = 100_000
 OP_TRUE = CScript([0x51])
 COMMITTEE_STAKE = 1000 * COIN
-TWO_KEY_STAKERS = 8
+STAKERS = 6
 
 
 class Key:
@@ -75,10 +76,10 @@ class PosStakeAuthLegacyTest(BitcoinTestFramework):
                       for s in self.stakers]
         self.stop_node(0)
         shutil.rmtree(os.path.join(self.nodes[0].datadir, self.chain))
-        self.start_node(0, extra_args=self.args_with(1))
+        self.start_node(0, extra_args=self.args())
 
-    def args_with(self, height):
-        return self.common + self.specs + ["-posstakeauthheight=%d" % height]
+    def args(self):
+        return self.common + self.specs + ["-posstakeauthheight=%d" % AUTH_HEIGHT]
 
     def produce(self):
         node = self.nodes[0]
@@ -87,33 +88,42 @@ class PosStakeAuthLegacyTest(BitcoinTestFramework):
         for _ in range(90):
             for leader in wifs:
                 try:
-                    return pos_sign_after_share_lock(node.generateposblock, leader, [w for w in wifs if w != leader])["hash"]
+                    h = pos_sign_after_share_lock(node.generateposblock, leader, [w for w in wifs if w != leader])["hash"]
+                    self.last_leader = leader
+                    return h
                 except JSONRPCException as e:
                     last = e.error
             time.sleep(0.5)
         raise AssertionError("could not produce: %s" % last)
 
-    def register(self, staker, bls, n=0):
-        node = self.nodes[0]
-        txid, vout, value = self.coins.pop()
-        auth = node.getblsauthorization(staker.wif, bls[0], txid, vout, 0)
-        script = bytes.fromhex(node.getstakescript(staker.pub, UNBONDING, None, bls[0], bls[1])["script"])
-        tx = CTransaction()
-        tx.nVersion = 2
-        tx.vin = [CTxIn(COutPoint(int(txid, 16), vout))]
-        tx.vout = [CTxOut(COIN, script), CTxOut(0, bytes.fromhex(auth["script"])),
-                   CTxOut(value - COIN - FEE, OP_TRUE), CTxOut(FEE)]
-        out = node.sendrawtransaction(tx.serialize().hex())
+    def tx(self, outputs):
+        txid, n, value = self.coins.pop()
+        t = CTransaction()
+        t.nVersion = 2
+        t.vin = [CTxIn(COutPoint(int(txid, 16), n))]
+        t.vout = [CTxOut(v, s) for v, s in outputs] + [CTxOut(value - sum(v for v, _ in outputs) - FEE, OP_TRUE), CTxOut(FEE)]
+        return t, (txid, n)
+
+    def stake_script(self, pub, reg):
+        return bytes.fromhex(self.nodes[0].getstakescript(pub, UNBONDING, None, reg["blspubkey"], reg["pop"])["script"])
+
+    def register(self, staker, reg, signed_by=None):
+        """A registering output; with a statement when `signed_by` is the staker."""
+        script = self.stake_script(staker.pub, reg)
+        txid, n, _ = self.coins[-1]
+        outputs = [(COIN, script)]
+        if signed_by:
+            outputs.append((0, bytes.fromhex(self.nodes[0].getblsauthorization(signed_by.wif, script.hex(), txid, n, 0)["script"])))
+        return self.tx(outputs)[0]
+
+    def send(self, t):
+        txid = self.nodes[0].sendrawtransaction(t.serialize().hex())
         self.produce()
-        return out
+        return txid
 
     def keys(self, node=None):
-        info = (node or self.nodes[0]).getstakerinfo(True)
-        return {s.pub: info[s.pub]["blspubkey"] for s in self.two_key}
-
-    def expected_below(self):
-        """The key of each staker's last registering output in coin-database order."""
-        return {s.pub: max(self.regs[s.pub], key=lambda r: bytes.fromhex(r[0])[::-1])[1] for s in self.two_key}
+        info = (node or self.nodes[0]).getstakerinfo(True, True)
+        return {s.pub: info.get(s.pub, {}).get("blspubkey", "") for s in self.registered}
 
     def run_test(self):
         node = self.nodes[0]
@@ -121,88 +131,78 @@ class PosStakeAuthLegacyTest(BitcoinTestFramework):
         genesis = node.getblock(node.getblockhash(0), 2)
         first = next((tx["txid"], o["n"], int(o["value"] * COIN)) for tx in genesis["tx"] for o in tx["vout"]
                      if o["scriptPubKey"]["hex"] == "51" and o.get("value", 0) > 0)
-        fan = CTransaction()
-        fan.nVersion = 2
-        fan.vin = [CTxIn(COutPoint(int(first[0], 16), first[1]))]
-        each = 100 * COIN
-        n_coins = TWO_KEY_STAKERS * 2
-        fan.vout = [CTxOut(each, OP_TRUE) for _ in range(n_coins)]
-        fan.vout += [CTxOut(first[2] - each * n_coins - FEE, OP_TRUE), CTxOut(FEE)]
-        fan_id = node.sendrawtransaction(fan.serialize().hex())
-        self.produce()
-        self.coins = [(fan_id, i, each) for i in range(n_coins)]
+        self.coins = [first]
+        fan, _ = self.tx([(100 * COIN, OP_TRUE)] * 30)
+        fan_id = self.send(fan)
+        self.coins = [(fan_id, i, 100 * COIN) for i in range(30)]
 
-        self.log.info("A UTXO set with two BLS keys for each of %d stakers" % TWO_KEY_STAKERS)
-        self.two_key = [Key() for _ in range(TWO_KEY_STAKERS)]
-        self.regs = {}
-        newest = {}
-        for s in self.two_key:
-            a, b = node.getblsregistration(Key().wif), node.getblsregistration(Key().wif)
-            ta = self.register(s, (a["blspubkey"], a["pop"]))
-            tb = self.register(s, (b["blspubkey"], b["pop"]))
-            self.regs[s.pub] = [(ta, a["blspubkey"]), (tb, b["blspubkey"])]
-            newest[s.pub] = b["blspubkey"]
+        self.log.info("Below the height: each staker registers one key; half of them a stranger's")
+        stranger = Key()
+        self.registered = [Key() for _ in range(STAKERS)]
+        below = {}
+        for i, s in enumerate(self.registered):
+            captured = i % 2 == 0
+            reg = node.getblsregistration((stranger if captured else s).wif)
+            self.send(self.register(s, reg))
+            below[s.pub] = reg["blspubkey"]
+        assert_equal(self.keys(), below)
+
+        self.log.info("Below the height a second key for a staker is refused, in the mempool and in a block")
+        second = self.register(self.registered[1], node.getblsregistration(Key().wif))
+        assert_raises_rpc_error(-26, "bad-stake-bls-conflict", node.sendrawtransaction, second.serialize().hex())
+        base = self.produce()
+        forged = forged_block(node, base, [second.serialize().hex()], self.last_leader, [s.wif for s in self.stakers])
+        assert_equal(node.submitblock(forged["hex"]), "bad-stake-bls-conflict")
+        restore(node, base, self.wait_until)
+
+        while node.getblockcount() < AUTH_HEIGHT - 1:
+            self.produce()
+        self.log.info("From the height the captured stakers take their seats back with a newer key")
+        newest = dict(below)
+        for i, s in enumerate(self.registered):
+            if i % 2 == 0:
+                reg = node.getblsregistration(s.wif)
+                self.send(self.register(s, reg, signed_by=s))
+                newest[s.pub] = reg["blspubkey"]
+        assert node.getblockcount() >= AUTH_HEIGHT
         assert_equal(self.keys(), newest)
+        tip = node.getbestblockhash()
 
-        expected = self.expected_below()
-        differ = sum(1 for p in newest if newest[p] != expected[p])
-        self.log.info("Rebuild order and height order disagree for %d of %d stakers" % (differ, TWO_KEY_STAKERS))
-        assert differ > 0, "every staker resolved the same both ways: this run shows nothing"
-
-        tip = node.getblockcount()
-        activation = tip + 4
-        self.log.info("Restarted with the activation height above the tip (%d, tip %d)" % (activation, tip))
+        self.log.info("Reorganized back below the height, the running node names each staker's remaining key")
+        node.invalidateblock(node.getblockhash(AUTH_HEIGHT - 1))
+        assert_equal(node.getblockcount(), AUTH_HEIGHT - 2)
+        assert_equal(self.keys(), below)
+        self.log.info("A restarted node names the same")
         self.stop_node(0)
         if self.options.masterbin:
             # On a copy, and while this node is down: the copy keeps its ports.
             copy = os.path.join(self.options.tmpdir, "master_copy")
             shutil.copytree(node.datadir, copy)
-            self.compare_with_master(copy, expected)
-        self.start_node(0, extra_args=self.args_with(activation))
+            self.compare_with_master(copy, below)
+        self.start_node(0, extra_args=self.args())
         node = self.nodes[0]
-        assert_equal(node.getblockcount(), tip)
-        assert_equal(self.keys(), expected)
+        assert_equal(node.getblockcount(), AUTH_HEIGHT - 2)
+        assert_equal(self.keys(), below)
 
-        self.log.info("Blocks below the height keep the old resolution")
-        while node.getblockcount() < activation - 2:
-            self.produce()
-            assert_equal(self.keys(), expected)
-
-        self.log.info("From the height the newest registering output decides")
-        before_height = node.getbestblockhash()
-        self.produce()
-        assert_equal(node.getblockcount(), activation - 1)
+        self.log.info("Reconsidered, the newest keys are in force again, before and after a restart")
+        node.reconsiderblock(tip)
+        self.wait_until(lambda: node.getbestblockhash() == tip, timeout=30)
         assert_equal(self.keys(), newest)
-        h = self.produce()
-        assert_equal(node.getblockcount(), activation)
+        self.restart_node(0, extra_args=self.args())
         assert_equal(self.keys(), newest)
 
-        self.log.info("A reorganization back below the height restores the old resolution")
-        node.invalidateblock(node.getblockhash(activation - 1))
-        assert_equal(node.getbestblockhash(), before_height)
-        assert_equal(self.keys(), expected)
-        node.reconsiderblock(h)
-        self.wait_until(lambda: node.getbestblockhash() == h, timeout=20)
-        assert_equal(self.keys(), newest)
-
-        self.log.info("A restart above the height keeps the newest")
-        self.restart_node(0, extra_args=self.args_with(activation))
-        assert_equal(self.keys(), newest)
-
-    def compare_with_master(self, copy, below):
-        self.log.info("A binary without the rule reports the same keys on the same UTXO set")
-        extra = [a for a in self.common + self.specs]
+    def compare_with_master(self, copy, expected):
+        self.log.info("A binary without the rule names the same keys on the same data")
         master = TestNode(0, copy, chain=self.chain, rpchost=None, timewait=self.rpc_timeout,
                           timeout_factor=self.options.timeout_factor, bitcoind=self.options.masterbin,
                           bitcoin_cli=self.options.bitcoincli, coverage_dir=None, cwd=self.options.tmpdir,
-                          extra_args=extra, use_valgrind=False, descriptors=self.options.descriptors)
+                          extra_args=self.common + self.specs, use_valgrind=False, descriptors=self.options.descriptors)
         master.start()
         try:
             master.wait_for_rpc_connection()
-            info = master.getstakerinfo(True)
-            theirs = {s.pub: info[s.pub]["blspubkey"] for s in self.two_key}
-            assert_equal(theirs, below)
-            self.log.info("  identical for all %d stakers" % len(theirs))
+            assert_equal(master.getblockcount(), AUTH_HEIGHT - 2)
+            assert_equal(self.keys(master), expected)
+            self.log.info("  identical for all %d stakers" % len(expected))
         finally:
             if master.rpc_connected:
                 master.stop_node(wait=0)

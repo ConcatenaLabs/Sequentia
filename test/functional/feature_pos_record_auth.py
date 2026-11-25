@@ -23,6 +23,8 @@ is the block's refusal.
   * the wallet authorizes what it creates, on a first delegation, a re-point and a
     payout announcement, and reports a refusal;
   * a key takes back a record it did not create, and a wallet without the key cannot;
+  * a statement funded and withheld by someone else can still be mined after its key
+    has left, inside its window, and not after it;
   * a payout record in force cannot be taken back without notice;
   * restart and reindex rebuild the same registry.
 """
@@ -346,6 +348,29 @@ class PosRecordAuthTest(BitcoinTestFramework):
             assert_equal(self.carried_bytes(replaced, b"SEQBLS"), before)
             self.produce()
             assert_equal(n0.getstakerinfo(True)[staker]["blspubkey"], first["blspubkey"])
+
+        self.log.info("A withheld delegation, mined after its controller left, inside its window: accepted")
+        self.log.info("  and the same past its expiry: refused. The expiry bounds when a statement can first be mined")
+        for window, wait, expected in ((8, 0, "accepted"), (3, 4, EXPIRED_ERROR)):
+            k, s1, s2 = Key(), Key(), Key()
+            self.hold(w, k)
+            r1 = self.deleg(k, s1)
+            c1 = self.coins.pop()
+            withheld = self.build([(RECORD_VALUE, r1), (0, self.statement(k, r1, c1, expiry=n0.getblockcount() + window))], c1)
+            r2 = self.deleg(k, s2)
+            self.send(self.authorized(k, r2))
+            txid, vout = self.outpoint(r2)
+            w.reclaimstakerecord(txid, vout, None, self.policy_asset())
+            self.produce()
+            assert_equal(self.signer_of(k), None)
+            for _ in range(wait):
+                self.produce()
+            if expected == "accepted":
+                self.send(withheld)
+                assert_equal(self.signer_of(k), s1.pub)
+            else:
+                self.refused(withheld, expected)
+                assert_equal(self.signer_of(k), None)
 
         self.log.info("Wallet: a payout record in force needs notice")
         while n0.getblockcount() < activation:

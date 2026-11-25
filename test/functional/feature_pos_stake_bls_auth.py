@@ -16,8 +16,9 @@ stays on the old rules and shows that it follows until the first key replacement
 
   * below the height a stranger can register for a staker, and a rightful one too;
   * from the height the capture is refused in the mempool and in a block, for a
-    wrong key, a copied authorization, another chain, and a misplaced or doubled
-    authorization;
+    wrong key, a copied authorization, another chain, a misplaced or doubled
+    authorization, and an output whose unbonding delay or lock the funder changed;
+  * two keys for one staker in one block are refused, from one transaction or two;
   * a rightful registration made before the height stays in force;
   * a staker takes its seat back from a stranger's output, even one locked for
     good, and rotates its key in one transaction;
@@ -69,10 +70,11 @@ class Key:
         self.pub = self.k.get_pubkey().get_bytes().hex()
 
 
-def auth_hash(genesis_hex, pub_hex, bls_hex, txid_hex, n, expiry):
-    """The specification, written independently of the node."""
+def auth_hash(genesis_hex, stake_script, txid_hex, n, expiry):
+    """The specification, written independently of the node: the registering
+    output's whole script is what the staking key signs."""
     tag = hashlib.sha256(b"Sequentia/stake-bls-auth/v1").digest()
-    msg = (bytes.fromhex(genesis_hex)[::-1] + bytes.fromhex(pub_hex) + bytes.fromhex(bls_hex) +
+    msg = (bytes.fromhex(genesis_hex)[::-1] + hashlib.sha256(bytes(stake_script)).digest() +
            bytes.fromhex(txid_hex)[::-1] + struct.pack("<I", n) + struct.pack("<I", expiry))
     return hashlib.sha256(tag + tag + msg).digest()
 
@@ -140,10 +142,14 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
 
     def force(self, tx, reason):
         """A certified block carrying `tx`: the enforcing node must refuse it for `reason`."""
+        self.force_all([tx], reason)
+
+    def force_all(self, txs, reason):
+        """A certified block carrying every one of `txs`, refused for `reason`."""
         n0 = self.nodes[0]
         base = self.produce()
         wifs = [s.wif for s in self.stakers]
-        forged = forged_block(n0, base, [tx.serialize().hex()], self.last_leader, wifs)
+        forged = forged_block(n0, base, [tx.serialize().hex() for tx in txs], self.last_leader, wifs)
         assert_equal(n0.submitblock(forged["hex"]), reason)
         assert n0.getbestblockhash() != forged["hash"]
         restore(n0, base, self.wait_until)
@@ -171,11 +177,17 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
             return bytes.fromhex(n0.getstakescript(staker_pub, UNBONDING)["script"])
         return bytes.fromhex(n0.getstakescript(staker_pub, UNBONDING, None, bls[0], bls[1], lock)["script"])
 
+    def statement(self, key, script, coin, stake_vout=0, expiry=None, genesis=None):
+        """An authorization output for `script`, signed by `key` outside the node."""
+        expiry = expiry if expiry is not None else self.nodes[0].getblockcount() + 20
+        sig = sign_schnorr(key.k.get_bytes(), auth_hash(genesis or self.genesis, script, coin[0], coin[1], expiry))
+        return bytes(auth_script(stake_vout, expiry, sig))
+
     def authorized(self, staker, bls, value=COIN, lock=None, signer=None, expiry=None):
         """A registering transaction: stake output 0, its authorization output 1."""
         coin = self.next_coin()
-        auth = self.nodes[0].getblsauthorization((signer or staker).wif, bls[0], coin[0], coin[1], 0, expiry)
-        tx, _ = self.build([(value, self.script(staker.pub, bls, lock)), (0, bytes.fromhex(auth["script"]))], coin)
+        script = self.script(staker.pub, bls, lock)
+        tx, _ = self.build([(value, script), (0, self.statement(signer or staker, script, coin, expiry=expiry))], coin)
         return tx
 
     def send(self, tx):
@@ -250,18 +262,17 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         l_bls = self.reg(late)
         coin = self.next_coin()
         expiry = n0.getblockcount() + 10
-        sig = sign_schnorr(late.k.get_bytes(), auth_hash(self.genesis, late.pub, l_bls[0], coin[0], coin[1], expiry))
-        self.send(self.build([(COIN, self.script(late.pub, l_bls)), (0, bytes(auth_script(0, expiry, sig)))], coin)[0])
+        self.send(self.build([(COIN, self.script(late.pub, l_bls)), (0, self.statement(late, self.script(late.pub, l_bls), coin, expiry=expiry))], coin)[0])
         assert_equal(self.bls_of(late.pub), l_bls[0])
 
         self.log.info("Copies: another outpoint, another chain, a misplaced or doubled authorization")
         coin = self.next_coin()
-        good = n0.getblsauthorization(controller.wif, self.reg(controller)[0], coin[0], coin[1], 0)
         c_bls = self.reg(controller)
         c_script = self.script(controller.pub, c_bls)
+        good = n0.getblsauthorization(controller.wif, c_script.hex(), coin[0], coin[1], 0)
         self.refused(self.build([(COIN, c_script), (0, bytes.fromhex(good["script"]))])[0])  # another first input
         good_expiry = good["expiry_height"]
-        other_chain = sign_schnorr(controller.k.get_bytes(), auth_hash("11" * 32, controller.pub, c_bls[0], coin[0], coin[1], good_expiry))
+        other_chain = sign_schnorr(controller.k.get_bytes(), auth_hash("11" * 32, c_script, coin[0], coin[1], good_expiry))
         self.refused(self.build([(COIN, c_script), (0, bytes(auth_script(0, good_expiry, other_chain)))], coin)[0])
         sig = bytes.fromhex(good["signature"])
         self.refused(self.build([(COIN, c_script), (0, bytes(auth_script(1, good_expiry, sig)))], coin)[0])
@@ -269,6 +280,12 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
                                  (0, bytes(auth_script(0, good_expiry, sig)))], coin)[0])
         self.log.info("The expiry is signed: a statement with a later one written in does not verify")
         self.refused(self.build([(COIN, c_script), (0, bytes(auth_script(0, good_expiry + 1, sig)))], coin)[0])
+        self.log.info("The output script is signed: a funder cannot change the unbonding delay or add a lock")
+        longer = self.script_with(controller.pub, c_bls, UNBONDING + 1)
+        self.refused(self.build([(COIN, longer), (0, bytes.fromhex(good["script"]))], coin)[0])
+        self.refused(self.build([(COIN, self.script(controller.pub, c_bls, FAR_LOCK)), (0, bytes.fromhex(good["script"]))], coin)[0])
+        self.log.info("The amount is the funder's to choose: the same statement on another amount is accepted by the mempool")
+        assert_equal(n0.testmempoolaccept([self.build([(7 * COIN, c_script), (0, bytes.fromhex(good["script"]))], coin)[0].serialize().hex()])[0]["allowed"], True)
         self.coins.append(coin)
 
         self.expiry_checks(controller, c_bls, c_script)
@@ -286,11 +303,14 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         assert_equal(self.bls_of(locked_victim.pub), lv_bls[0])
         assert_raises_rpc_error(-26, "bad-stake-bls-conflict", n0.sendrawtransaction,
                                 self.two_keys_in_one(rightful, r_bls).serialize().hex())
+        self.log.info("Two keys for one staker in one block, from two transactions each with its statement: refused in the block")
+        self.force_all(self.two_keys_in_two(rightful, r_bls), "bad-stake-bls-conflict")
+        assert_equal(self.bls_of(rightful.pub), r_bls[0])
 
         self.log.info("Rotation in one transaction; the old authorization cannot be copied back")
         old_coin = self.next_coin()
-        old_auth = n0.getblsauthorization(pool.wif, self.reg(pool)[0], old_coin[0], old_coin[1], 0)
         p_old = self.reg(pool)
+        old_auth = n0.getblsauthorization(pool.wif, self.script(pool.pub, p_old).hex(), old_coin[0], old_coin[1], 0)
         old_tx = self.build([(COIN, self.script(pool.pub, p_old)), (0, bytes.fromhex(old_auth["script"]))], old_coin)[0]
         self.send(old_tx)
         p_new = self.reg(Key())
@@ -317,7 +337,7 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.log.info("Spending the newest registering output by hand brings the older key back; only its staker can")
         v_own_script = self.script(victim.pub, v_bls)
         v_coin = self.next_coin()
-        v_auth = n0.getblsauthorization(victim.wif, v_bls[0], v_coin[0], v_coin[1], 0)
+        v_auth = n0.getblsauthorization(victim.wif, v_own_script.hex(), v_coin[0], v_coin[1], 0)
         v_tx = self.build([(COIN, v_own_script), (0, bytes.fromhex(v_auth["script"]))], v_coin)[0]
         v_txid = self.send(v_tx)
         for _ in range(UNBONDING):
@@ -349,6 +369,7 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         assert_equal(n0.getstakerinfo(True), view)
 
         self.wallet_checks(w_key, s_bls)
+        self.captured = {victim.pub: s_bls[0], locked_victim.pub: s_bls[0], w_key: s_bls[0]}
         self.older_mined_after_newer()
         self.reorg_across_the_height()
 
@@ -357,15 +378,21 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.log.info("Expiry: a statement is valid in the block at its height and refused one past it")
         coin = self.next_coin()
         tip = n0.getblockcount()
-        sig = sign_schnorr(staker.k.get_bytes(), auth_hash(self.genesis, staker.pub, bls[0], coin[0], coin[1], tip))
-        self.refused(self.build([(COIN, script), (0, bytes(auth_script(0, tip, sig)))], coin)[0], EXPIRED_ERROR)
-        assert_raises_rpc_error(-8, "not above the current height", n0.getblsauthorization, staker.wif, bls[0], coin[0], coin[1], 0, n0.getblockcount())
-        assert_raises_rpc_error(-8, "at most 10080", n0.getblsauthorization, staker.wif, bls[0], coin[0], coin[1], 0, n0.getblockcount() + 10081)
+        self.refused(self.build([(COIN, script), (0, self.statement(staker, script, coin, expiry=tip))], coin)[0], EXPIRED_ERROR)
+        assert_raises_rpc_error(-8, "not above the current height", n0.getblsauthorization, staker.wif, script.hex(), coin[0], coin[1], 0, n0.getblockcount())
+        assert_raises_rpc_error(-8, "at most 10080", n0.getblsauthorization, staker.wif, script.hex(), coin[0], coin[1], 0, n0.getblockcount() + 10081)
+        assert_raises_rpc_error(-8, "not the one the staking script names", n0.getblsauthorization, Key().wif, script.hex(), coin[0], coin[1], 0)
+        assert_raises_rpc_error(-8, "registers a BLS key", n0.getblsauthorization, staker.wif, self.script(staker.pub).hex(), coin[0], coin[1], 0)
+
+        self.log.info("Expiry: consensus sets no ceiling; a statement signed by hand for the furthest height is mined")
+        coin = self.next_coin()
+        far = self.build([(1000, script), (0, self.statement(staker, script, coin, expiry=0x7fffffff))], coin)[0]
+        far_id = self.send(far)
+        assert far_id in n0.getblock(n0.getbestblockhash())["tx"]
 
         coin = self.next_coin()
         edge = n0.getblockcount() + 1
-        sig = sign_schnorr(staker.k.get_bytes(), auth_hash(self.genesis, staker.pub, bls[0], coin[0], coin[1], edge))
-        self.send(self.build([(1000, script), (0, bytes(auth_script(0, edge, sig)))], coin)[0])
+        self.send(self.build([(1000, script), (0, self.statement(staker, script, coin, expiry=edge))], coin)[0])
         assert_equal(n0.getblockcount(), edge)
         assert_equal(self.bls_of(staker.pub), bls[0])
 
@@ -426,6 +453,11 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.log.info("Reorg: a registration from below the height cannot be mined again above it")
         n0.invalidateblock(n0.getblockhash(AUTH_HEIGHT - 1))
         assert_equal(self.bls_of(self.edge.pub), "")
+        self.log.info("Back below the height, a staker whose take-back was disconnected has its remaining key, running or restarted")
+        assert_equal({p: self.bls_of(p) for p in self.captured}, self.captured)
+        self.restart_node(0, extra_args=self.node_args(0))
+        n0 = self.nodes[0]
+        assert_equal({p: self.bls_of(p) for p in self.captured}, self.captured)
         if self.edge_txid not in n0.getrawmempool():
             n0.sendrawtransaction(self.edge_tx.serialize().hex())
         n0.prioritisetransaction(txid=self.edge_txid, fee_delta=-10 * COIN)
@@ -459,10 +491,17 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         """One block's worth of two different keys for one staker, in one transaction."""
         other = self.reg(Key())
         coin = self.next_coin()
-        a = self.nodes[0].getblsauthorization(staker.wif, bls[0], coin[0], coin[1], 0)
-        b = self.nodes[0].getblsauthorization(staker.wif, other[0], coin[0], coin[1], 1)
-        return self.build([(COIN, self.script(staker.pub, bls)), (COIN, self.script(staker.pub, other)),
-                           (0, bytes.fromhex(a["script"])), (0, bytes.fromhex(b["script"]))], coin)[0]
+        first, second = self.script(staker.pub, bls), self.script(staker.pub, other)
+        return self.build([(COIN, first), (COIN, second), (0, self.statement(staker, first, coin, 0)),
+                           (0, self.statement(staker, second, coin, 1))], coin)[0]
+
+    def two_keys_in_two(self, staker, bls):
+        """Two different keys for one staker, each in a transaction of its own and with its own statement."""
+        other = self.reg(Key())
+        return self.authorized(staker, bls), self.authorized(staker, other)
+
+    def script_with(self, staker_pub, bls, csv):
+        return bytes.fromhex(self.nodes[0].getstakescript(staker_pub, csv, None, bls[0], bls[1])["script"])
 
     def carried_bytes(self, txid):
         """What each statement signed: its expiry and signature, without the output index."""
@@ -528,8 +567,8 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         twin = Key()
         twin_bls = self.reg(twin)
         coin = max(w.listunspent(), key=lambda u: u["amount"])
-        statements = [n0.getblsauthorization(twin.wif, twin_bls[0], coin["txid"], coin["vout"], i)["script"] for i in (0, 1)]
         script = self.script(twin.pub, twin_bls)
+        statements = [n0.getblsauthorization(twin.wif, script.hex(), coin["txid"], coin["vout"], i)["script"] for i in (0, 1)]
         tx = CTransaction()
         tx.nVersion = 2
         tx.vin = [CTxIn(COutPoint(int(coin["txid"], 16), coin["vout"]), nSequence=0xfffffffd)]
