@@ -464,6 +464,11 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         return self.build([(COIN, self.script(staker.pub, bls)), (COIN, self.script(staker.pub, other)),
                            (0, bytes.fromhex(a["script"])), (0, bytes.fromhex(b["script"]))], coin)[0]
 
+    def carried_bytes(self, txid):
+        """What each statement signed: its expiry and signature, without the output index."""
+        scripts = [o["scriptPubKey"]["hex"] for o in self.nodes[0].getrawtransaction(txid, True)["vout"]]
+        return sorted(repr(list(CScript(bytes.fromhex(h)))[3:]) for h in scripts if h.startswith("6a06" + b"SEQBLS".hex()))
+
     def wallet_setup(self):
         n0 = self.nodes[0]
         n0.createwallet(wallet_name="w", descriptors=True)
@@ -504,10 +509,11 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         d = w.withdrawstake(w_key, Decimal(4))
         assert_equal(Decimal(str(d["restaked"])), Decimal(6))
         self.log.info("Wallet: a fee bump of that withdrawal carries the authorization along")
+        signed_before = self.carried_bytes(d["txid"])
+        assert_equal(len(signed_before), 1)
         bumped = w.bumpwithdrawstakefee()
         assert bumped["txid"] != d["txid"]
-        scripts = [o["scriptPubKey"]["hex"] for o in n0.getrawtransaction(bumped["txid"], True)["vout"]]
-        assert any(x.startswith("6a0653455142" + "4c53") for x in scripts)
+        assert_equal(self.carried_bytes(bumped["txid"]), signed_before)
         self.produce()
         assert bumped["txid"] in n0.getblock(n0.getbestblockhash())["tx"]
         assert_equal(self.bls_of(w_key), r["blspubkey"])
@@ -518,7 +524,7 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         assert_raises_rpc_error(-4, "older key would be in force again", w.withdrawstake, w_key)
         assert_equal(self.bls_of(w_key), r["blspubkey"])
 
-        self.log.info("Wallet: a fee bump keeps each statement when two outputs share one script")
+        self.log.info("Wallet: a fee bump carries each statement when two outputs share one script")
         twin = Key()
         twin_bls = self.reg(twin)
         coin = max(w.listunspent(), key=lambda u: u["amount"])
@@ -532,9 +538,12 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         funded = w.fundrawtransaction(tx.serialize().hex(), {
             "replaceable": True, "changePosition": 4, "fee_asset": n0.getsidechaininfo()["pegged_asset"]})
         first = n0.sendrawtransaction(w.signrawtransactionwithwallet(funded["hex"])["hex"])
+        signed_before = self.carried_bytes(first)
+        assert_equal(len(signed_before), 2)
         for _ in range(3):
             first = w.bumpfee(first)["txid"]
             assert first in n0.getrawmempool()
+            assert_equal(self.carried_bytes(first), signed_before)
         self.produce()
         assert first in n0.getblock(n0.getbestblockhash())["tx"]
         assert_equal(self.bls_of(twin.pub), twin_bls[0])

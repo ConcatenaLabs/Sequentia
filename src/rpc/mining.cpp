@@ -1672,7 +1672,7 @@ static RPCHelpMan getblsregistration()
 static uint32_t ParseAuthExpiry(const JSONRPCRequest& request, const UniValue& value)
 {
     const int tip = WITH_LOCK(cs_main, return EnsureAnyChainman(request.context).ActiveChain().Height());
-    if (value.isNull()) return (uint32_t)(tip + DEFAULT_POS_AUTH_EXPIRY_BLOCKS);
+    if (value.isNull()) return (uint32_t)(tip + DEFAULT_POS_THIRD_PARTY_AUTH_EXPIRY_BLOCKS);
     const int64_t expiry = value.get_int64();
     if (expiry <= tip) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("expiry_height %d is not above the current height %d", expiry, tip));
     if (expiry > (int64_t)tip + MAX_POS_AUTH_EXPIRY_BLOCKS) {
@@ -1695,7 +1695,7 @@ static RPCHelpMan getblsauthorization()
                     {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The txid of the transaction's first input."},
                     {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output index of the transaction's first input."},
                     {"stake_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The index of the staking output this authorizes."},
-                    {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"the current height + 144"}, "The last block height this authorization is valid in. At most 10080 blocks ahead."},
+                    {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"the current height + 12"}, "The last block height this authorization is valid in, at most 10080 blocks ahead. Until then it can be mined even after this key has moved on, so keep it short when the first input is someone else's coin."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -1742,7 +1742,7 @@ static RPCHelpMan getrecordauthorization()
                     {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The txid of the transaction's first input."},
                     {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output index of the transaction's first input."},
                     {"record_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The index of the record's output."},
-                    {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"the current height + 144"}, "The last block height this authorization is valid in. At most 10080 blocks ahead."},
+                    {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"the current height + 12"}, "The last block height this authorization is valid in, at most 10080 blocks ahead. Until then it can be mined even after this key has moved on, so keep it short when the first input is someone else's coin."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",

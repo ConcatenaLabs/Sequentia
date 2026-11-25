@@ -244,6 +244,12 @@ using PosBlsByHeight = std::map<int, std::pair<std::vector<unsigned char>, uint3
 //! enough that a statement a third party funds and withholds dies soon. A chain
 //! stall does not use it up, since it counts blocks. -posauthexpiry overrides it.
 static const int DEFAULT_POS_AUTH_EXPIRY_BLOCKS = 144;
+//! The window of a statement signed for a transaction someone else assembles
+//! (getblsauthorization, getrecordauthorization): such a statement may be bound
+//! to a coin its signer does not control, so nothing it does later can void it,
+//! and it stays usable after the key has moved on until this runs out. Enough
+//! for the assembler to broadcast and for a few blocks to be missed, and no more.
+static const int DEFAULT_POS_THIRD_PARTY_AUTH_EXPIRY_BLOCKS = 12;
 //! The longest window a node will sign for on request.
 static const int MAX_POS_AUTH_EXPIRY_BLOCKS = 10080;
 
@@ -1644,6 +1650,16 @@ std::optional<PosAuthMap> PosRecordAuths(const CTransaction& tx);
  *  reported only for a statement whose signature holds. */
 PosAuthCheck PosVerifyRecordAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t record_vout,
                                  const CPubKey& key, const uint256& genesis_hash, int height);
+
+/** Carry the stake statements of `old_tx` into its unsigned replacement `mtx`,
+ *  for a block at `next_height`. Takes no key, so it cannot create consent: every
+ *  statement keeps its signature and expiry, and only the output index, which is
+ *  outside the signed message, follows its output. It needs the statement to
+ *  verify and be unexpired, the same first input (moved back to the front if the
+ *  rebuild shuffled it), and the same output, with outputs that are equal told
+ *  apart by their order. Returns why it cannot, leaving `mtx` as it was. */
+std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CMutableTransaction& mtx,
+                                                  const uint256& genesis_hash, int next_height);
 
 /** Whether `tx` creates a registration or record whose own statement has expired
  *  by `height`, so it can never be mined again on this chain. A statement naming

@@ -123,12 +123,18 @@ transaction chooses its outputs: a key signing a swap must not thereby choose a
 BLS key. A failure is `bad-stake-bls-auth`, and an authorization past its expiry
 is `bad-stake-bls-auth-expired`, in the mempool, in a template and in a block; a
 coinbase cannot carry a registration. A transaction whose authorization has
-expired leaves the mempool, and a fee bump signs it again. `registerstake` does
+expired leaves the mempool. A fee bump never signs: it carries a statement
+byte for byte, moving only the output index, which is outside the signed message,
+and refuses if the statement has expired or the replacement would change its first
+input or its output; the operation is then issued again. `registerstake` does
 all of this, and `getblsauthorization` signs one for a transaction assembled by
-hand. The wallet signs for 144 blocks by default (`-posauthexpiry`, up to 10,080):
-long enough to outlast an ordinary wait in the mempool, short enough that a
-withheld statement dies within hours, and counted in blocks so that a chain stall
-does not use it up. A standard transaction holds one `OP_RETURN` and so one
+hand. For a transaction it funds itself the wallet signs for 144 blocks by default
+(`-posauthexpiry`, up to 10,080): long enough to outlast an ordinary wait in the
+mempool, and counted in blocks so that a chain stall does not use it up.
+`getblsauthorization` and `getrecordauthorization` sign for a transaction someone
+else assembles and default to **12 blocks**. **Sign for a third party's coin only
+with a short expiry:** nothing the signer does later can void that statement, and
+until it expires its holder can mine it after the key has moved on. A standard transaction holds one `OP_RETURN` and so one
 authorization: registering several stakers takes one transaction each. Under
 delegation the key that signs is the one the output names: a pool's operator
 registers the signer's key, and neither a delegator nor the operator can set

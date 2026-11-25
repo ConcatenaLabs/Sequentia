@@ -2150,6 +2150,79 @@ PosAuthCheck PosVerifyRecordAuth(const CTransaction& tx, const PosAuthMap& auths
     return CheckAuthStatement(it->second, hash, key, height);
 }
 
+std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CMutableTransaction& mtx,
+                                                  const uint256& genesis_hash, int next_height)
+{
+    const auto refuse = [](const std::string& why) {
+        return why + ", and a fee bump never signs a new one: once it has left the mempool, abandon it "
+                     "(abandontransaction) and issue the operation again (registerstake, delegatestake, "
+                     "announcepayout or withdrawstake)";
+    };
+    const auto stake_auths = PosStakeAuths(old_tx);
+    const auto record_auths = PosRecordAuths(old_tx);
+    if (!stake_auths || !record_auths) return refuse("this transaction carries two stake statements for one output");
+    if (stake_auths->empty() && record_auths->empty()) return std::nullopt;
+
+    size_t first = 0;
+    while (first < mtx.vin.size() && mtx.vin[first].prevout != old_tx.vin.at(0).prevout) ++first;
+    const bool all_explicit = std::all_of(mtx.vout.begin(), mtx.vout.end(), [](const CTxOut& out) {
+        return out.nValue.IsExplicit() && out.nAsset.IsExplicit();
+    });
+    // A blinded output's proofs are tied to the order of the inputs.
+    if (first == mtx.vin.size() || (first != 0 && !all_explicit)) {
+        return refuse("the replacement would change the first input its stake statement is bound to");
+    }
+
+    // Worked out in full before anything is written, so a refusal changes nothing.
+    std::vector<std::pair<size_t, CScript>> rewrites;
+    const auto carry = [&](const PosAuthMap& auths, bool is_record) -> std::optional<std::string> {
+        for (const auto& [old_n, statement] : auths) {
+            PosAuthCheck check{PosAuthCheck::INVALID};
+            if (old_n < old_tx.vout.size()) {
+                const CScript& named = old_tx.vout[old_n].scriptPubKey;
+                if (is_record) {
+                    const auto deleg = ParseDelegationScript(named);
+                    const auto payout = deleg ? std::nullopt : ParsePayoutScript(named);
+                    if (deleg || payout) {
+                        check = PosVerifyRecordAuth(old_tx, auths, old_n, deleg ? deleg->first : payout->first, genesis_hash, next_height);
+                    }
+                } else if (const auto stake = ParseStakeScriptFull(named); stake && !stake->bls_pubkey.empty()) {
+                    check = PosVerifyStakeAuth(old_tx, auths, old_n, *stake, genesis_hash, next_height);
+                }
+            }
+            if (check == PosAuthCheck::EXPIRED) return refuse("this transaction's stake statement has expired");
+            if (check != PosAuthCheck::VALID) return refuse("this transaction carries a stake statement that does not verify");
+
+            // The same occurrence of the same output.
+            size_t occurrence = 0;
+            for (uint32_t n = 0; n < old_n; ++n) occurrence += old_tx.vout[n] == old_tx.vout[old_n];
+            std::optional<uint32_t> new_n;
+            for (uint32_t n = 0; n < mtx.vout.size() && !new_n; ++n) {
+                if (mtx.vout[n] == old_tx.vout[old_n] && occurrence-- == 0) new_n = n;
+            }
+            if (!new_n) return refuse("the replacement would change the output a stake statement names");
+
+            const CScript carried = is_record ? BuildRecordAuthScript(old_n, statement.expiry, statement.sig)
+                                              : BuildStakeAuthScript(old_n, statement.expiry, statement.sig);
+            size_t at = 0;
+            while (at < mtx.vout.size() && mtx.vout[at].scriptPubKey != carried) ++at;
+            if (at == mtx.vout.size()) return refuse("the replacement lost a stake statement");
+            rewrites.emplace_back(at, is_record ? BuildRecordAuthScript(*new_n, statement.expiry, statement.sig)
+                                                : BuildStakeAuthScript(*new_n, statement.expiry, statement.sig));
+        }
+        return std::nullopt;
+    };
+    if (auto refusal = carry(*stake_auths, /*is_record=*/false)) return refusal;
+    if (auto refusal = carry(*record_auths, /*is_record=*/true)) return refusal;
+
+    if (first != 0) {
+        std::swap(mtx.vin[0], mtx.vin[first]);
+        if (first < mtx.witness.vtxinwit.size()) std::swap(mtx.witness.vtxinwit[0], mtx.witness.vtxinwit[first]);
+    }
+    for (const auto& [at, script] : rewrites) mtx.vout[at].scriptPubKey = script;
+    return std::nullopt;
+}
+
 bool PosTxAuthExpired(const CTransaction& tx, int height, const Consensus::Params& params)
 {
     if (!params.PosStakeAuthActiveAt(height)) return false;

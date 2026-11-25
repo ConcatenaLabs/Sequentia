@@ -325,21 +325,25 @@ class PosRecordAuthTest(BitcoinTestFramework):
         self.produce()
         assert_equal(self.signer_of(dust_c), None)
 
-        self.log.info("Wallet: a fee bump keeps a record's statement valid")
+        self.log.info("Wallet: a fee bump carries a record's statement, byte for byte")
         for _ in range(6):
             bumped = w.getaddressinfo(w.getnewaddress())["pubkey"]
             first = w.delegatestake(signer.pub, Decimal("0.1"), bumped)
+            before = self.carried_bytes(first["txid"], b"SEQREC")
             replaced = w.bumpfee(first["txid"])["txid"]
             assert replaced in n0.getrawmempool()
+            assert_equal(self.carried_bytes(replaced, b"SEQREC"), before)
             self.produce()
             assert_equal(n0.getdelegationinfo()[bumped], signer.pub)
 
-        self.log.info("Wallet: a fee bump keeps a BLS registration's authorization valid")
+        self.log.info("Wallet: a fee bump carries a BLS registration's statement, byte for byte")
         for _ in range(4):
             staker = w.getaddressinfo(w.getnewaddress())["pubkey"]
             first = w.registerstake(staker, Decimal("0.1"))
+            before = self.carried_bytes(first["txid"], b"SEQBLS")
             replaced = w.bumpfee(first["txid"])["txid"]
             assert replaced in n0.getrawmempool()
+            assert_equal(self.carried_bytes(replaced, b"SEQBLS"), before)
             self.produce()
             assert_equal(n0.getstakerinfo(True)[staker]["blspubkey"], first["blspubkey"])
 
@@ -356,6 +360,11 @@ class PosRecordAuthTest(BitcoinTestFramework):
             self.restart_node(0, extra_args=self.node_args(0) + extra)
             self.wait_until(lambda: self.nodes[0].getbestblockhash() == before[0], timeout=60)
             assert_equal(self.registry(), before)
+
+    def carried_bytes(self, txid, marker):
+        """What a statement signed: its expiry and signature, without the output index."""
+        scripts = [o["scriptPubKey"]["hex"] for o in self.nodes[0].getrawtransaction(txid, True)["vout"]]
+        return sorted(repr(list(CScript(bytes.fromhex(h)))[3:]) for h in scripts if h.startswith("6a06" + marker.hex()))
 
     def hold(self, wallet, key):
         checksum = self.nodes[0].getdescriptorinfo("wpkh(%s)" % key.wif)["checksum"]

@@ -1374,6 +1374,130 @@ BOOST_AUTO_TEST_CASE(pos_authorization_expiry)
     BOOST_CHECK(PosVerifyStakeAuth(moved_tx, *PosStakeAuths(moved_tx), 0, parsed, genesis, expiry + 200) == PosAuthCheck::INVALID);
 }
 
+// A fee bump carries a statement as it is or refuses. The function takes no key,
+// so nothing that reaches it can come out carrying a signature it did not bring.
+BOOST_AUTO_TEST_CASE(pos_fee_bump_carries_statements)
+{
+    CKey key;
+    key.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey staker = key.GetPubKey();
+    const std::vector<unsigned char> bls(48, 0x11), pop(96, 0x33);
+    const uint256 genesis = uint256S("0x01");
+    const COutPoint first(uint256S("0x0a"), 3), second(uint256S("0x0b"), 1);
+    const uint32_t expiry = 500;
+    const CAsset asset = Params().GetConsensus().pegged_asset;
+    const CScript stake_script = BuildStakeScript(staker, 10, bls, pop);
+    const CScript change = CScript() << OP_TRUE;
+    ParsedStake parsed;
+    parsed.pubkey = staker;
+    parsed.bls_pubkey = bls;
+    parsed.bls_pop = pop;
+    const auto sign = [&]() {
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(PosSignStakeAuth(key, genesis, bls, first, expiry, sig));
+        return sig;
+    };
+    const auto with_outputs = [&](const std::vector<COutPoint>& ins, const std::vector<CTxOut>& outs) {
+        CMutableTransaction m;
+        for (const COutPoint& in : ins) m.vin.emplace_back(in);
+        m.vout = outs;
+        return m;
+    };
+    const std::vector<unsigned char> sig = sign();
+    const CTxOut stake(asset, 1000, stake_script), pay(asset, 77, change);
+    const CTxOut auth(asset, 0, BuildStakeAuthScript(0, expiry, sig));
+    const CTransaction old_tx(with_outputs({first, second}, {stake, auth, pay}));
+    const auto refused = [&](const CTransaction& from, CMutableTransaction m, const std::string& why, int height = 100) {
+        const CMutableTransaction before = m;
+        const auto refusal = PosCarryAuthStatements(from, m, genesis, height);
+        BOOST_REQUIRE(refusal.has_value());
+        BOOST_CHECK(refusal->find(why) != std::string::npos);
+        BOOST_CHECK(refusal->find("issue the operation again") != std::string::npos);
+        // A refusal changes nothing.
+        BOOST_REQUIRE_EQUAL(m.vin.size(), before.vin.size());
+        for (size_t i = 0; i < m.vin.size(); ++i) BOOST_CHECK(m.vin[i].prevout == before.vin[i].prevout);
+        BOOST_CHECK(m.vout == before.vout);
+    };
+
+    {
+        // Shuffled: the first input returns to the front, the index follows its
+        // output, and the signature and expiry are the original bytes.
+        CMutableTransaction m = with_outputs({second, first}, {pay, auth, stake});
+        BOOST_CHECK(!PosCarryAuthStatements(old_tx, m, genesis, expiry));
+        BOOST_CHECK(m.vin[0].prevout == first);
+        BOOST_CHECK(m.vout[1].scriptPubKey == BuildStakeAuthScript(2, expiry, sig));
+        const CTransaction tx(m);
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *PosStakeAuths(tx), 2, parsed, genesis, expiry) == PosAuthCheck::VALID);
+    }
+    refused(old_tx, with_outputs({first, second}, {stake, auth, pay}), "expired", expiry + 1);
+    refused(old_tx, with_outputs({second}, {stake, auth, pay}), "first input");
+    refused(old_tx, with_outputs({first}, {CTxOut(asset, 999, stake_script), auth, pay}), "output a stake statement names");
+    refused(old_tx, with_outputs({first}, {CTxOut(asset, 1000, change), auth, pay}), "output a stake statement names");
+    refused(old_tx, with_outputs({first}, {stake, pay}), "lost a stake statement");
+    {
+        // A shuffle cannot be undone once an output is blinded.
+        CMutableTransaction m = with_outputs({second, first}, {stake, auth, pay});
+        m.vout[2].nValue.vchCommitment = std::vector<unsigned char>(33, 0x08);
+        refused(old_tx, m, "first input");
+    }
+    {
+        // A placeholder written by whoever assembled the transaction is never
+        // turned into a statement, whatever the layout.
+        const CTxOut fake(asset, 0, BuildStakeAuthScript(0, expiry, std::vector<unsigned char>(64, 0)));
+        const CTransaction placeholder(with_outputs({first}, {stake, fake, pay}));
+        refused(placeholder, with_outputs({first}, {stake, fake, pay}), "does not verify");
+        // Nor one naming an output that registers nothing.
+        const CTxOut stray(asset, 0, BuildStakeAuthScript(2, expiry, sig));
+        const CTransaction misnamed(with_outputs({first}, {stake, stray, pay}));
+        refused(misnamed, with_outputs({first}, {stake, stray, pay}), "does not verify");
+        // Nor two for one output.
+        const CTransaction doubled(with_outputs({first}, {stake, auth, auth, pay}));
+        refused(doubled, with_outputs({first}, {stake, auth, auth, pay}), "two stake statements");
+    }
+    {
+        // Twins: each statement follows its own output, by value where they differ...
+        const std::vector<unsigned char> a = sign(), b = sign();
+        BOOST_REQUIRE(a != b);
+        const CTxOut small(asset, 1000, stake_script), large(asset, 2000, stake_script);
+        const CTxOut auth_a(asset, 0, BuildStakeAuthScript(0, expiry, a)), auth_b(asset, 0, BuildStakeAuthScript(1, expiry, b));
+        const CTransaction twins(with_outputs({first}, {small, large, auth_a, auth_b}));
+        CMutableTransaction m = with_outputs({first}, {large, small, auth_b, auth_a});
+        BOOST_CHECK(!PosCarryAuthStatements(twins, m, genesis, expiry));
+        BOOST_CHECK(m.vout[2].scriptPubKey == BuildStakeAuthScript(0, expiry, b));
+        BOOST_CHECK(m.vout[3].scriptPubKey == BuildStakeAuthScript(1, expiry, a));
+        // ...and by order where they are identical, with no index used twice.
+        const CTransaction same(with_outputs({first}, {small, small, auth_a, auth_b}));
+        CMutableTransaction n = with_outputs({first}, {pay, small, small, auth_a, auth_b});
+        BOOST_CHECK(!PosCarryAuthStatements(same, n, genesis, expiry));
+        const CTransaction carried(n);
+        const auto auths = PosStakeAuths(carried);
+        BOOST_REQUIRE(auths.has_value());
+        BOOST_CHECK_EQUAL(auths->size(), 2U);
+        BOOST_CHECK(PosVerifyStakeAuth(carried, *auths, 1, parsed, genesis, expiry) == PosAuthCheck::VALID);
+        BOOST_CHECK(PosVerifyStakeAuth(carried, *auths, 2, parsed, genesis, expiry) == PosAuthCheck::VALID);
+    }
+    {
+        // A record's statement is carried the same way.
+        CKey other;
+        other.MakeNewKey(/*fCompressed=*/true);
+        const CScript record = BuildDelegationScript(staker, other.GetPubKey());
+        std::vector<unsigned char> record_sig;
+        BOOST_REQUIRE(PosSignRecordAuth(key, genesis, record, first, expiry, record_sig));
+        const CTxOut rec(asset, 500, record), rec_auth(asset, 0, BuildRecordAuthScript(0, expiry, record_sig));
+        const CTransaction with_record(with_outputs({first}, {rec, rec_auth, pay}));
+        CMutableTransaction m = with_outputs({first}, {pay, rec, rec_auth});
+        BOOST_CHECK(!PosCarryAuthStatements(with_record, m, genesis, expiry));
+        BOOST_CHECK(m.vout[2].scriptPubKey == BuildRecordAuthScript(1, expiry, record_sig));
+    }
+    {
+        // A transaction without a statement passes through untouched.
+        const CTransaction plain(with_outputs({first, second}, {pay}));
+        CMutableTransaction m = with_outputs({second, first}, {pay});
+        BOOST_CHECK(!PosCarryAuthStatements(plain, m, genesis, 100));
+        BOOST_CHECK(m.vin[0].prevout == second);
+    }
+}
+
 // The bitfield certificate codec (impl spec Option A phase 2): the signer
 // bitfield round-trips through a proof solution, indexes members by their
 // committee position, and rejects malformed solutions.
