@@ -5,6 +5,7 @@
 #include <anchor.h>
 
 #include <chain.h>
+#include <chainparamsbase.h>
 #include <clientversion.h>
 #include <fs.h>
 #include <logging.h>
@@ -632,6 +633,18 @@ int64_t g_pos_reconcile_patience = DEFAULT_POS_RECONCILE_PATIENCE;
 int g_pos_reconcile_min_depth = DEFAULT_POS_RECONCILE_MIN_DEPTH;
 int g_pos_reconcile_steps_per_poll = 0;
 int64_t g_pos_reconcile_release_delay_ms = 0;
+
+std::optional<std::string> PosReconcileTestOptionsRefused(const ArgsManager& args, const std::string& chain)
+{
+    static const std::set<std::string> named{CBaseChainParams::MAIN, CBaseChainParams::SEQUENTIA, CBaseChainParams::TESTNET,
+                                             CBaseChainParams::SIGNET, CBaseChainParams::LIQUID1, CBaseChainParams::LIQUID1TEST,
+                                             CBaseChainParams::LIQUIDTESTNET};
+    if (!named.count(chain)) return std::nullopt;
+    for (const char* option : {"-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
+        if (args.IsArgSet(option)) return strprintf("%s is for tests on regtest and custom chains; it is not allowed on the %s chain", option, chain);
+    }
+    return std::nullopt;
+}
 
 EscapeStallTimeVerdict CheckEscapingStallMtpGap(const uint256& parent_anchor_hash,
                                                 const uint256& block_anchor_hash,
@@ -1350,10 +1363,14 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
     }
     // Condition 2, outside cs_main, about the evidence's own anchor (fixed by
     // its hash): anchored on OUR parent best chain, at/below the currently
-    // uncontested parent height — a release can never fire into a live
-    // parent-chain fork. Judged on the evidence, the block the release rests
-    // on; blocks above it may anchor at contested heights and then answer to
-    // ordinary fork choice and the anchor watcher.
+    // uncontested parent height. Judged on the evidence, the block the release
+    // rests on; blocks above it may anchor at contested heights and then answer
+    // to ordinary fork choice and the anchor watcher. These answers are read
+    // BEFORE the hold that sets the release, and Bitcoin can reorganize in
+    // between. The node then leaves its finalized block for the evidence on a
+    // stale answer and may end final on a rival block; the anchor watcher's
+    // next pass, on this thread once this call returns, drops whatever lost
+    // its anchor.
     if (CheckMainchainAnchor(cert_anchor_height, cert_anchor_hash) != AnchorCheckResult::OK) {
         set_status("tracking", cert_height, cert_hash, 0);
         return;
@@ -1389,6 +1406,13 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
         set_status("tracking", cert_height, cert_hash, 0);
         return;
     }
+    // The release must not outlive this call on any exit, an exception
+    // included: withdraw it when the scope ends (a no-op once consumed or
+    // withdrawn below).
+    struct WithdrawOnExit {
+        ChainstateManager& m_chainman;
+        ~WithdrawOnExit() { WITH_LOCK(cs_main, PosReconcileReleaseUnfinished(m_chainman)); }
+    } withdraw_on_exit{chainman};
     LogPrintf("PoS finality reconciliation: local finalized branch (height %d, %s) received no quorum-certified extension for %d s while a rival quorum-certified branch reached height %d (%s) with settled anchors; releasing local finality for the rival branch\n",
               final_height, final_hash.ToString(), (int)elapsed, cert_height, cert_hash.ToString());
     set_status("released", cert_height, cert_hash, 0);
@@ -1396,10 +1420,11 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
     if (!chainman.ActiveChainstate().ActivateBestChain(state)) {
         LogPrintf("WARNING: ActivateBestChain failed after finality reconciliation release: %s\n", state.ToString());
     }
-    // A release lives only for this activation. If it did not reach the
-    // evidence (a stall, a failure on the way), withdraw it and let fork
-    // choice settle again under the restored gate (PosReconcileReleaseUnfinished
-    // says where that can leave the node); the next poll decides afresh.
+    // The release outlives PosTryReconcileRelease, which set it, but not this
+    // call. If the activation did not reach the evidence (a stall, a failure on
+    // the way), withdraw it now and let fork choice settle again under the
+    // restored gate (PosReconcileReleaseUnfinished says where that can leave
+    // the node); the next poll decides afresh.
     if (WITH_LOCK(cs_main, return PosReconcileReleaseUnfinished(chainman))) {
         set_status("tracking", cert_height, cert_hash, 0);
         BlockValidationState back;

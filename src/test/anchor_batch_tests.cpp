@@ -12,7 +12,9 @@
 // is ALLOWED to send -- which are not the ones it usually does.
 
 #include <anchor.h>
+#include <chainparamsbase.h>
 #include <mainchainrpc.h>
+#include <util/system.h>
 
 #include <test/util/setup_common.h>
 
@@ -176,6 +178,31 @@ BOOST_AUTO_TEST_CASE(an_answer_asked_before_a_parent_move_is_not_cached_after_it
     // Asked after the drop: kept.
     DropAnchorCachesForTesting(799990);
     BOOST_CHECK(CacheAnchorOkForTesting(800000, anchor, [] {}));
+}
+
+// The reconciliation's two test-only options start a node only on regtest and
+// custom chains: the release delay sleeps the anchor watcher, and a real chain
+// must never run without it. This is the check init makes before reading them.
+BOOST_AUTO_TEST_CASE(reconcile_test_options_refused_on_real_chains)
+{
+    for (const char* option : {"-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
+        ArgsManager args;
+        args.ForceSetArg(option, "1");
+        for (const std::string& chain : {CBaseChainParams::TESTNET, CBaseChainParams::SEQUENTIA, CBaseChainParams::MAIN,
+                                         CBaseChainParams::SIGNET, CBaseChainParams::LIQUID1, CBaseChainParams::LIQUID1TEST,
+                                         CBaseChainParams::LIQUIDTESTNET}) {
+            const auto refused = PosReconcileTestOptionsRefused(args, chain);
+            BOOST_REQUIRE(refused);
+            BOOST_CHECK(refused->find(option) != std::string::npos);
+        }
+        for (const std::string chain : {"regtest", "elementsregtest", "anyothercustomchain"}) {
+            BOOST_CHECK(!PosReconcileTestOptionsRefused(args, chain));
+        }
+    }
+    // Unset, every chain starts.
+    ArgsManager none;
+    BOOST_CHECK(!PosReconcileTestOptionsRefused(none, CBaseChainParams::TESTNET));
+    BOOST_CHECK(!PosReconcileTestOptionsRefused(none, CBaseChainParams::SEQUENTIA));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
