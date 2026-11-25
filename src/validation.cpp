@@ -5658,8 +5658,10 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         }
     }
     // A stake statement names the last height it is valid in, so a transaction
-    // waiting past it can never be mined here: drop it, or it is reconsidered
-    // and skipped by every template until it ages out, holding its coins.
+    // waiting past it cannot be mined unless the chain reorganizes back below
+    // that height: drop it, or it is reconsidered and skipped by every template
+    // until it ages out. Its wallet frees its coins and resends it if a
+    // reorganization makes it valid again.
     if (g_con_pos && m_mempool) {
         LOCK(m_mempool->cs);
         m_mempool->removeExpiredStakeAuth(pindexNew->nHeight + 1, m_params.GetConsensus());

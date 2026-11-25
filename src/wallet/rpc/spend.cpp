@@ -1795,8 +1795,8 @@ RPCHelpMan bumpwithdrawstakefee()
     }
     if (!original && statement_expired) {
         throw JSONRPCError(RPC_WALLET_ERROR,
-            "this withdrawal's stake statement has expired, and a fee bump never signs a new one: abandon it "
-            "(abandontransaction) and run withdrawstake again");
+            "this withdrawal's stake statement has expired, and a fee bump never signs a new one: the wallet "
+            "makes its stake spendable again within a minute, then run withdrawstake again");
     }
     if (!original) throw JSONRPCError(RPC_WALLET_ERROR, "could not find the pending withdrawal transaction");
     if (spender_ids.size() > 1) {

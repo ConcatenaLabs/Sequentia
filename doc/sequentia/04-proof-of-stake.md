@@ -128,7 +128,9 @@ BLS key. A failure is `bad-stake-bls-auth`, and an authorization past its expiry
 is `bad-stake-bls-auth-expired`, in the mempool, in a template and in a block; a
 coinbase cannot carry a registration. A transaction whose authorization has
 expired leaves the mempool, and the wallet marks it refused and counts its coins
-as spendable again. A fee bump never signs: it carries a statement
+as spendable again. It cannot be mined unless the chain reorganizes back below
+its expiry height; if one does, the wallet locks those coins again and resends
+it. A fee bump never signs: it carries a statement
 byte for byte, moving only the output index, which is outside the signed message,
 and refuses if the statement has expired or the replacement would change its first
 input or its output; the operation is then issued again. `registerstake` does
@@ -152,7 +154,7 @@ minimum stake: `registerstake` accepts any amount that relays when the wallet
 holds the key, the key already commands eligible weight, and the output carries a
 registration.
 
-**The newest registration decides, from the activation height.** A staker's BLS
+**The newest registration decides, at every height.** A staker's BLS
 key is the one on its registering output with the greatest creation height, and
 one block may hold only one key per staker (`bad-stake-bls-conflict`). A staker
 therefore replaces its key in one transaction, with no moment without a key,
@@ -169,7 +171,8 @@ What this does and does not promise about a key the staker has left:
 - A stranger's key cannot return: every registration from the height carries the
   staker's statement.
 - A statement cannot be copied to another transaction or chain, and one past its
-  expiry can never be mined. It covers the output's whole script, so its funder
+  expiry cannot be mined unless the chain reorganizes back below its expiry
+  height. It covers the output's whole script, so its funder
   cannot attach a lock the staker never chose.
 - A statement **the staker itself signed**, still inside its window and with its
   first input unspent, can be mined after a later registration and then decides,

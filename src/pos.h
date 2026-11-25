@@ -1637,8 +1637,9 @@ std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CM
                                                   const uint256& genesis_hash, int next_height);
 
 /** Whether `tx` creates a registration or record whose own statement has expired
- *  by `height`, so it can never be mined again on this chain. A statement naming
- *  anything else is an inert data output and does not count. */
+ *  by `height`, so it cannot be mined unless the chain reorganizes back below the
+ *  statement's expiry height. A statement naming anything else is an inert data
+ *  output and does not count. */
 bool PosTxAuthExpired(const CTransaction& tx, int height, const Consensus::Params& params);
 
 /** The wall-clock lock duration (seconds) a staking CSV value enforces:

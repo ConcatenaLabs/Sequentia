@@ -2161,6 +2161,13 @@ std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CM
                      "(abandontransaction) and issue the operation again (registerstake, delegatestake, "
                      "announcepayout or withdrawstake)";
     };
+    // An expired statement needs no abandon: the wallet frees the inputs of a
+    // transaction the node refuses for that.
+    const auto refuse_expired = [] {
+        return std::string("this transaction's stake statement has expired, and a fee bump never signs a new one: "
+                           "its coins become spendable again once it has left the mempool, so issue the operation "
+                           "again (registerstake, delegatestake, announcepayout or withdrawstake)");
+    };
     const auto stake_auths = PosStakeAuths(old_tx);
     const auto record_auths = PosRecordAuths(old_tx);
     if (!stake_auths || !record_auths) return refuse("this transaction carries two stake statements for one output");
@@ -2193,7 +2200,7 @@ std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CM
                     check = PosVerifyStakeAuth(old_tx, auths, old_n, *stake, genesis_hash, next_height);
                 }
             }
-            if (check == PosAuthCheck::EXPIRED) return refuse("this transaction's stake statement has expired");
+            if (check == PosAuthCheck::EXPIRED) return refuse_expired();
             if (check != PosAuthCheck::VALID) return refuse("this transaction carries a stake statement that does not verify");
 
             // The same occurrence of the same output.

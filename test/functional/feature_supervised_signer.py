@@ -25,6 +25,7 @@ from test_framework.address import byte_to_base58
 from test_framework.authproxy import JSONRPCException
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.key import ECKey, compute_xonly_pubkey, verify_schnorr
+from test_framework.script import CScript, OP_CHECKSEQUENCEVERIFY, OP_CHECKSIG, OP_DROP
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -153,9 +154,15 @@ class SupervisedSignerTest(BitcoinTestFramework):
         genesis = bytes.fromhex(node.getblockhash(0))[::-1]
         u = self.utxo()
         binding = bytes.fromhex(u["txid"])[::-1] + struct.pack("<I", u["vout"]) + struct.pack("<I", node.getblockcount() + 50)
+        # The current statements of both kinds: each signs the SHA256 of the whole
+        # output script it authorizes, a staking script naming this key with a BLS
+        # key and proof, and a delegation record naming it as controller.
+        stake_script = CScript([10, OP_CHECKSEQUENCEVERIFY, OP_DROP, bytes(range(48)), OP_DROP, bytes(96), OP_DROP,
+                                bytes.fromhex(pub), OP_CHECKSIG])
+        record_script = CScript([b"SEQDEL", OP_DROP, bytes.fromhex(pub), OP_DROP, bytes.fromhex(pub), OP_CHECKSIG])
         digests = {
-            "stake": tagged(b"Sequentia/stake-bls-auth/v1", genesis + bytes.fromhex(pub) + bytes(48) + binding),
-            "record": tagged(b"Sequentia/stake-record-auth/v1", genesis + hashlib.sha256(b"a record").digest() + binding),
+            "stake": tagged(b"Sequentia/stake-bls-auth/v1", genesis + hashlib.sha256(bytes(stake_script)).digest() + binding),
+            "record": tagged(b"Sequentia/stake-record-auth/v1", genesis + hashlib.sha256(bytes(record_script)).digest() + binding),
         }
 
         def not_a_statement(sig, digest):

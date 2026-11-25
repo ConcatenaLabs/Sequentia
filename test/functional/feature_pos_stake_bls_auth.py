@@ -6,9 +6,9 @@
 
 From -posstakeauthheight a registering output needs, in the same transaction,
     OP_RETURN <"SEQBLS"> <stake_vout> <expiry_height> <BIP340 signature by the staking key>
-over a tagged hash of the genesis hash, the staking key, the BLS key, the transaction's
-first input and the expiry height, and a staker's newest registering output decides its
-key.
+over a tagged hash of the genesis hash, the SHA256 of the registering output's whole
+script, the transaction's first input and the expiry height, and a staker's newest
+registering output decides its key.
 
 Node 0 enforces the rule. Every refusal is asserted twice: by its mempool, and on a
 certified block that carries the transaction anyway (test_framework.pos_forge). Node 1
@@ -301,8 +301,8 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         lv_bls = self.reg(locked_victim)
         self.send(self.authorized(locked_victim, lv_bls, value=1000))
         assert_equal(self.bls_of(locked_victim.pub), lv_bls[0])
-        assert_raises_rpc_error(-26, "bad-stake-bls-conflict", n0.sendrawtransaction,
-                                self.two_keys_in_one(rightful, r_bls).serialize().hex())
+        self.log.info("Two keys for one staker in one transaction: refused in the mempool and in a block")
+        self.refused(self.two_keys_in_one(rightful, r_bls), "bad-stake-bls-conflict")
         self.log.info("Two keys for one staker in one block, from two transactions each with its statement: refused in the block")
         self.force_all(self.two_keys_in_two(rightful, r_bls), "bad-stake-bls-conflict")
         assert_equal(self.bls_of(rightful.pub), r_bls[0])
