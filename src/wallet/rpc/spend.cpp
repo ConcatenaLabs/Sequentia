@@ -1766,7 +1766,9 @@ RPCHelpMan bumpwithdrawstakefee()
         if (s.withdrawing) spent.push_back(s);
     }
     if (spent.empty()) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "there is no pending stake withdrawal to re-send");
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "there is no pending stake withdrawal to re-send (a withdrawal the node refused, for example for an "
+            "expired stake statement, no longer holds the stake: run withdrawstake again)");
     }
     // Every input of one withdrawal shares its spending transaction. Skip the
     // dead ones: after an earlier bump the transaction that was replaced is
