@@ -12,7 +12,9 @@
 // is ALLOWED to send -- which are not the ones it usually does.
 
 #include <anchor.h>
+#include <chainparamsbase.h>
 #include <mainchainrpc.h>
+#include <util/system.h>
 
 #include <test/util/setup_common.h>
 
@@ -237,6 +239,31 @@ BOOST_AUTO_TEST_CASE(anchor_standing_reply_distinguishes_standing_stale_and_unkn
     BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 500, UniValue("1")), 500, hash, 600) == AnchorStanding::Unknown);
     BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 499, 3), 500, hash, 600) == AnchorStanding::Unknown);
     BOOST_CHECK(InterpretAnchorStandingReply(make_reply(uint256S("bb").GetHex(), 500, 3), 500, hash, 600) == AnchorStanding::Unknown);
+}
+
+// The reconciliation's two test-only options start a node only on regtest and
+// custom chains: the release delay sleeps the anchor watcher, and a real chain
+// must never run without it. This is the check init makes before reading them.
+BOOST_AUTO_TEST_CASE(reconcile_test_options_refused_on_real_chains)
+{
+    for (const char* option : {"-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
+        ArgsManager args;
+        args.ForceSetArg(option, "1");
+        for (const std::string& chain : {CBaseChainParams::TESTNET, CBaseChainParams::SEQUENTIA, CBaseChainParams::MAIN,
+                                         CBaseChainParams::SIGNET, CBaseChainParams::LIQUID1, CBaseChainParams::LIQUID1TEST,
+                                         CBaseChainParams::LIQUIDTESTNET}) {
+            const auto refused = PosReconcileTestOptionsRefused(args, chain);
+            BOOST_REQUIRE(refused);
+            BOOST_CHECK(refused->find(option) != std::string::npos);
+        }
+        for (const std::string chain : {"regtest", "elementsregtest", "anyothercustomchain"}) {
+            BOOST_CHECK(!PosReconcileTestOptionsRefused(args, chain));
+        }
+    }
+    // Unset, every chain starts.
+    ArgsManager none;
+    BOOST_CHECK(!PosReconcileTestOptionsRefused(none, CBaseChainParams::TESTNET));
+    BOOST_CHECK(!PosReconcileTestOptionsRefused(none, CBaseChainParams::SEQUENTIA));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

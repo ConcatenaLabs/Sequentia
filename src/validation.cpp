@@ -5023,6 +5023,10 @@ class PosRivalVerifier
 
     //! Keep the walk's coins out of the node's own coins cache: a scratch view
     //! reads through it, and every coin read would otherwise stay cached there.
+    //! Uncache drops only clean entries, never one the node has modified. Peg-in
+    //! spentness entries are not dropped: they cannot arise on test or sequentia
+    //! (no parent chain), and on a custom chain with one they cost an entry per
+    //! peg-in the walk reads.
     static void UncacheBlockCoins(CCoinsViewCache& tip, const CBlock& block)
     {
         for (const CTransactionRef& tx : block.vtx) {
@@ -5236,7 +5240,6 @@ public:
         PosRivalVerdict out;
         int steps{0};
         int64_t longest_hold_us{0};
-        size_t coins_cache{0};
         while (!ShutdownRequested()) {
             bool more;
             {
@@ -5244,7 +5247,6 @@ public:
                 const int64_t start{GetTimeMicros()};
                 more = Step(chainman, final_height, final_hash, required_height, out);
                 longest_hold_us = std::max(longest_hold_us, GetTimeMicros() - start);
-                coins_cache = chainman.ActiveChainstate().CoinsTip().DynamicMemoryUsage();
             }
             ++steps;
             if (!more || std::chrono::steady_clock::now() >= deadline) break;
@@ -5252,8 +5254,8 @@ public:
             // Let whoever waits for cs_main have it.
             UninterruptibleSleep(std::chrono::milliseconds{1});
         }
-        LogPrint(BCLog::VALIDATION, "PoS reconciliation walk: %d steps, longest cs_main hold %d us, %u branches queued, node coins cache %u kB\n",
-                 steps, longest_hold_us, (unsigned)m_queue.size(), (unsigned)(coins_cache / 1000));
+        LogPrint(BCLog::VALIDATION, "PoS reconciliation walk: %d steps, longest cs_main hold %d us, %u branches queued\n",
+                 steps, longest_hold_us, (unsigned)m_queue.size());
         out.rival_seen = out.certified != nullptr || m_rival_seen;
         if (!out.certified) out.why = m_why;
         return out;
@@ -5981,6 +5983,9 @@ bool CChainState::PosFinalityGateRefuses(const CBlockIndex* pindex) const
         anc && anc->GetBlockHash() == g_pos_immediate_final_hash;
     if (descends_from_final) return false;
     // Finality reconciliation may have released the point for this branch.
+    // The gate does not look at the path's failure flags: candidate selection
+    // (FindMostWorkChain) refuses a failed or data-less block on it, and the
+    // release was refused if one was failed when it was set.
     if (g_pos_reconcile_release_height >= 0 && pindex->nHeight >= g_pos_reconcile_release_height) {
         const CBlockIndex* rel = pindex->GetAncestor(g_pos_reconcile_release_height);
         if (rel && rel->GetBlockHash() == g_pos_reconcile_release_hash && PosReconcileReleaseHolds(m_blockman)) return false;

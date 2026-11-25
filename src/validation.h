@@ -387,18 +387,25 @@ PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_he
  *  the evidence is a rival at the required depth; every block from the fork to
  *  it is the body the walk validated, here and not failed; it is above the
  *  checkpoint floor as it is now; it out-ranks the tip. The Bitcoin conditions
- *  on the evidence's anchor are asked before, with no lock held. On success the
- *  release names (finalized block, evidence) and false is never returned with
- *  a release set. */
+ *  on the evidence's anchor are asked before, with no lock held, and can be
+ *  stale by now: the node may then leave its finalized block for the evidence
+ *  and end final on a rival block until the anchor watcher's next pass drops
+ *  what lost its anchor. On success the release
+ *  names (finalized block, evidence); false is never returned with a release
+ *  set. The release outlives this function but not its caller's call
+ *  (MaybeReconcileFinality withdraws it on every exit). A failed block on the
+ *  path is refused here and by candidate selection, not by the gate. */
 bool PosTryReconcileRelease(ChainstateManager& chainman, const uint256& judged_final, const PosRivalVerdict& verdict,
                             std::string& why) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 /** After the activation a release triggered: if it did not reach the evidence
  *  (a stall included), withdraw the release and return true, so the caller
  *  activates again under the restored gate. Fork choice then picks among what
  *  lies above the current finalized point. Once the reorganization has
- *  disconnected the released block that is no longer it: the node may return
- *  to its own branch or stay on the part of the rival already connected, and a
- *  rival block that became final meanwhile holds like any finalized block. */
+ *  disconnected the released block that is no longer it, so the node may
+ *  return to its own branch (which re-finalizes it and restarts the patience),
+ *  stay on the part of the rival already connected, or take another valid
+ *  branch that out-ranks both; a rival block that became final meanwhile holds
+ *  like any finalized block. */
 bool PosReconcileReleaseUnfinished(ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** Documentation for argument 'checklevel'. */

@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+class ArgsManager;
 class CBlockIndex;
 class ChainstateManager;
 
@@ -465,10 +466,12 @@ static const int64_t DEFAULT_POS_ESCAPE_STALL_MTP_GAP = 600;
 //       release (a branch stored before the floor rose included), and
 //   (4) has provably superseded the local branch: no quorum-certified block
 //       has extended the local chain for -posreconcilepatience seconds.
-// (2) is asked of the daemon first; (1), (3), (4) and the identity of the
-// finalized block are then evaluated together in the one cs_main hold that
-// sets the release (PosTryReconcileRelease). The release lives only for the
-// activation it triggers.
+// (2) is asked of the daemon first, with no lock held, and can go stale
+// before the release is set (the anchor watcher repairs that on its next
+// pass); (1), (3), (4) and the identity of the finalized block are then
+// evaluated together in the one cs_main hold that sets the release
+// (PosTryReconcileRelease). The monitor withdraws the release on every exit
+// from the call that set it.
 // Forging that evidence therefore requires a committee quorum (a stake
 // majority), which already controls the chain going forward. The
 // majority side never releases (a minority branch cannot quorum-advance), so
@@ -486,8 +489,13 @@ static const int64_t DEFAULT_POS_RECONCILE_PATIENCE = 600;
 extern int g_pos_reconcile_min_depth;
 /** Test only: the walk takes at most this many steps per poll (0: no limit). */
 extern int g_pos_reconcile_steps_per_poll;
-/** Test only: milliseconds to wait between the Bitcoin checks and the release. */
+/** Test only: milliseconds to wait between the Bitcoin checks and the release.
+ *  It sleeps the anchor watcher, so no anchor-driven invalidation runs meanwhile. */
 extern int64_t g_pos_reconcile_release_delay_ms;
+/** The two test-only reconciliation options are honoured on regtest and on
+ *  custom chains only. Returns the start-up error when either is set on a
+ *  named public chain (test, sequentia, main, signet, liquid*), else nothing. */
+std::optional<std::string> PosReconcileTestOptionsRefused(const ArgsManager& args, const std::string& chain);
 static const int DEFAULT_POS_RECONCILE_MIN_DEPTH = 3;
 
 /** Snapshot of the reconciliation monitor for getanchorstatus. */

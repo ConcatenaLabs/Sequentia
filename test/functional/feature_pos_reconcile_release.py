@@ -17,13 +17,23 @@ decision against something that changed, or that the walk alone cannot see:
      creates stake from nothing;
   5. a certified rival exactly as high as a tip of sub-quorum blocks (equal
      work, ranked by fork choice's own comparator);
-  6. above valid evidence, a block whose certificate is corrupt: the node ends on
-     the evidence's branch and never between.
+  6. above valid evidence, a block whose certificate is corrupt and a block whose
+     content is invalid: the node ends on the evidence and never rests between;
+  8. the activation stops part-way (a body changed on disk after it was
+     validated) where the node's own branch out-ranks what connected: back on
+     its own block, which restarts the patience;
+  9. the same where what connected out-ranks the node's own branch: it stays
+     there, and that rival block becomes final;
+  7. Bitcoin replaces the evidence's anchor between the release's Bitcoin
+     answers and the release: the node adopts the evidence, and the anchor
+     watcher's next pass drops the blocks that lost their anchor.
 
 Topology: node0 = parent ("Bitcoin"); node1 = the stalled node; node2 builds the
 rival branches and is never connected to node1 while one is being judged.
 """
+import os
 import struct
+import threading
 import time
 
 from test_framework.address import byte_to_base58
@@ -230,6 +240,64 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         node.invalidateblock(base)
         return pos_sign_after_share_lock(node.recertifyposblock, raw, wif, wifs)
 
+    def corrupt_on_disk(self, node, raw_hex):
+        """Flip one bit of a stored block's BLS aggregate in place, at the same file position: the block
+        hash leaves the certificate out, so the index still points at it and reading it back succeeds."""
+        raw = bytes.fromhex(raw_hex)
+        bad = bytes.fromhex(with_corrupt_aggregate(raw_hex))
+        at = next(i for i in range(len(raw)) if raw[i] != bad[i])
+        blocks = os.path.join(node.chain_path, "blocks")
+        for name in sorted(os.listdir(blocks)):
+            if not (name.startswith("blk") and name.endswith(".dat")):
+                continue
+            with open(os.path.join(blocks, name), "r+b") as fh:
+                data = fh.read()
+                pos = data.find(raw)
+                if pos < 0:
+                    continue
+                assert data.find(raw, pos + 1) < 0
+                fh.seek(pos + at)
+                fh.write(bad[at:at + 1])
+                fh.flush()
+                os.fsync(fh.fileno())
+                return
+        raise AssertionError("the block's body is not on disk")
+
+    def sample_tips(self, node, seconds):
+        """Every tip an RPC can see for `seconds`, in the background."""
+        seen, stop = [], threading.Event()
+
+        def run():
+            end = time.time() + seconds
+            while time.time() < end and not stop.is_set():
+                try:
+                    seen.append(node.getbestblockhash())
+                except Exception:
+                    pass
+                time.sleep(0.05)
+        th = threading.Thread(target=run)
+        th.start()
+        return seen, stop, th
+
+    def stake_from_nothing_tx(self):
+        """A transaction paying a stake output twice what its one input holds."""
+        builder = self.nodes[2]
+        genesis = builder.getblock(builder.getblockhash(0), 2)
+        coin = next((t["txid"], v["n"], v["value"], v["asset"]) for t in genesis["tx"] for v in t["vout"]
+                    if v.get("value") and v["scriptPubKey"]["hex"] == "51" and builder.gettxout(t["txid"], v["n"]))
+        wif, pub = self.stakers[0]
+        reg = builder.getblsregistration(wif)
+        script = builder.getstakescript(pub, None, None, reg["blspubkey"], reg["pop"])["script"]
+        raw = builder.createrawtransaction([{"txid": coin[0], "vout": coin[1]}], [{"fee": 0.001}])
+        tx = from_hex(CTransaction(), raw)
+        asset = CTxOutAsset()
+        asset.setToAsset(bytes.fromhex(coin[3])[::-1])
+        tx.vout.insert(0, CTxOut(int(coin[2] * 10**8) * 2, bytes.fromhex(script), asset))
+        return tx.serialize().hex()
+
+    def chaintip_status(self, node, block_hash):
+        return next((t["status"] for t in node.getchaintips() if t["hash"] == block_hash), None)
+
     # ---- the cases ----
     def run_test(self):
         stalled, builder = self.nodes[1], self.nodes[2]
@@ -240,7 +308,10 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         self.case_failed_ancestor()
         self.case_stake_from_nothing()
         self.case_equal_work()
-        self.case_corrupt_block_above_evidence()
+        self.case_bad_blocks_above_evidence()
+        self.case_partial_activation_back_to_own()
+        self.case_partial_activation_rival_final()
+        self.case_stale_bitcoin_answer()
 
     def case_floor_during_walk(self):
         stalled, builder = self.nodes[1], self.nodes[2]
@@ -305,18 +376,7 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         self.log.info("4. Evidence with a full certificate whose content creates stake from nothing is refused")
         own, final_h = self.split()
         rival = self.branch(builder, 3)
-        genesis = builder.getblock(builder.getblockhash(0), 2)
-        coin = next((t["txid"], v["n"], v["value"], v["asset"]) for t in genesis["tx"] for v in t["vout"]
-                    if v.get("value") and v["scriptPubKey"]["hex"] == "51" and builder.gettxout(t["txid"], v["n"]))
-        wif, pub = self.stakers[0]
-        reg = builder.getblsregistration(wif)
-        script = builder.getstakescript(pub, None, None, reg["blspubkey"], reg["pop"])["script"]
-        raw = builder.createrawtransaction([{"txid": coin[0], "vout": coin[1]}], [{"fee": 0.001}])
-        tx = from_hex(CTransaction(), raw)
-        asset = CTxOutAsset()
-        asset.setToAsset(bytes.fromhex(coin[3])[::-1])
-        tx.vout.insert(0, CTxOut(int(coin[2] * 10**8) * 2, bytes.fromhex(script), asset))
-        x = self.certified_with_tx(builder, tx.serialize().hex())
+        x = self.certified_with_tx(builder, self.stake_from_nothing_tx())
         assert x["countersignatures"] >= 2
         self.give(rival)
         m = self.mark(stalled)
@@ -341,20 +401,108 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         self.give(rival)
         self.wait_until(lambda: stalled.getbestblockhash() == rival[-1], timeout=PATIENCE + 60)
 
-    def case_corrupt_block_above_evidence(self):
+    def case_bad_blocks_above_evidence(self):
         stalled, builder = self.nodes[1], self.nodes[2]
-        self.log.info("6. A corrupt block above the evidence: the node ends on the evidence's branch")
+        self.log.info("6. Above the evidence, a corrupt certificate and invalid content: the node ends on the evidence")
         own, final_h = self.split()
-        rival = self.branch(builder, 5)
-        self.give(rival[:4])
+        rival = self.branch(builder, 4)
+        evidence = rival[3]
+        # Two children of the evidence: x with a real full certificate and content that creates stake
+        # from nothing, and c, a real block whose certificate is corrupted in transit.
+        x = self.certified_with_tx(builder, self.stake_from_nothing_tx())
+        time.sleep(1.1)
+        c = self.mint(builder)
+        self.give(rival)
         m = self.mark(stalled)
-        assert stalled.submitblock(with_corrupt_aggregate(builder.getblock(rival[4], 0))) in (None, "inconclusive")
-        self.wait_until(lambda: RELEASE in self.log_since(stalled, m), timeout=PATIENCE + 60)
-        self.wait_until(lambda: stalled.getbestblockhash() == rival[3], timeout=60)
-        assert "withdrawing the release" not in self.log_since(stalled, m)
-        # The real body is still welcome.
-        self.give(rival[4:])
-        self.wait_until(lambda: stalled.getbestblockhash() == rival[4], timeout=30)
+        assert stalled.submitblock(x["hex"]) in (None, "inconclusive")
+        assert stalled.submitblock(with_corrupt_aggregate(builder.getblock(c, 0))) in (None, "inconclusive")
+        self.wait_until(lambda: "validated from the fork" in self.log_since(stalled, m), timeout=PATIENCE + 60)
+        seen, stop, th = self.sample_tips(stalled, RELEASE_DELAY_MS / 1000 + 20)
+        self.wait_until(lambda: RELEASE in self.log_since(stalled, m), timeout=RELEASE_DELAY_MS / 1000 + 10)
+        self.wait_until(lambda: stalled.getbestblockhash() == evidence and self.chaintip_status(stalled, x["hash"]) == "invalid",
+                        timeout=60)
+        time.sleep(3)
+        stop.set()
+        th.join()
+        log = self.log_since(stalled, m)
+        assert "bad-txns-in-ne-out" in log
+        assert "withdrawing the release" not in log
+        # Never at rest between the fork and the evidence, nor above it on a bad block.
+        assert not set(seen) & (set(rival[:3]) | {x["hash"], c}), seen
+        assert_equal(stalled.getbestblockhash(), evidence)
+        # The real body of c is still welcome.
+        self.give([c])
+        self.wait_until(lambda: stalled.getbestblockhash() == c, timeout=30)
+
+    def case_partial_activation_back_to_own(self):
+        stalled, builder = self.nodes[1], self.nodes[2]
+        self.log.info("8. The activation stops part-way below the node's own height: back on its own block, patience restarted")
+        own, final_h = self.split()
+        own2 = self.mint(stalled)
+        self.wait_until(lambda: stalled.getposfinality().get("finalized_hash") == own2, timeout=30)
+        rival = self.branch(builder, 5)      # the evidence is rival[4], three above own2
+        self.give(rival)
+        m = self.mark(stalled)
+        self.wait_until(lambda: "validated from the fork" in self.log_since(stalled, m), timeout=PATIENCE + 60)
+        # Inside the release delay: rival[1]'s stored body changes at the same position. The release
+        # is set, and the activation connects rival[0] and stops at rival[1].
+        self.corrupt_on_disk(stalled, builder.getblock(rival[1], 0))
+        self.wait_until(lambda: RELEASE in self.log_since(stalled, m), timeout=RELEASE_DELAY_MS / 1000 + 10)
+        self.wait_until(lambda: "withdrawing the release" in self.log_since(stalled, m), timeout=30)
+        self.wait_until(lambda: stalled.getbestblockhash() == own2, timeout=30)
+        log = self.log_since(stalled, m)
+        assert "new best=%s" % rival[0] in log
+        assert "new best=%s" % rival[1] not in log
+        self.wait_until(lambda: stalled.getposfinality().get("finalized_hash") == own2, timeout=30)
+        # Re-finalizing its own block restarted the patience.
+        self.wait_until(lambda: stalled.getanchorstatus()["reconcile"].get("patience_remaining") is not None, timeout=10)
+        assert stalled.getanchorstatus()["reconcile"]["patience_remaining"] > PATIENCE - 20
+        self.abandon_rival(rival[0])
+
+    def case_partial_activation_rival_final(self):
+        stalled, builder = self.nodes[1], self.nodes[2]
+        self.log.info("9. The activation stops part-way above the node's own height: it stays there, and that block becomes final")
+        own, final_h = self.split()
+        rival = self.branch(builder, 4)      # the evidence is rival[3]
+        self.give(rival)
+        m = self.mark(stalled)
+        self.wait_until(lambda: "validated from the fork" in self.log_since(stalled, m), timeout=PATIENCE + 60)
+        self.corrupt_on_disk(stalled, builder.getblock(rival[2], 0))
+        self.wait_until(lambda: RELEASE in self.log_since(stalled, m), timeout=RELEASE_DELAY_MS / 1000 + 10)
+        self.wait_until(lambda: "withdrawing the release" in self.log_since(stalled, m), timeout=30)
+        self.wait_until(lambda: stalled.getbestblockhash() == rival[1], timeout=30)
+        self.wait_until(lambda: stalled.getposfinality().get("finalized_hash") == rival[1], timeout=30)
+        assert_equal(self.chaintip_status(stalled, own), "valid-fork")
+        # The real body goes on to the evidence by the ordinary rules.
+        self.give([rival[2]])
+        self.wait_until(lambda: stalled.getbestblockhash() == rival[3], timeout=30)
+
+    def case_stale_bitcoin_answer(self):
+        stalled, builder, parent = self.nodes[1], self.nodes[2], self.nodes[0]
+        self.log.info("7. Bitcoin replaces the evidence's anchor after the release's Bitcoin answers: adopted, then repaired")
+        own, final_h = self.split()
+        rival = self.branch(builder, 1)
+        self.mine_parent(1)
+        p1 = parent.getbestblockhash()
+        time.sleep(3)                        # the builder's watcher sees p1
+        upper = self.branch(builder, 3)
+        assert_equal(builder.getblockheader(upper[-1])["anchorhash"], p1)
+        assert builder.getblockheader(rival[0])["anchorhash"] != p1
+        self.give(rival + upper)
+        m = self.mark(stalled)
+        self.wait_until(lambda: "validated from the fork" in self.log_since(stalled, m), timeout=PATIENCE + 60)
+        # Inside the release delay, after the answers: Bitcoin replaces p1.
+        parent.invalidateblock(p1)
+        self.mine_parent(2)
+        self.wait_until(lambda: RELEASE in self.log_since(stalled, m), timeout=RELEASE_DELAY_MS / 1000 + 10)
+        # Adopted on the stale answer ...
+        self.wait_until(lambda: "new best=%s" % upper[-1] in self.log_since(stalled, m), timeout=30)
+        # ... and repaired on the watcher's next pass.
+        self.wait_until(lambda: all(self.chaintip_status(stalled, h) in ("invalid", None) for h in upper) and
+                        self.chaintip_status(stalled, upper[-1]) == "invalid", timeout=60)
+        self.wait_until(lambda: stalled.getbestblockhash() in (own, rival[0]), timeout=30)
+        final = stalled.getposfinality()["finalized_hash"]
+        assert final in (own, rival[0]), final
 
 
 if __name__ == '__main__':
