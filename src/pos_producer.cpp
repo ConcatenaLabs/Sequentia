@@ -2295,8 +2295,7 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
     // The registered key's proof of possession was verified when it connected.
     bool pop_known = false;
     if (g_pos_public_committee) {
-        const int next_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height()) + 1;
-        const std::vector<unsigned char> registered = StakeRegistry::GetInstance().GetBls(share.pubkey, Params().GetConsensus().PosStakeAuthActiveAt(next_height));
+        const std::vector<unsigned char> registered = StakeRegistry::GetInstance().GetBls(share.pubkey);
         if (registered.empty() || registered != share.bls_pubkey) return PosGossipAction::Ignore;
         pop_known = true;
     }
@@ -2363,7 +2362,7 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
         // aggregate is verified against registry keys — a share under any other
         // key would only assemble into a certificate that fails validation.
         if (!PosPublicCommitteeSetAt(reg, seed, tip->nHeight + 1).count(share.pubkey)) return PosGossipAction::Invalid;
-        if (reg.GetBls(share.pubkey, Params().GetConsensus().PosStakeAuthActiveAt(tip->nHeight + 1)) != share.bls_pubkey) return PosGossipAction::Invalid;
+        if (reg.GetBls(share.pubkey) != share.bls_pubkey) return PosGossipAction::Invalid;
     } else {
     uint256 beta;
     if (!VrfVerify(share.pubkey, Span<const unsigned char>(seed.begin(), 32), share.vrf_proof, beta)) return PosGossipAction::Invalid;

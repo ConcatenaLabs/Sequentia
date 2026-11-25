@@ -441,7 +441,7 @@ def main():
         tx.vin = [CTxIn(COutPoint(int(fan_txid, 16), i))]
         tx.vout.append(CTxOut(stake_atoms, bytes.fromhex(ss["script"]), nAsset=asset))
         if bls:
-            auth, _ = jcli(ec, fdir, rb, ["getblsauthorization", wif, bls[0], fan_txid, str(i), "0"])
+            auth, _ = jcli(ec, fdir, rb, ["getblsauthorization", wif, ss["script"], fan_txid, str(i), "0"])
             tx.vout.append(CTxOut(0, bytes.fromhex(auth["script"]), nAsset=asset))
         tx.vout.append(CTxOut(member_fee, b"", nAsset=asset))           # explicit fee
         broadcast(tx, (fan_txid, i, stake_atoms + member_fee))

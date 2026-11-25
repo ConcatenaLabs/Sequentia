@@ -2914,7 +2914,7 @@ int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* 
     int signed_seats = 0;
     for (size_t i = 0; i < committee.members.size(); ++i) {
         if (!PosBitfieldTest(cert->bitfield, i)) continue;
-        std::vector<unsigned char> bls = registry.GetBls(committee.members[i], Params().GetConsensus().PosStakeAuthActiveAt(height));
+        std::vector<unsigned char> bls = registry.GetBls(committee.members[i]);
         if (bls.size() != BLS_PK_SIZE) { reason = "bad-posbls-member-unregistered"; return -1; }
         bls_pubkeys.push_back(std::move(bls));
         signed_seats += committee.seats[i];
@@ -3085,7 +3085,7 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
             }
             const std::vector<unsigned char> existing = params.PosStakeAuthActiveAt(height)
                                                             ? registry.GetConfigBls(full->pubkey)
-                                                            : registry.GetBls(full->pubkey, /*newest_wins=*/false);
+                                                            : registry.GetBls(full->pubkey);
             if (!existing.empty() && existing != full->bls_pubkey) {
                 reason = "bad-stake-bls-conflict";
                 return false;
@@ -3236,7 +3236,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-pop", "staking output BLS proof-of-possession does not verify");
                 }
                 const std::vector<unsigned char> existing = auth_rule ? registry.GetConfigBls(full->pubkey)
-                                                                      : registry.GetBls(full->pubkey, /*newest_wins=*/false);
+                                                                      : registry.GetBls(full->pubkey);
                 if (!existing.empty() && existing != full->bls_pubkey) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-conflict", "staking output BLS key conflicts with the staker's registered key");
                 }

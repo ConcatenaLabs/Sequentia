@@ -111,19 +111,24 @@ OP_RETURN <"SEQBLS"> <stake_vout> <expiry_height> <signature(64)>
 ```
 
 The signature is a BIP340 signature by the staking key over the tagged hash
-(tag `Sequentia/stake-bls-auth/v1`) of the genesis hash, the staking key, the
-BLS key, the outpoint of the transaction's **first input** and the expiry
-height. That outpoint can be spent only once, so an authorization cannot be
+(tag `Sequentia/stake-bls-auth/v1`) of the genesis hash, the SHA256 of the
+registering output's **whole script**, the outpoint of the transaction's **first
+input** and the expiry height. The script holds the staking key, the BLS key and
+its proof, the unbonding delay and any vesting lock, so whoever funds the output
+can create only the exact output the staker named: not one with a lock the staker
+never chose, which nobody could ever spend and which would carry the key back into
+force whenever the staker spends its newer registrations. The amount is the
+funder's. That outpoint can be spent only once, so an authorization cannot be
 copied into another transaction, on this chain or any other. The expiry is the
-last block height the authorization is valid in, and it is what bounds one
-that a third party funds and never mines: the signer may not control that
-outpoint, so nothing else it does can void the statement. It is a statement by
+last block height the authorization can be mined in: the signer may not control
+that outpoint, so nothing else it does can void a statement that was never mined. It is a statement by
 the key and not merely a signature on a transaction, because whoever assembles a
 transaction chooses its outputs: a key signing a swap must not thereby choose a
 BLS key. A failure is `bad-stake-bls-auth`, and an authorization past its expiry
 is `bad-stake-bls-auth-expired`, in the mempool, in a template and in a block; a
 coinbase cannot carry a registration. A transaction whose authorization has
-expired leaves the mempool. A fee bump never signs: it carries a statement
+expired leaves the mempool, and the wallet marks it refused and counts its coins
+as spendable again. A fee bump never signs: it carries a statement
 byte for byte, moving only the output index, which is outside the signed message,
 and refuses if the statement has expired or the replacement would change its first
 input or its output; the operation is then issued again. `registerstake` does
@@ -132,9 +137,11 @@ hand. For a transaction it funds itself the wallet signs for 144 blocks by defau
 (`-posauthexpiry`, up to 10,080): long enough to outlast an ordinary wait in the
 mempool, and counted in blocks so that a chain stall does not use it up.
 `getblsauthorization` and `getrecordauthorization` sign for a transaction someone
-else assembles and default to **12 blocks**. **Sign for a third party's coin only
-with a short expiry:** nothing the signer does later can void that statement, and
-until it expires its holder can mine it after the key has moved on. A standard transaction holds one `OP_RETURN` and so one
+else assembles and default to **12 blocks**; `getblsauthorization` takes the exact
+staking script (`getstakescript`) and refuses one that does not name its key.
+**Sign for a third party's coin only with a short expiry:** nothing the signer
+does later can void that statement, and until it expires its holder can mine it
+after the key has moved on. A standard transaction holds one `OP_RETURN` and so one
 authorization: registering several stakers takes one transaction each. Under
 delegation the key that signs is the one the output names: a pool's operator
 registers the signer's key, and neither a delegator nor the operator can set
@@ -151,22 +158,27 @@ one block may hold only one key per staker (`bad-stake-bls-conflict`). A staker
 therefore replaces its key in one transaction, with no moment without a key,
 whatever an older output carries and however long that output is locked.
 Registrations made before the activation height stay in force until their
-staker replaces them. Below the height a key resolves exactly as it does on a
-node without this rule, whatever the UTXO set holds, so the two cannot disagree
-before activation.
+staker replaces them. The same resolution holds at every height: below the
+activation height a block may not give a staker a second key at all
+(`bad-stake-bls-conflict` against its registered key), so there the newest key
+is the only one, and a node without this rule names the same one, through any
+reorganization and after any restart.
 
 What this does and does not promise about a key the staker has left:
 
 - A stranger's key cannot return: every registration from the height carries the
   staker's statement.
 - A statement cannot be copied to another transaction or chain, and one past its
-  expiry can never be mined.
+  expiry can never be mined. It covers the output's whole script, so its funder
+  cannot attach a lock the staker never chose.
 - A statement **the staker itself signed**, still inside its window and with its
   first input unspent, can be mined after a later registration and then decides,
   because "newest" means last mined and not last signed. A reorganization can do
   this to two of the staker's own registrations, and so can whoever holds a
   statement they funded and withheld. The returning key is always one the staker
-  signed for, and the exposure ends at that statement's expiry. A statement does
+  signed for. The expiry bounds only when such a statement can **first be mined**;
+  a registration or record that is mined stays in force until it is spent or
+  superseded, like any other. A statement does
   not name the key it replaces, so that a valid recovery is not voided when a
   reorganization changes the key beneath it. A staker rotating away from a
   compromised key should wait out the expiry of anything it signed for that key,

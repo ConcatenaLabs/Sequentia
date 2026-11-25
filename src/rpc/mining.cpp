@@ -1685,13 +1685,14 @@ static RPCHelpMan getblsauthorization()
 {
     return RPCHelpMan{"getblsauthorization",
                 "\nSEQUENTIA: sign, with a staking key, the authorization a BLS registration needs, for a transaction "
-                "assembled by hand. It holds for this chain, this staking key and BLS key, and a transaction whose FIRST "
+                "assembled by hand. It holds for this chain, this exact staking output script (staking key, BLS key and "
+                "proof, unbonding delay and any vesting lock, from getstakescript), and a transaction whose FIRST "
                 "input spends the given outpoint, in a block at or below its expiry height, so it can be used once and dies "
                 "if it is not. Add the returned script as a zero-value output of that transaction. registerstake does all "
                 "of this by itself.\n",
                 {
                     {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "WIF staking private key."},
-                    {"blspubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 48-byte BLS public key being registered."},
+                    {"stake_script", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The registering output's scriptPubKey (getstakescript with blspubkey and pop); it must name this key."},
                     {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The txid of the transaction's first input."},
                     {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The output index of the transaction's first input."},
                     {"stake_vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The index of the staking output this authorizes."},
@@ -1704,19 +1705,26 @@ static RPCHelpMan getblsauthorization()
                         {RPCResult::Type::STR_HEX, "script", "the OP_RETURN scriptPubKey of the authorization output"},
                         {RPCResult::Type::NUM, "expiry_height", "the last block height it is valid in"},
                     }},
-                RPCExamples{HelpExampleCli("getblsauthorization", "\"cV...\" \"8531...\" \"ab12...\" 0 1")},
+                RPCExamples{HelpExampleCli("getblsauthorization", "\"cV...\" \"5ab2...\" \"ab12...\" 0 1")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     CKey key = DecodeSecret(request.params[0].get_str());
     if (!key.IsValid()) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key");
-    const std::vector<unsigned char> bls = ParseHexV(request.params[1], "blspubkey");
-    if (bls.size() != BLS_PK_SIZE) throw JSONRPCError(RPC_INVALID_PARAMETER, "blspubkey must be 48 bytes");
+    const std::vector<unsigned char> script_bytes = ParseHexV(request.params[1], "stake_script");
+    const CScript stake_script(script_bytes.begin(), script_bytes.end());
+    const auto stake = ParseStakeScriptFull(stake_script);
+    if (!stake || stake->bls_pubkey.empty()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "stake_script is not a staking script that registers a BLS key");
+    }
+    if (XOnlyPubKey(key.GetPubKey()) != XOnlyPubKey(stake->pubkey)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "this key is not the one the staking script names");
+    }
     const COutPoint first_input(ParseHashV(request.params[2], "txid"), (uint32_t)request.params[3].get_int());
     const int stake_vout = request.params[4].get_int();
     if (stake_vout < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "stake_vout must not be negative");
     const uint32_t expiry = ParseAuthExpiry(request, request.params[5]);
     std::vector<unsigned char> sig;
-    if (!PosSignStakeAuth(key, Params().GetConsensus().hashGenesisBlock, bls, first_input, expiry, sig)) {
+    if (!PosSignStakeAuth(key, Params().GetConsensus().hashGenesisBlock, stake_script, first_input, expiry, sig)) {
         throw JSONRPCError(RPC_MISC_ERROR, "signing failed");
     }
     UniValue result(UniValue::VOBJ);

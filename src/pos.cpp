@@ -2059,22 +2059,31 @@ static void WriteAuthBinding(CHashWriter& h, const COutPoint& first_input, uint3
     h.write(AsBytes(Span{n, sizeof(n)}));
 }
 
-uint256 PosStakeAuthHash(const uint256& genesis_hash, const CPubKey& staker,
-                         const std::vector<unsigned char>& bls_pubkey, const COutPoint& first_input, uint32_t expiry)
+//! Both statements have one shape: genesis hash, SHA256 of the script they
+//! authorize, first input, expiry. Only the tag tells them apart.
+static uint256 ScriptAuthHash(const CHashWriter& tagged, const uint256& genesis_hash, const CScript& script,
+                              const COutPoint& first_input, uint32_t expiry)
 {
-    static const CHashWriter HASHER = TaggedHash("Sequentia/stake-bls-auth/v1");
-    CHashWriter h = HASHER;
+    uint256 script_hash;
+    CSHA256().Write(script.data(), script.size()).Finalize(script_hash.begin());
+    CHashWriter h = tagged;
     h.write(AsBytes(Span{genesis_hash.begin(), genesis_hash.size()}));
-    h.write(AsBytes(Span{staker.begin(), staker.size()}));
-    h.write(AsBytes(Span{bls_pubkey.data(), bls_pubkey.size()}));
+    h.write(AsBytes(Span{script_hash.begin(), script_hash.size()}));
     WriteAuthBinding(h, first_input, expiry);
     return h.GetSHA256();
 }
 
-bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const std::vector<unsigned char>& bls_pubkey,
+uint256 PosStakeAuthHash(const uint256& genesis_hash, const CScript& stake_script, const COutPoint& first_input,
+                         uint32_t expiry)
+{
+    static const CHashWriter HASHER = TaggedHash("Sequentia/stake-bls-auth/v1");
+    return ScriptAuthHash(HASHER, genesis_hash, stake_script, first_input, expiry);
+}
+
+bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const CScript& stake_script,
                       const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig)
 {
-    const uint256 hash = PosStakeAuthHash(genesis_hash, key.GetPubKey(), bls_pubkey, first_input, expiry);
+    const uint256 hash = PosStakeAuthHash(genesis_hash, stake_script, first_input, expiry);
     sig.resize(STAKE_AUTH_SIG_SIZE);
     uint256 aux;
     GetStrongRandBytes(aux.begin(), aux.size());
@@ -2101,23 +2110,17 @@ static PosAuthCheck CheckAuthStatement(const PosAuthStatement& statement, const 
 PosAuthCheck PosVerifyStakeAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t stake_vout,
                                 const ParsedStake& stake, const uint256& genesis_hash, int height)
 {
-    if (tx.IsCoinBase() || tx.vin.empty()) return PosAuthCheck::INVALID;
+    if (tx.IsCoinBase() || tx.vin.empty() || stake_vout >= tx.vout.size()) return PosAuthCheck::INVALID;
     const auto it = auths.find(stake_vout);
     if (it == auths.end()) return PosAuthCheck::INVALID;
-    const uint256 hash = PosStakeAuthHash(genesis_hash, stake.pubkey, stake.bls_pubkey, tx.vin[0].prevout, it->second.expiry);
+    const uint256 hash = PosStakeAuthHash(genesis_hash, tx.vout[stake_vout].scriptPubKey, tx.vin[0].prevout, it->second.expiry);
     return CheckAuthStatement(it->second, hash, stake.pubkey, height);
 }
 
 uint256 PosRecordAuthHash(const uint256& genesis_hash, const CScript& record, const COutPoint& first_input, uint32_t expiry)
 {
     static const CHashWriter HASHER = TaggedHash("Sequentia/stake-record-auth/v1");
-    uint256 script_hash;
-    CSHA256().Write(record.data(), record.size()).Finalize(script_hash.begin());
-    CHashWriter h = HASHER;
-    h.write(AsBytes(Span{genesis_hash.begin(), genesis_hash.size()}));
-    h.write(AsBytes(Span{script_hash.begin(), script_hash.size()}));
-    WriteAuthBinding(h, first_input, expiry);
-    return h.GetSHA256();
+    return ScriptAuthHash(HASHER, genesis_hash, record, first_input, expiry);
 }
 
 bool PosSignRecordAuth(const CKey& key, const uint256& genesis_hash, const CScript& record,
@@ -2555,8 +2558,6 @@ void PosRevertBlockStake(const CBlock& block, const CBlockUndo& undo, int height
 bool RebuildUtxoStake(CCoinsView& view)
 {
     std::map<CPubKey, uint64_t> utxo_stake;
-    std::map<CPubKey, std::vector<unsigned char>> utxo_bls_legacy;
-    std::map<CPubKey, uint32_t> utxo_bls_outputs;
     std::map<CPubKey, PosBlsByHeight> utxo_bls;
     std::map<CPubKey, CPubKey> utxo_deleg;
     std::map<CPubKey, std::map<int64_t, PosPayoutPolicy>> utxo_payout;
@@ -2589,8 +2590,6 @@ bool RebuildUtxoStake(CCoinsView& view)
                 auto& entry = utxo_bls[stake->first][(int)coin.nHeight];
                 entry.first = reg->first;
                 ++entry.second;
-                utxo_bls_legacy[stake->first] = reg->first;
-                ++utxo_bls_outputs[stake->first];
             }
         }
         // Unspent delegation records re-point weight onto signers. A consensus
@@ -2619,10 +2618,10 @@ bool RebuildUtxoStake(CCoinsView& view)
         }
         pcursor->Next();
     }
-    StakeRegistry::GetInstance().SetUtxoStake(std::move(utxo_stake), std::move(utxo_bls_legacy),
+    StakeRegistry::GetInstance().SetUtxoStake(std::move(utxo_stake), {},
                                               std::move(utxo_deleg), std::move(utxo_payout),
                                               std::move(utxo_tranches), std::move(deleg_height),
-                                              std::move(pot_utxo), std::move(utxo_bls_outputs),
+                                              std::move(pot_utxo),
                                               std::move(utxo_bls));
     return true;
 }

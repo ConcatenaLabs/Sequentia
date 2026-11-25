@@ -281,13 +281,6 @@ private:
     //! drops its entry even though weight remains, exactly as a restart's
     //! rebuild from the UTXO set would.
     std::map<CPubKey, PosBlsByHeight> m_bls_utxo GUARDED_BY(m_mutex);
-    //! The resolution in force below pos_stake_auth_height: the key last added,
-    //! kept while any registering output of the staker remains. Below the
-    //! height a node must resolve a staker's key exactly as a node without the
-    //! rule does, whatever the UTXO set holds, so this is kept apart from the
-    //! by-height view and updated by the same steps.
-    std::map<CPubKey, std::vector<unsigned char>> m_bls_legacy GUARDED_BY(m_mutex);
-    std::map<CPubKey, uint32_t> m_bls_legacy_outputs GUARDED_BY(m_mutex);
     //! SEQUENTIA delegation: controller pubkey -> the signer that produces blocks
     //! with the controller's weight. Derived from unspent delegation-record
     //! outputs (BuildDelegationScript), so it is a pure function of the UTXO set,
@@ -396,8 +389,6 @@ public:
         m_utxo.clear();
         m_bls.clear();
         m_bls_utxo.clear();
-        m_bls_legacy.clear();
-        m_bls_legacy_outputs.clear();
         m_deleg_utxo.clear();
         m_payout_utxo.clear();
         m_utxo_tranches.clear();
@@ -419,20 +410,16 @@ public:
         TouchElectionLocked();
         m_bls[pubkey] = bls_pubkey;
     }
-    //! A staker's registered BLS public key (config layer preferred), or an
-    //! empty vector if none. `newest_wins` is
-    //! Consensus::Params::PosStakeAuthActiveAt for the height being judged: from
-    //! that height the key is the one on the newest registering output, and
-    //! below it the one a node without the rule would resolve.
-    std::vector<unsigned char> GetBls(const CPubKey& pubkey, bool newest_wins) const
+    //! A staker's registered BLS public key (config layer preferred, else its
+    //! newest registering output), or an empty vector if none. This holds at
+    //! every height: below pos_stake_auth_height a block may not give a staker
+    //! a second key (bad-stake-bls-conflict), so there the newest key is the
+    //! only one, exactly as a node without the rule resolves it.
+    std::vector<unsigned char> GetBls(const CPubKey& pubkey) const
     {
         LOCK(m_mutex);
         auto it = m_bls.find(pubkey);
         if (it != m_bls.end()) return it->second;
-        if (!newest_wins) {
-            auto legacy = m_bls_legacy.find(pubkey);
-            return legacy == m_bls_legacy.end() ? std::vector<unsigned char>() : legacy->second;
-        }
         auto it2 = m_bls_utxo.find(pubkey);
         return it2 == m_bls_utxo.end() ? std::vector<unsigned char>() : it2->second.rbegin()->second.first;
     }
@@ -471,7 +458,6 @@ public:
                       std::map<CPubKey, std::map<int, uint64_t>>&& utxo_tranches = {},
                       std::map<CPubKey, int>&& deleg_height = {},
                       std::map<CPubKey, std::map<COutPoint, PosPotRef>>&& pot_utxo = {},
-                      std::map<CPubKey, uint32_t>&& bls_utxo_outputs = {},
                       std::map<CPubKey, PosBlsByHeight>&& bls_by_height = {})
     {
         LOCK(m_mutex);
@@ -482,11 +468,6 @@ public:
         // tests) means one output each, of the genesis era.
         if (m_bls_utxo.empty()) {
             for (const auto& e : bls_utxo) m_bls_utxo[e.first][0] = {e.second, 1};
-        }
-        m_bls_legacy = std::move(bls_utxo);
-        m_bls_legacy_outputs = std::move(bls_utxo_outputs);
-        if (m_bls_legacy_outputs.empty()) {
-            for (const auto& e : m_bls_legacy) m_bls_legacy_outputs[e.first] = 1;
         }
         m_deleg_utxo = std::move(deleg_utxo);
         m_payout_utxo = std::move(payout_utxo);
@@ -515,8 +496,6 @@ public:
             auto& entry = m_bls_utxo[pubkey][height];
             entry.first = bls_pubkey;
             ++entry.second;
-            m_bls_legacy[pubkey] = bls_pubkey;
-            ++m_bls_legacy_outputs[pubkey];
         }
     }
     //! A staking output left the UTXO set (spent, or its creation reverted).
@@ -556,17 +535,10 @@ public:
                 if (hit != cit->second.end() && --hit->second.second == 0) cit->second.erase(hit);
                 if (cit->second.empty()) m_bls_utxo.erase(cit);
             }
-            auto lit = m_bls_legacy_outputs.find(pubkey);
-            if (lit != m_bls_legacy_outputs.end() && --lit->second == 0) {
-                m_bls_legacy_outputs.erase(lit);
-                m_bls_legacy.erase(pubkey);
-            }
         }
         if (it->second == 0) {
             m_utxo.erase(it);
             m_bls_utxo.erase(pubkey);
-            m_bls_legacy.erase(pubkey);
-            m_bls_legacy_outputs.erase(pubkey);
         }
     }
 
@@ -1589,19 +1561,22 @@ CScript BuildStakeAuthScript(uint32_t stake_vout, uint32_t expiry, const std::ve
 std::optional<std::pair<uint32_t, PosAuthStatement>> ParseStakeAuthScript(const CScript& script);
 
 /** What the staking key signs: a tagged hash of the chain's genesis hash, the
- *  staking key, the BLS key, the outpoint of the transaction's first input and
- *  the expiry height. The outpoint can be spent once, so an authorization
- *  cannot be used again; the expiry bounds how long one that was never mined
- *  stays usable, since its signer may not control that outpoint; the genesis
- *  hash keeps it on its own chain; the tag keeps it apart from every
- *  transaction signature. A signature on a transaction is not an authorization:
- *  whoever assembles the transaction chooses its outputs. */
-uint256 PosStakeAuthHash(const uint256& genesis_hash, const CPubKey& staker,
-                         const std::vector<unsigned char>& bls_pubkey, const COutPoint& first_input,
+ *  SHA256 of the registering output's whole script, the outpoint of the
+ *  transaction's first input and the expiry height. The script holds the
+ *  staking key, the BLS key and its proof, the unbonding delay and any vesting
+ *  lock, so whoever funds the output can create only the exact output the key
+ *  named: not one with a lock the staker never chose, which could carry the key
+ *  back into force for good. The outpoint can be spent once, so an
+ *  authorization cannot be used again; the expiry bounds when one that was
+ *  never mined can first be mined, since its signer may not control that
+ *  outpoint; the genesis hash keeps it on its own chain; the tag keeps it apart
+ *  from every transaction signature. A signature on a transaction is not an
+ *  authorization: whoever assembles the transaction chooses its outputs. */
+uint256 PosStakeAuthHash(const uint256& genesis_hash, const CScript& stake_script, const COutPoint& first_input,
                          uint32_t expiry);
 
 /** Sign PosStakeAuthHash with the staking key. */
-bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const std::vector<unsigned char>& bls_pubkey,
+bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const CScript& stake_script,
                       const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig);
 
 /** The authorization outputs of `tx` by the output each names, or nullopt if

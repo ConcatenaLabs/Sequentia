@@ -502,7 +502,7 @@ RPCHelpMan registerstake()
         }
         std::vector<unsigned char> auth_sig;
         if (!stake_n || !auth_n ||
-            !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, bls_pubkey, mtx.vin[0].prevout, auth_expiry, auth_sig)) {
+            !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, stake_script, mtx.vin[0].prevout, auth_expiry, auth_sig)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the BLS registration with the staker key");
         }
         mtx.vout[*auth_n].scriptPubKey = BuildStakeAuthScript(*stake_n, auth_expiry, auth_sig);
@@ -1181,7 +1181,7 @@ RPCHelpMan withdrawstake()
     // derive from the staking key: the key in force may be a stranger's, and
     // signing for it would turn a capture into a registration the staker made.
     const bool auth_scheduled = g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0;
-    const bool newest_wins = Params().GetConsensus().PosStakeAuthActiveAt(pwallet->GetLastBlockHeight() + 1);
+    const bool rule_active = Params().GetConsensus().PosStakeAuthActiveAt(pwallet->GetLastBlockHeight() + 1);
     const auto may_reregister = [&](const CPubKey& pk, const std::vector<unsigned char>& bls) {
         if (bls.empty()) return false;
         if (!auth_scheduled) return true;
@@ -1198,7 +1198,7 @@ RPCHelpMan withdrawstake()
     // It matters only to a key that keeps a seat, so what is weighed is the
     // weight it signs with: stake delegated to another signer holds no seat of
     // its own, and weight delegated to this key does.
-    if (newest_wins) {
+    if (rule_active) {
         const StakeRegistry& reg = StakeRegistry::GetInstance();
         std::map<CPubKey, std::map<int, uint32_t>> spent_regs;
         std::map<CPubKey, uint64_t> spent_weight;
@@ -1208,7 +1208,7 @@ RPCHelpMan withdrawstake()
         }
         for (const auto& [pk, spent] : spent_regs) {
             if (!reg.GetConfigBls(pk).empty()) continue;
-            const std::vector<unsigned char> now = reg.GetBls(pk, /*newest_wins=*/true), after = reg.GetBlsWithout(pk, spent);
+            const std::vector<unsigned char> now = reg.GetBls(pk), after = reg.GetBlsWithout(pk, spent);
             if (after.empty() || after == now) continue;
             const bool remainder_keeps = restake_amt > 0 && selected.back().parsed.pubkey == pk && may_reregister(pk, now) &&
                 std::any_of(selected.begin(), selected.end(), [&](const StakeUtxo& s) {
@@ -1295,7 +1295,7 @@ RPCHelpMan withdrawstake()
         // carries the BLS key in force, taken from a spent output that has it,
         // and never an older key that output happens to carry; with none among
         // them the key in force lives on elsewhere and the remainder needs none.
-        const std::vector<unsigned char> in_force = StakeRegistry::GetInstance().GetBls(src.parsed.pubkey, newest_wins);
+        const std::vector<unsigned char> in_force = StakeRegistry::GetInstance().GetBls(src.parsed.pubkey);
         const StakeUtxo* carrier = nullptr;
         for (const StakeUtxo& s : selected) {
             if (s.parsed.pubkey == src.parsed.pubkey && !s.parsed.bls_pubkey.empty() && s.parsed.bls_pubkey == in_force) {
@@ -1316,7 +1316,7 @@ RPCHelpMan withdrawstake()
             std::vector<unsigned char> auth_sig;
             const uint32_t expiry = WalletAuthExpiry(*pwallet);
             if (!GetStakerKey(*pwallet, src.parsed.pubkey, staker_key) ||
-                !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, carrier->parsed.bls_pubkey,
+                !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, mtx.vout.back().scriptPubKey,
                                   mtx.vin[0].prevout, expiry, auth_sig)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the remainder's BLS registration with the staker key");
             }
