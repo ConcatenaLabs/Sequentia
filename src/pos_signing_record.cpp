@@ -1253,6 +1253,9 @@ std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except
                 h.queried = false;
                 continue;
             }
+            // Replaced, but the block to sign could stand on its history: it
+            // binds that block as any held block does, and says so.
+            if (v.anchor == PosAnchorStanding::GONE) h.state = "anchor gone, binds a block on its history";
             if (EscapeHolds(h, v) && v.anchor == PosAnchorStanding::STANDS) continue;
             if (h.escaped && !EscapeHolds(h, v)) {
                 h.escaped = false;
@@ -1441,7 +1444,11 @@ std::vector<PosSigningHeld> PosSigningHeldBlocks()
         o.certified = h.certified;
         o.on_active = idx == PosIndexStanding::ACTIVE;
         o.invalidated = idx == PosIndexStanding::FAILED || idx == PosIndexStanding::ORPHANED;
-        o.state = v.for_good ? "certified" : v.anchor == PosAnchorStanding::GONE ? "anchor gone" : v.ignored ? "not judged" : h.state;
+        // A replaced anchor reads "anchor gone", or the arm's more precise word
+        // for one that still binds a block on its history.
+        o.state = v.for_good ? "certified"
+                  : v.anchor == PosAnchorStanding::GONE ? (h.state.rfind("anchor gone", 0) == 0 ? h.state : "anchor gone")
+                  : v.ignored ? "not judged" : h.state;
         out.push_back(o);
     }
     return out;

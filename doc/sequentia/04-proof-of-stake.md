@@ -1318,8 +1318,9 @@ evidence consensus accepts for a sub-quorum block - and it asks its peers for
 X's certificate while it waits. The cut-off minority waits out the partition; the
 majority side never waits. If Bitcoin replaced X's anchor, the arm frees the
 member as the lock does at X's own height: only for a block at H+1 that cannot
-stand on a Bitcoin history where X stands, anchored at least as high as the
-replaced anchor on a chain holding another block there. A block at H+1 that
+stand on a Bitcoin history where X stands, by the same two tests (anchored at
+least as high as the replaced anchor on a chain holding another block there, or
+lower at a block the replaced anchor's own chain does not hold). A block at H+1 that
 could share that history waits like any other, for the parent's finality or the
 escaping-stall evidence.
 

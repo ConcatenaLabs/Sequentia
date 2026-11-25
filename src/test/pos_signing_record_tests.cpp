@@ -550,6 +550,7 @@ BOOST_AUTO_TEST_CASE(the_next_height_frees_a_replaced_anchor_only_off_its_histor
     // A child anchored on F, A's parent: it could stand where X stands. Bound.
     const std::optional<PosBoundBlock> bound = PosSigningBoundAt(230, rival_parent, Anchored(PosSignKind::SHARE, 231, 0x34, 0xa7, 499), 1000);
     BOOST_CHECK(bound && bound->hash == Hash32(0x31));
+    BOOST_CHECK_EQUAL(StateOf(Hash32(0x31)), "anchor gone, binds a block on its history");
     fs::remove(RecordFile());
     PosSigningRecordResetForTesting();
 }
