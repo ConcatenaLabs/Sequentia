@@ -4,6 +4,9 @@ Every Sequentia block references a Bitcoin block. The referenced Bitcoin height
 is monotonically non-decreasing along the Sequentia chain, and the chain
 reorganizes *if and only if* Bitcoin reorganizes away a referenced block.
 Outside of that one condition, a committee-certified Sequentia block is final.
+The one exception is local to a node the committee has left behind: finality
+reconciliation ([`04-proof-of-stake.md`](04-proof-of-stake.md) §6) lets such a
+node give up its finalized branch for a rival branch it has validated itself.
 Binding Sequentia's reorg risk to Bitcoin's in this way is what makes real-time
 cross-chain atomic swaps against native BTC possible with no extra
 reorg-protection timelock. This chapter specifies the anchor commitment, how
@@ -246,7 +249,9 @@ Bitcoin's best chain is the shared oracle. The only sanctioned reason to discard
 a certified Sequentia block is its anchor being reorged away on Bitcoin. As long
 as Bitcoin does not reorganize a referenced block, no Sequentia reorg is
 possible: committee certification gives immediate finality (see
-[`04-proof-of-stake.md`](04-proof-of-stake.md)).
+[`04-proof-of-stake.md`](04-proof-of-stake.md)). The exception is finality
+reconciliation, on a node whose finalized branch the committee has abandoned
+(same document, §6).
 
 ### What the watcher costs the Bitcoin daemon
 
@@ -474,7 +479,8 @@ rooted in the two kinds of timelock a cross-chain swap carries:
 Sequentia drops #2 to zero. A Sequentia block committing Bitcoin anchor height
 `A` is final **if and only if** Bitcoin block `A` survives - Sequentia carries no
 independent reorg risk of its own, because reorg-following ties its only reorg
-condition to Bitcoin's. So there is no second chain reorganizing on its own
+condition to Bitcoin's. (A node the committee has left behind on another branch
+is the exception: finality reconciliation moves it to the committee's branch.) So there is no second chain reorganizing on its own
 schedule, and no buffer is needed to absorb it.
 
 **"Real-time" therefore denotes: no extra reorg-protection timelock beyond

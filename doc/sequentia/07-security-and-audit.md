@@ -248,7 +248,9 @@ by fork choice. A hard immediate-finality gate (`UpdateTip` +
 `ContextualCheckBlockHeader`) locks a quorum-certified block, once its observation window has passed, against
 any Sequentia-internal competitor - even one carrying more signatures - using a
 soft, retryable rejection, so only a Bitcoin reorg of the anchor (via the
-watcher, which lowers the finalized point) can displace it. Inside the window a
+watcher, which lowers the finalized point) can displace it, apart from finality
+reconciliation on a node whose finalized branch the committee has abandoned
+(`04-proof-of-stake.md` §6). Inside the window a
 competing quorum certificate, which only members who signed twice can produce,
 is settled by the same comparator on every node, and finality waits until the
 competing block has been judged. The mechanics are specified in
