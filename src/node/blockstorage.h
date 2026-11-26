@@ -205,7 +205,8 @@ bool ReadBlockFromDisk(CBlock& block, const CBlockIndex* pindex, const Consensus
  *  quorum certificate for it is adopted later (PosUpgradeCertificate), so
  *  ReadBlockFromDisk(pindex) puts this certificate over an escape one, and
  *  every reader (block relay, compact blocks, RPC, REST, indexes, a reconnect)
- *  sees the block as this node judges it. nullopt below that height (the
+ *  sees the block as this node judges it. Only such adopted blocks
+ *  (BLOCK_POS_ADOPTED): every other one is served as stored. nullopt below that height (the
  *  bitfield certificate is served as stored), for a trimmed index entry, and
  *  whenever the index does not hold a verified quorum form. A reindex reads
  *  the stored bodies only, so it loses an adopted certificate. */

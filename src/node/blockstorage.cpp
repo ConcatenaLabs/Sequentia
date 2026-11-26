@@ -835,6 +835,10 @@ std::optional<CScript> PosServedCertificate(const CBlockIndex* pindex, const Con
     if (!g_con_pos || !g_pos_public_committee || pindex == nullptr) return std::nullopt;
     if (!PosRoundCertsActiveAt(consensusParams.hashGenesisBlock, pindex->nHeight)) return std::nullopt;
     LOCK(cs_main);
+    // Only a quorum certificate adopted after the block connected with the
+    // escape form (BLOCK_POS_ADOPTED): every other block is served as stored,
+    // the raw-file fast path included.
+    if (!(pindex->nStatus & BLOCK_POS_ADOPTED)) return std::nullopt;
     // Certified by the form it holds: set when a body was measured or a
     // verified quorum certificate adopted (validation.cpp PosNoteRoundCertForm).
     if (!(pindex->nStatus & BLOCK_POS_CERT_DECIDED) || !(pindex->nStatus & BLOCK_POS_CERTIFIED)) return std::nullopt;

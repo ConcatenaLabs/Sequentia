@@ -2247,7 +2247,7 @@ void CChainState::DiscardBlockData(CBlockIndex* pindex)
         it = it->second == pindex ? m_blockman.m_blocks_unlinked.erase(it) : std::next(it);
     }
     pindex->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO | BLOCK_OPT_WITNESS |
-                         BLOCK_POS_CERT_DECIDED | BLOCK_POS_CERTIFIED);
+                         BLOCK_POS_CERT_DECIDED | BLOCK_POS_CERTIFIED | BLOCK_POS_ADOPTED);
     pindex->nStatus = (pindex->nStatus & ~BLOCK_VALID_MASK) | BLOCK_VALID_TREE;
     pindex->nTx = 0;
     pindex->nChainTx = 0;
@@ -5287,6 +5287,16 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
     pindex->m_pos_countersigs = (uint16_t)members;
     (void)pindex->SetProofSolution(header.proof.solution);
     (void)PosNoteRoundCertForm(pindex, header); // marked dirty below
+    // A connected block keeps its first body (below): note that its index proof,
+    // now this verified quorum form, is the one it is served by.
+    if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight) && (pindex->nStatus & BLOCK_HAVE_UNDO) &&
+        (pindex->nStatus & BLOCK_POS_CERTIFIED)) {
+        pindex->nStatus |= BLOCK_POS_ADOPTED;
+    }
+    // Certified now: no certificate replaces this one, so its committee record goes.
+    if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight) && (pindex->nStatus & BLOCK_POS_CERTIFIED)) {
+        PosForgetRoundCommittee(pindex->GetBlockHash());
+    }
     // Judged again against the quorum of the parent's stake state, exactly as
     // on arrival; PosSetCertified keeps the candidate sets ordered.
     (void)PosRecordCertified(chainman, pindex, PosQuorumAfter(pindex->pprev));

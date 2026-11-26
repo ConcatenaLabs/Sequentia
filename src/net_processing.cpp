@@ -1942,6 +1942,10 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
     // ReadBlockFromDisk then, never raw from the file or from a stale cache.
     const std::optional<CScript> pos_served = node::PosServedCertificate(pindex, m_chainparams.GetConsensus());
     const auto pos_stale = [&](const CScript& solution) { return pos_served && solution != *pos_served; };
+    if (pos_served) {
+        LogPrint(BCLog::NET, "serving block %s with its adopted quorum certificate to peer=%d\n",
+                 pindex->GetBlockHash().ToString(), pfrom.GetId());
+    }
     std::shared_ptr<const CBlock> pblock;
     if (a_recent_block && a_recent_block->GetHash() == pindex->GetBlockHash() && !pos_stale(a_recent_block->proof.solution)) {
         pblock = a_recent_block;

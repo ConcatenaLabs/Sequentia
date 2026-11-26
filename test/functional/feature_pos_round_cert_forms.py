@@ -176,7 +176,7 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
             "-con_bitcoin_anchor=1", "-validateanchor=1", "-anchorpollinterval=1", "-anchorminconf=1",
             "-mainchainrpchost=127.0.0.1", "-mainchainrpcport=%d" % rpc_port(0),
             "-mainchainrpcuser=%s" % self.rpc_u, "-mainchainrpcpassword=%s" % self.rpc_p,
-            "-parentgenesisblockhash=%s" % self.parentgenesis,
+            "-parentgenesisblockhash=%s" % self.parentgenesis, "-debug=net",
         ]
         if scheduled:
             args.append("-con_pos_round_certs_height=%d" % N)
@@ -402,8 +402,12 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         self.stop_node(3)
         shutil.rmtree(os.path.join(self.nodes[3].datadir, "elementsregtest"))
         self.start_node(3, extra_args=self.anchored_args(3, True))
-        self.connect_nodes(3, 2)
-        self.sync_blocks([held, strict])
+        # Only the adopted block goes through the overlay; every other one, B
+        # (certified by its own quorum body) among them, is served as stored.
+        with held.assert_debug_log(expected_msgs=["serving block %s with its adopted quorum certificate" % e],
+                                   unexpected_msgs=["serving block %s with its adopted quorum certificate" % b]):
+            self.connect_nodes(3, 2)
+            self.sync_blocks([held, strict])
         assert_equal(strict.getbestblockhash(), e)
         assert_equal(self.header(strict, e), (True, True, 8))
         assert_equal(strict.getblock(e, 0), q_e["hex"])
