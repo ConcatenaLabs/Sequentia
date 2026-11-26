@@ -19,6 +19,7 @@
 #include <pos.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
+#include <script/interpreter.h>
 #include <script/script.h>
 #include <util/strencodings.h>
 #include <univalue.h>
@@ -150,7 +151,7 @@ struct Committee {
         c.round = round;
         c.agg_sig = form == PosRoundCertForm::QUORUM ? Agg(who, Precommit(round), BlsDomain::PRECOMMIT)
                                                      : Agg(who, Valve(), BlsDomain::VALVE);
-        c.bitfield = {0};
+        c.bitfield = PosRoundBitfield(rc.bls.size());
         c.seats = 0;
         for (int i : who) {
             PosBitfieldSet(c.bitfield, i);
@@ -313,8 +314,8 @@ BOOST_AUTO_TEST_CASE(round_certificate_grammar)
     q.bitfield.push_back(0);
     PosRoundCert e = c.Cert(PosRoundCertForm::ESCAPE, 0, {1});
     e.bitfield.push_back(0);
-    const CScript qs = BuildPosRoundCertSolution(q);
-    const CScript es = BuildPosRoundCertSolution(e);
+    const CScript qs = EncodePosRoundCertSolution(q);
+    const CScript es = EncodePosRoundCertSolution(e);
 
     // Both forms decode, and round-trip.
     const auto qd = ParsePosRoundCertSolution(qs);
@@ -331,7 +332,7 @@ BOOST_AUTO_TEST_CASE(round_certificate_grammar)
     for (const uint32_t r : {0u, 1u, 16u, 0x7fffffffu, 0xffffffffu}) {
         PosRoundCert x = q;
         x.round = r;
-        const auto d = ParsePosRoundCertSolution(BuildPosRoundCertSolution(x));
+        const auto d = ParsePosRoundCertSolution(EncodePosRoundCertSolution(x));
         BOOST_REQUIRE(d);
         BOOST_CHECK_EQUAL(d->round, r);
     }
@@ -339,7 +340,7 @@ BOOST_AUTO_TEST_CASE(round_certificate_grammar)
     for (const int seats : {1, 16, 17, 127, 128, 250, MAX_POS_PUBLIC_COMMITTEE_SIZE}) {
         PosRoundCert x = q;
         x.seats = seats;
-        const auto d = ParsePosRoundCertSolution(BuildPosRoundCertSolution(x));
+        const auto d = ParsePosRoundCertSolution(EncodePosRoundCertSolution(x));
         BOOST_REQUIRE(d);
         BOOST_CHECK_EQUAL(d->seats, seats);
     }
@@ -407,7 +408,7 @@ BOOST_AUTO_TEST_CASE(round_certificate_grammar)
                                                      std::vector<unsigned char>{0x10}, std::vector<unsigned char>{0x11},
                                                      std::vector<unsigned char>{0x05, 0x00}}) {
             x.bitfield = bf;
-            const auto d = ParsePosRoundCertSolution(BuildPosRoundCertSolution(x));
+            const auto d = ParsePosRoundCertSolution(EncodePosRoundCertSolution(x));
             BOOST_REQUIRE(d);
             BOOST_CHECK(d->bitfield == bf);
         }
@@ -473,12 +474,25 @@ BOOST_AUTO_TEST_CASE(round_certificate_validity)
             nine.rc.seats.push_back(1);
         }
         nine.ctx.quorum = PosPublicQuorum(12);
+        // No member of the last byte signs: the bitfield still has that byte,
+        // all zero, and the certificate is accepted.
         PosRoundCert x = nine.Cert(PosRoundCertForm::QUORUM, 2, {0, 1, 2, 3});
-        BOOST_REQUIRE_EQUAL(x.bitfield.size(), 1U);
-        BOOST_CHECK_EQUAL(nine.Check(x), "bad-posround-bitfield-length");
-        x.bitfield.push_back(0);
+        BOOST_REQUIRE_EQUAL(x.bitfield.size(), 2U);
+        BOOST_CHECK_EQUAL(x.bitfield[1], 0);
         BOOST_CHECK_EQUAL(nine.Check(x), "ok:7");
-        x.bitfield.push_back(0);
+        // The encoder sizes it so, even from a bitfield grown only to its top bit.
+        PosRoundCert grown = x;
+        grown.bitfield = {0x0f};
+        const auto parsed = ParsePosRoundCertSolution(BuildPosRoundCertSolution(grown, 9));
+        BOOST_REQUIRE(parsed);
+        BOOST_CHECK(parsed->bitfield == x.bitfield);
+        BOOST_CHECK_EQUAL(nine.Check(*parsed), "ok:7");
+        BOOST_CHECK(PosRoundBitfield(9) == std::vector<unsigned char>(2, 0));
+        BOOST_CHECK(PosRoundBitfield(8) == std::vector<unsigned char>(1, 0));
+        // One byte short, or one too many: refused.
+        x.bitfield.resize(1);
+        BOOST_CHECK_EQUAL(nine.Check(x), "bad-posround-bitfield-length");
+        x.bitfield.resize(3, 0);
         BOOST_CHECK_EQUAL(nine.Check(x), "bad-posround-bitfield-length");
     }
     // The leader signature is strict DER with a low S: its high-S twin (which
@@ -589,6 +603,23 @@ BOOST_AUTO_TEST_CASE(round_certificate_validity)
     }
 }
 
+// Every leader signing path signs with CKey::Sign, whose output is strict DER
+// with a low S (libsecp256k1 signs in low-S form and serialises strict DER), so
+// an honest leader's signature always meets the round forms' rule.
+BOOST_AUTO_TEST_CASE(round_leader_signatures_are_canonical)
+{
+    for (int i = 0; i < 256; ++i) {
+        CKey k;
+        k.MakeNewKey(true);
+        const uint256 hash = Bytes((unsigned char)i);
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(k.Sign(hash, sig));
+        BOOST_CHECK(CheckSignatureEncoding(sig, SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S | SCRIPT_NO_SIGHASH_BYTE, nullptr));
+        BOOST_CHECK(!CheckSignatureEncoding(HighS(sig), SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S | SCRIPT_NO_SIGHASH_BYTE, nullptr));
+        BOOST_CHECK(k.GetPubKey().Verify(hash, HighS(sig))); // what CheckProof alone would take
+    }
+}
+
 // The registry-bound verifier derives the committee, its seats and its quorum
 // from the parent's stake state, as ConnectBlock and the certificate message do.
 BOOST_AUTO_TEST_CASE(round_certificate_verified_against_registry)
@@ -648,12 +679,12 @@ BOOST_AUTO_TEST_CASE(round_certificate_verified_against_registry)
     };
     std::string reason;
     PosRoundCertForm form{PosRoundCertForm::ESCAPE};
-    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::QUORUM, 4, quorum));
+    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::QUORUM, 4, quorum), committee.members.size());
     const int seats = PosVerifyRoundCertificate(header, &parent, reg, reason, &form);
     BOOST_CHECK_MESSAGE(seats >= quorum, reason);
     BOOST_CHECK(form == PosRoundCertForm::QUORUM);
     // The anchor is one Bitcoin block past the parent's: not valve-eligible.
-    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::ESCAPE, 0, 1));
+    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::ESCAPE, 0, 1), committee.members.size());
     {
         const bool anchoring = g_con_bitcoin_anchor;
         g_con_bitcoin_anchor = true;
@@ -663,7 +694,7 @@ BOOST_AUTO_TEST_CASE(round_certificate_verified_against_registry)
         g_con_bitcoin_anchor = anchoring;
     }
     // Below the quorum.
-    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::QUORUM, 4, 1));
+    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::QUORUM, 4, 1), committee.members.size());
     BOOST_CHECK_EQUAL(PosVerifyRoundCertificate(header, &parent, reg, reason), -1);
     BOOST_CHECK_EQUAL(reason, "bad-posround-quorum");
     // The bitfield certificate, at a height below the round forms, keeps its
@@ -798,7 +829,7 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation_boundary)
         } else {
             PosRoundCert cert = c.Cert(form == 1 ? PosRoundCertForm::QUORUM : PosRoundCertForm::ESCAPE, 1, {0, 2});
             cert.leader_sig = sig;
-            h.proof.solution = BuildPosRoundCertSolution(cert);
+            h.proof.solution = BuildPosRoundCertSolution(cert, c.rc.bls.size());
         }
         return h;
     };
@@ -843,7 +874,7 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation_boundary)
         auto rc = ParsePosRoundCertSolution(r.proof.solution);
         BOOST_REQUIRE(rc);
         rc->leader_sig = HighS(rc->leader_sig);
-        r.proof.solution = BuildPosRoundCertSolution(*rc);
+        r.proof.solution = BuildPosRoundCertSolution(*rc, c.rc.bls.size());
         BOOST_CHECK(CheckProof(r, params));
     }
     // A leader signature over another block fails the round form too.

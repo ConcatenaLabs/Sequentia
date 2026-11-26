@@ -1029,7 +1029,19 @@ std::vector<unsigned char> PushedBytes(opcodetype op, const std::vector<unsigned
 }
 } // namespace
 
-CScript BuildPosRoundCertSolution(const PosRoundCert& cert)
+std::vector<unsigned char> PosRoundBitfield(size_t members)
+{
+    return std::vector<unsigned char>((members + 7) / 8, 0);
+}
+
+CScript BuildPosRoundCertSolution(const PosRoundCert& cert, size_t members)
+{
+    PosRoundCert sized = cert;
+    if (sized.bitfield.size() < (members + 7) / 8) sized.bitfield.resize((members + 7) / 8, 0);
+    return EncodePosRoundCertSolution(sized);
+}
+
+CScript EncodePosRoundCertSolution(const PosRoundCert& cert)
 {
     CScript s;
     PushMinimal(s, cert.leader_sig);

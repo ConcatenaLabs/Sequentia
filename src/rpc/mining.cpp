@@ -2555,6 +2555,7 @@ static RPCHelpMan signposroundcert()
                         {RPCResult::Type::STR_HEX, "header", "its header with the certificate, as a certificate message carries it"},
                         {RPCResult::Type::NUM, "seats", "the seats the certificate carries"},
                         {RPCResult::Type::NUM, "signers", "the committee members who signed"},
+                        {RPCResult::Type::STR_HEX, "bitfield", "the signer bitfield (bit i: committee member i signed)"},
                     }},
                 RPCExamples{HelpExampleCli("signposroundcert", "\"<blockhex>\" \"quorum\" 0 '[\"cV...\"]'")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
@@ -2607,7 +2608,7 @@ static RPCHelpMan signposroundcert()
     cert.form = quorum ? PosRoundCertForm::QUORUM : PosRoundCertForm::ESCAPE;
     cert.leader_sig = leader_sig;
     cert.round = quorum ? (uint32_t)round : 0;
-    cert.bitfield.assign((committee.members.size() + 7) / 8, 0);
+    cert.bitfield = PosRoundBitfield(committee.members.size());
     std::vector<std::vector<unsigned char>> sigs;
     std::vector<PosSigningEntry> entries;
     for (size_t i = 0; i < committee.members.size(); ++i) {
@@ -2631,7 +2632,7 @@ static RPCHelpMan signposroundcert()
     for (const PosSigningEntry& e : entries) {
         if (!PosSigningRecordAppend(e)) throw JSONRPCError(RPC_MISC_ERROR, POS_SIGNING_RECORD_WRITE_ERROR);
     }
-    block.proof.solution = BuildPosRoundCertSolution(cert);
+    block.proof.solution = BuildPosRoundCertSolution(cert, committee.members.size());
     CDataStream ss(SER_NETWORK, PROTOCOL_VERSION | RPCSerializationFlags());
     ss << block;
     UniValue result(UniValue::VOBJ);
@@ -2642,6 +2643,7 @@ static RPCHelpMan signposroundcert()
     result.pushKV("header", HexStr(sh));
     result.pushKV("seats", cert.seats);
     result.pushKV("signers", (int)sigs.size());
+    result.pushKV("bitfield", HexStr(cert.bitfield));
     return result;
 },
     };

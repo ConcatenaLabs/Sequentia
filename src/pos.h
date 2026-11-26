@@ -1340,8 +1340,20 @@ struct PosRoundCert {
     int seats{0};                          //!< the seats the signers hold together
 };
 
-/** Encode a round-bound certificate into a block proof solution. */
-CScript BuildPosRoundCertSolution(const PosRoundCert& cert);
+/** The empty signer bitfield of a committee of `members`: exactly
+ *  ceil(members / 8) zero bytes, the only length the certificate rule accepts.
+ *  An encoder sets signer bits in it; PosBitfieldSet alone grows a bitfield only
+ *  to its highest set bit, which is too short whenever no member of the last
+ *  byte signs. */
+std::vector<unsigned char> PosRoundBitfield(size_t members);
+
+/** Encode a round-bound certificate for a committee of `members` into a block
+ *  proof solution, its bitfield first brought to ceil(members / 8) bytes. */
+CScript BuildPosRoundCertSolution(const PosRoundCert& cert, size_t members);
+
+/** Encode a round-bound certificate exactly as given, bitfield and all (for
+ *  tests of the grammar and of refused encodings). */
+CScript EncodePosRoundCertSolution(const PosRoundCert& cert);
 
 /** Decode a round-bound certificate solution, or nullopt unless it is exactly
  *  one of the two forms: five pushes, each minimal (CheckMinimalPush), the
