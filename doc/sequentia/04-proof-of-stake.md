@@ -149,6 +149,63 @@ delegation the key that signs is the one the output names: a pool's operator
 registers the signer's key, and neither a delegator nor the operator can set
 the other's.
 
+**Which outputs need one.** A registering output is one that counts as stake (an
+explicit, non-zero amount of the policy asset in a staking script whose lock is
+at least the chain's minimum) and whose script carries a BLS key; the rule binds
+only where the public committee is on (the mainnet and the testnet; a custom
+chain with `-pospubliccommittee`). Every such output in a transaction needs its
+own statement. A staking output without a BLS key, or one that does not count as
+stake, registers nothing and needs none.
+
+**How a statement is encoded and judged.** The same rules hold for both kinds of
+statement, the BLS authorization here and the record statement below; only the
+marker, the tag and the key differ.
+
+- *The signed hash* is BIP340's tagged hash, one SHA256:
+  `SHA256(SHA256(tag) || SHA256(tag) || genesis || SHA256(script) || txid || n || expiry)`,
+  where `tag` is the ASCII string `Sequentia/stake-bls-auth/v1` (or
+  `Sequentia/stake-record-auth/v1`).
+- *Byte order.* `genesis` (the chain's genesis block hash) and `txid` (that of
+  the outpoint the transaction's first input spends) enter in their internal
+  byte order, as they are serialized in a block header and an outpoint: the
+  reverse of the hex an RPC prints. `n` (that outpoint's index) and `expiry` are
+  4-byte little-endian.
+- *`SHA256(script)`* is over the named output's `scriptPubKey` bytes alone, with
+  no length prefix.
+- *The key.* The signature is a 64-byte BIP340 signature (no sighash byte) that
+  verifies under the x-only form of the key the script names, its 32-byte X
+  coordinate, with no tweak: the staking key of a registering output, the
+  controller of a delegation record, the signer of a payout record.
+- *The output* is exactly `OP_RETURN`, a 6-byte push of the marker (`SEQBLS` or
+  `SEQREC`), the output index, the expiry, and a 64-byte push of the signature,
+  with nothing after. The index and the expiry are written as script numbers are
+  written by `CScript << n`: `OP_0` for 0, `OP_1` to `OP_16` for 1 to 16,
+  otherwise a minimal push of the minimal little-endian number, at most 4 bytes.
+  The index is 0 or more and the expiry 1 or more, both at most 2^31-1. Any other
+  bytes are not a statement, only an inert data output.
+- *Value, asset and position* are not checked: consensus reads the output's
+  script only, and the statement may sit at any output index, before or after
+  the output it names. The node's wallet makes it an explicit zero-value output
+  of the pegged asset. A standard transaction holds one `OP_RETURN`, so a
+  statement takes the place of any other data output.
+- *One per output.* If two statements of one kind name the same output index,
+  whatever that output is, the transaction carries no statement of that kind,
+  and each output that needed one is refused. A statement naming an output that
+  needs none is inert.
+- *The height.* A statement is valid in a block at or below its expiry height
+  and expired above it. A block is judged at its own height; the mempool and the
+  block template judge a transaction at the height of the next block, the tip's
+  plus one, and the mempool drops one whose next block would be above its
+  expiry.
+- *Below the activation height* a statement is not read at all: a transaction
+  is judged as if it carried none, whatever it carries. So a wallet that cannot
+  tell whether the rule is active may sign anyway; the node's wallet signs
+  whenever the chain has an activation height, even below it, and no RPC
+  reports that height.
+- *The wallet's expiry* is its tip height plus `-posauthexpiry` (144 by
+  default), so the statement is valid in the next 144 blocks; the two RPCs that
+  sign for someone else's transaction use the node's tip plus 12.
+
 A staker already bonded at the minimum registers its key without a second
 minimum stake: `registerstake` accepts any amount that relays when the wallet
 holds the key, the key already commands eligible weight, and the output carries a
@@ -310,7 +367,10 @@ Two rules keep the map well-defined:
   (payout) over the tagged hash (tag `Sequentia/stake-record-auth/v1`) of the
   genesis hash, the SHA256 of the record's whole script, the outpoint of the
   transaction's first input and the expiry height, the last block it is valid
-  in. It therefore covers everything the record says and can be used once, on
+  in. It is encoded and judged exactly as a BLS authorization (above, "How a
+  statement is encoded and judged"). Every output that parses as a delegation or
+  payout record needs one, whatever its amount and asset (which must be
+  explicit, below), except a split record below the split mode's flag day. It therefore covers everything the record says and can be used once, on
   this chain only, and one that is withheld dies at its expiry; until then it
   can still be mined after the key has moved on, as with a BLS authorization. A
   failure is `bad-record-auth`, and a statement past its expiry is

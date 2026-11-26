@@ -210,10 +210,10 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.genesis = n0.getblockhash(0)
         first = next((tx["txid"], o["n"], int(o["value"] * COIN)) for tx in genesis["tx"] for o in tx["vout"]
                      if o["scriptPubKey"]["hex"] == "51" and o.get("value", 0) > 0)
-        fan, _ = self.build([(200 * COIN, OP_TRUE)] * 40, first)
+        fan, _ = self.build([(200 * COIN, OP_TRUE)] * 44, first)
         fan_id = n0.sendrawtransaction(fan.serialize().hex())
         self.produce()
-        self.coins = [(fan_id, i, 200 * COIN) for i in range(40)]
+        self.coins = [(fan_id, i, 200 * COIN) for i in range(44)]
 
         stranger = Key()
         s_bls = self.reg(stranger)
@@ -248,6 +248,15 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         capture = self.build([(1000, self.script(late.pub, s_bls))])[0]
         self.refused(capture)
         assert_equal(self.bls_of(late.pub), "")
+
+        self.log.info("An output that does not count as stake needs no statement, and registers nothing")
+        short = Key()
+        short_bls = self.reg(short)
+        ops = list(CScript(self.script(short.pub, short_bls)))
+        assert_equal(ops[0], UNBONDING)
+        below = CScript([1] + ops[1:])
+        self.send(self.build([(1000, bytes(below))])[0])
+        assert_equal(self.bls_of(short.pub), "")
 
         self.log.info("A signature by the wrong key is refused, in a block too")
         wrong = self.authorized(late, s_bls, value=1000, signer=stranger)

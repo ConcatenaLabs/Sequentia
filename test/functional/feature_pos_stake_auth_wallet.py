@@ -27,7 +27,10 @@ seconds apart. Under those settings:
     statement expired, and after, that there is no pending withdrawal;
   * a reorganization back below the expiry makes the statement valid again: the wallet
     locks the coins again and resends the transaction, which then confirms;
-  * bonding and delegating in one step carries one statement and relays.
+  * bonding and delegating in one step carries one statement and relays;
+  * a delegation record of the default size pays for ten re-pointings and then its
+    reclaim, with the statement each re-pointing carries and, where no height is set,
+    without one.
 """
 
 from decimal import Decimal
@@ -211,9 +214,11 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         self.watch_only_bump(w)
         self.withdrawals(w)
         self.bond_and_delegate(w)
+        self.ten_repoints(w, statements=True)
         w = self.expiry_in_the_wallet()
         self.expiry_undone_by_a_reorganization()
-        self.no_floor_exception_for_a_key_it_does_not_hold()
+        w = self.no_floor_exception_for_a_key_it_does_not_hold()
+        self.ten_repoints(w, statements=False)
 
     def restarted(self, *extra):
         self.restart_node(0, extra_args=self.common + self.specs + list(extra))
@@ -242,6 +247,32 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         h = self.produce()
         assert r["txid"] in node.getblock(h)["tx"]
         assert_equal(node.getdelegationinfo()[r["controller"]], self.stakers[0].pub)
+
+    def ten_repoints(self, w, statements):
+        """The default record holds the dust floor plus eleven spends: room for ten
+        re-pointings, each paid out of the record, and then the reclaim."""
+        node = self.nodes[0]
+        self.log.info("A default-sized record pays for ten re-pointings and its reclaim (%s statements)" %
+                      ("with" if statements else "without"))
+        controller = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        w.registerstake(controller, Decimal(MIN_STAKE) / COIN)
+        self.produce()
+        first = w.delegatestake(self.stakers[0].pub, None, controller)
+        self.produce()
+        value = first["record_amount"]
+        for i in range(10):
+            signer = self.stakers[1 + i % 2].pub
+            moved = w.delegatestake(signer, None, controller)
+            tx = node.getrawtransaction(moved["txid"], True)
+            assert_equal(sum(o["scriptPubKey"]["hex"].startswith("6a06" + b"SEQREC".hex()) for o in tx["vout"]), int(statements))
+            assert_equal(moved["record_amount"], value - moved["fee"])
+            value = moved["record_amount"]
+            self.produce()
+            assert_equal(node.getdelegationinfo()[controller], signer)
+        reclaimed = w.undelegatestake(controller)
+        self.produce()
+        assert controller not in node.getdelegationinfo()
+        assert reclaimed["txid"] in node.getblock(node.getbestblockhash())["tx"]
 
     def expiry_in_the_wallet(self):
         self.log.info("A registration that waits past its expiry leaves the mempool and cannot be bumped")
@@ -352,6 +383,7 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         bonded = self.stakers[0].pub
         assert_raises_rpc_error(-8, "below the chain's minimum stake", w.registerstake, bonded, RELAYABLE, None, None,
                                 self.s_bls[0], self.s_bls[1])
+        return w
 
     def below_the_height(self, w):
         node = self.nodes[0]

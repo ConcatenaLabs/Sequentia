@@ -2243,18 +2243,31 @@ std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std
 //! ever holding two records for one controller). So the default is the dust
 //! floor plus room for ten rotations, and the record shrinks by a fee each time
 //! it is re-pointed.
-//! The network fee for spending a delegation record: one bare input, one output
-//! and the explicit fee output, about 250 vB once the worst-case signature is
-//! counted, and 370 vB where a re-pointing also carries the new record's
-//! authorization. Every reclaim and every re-pointing pays this out of the
-//! record, so it is an amount of the record's asset: the fee rate is priced in
-//! reference fee units, and paid unconverted it would be too small to relay
-//! whenever that asset is worth less than the reference unit.
-CAmount DelegationSpendFee(const CWallet& wallet)
+//! The network fee for re-pointing a delegation record, the largest spend a
+//! record pays for out of itself: one bare input, the new record, the
+//! controller's statement where the chain has a stake-authorization height, and
+//! the explicit fee output. It is sized from the transaction
+//! SpendDelegationRecords builds, with the same worst-case signature and the
+//! statement's real expiry, so it is what that re-pointing pays at the same fee
+//! rate (a reclaim, with no new record or statement, pays less). Every reclaim
+//! and every re-pointing pays out of the record, so it is an amount of the
+//! record's asset: the fee rate is priced in reference fee units, and paid
+//! unconverted it would be too small to relay whenever that asset is worth less
+//! than the reference unit.
+CAmount DelegationSpendFee(const CWallet& wallet, const CScript& record) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
+    const CAsset& asset = Params().GetConsensus().pegged_asset;
+    CMutableTransaction sizing;
+    sizing.nVersion = 2;
+    sizing.vin.emplace_back(COutPoint(uint256::ONE, 0));
+    sizing.vin[0].scriptSig = CScript() << std::vector<unsigned char>(73);
+    sizing.vout.push_back(CTxOut(asset, 1, record));
+    if (Params().GetConsensus().pos_stake_auth_height > 0) {
+        sizing.vout.push_back(CTxOut(asset, 0, BuildRecordAuthScript(0, WalletAuthExpiry(wallet), std::vector<unsigned char>(64, 0))));
+    }
+    sizing.vout.push_back(CTxOut(asset, 1, CScript()));
     CCoinControl coin_control;
-    const int64_t vsize = Params().GetConsensus().pos_stake_auth_height > 0 ? 370 : 250;
-    return GetMinimumFeeRate(wallet, coin_control, nullptr).GetFee(vsize, Params().GetConsensus().pegged_asset);
+    return GetMinimumFeeRate(wallet, coin_control, nullptr).GetFee(GetVirtualTransactionSize(CTransaction(sizing)), asset);
 }
 
 //! The least a delegation record may hold and still be RECLAIMABLE: the dust
@@ -2265,17 +2278,17 @@ CAmount DelegationSpendFee(const CWallet& wallet)
 //! the two would relay, delegate correctly, and then be impossible to reclaim,
 //! because it could not pay for its own spend. That is a trap, so it is refused
 //! at the point of creation rather than discovered later.
-CAmount MinDelegationRecordAmount(const CWallet& wallet, const CScript& record)
+CAmount MinDelegationRecordAmount(const CWallet& wallet, const CScript& record) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     const CAsset& asset = Params().GetConsensus().pegged_asset;
-    return GetDustThreshold(CTxOut(asset, 1, record), ::dustRelayFee) + DelegationSpendFee(wallet);
+    return GetDustThreshold(CTxOut(asset, 1, record), ::dustRelayFee) + DelegationSpendFee(wallet, record);
 }
 
 //! The value to put in a record by default: enough to be reclaimed, plus room
 //! for ten re-pointings, since each takes its fee out of the record.
-CAmount DefaultDelegationRecordAmount(const CWallet& wallet, const CScript& record)
+CAmount DefaultDelegationRecordAmount(const CWallet& wallet, const CScript& record) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
-    return MinDelegationRecordAmount(wallet, record) + 10 * DelegationSpendFee(wallet);
+    return MinDelegationRecordAmount(wallet, record) + 10 * DelegationSpendFee(wallet, record);
 }
 
 //! Spend delegation records back to `dest_script`, signing each with its
