@@ -68,15 +68,16 @@ void PosRoundEngine::BuildQueriesLocked()
         m_pending.push_back(Pending{PosRoundQuery{h, m_parent->hash, round, (uint8_t)kind}, false});
     };
     // In order of worth: what this round needs, escape signatures (every one
-    // is filed at round 0), the nominations, then the round before.
+    // is filed at round 0), then the round before. Nominations (kind 4) join
+    // after the escape signatures and after the round before's precommits once
+    // nominations are kept; until then no node serves them, and asking would
+    // spend a peer's one inventory per window on an empty answer.
     add(r, PosRoundMsgKind::PREVOTE);
     add(r, PosRoundMsgKind::PRECOMMIT);
     add(0, PosRoundMsgKind::VALVE);
-    add(r, PosRoundMsgKind::NOMINATE);
     if (r > 0) {
         add(r - 1, PosRoundMsgKind::PREVOTE);
         add(r - 1, PosRoundMsgKind::PRECOMMIT);
-        add(r - 1, PosRoundMsgKind::NOMINATE);
     }
 }
 
@@ -165,14 +166,15 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
 std::optional<PosRoundInventory> PosRoundEngine::AnswerQuery(const PosRoundQuery& query, int64_t peer)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // What can be served is checked before the peer's slot is taken: the
+    // working (height, parent), and a kind this node keeps.
     if (!WorkingLocked()) return std::nullopt;
     if (query.height != m_parent->height + 1 || query.parent != m_parent->hash) return std::nullopt;
+    if (query.kind < 1 || query.kind > 3) return std::nullopt;
     if (!m_serve.TakeInventory(peer, m_env.SteadyMs())) return std::nullopt;
     PosRoundInventory inv;
     inv.query = query;
-    if (query.kind >= 1 && query.kind <= 3) {
-        inv.hashes = m_book->Inventory(query.height, query.parent, query.round, (PosVoteKind)query.kind);
-    }
+    inv.hashes = m_book->Inventory(query.height, query.parent, query.round, (PosVoteKind)query.kind);
     return inv;
 }
 

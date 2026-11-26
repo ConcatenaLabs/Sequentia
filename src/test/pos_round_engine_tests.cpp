@@ -776,7 +776,7 @@ BOOST_AUTO_TEST_CASE(round_engine_switch_catchup)
             net.Run(10500);
             BOOST_CHECK_EQUAL(net.HeldAll(0), 15u);
         }
-        BOOST_CHECK_EQUAL(net.nodes[0]->engine->GetStats().queries_pending, peers == 4 ? 0u : 1u); // nominations: none answer yet
+        BOOST_CHECK_EQUAL(net.nodes[0]->engine->GetStats().queries_pending, 0u);
     }
 }
 
@@ -963,6 +963,27 @@ BOOST_AUTO_TEST_CASE(round_engine_inert_unscheduled)
     env.Attach(f.parent, f.height, f.committee);
     e.FollowTip();
     BOOST_CHECK(e.Votes(0, PosVoteKind::PREVOTE).empty());
+}
+
+// L: a query this node cannot serve (a kind it keeps none of) is refused before
+// the asker's slot is taken, and the catch-up asks only kinds 1 to 3. On
+// 371f2ae5ad a kind-4 query spent the peer's one inventory per 10 s.
+BOOST_AUTO_TEST_CASE(round_engine_unservable_query_keeps_the_slot)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.peers = {3, 4, 5, 6};
+    PosRoundEngine e(env);
+    e.FollowTip();
+    BOOST_CHECK(!e.AnswerQuery(PosRoundQuery{f.height, f.parent, 0, 4}, 3));
+    BOOST_CHECK(!e.AnswerQuery(PosRoundQuery{f.height, f.parent, 0, 9}, 3));
+    BOOST_CHECK(!e.AnswerQuery(PosRoundQuery{f.height, H(0x47), 0, 1}, 3));
+    BOOST_CHECK(e.AnswerQuery(PosRoundQuery{f.height, f.parent, 0, 1}, 3)); // the slot was still free
+    e.Tick();
+    BOOST_CHECK_EQUAL(env.asked.size(), 3u); // four peers, three kinds
+    for (const auto& [peer, q] : env.asked) BOOST_CHECK(q.kind >= 1 && q.kind <= 3);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
