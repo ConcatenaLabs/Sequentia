@@ -263,6 +263,33 @@ class PosRecordAuthTest(BitcoinTestFramework):
         st = self.statement(victim, record, coin)
         self.refused(self.build([(RECORD_VALUE, record), (0, st), (0, st)], coin))
 
+        self.log.info("Encoding: the index and expiry must be written as CScript writes numbers")
+        enc = Key()
+        enc_rec = self.deleg(enc, signer)
+        expiry = n0.getblockcount() + 20
+
+        def at_one(coin):
+            """A statement for enc_rec as output 1, and its signature."""
+            st = self.statement(enc, enc_rec, coin, record_vout=1, expiry=expiry)
+            return list(st)[4]
+        coin = self.coins.pop()
+        index_pushed = CScript([OP_RETURN, b"SEQREC", bytes([1]), expiry, at_one(coin)])
+        self.refused(self.build([(0, index_pushed), (RECORD_VALUE, enc_rec)], coin))
+        coin = self.coins.pop()
+        expiry_padded = CScript([OP_RETURN, b"SEQREC", 1, struct.pack("<I", expiry), at_one(coin)])
+        self.refused(self.build([(0, expiry_padded), (RECORD_VALUE, enc_rec)], coin))
+
+        self.log.info("Encoding: two statements naming one output, even one that needs none, void every statement")
+        coin = self.coins.pop()
+        junk = CScript([OP_RETURN, b"SEQREC", 4, expiry, bytes(64)])
+        self.refused(self.build([(RECORD_VALUE, enc_rec), (0, self.statement(enc, enc_rec, coin, expiry=expiry)), (0, junk), (0, junk)], coin))
+        assert_equal(self.signer_of(enc), None)
+
+        self.log.info("Encoding: a statement may sit before its record and hold a value; only its script is read")
+        coin = self.coins.pop()
+        self.send(self.build([(5000, self.statement(enc, enc_rec, coin, record_vout=1, expiry=expiry)), (RECORD_VALUE, enc_rec)], coin))
+        assert_equal(self.signer_of(enc), signer.pub)
+
         self.log.info("A statement past its expiry, and one whose expiry was moved")
         coin = self.coins.pop()
         tip = n0.getblockcount()

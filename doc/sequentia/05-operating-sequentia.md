@@ -677,10 +677,20 @@ outside a wallet.
    ```
    sequentia-cli getblsauthorization "<staker-WIF>" <scriptPubKey> <first-input-txid> <first-input-vout> <stake-vout>
    ```
-   and add the returned `script` to the transaction as a zero-value output. It
-   holds for this chain, this exact staking script and a transaction whose first
-   input is that outpoint, up to its `expiry_height` (12 blocks ahead unless you
-   pass a later one, at most 10,080). A registration without it is refused
+   and add the returned `script` to the transaction as an explicit zero-value
+   output, at any index; `<stake-vout>` is the staking output's index in that
+   transaction, and the txid is given as RPCs print it. It holds for this chain,
+   this exact staking script and a transaction whose first input is that
+   outpoint, up to its `expiry_height` (12 blocks ahead unless you pass a later
+   one, at most 10,080), which is compared with the height of the block that
+   includes it: the mempool takes it only while the next block is at or below
+   that height. Changing the first input, or a byte of the staking script, voids
+   it; moving the staking output needs only the index in the statement changed,
+   since the index is outside what is signed. Two
+   statements naming the same output void each other. Below the
+   stake-authorization height the statement is ignored, so including it is
+   always safe. The byte-level encoding is in doc 04, "How a statement is
+   encoded and judged". A registration without it is refused
    (`bad-stake-bls-auth`), and one mined past its expiry too
    (`bad-stake-bls-auth-expired`), from the chain's stake-authorization height:
    the first block on the mainnet and on custom chains, the height set for it on
