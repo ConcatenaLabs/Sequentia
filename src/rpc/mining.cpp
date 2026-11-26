@@ -2528,6 +2528,125 @@ static RPCHelpMan recertifyposblock()
     };
 }
 
+static RPCHelpMan signposroundcert()
+{
+    return RPCHelpMan{"signposroundcert",
+                "\nCUSTOM CHAINS ONLY, for tests of the round-bound certificate rule. Sign precommits of one round, or "
+                "escape signatures, for a block with the given committee members' staking keys, record each signature "
+                "in the signing record (synced before this call returns), and return the block carrying the "
+                "certificate they make. The leader signature is the one the block already carries. The block hash is "
+                "unchanged, since the certificate lies outside it. The block's parent must be the active tip, whose "
+                "stake state names the committee. Refused on test, sequentia and main.\n",
+                {
+                    {"blockhex", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The block, hex-encoded, its solution starting with the leader's signature."},
+                    {"form", RPCArg::Type::STR, RPCArg::Optional::NO, "\"quorum\" (precommits of one round) or \"escape\" (escape signatures)."},
+                    {"round", RPCArg::Type::NUM, RPCArg::Optional::NO, "The precommits' round (ignored for the escape form)."},
+                    {"committeekeys", RPCArg::Type::ARR, RPCArg::Optional::NO, "WIF private keys of the committee members who sign.",
+                        {
+                            {"", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "WIF private key"},
+                        },
+                    },
+                },
+                RPCResult{
+                    RPCResult::Type::OBJ, "", "",
+                    {
+                        {RPCResult::Type::STR_HEX, "hex", "the block with the round-bound certificate"},
+                        {RPCResult::Type::STR_HEX, "hash", "its hash, the same as before"},
+                        {RPCResult::Type::STR_HEX, "header", "its header with the certificate, as a certificate message carries it"},
+                        {RPCResult::Type::NUM, "seats", "the seats the certificate carries"},
+                        {RPCResult::Type::NUM, "signers", "the committee members who signed"},
+                    }},
+                RPCExamples{HelpExampleCli("signposroundcert", "\"<blockhex>\" \"quorum\" 0 '[\"cV...\"]'")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    const std::string chain = Params().NetworkIDString();
+    if (chain == CBaseChainParams::TESTNET || chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::MAIN) {
+        throw JSONRPCError(RPC_METHOD_NOT_FOUND, "signposroundcert is for custom chains only");
+    }
+    if (!g_con_pos || !g_pos_bls || !g_pos_public_committee) {
+        throw JSONRPCError(RPC_MISC_ERROR, "signposroundcert needs the public BLS committee");
+    }
+    CBlock block;
+    if (!DecodeHexBlk(block, request.params[0].get_str())) {
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Block decode failed");
+    }
+    const std::string form = request.params[1].get_str();
+    if (form != "quorum" && form != "escape") throw JSONRPCError(RPC_INVALID_PARAMETER, "form must be quorum or escape");
+    const bool quorum = form == "quorum";
+    const int64_t round = request.params[2].get_int64();
+    if (round < 0 || round > (int64_t)std::numeric_limits<uint32_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "round must be from 0 to 2^32 - 1");
+    }
+    std::vector<CKey> keys;
+    for (const UniValue& wif : request.params[3].get_array().getValues()) {
+        CKey key = DecodeSecret(wif.get_str());
+        if (!key.IsValid()) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid committee private key");
+        keys.push_back(key);
+    }
+    std::vector<unsigned char> leader_sig;
+    {
+        CScript::const_iterator pc = block.proof.solution.begin();
+        opcodetype op;
+        if (!block.proof.solution.GetOp(pc, op, leader_sig) || leader_sig.empty()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "The block carries no leader signature");
+        }
+    }
+    ChainstateManager& chainman = EnsureAnyChainman(request.context);
+    const CBlockIndex* tip = WITH_LOCK(cs_main, return chainman.ActiveChain().Tip());
+    if (!tip || block.hashPrevBlock != tip->GetBlockHash()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "The block's parent must be the active tip");
+    }
+    const int height = tip->nHeight + 1;
+    const StakeRegistry& reg = StakeRegistry::GetInstance();
+    const PosCommitteeSeats committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), height);
+    const uint256 hash = block.GetHash();
+    const uint256 genesis = Params().GetConsensus().hashGenesisBlock;
+    const uint256 digest = quorum ? PosPrecommitDigest(genesis, (uint32_t)height, tip->GetBlockHash(), (uint32_t)round, hash)
+                                  : PosValveDigest(genesis, hash);
+    PosRoundCert cert;
+    cert.form = quorum ? PosRoundCertForm::QUORUM : PosRoundCertForm::ESCAPE;
+    cert.leader_sig = leader_sig;
+    cert.round = quorum ? (uint32_t)round : 0;
+    cert.bitfield.assign((committee.members.size() + 7) / 8, 0);
+    std::vector<std::vector<unsigned char>> sigs;
+    std::vector<PosSigningEntry> entries;
+    for (size_t i = 0; i < committee.members.size(); ++i) {
+        const auto key = std::find_if(keys.begin(), keys.end(), [&](const CKey& k) { return k.GetPubKey() == committee.members[i]; });
+        if (key == keys.end()) continue;
+        auto sig = BlsSignIn(quorum ? BlsDomain::PRECOMMIT : BlsDomain::VALVE, PosBlsSeedFromKey(*key),
+                             Span<const unsigned char>(digest.begin(), 32));
+        if (!sig) throw JSONRPCError(RPC_MISC_ERROR, "Failed to sign");
+        sigs.push_back(std::move(*sig));
+        PosBitfieldSet(cert.bitfield, i);
+        cert.seats += committee.seats[i];
+        entries.push_back(PosSigningRoundEntryFor(quorum ? PosSignKind::PRECOMMIT : PosSignKind::ESCAPE_SIG, height,
+                                                  tip->GetBlockHash(), (uint32_t)round, hash, block.m_anchor_height,
+                                                  block.m_anchor_hash, key->GetPubKey()));
+    }
+    if (sigs.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "None of the keys is a committee member for this block");
+    const auto agg = BlsAggregate(sigs);
+    if (!agg) throw JSONRPCError(RPC_MISC_ERROR, "Failed to aggregate");
+    cert.agg_sig = *agg;
+    // Sign, append, sync, send: nothing leaves before every signature is recorded.
+    for (const PosSigningEntry& e : entries) {
+        if (!PosSigningRecordAppend(e)) throw JSONRPCError(RPC_MISC_ERROR, POS_SIGNING_RECORD_WRITE_ERROR);
+    }
+    block.proof.solution = BuildPosRoundCertSolution(cert);
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION | RPCSerializationFlags());
+    ss << block;
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("hex", HexStr(ss));
+    result.pushKV("hash", hash.GetHex());
+    CDataStream sh(SER_NETWORK, PROTOCOL_VERSION);
+    sh << block.GetBlockHeader();
+    result.pushKV("header", HexStr(sh));
+    result.pushKV("seats", cert.seats);
+    result.pushKV("signers", (int)sigs.size());
+    return result;
+},
+    };
+}
+
 static RPCHelpMan getcompactsketch()
 {
     return RPCHelpMan{"getcompactsketch",
@@ -2858,6 +2977,7 @@ static const CRPCCommand commands[] =
     { "hidden",              &estimaterawfee,          },
     { "hidden",              &generate,                },
     { "hidden",              &recertifyposblock,       },
+    { "hidden",              &signposroundcert,        },
 };
 // clang-format on
     for (const auto& c : commands) {
