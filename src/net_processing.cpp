@@ -2703,6 +2703,22 @@ void PosNoteCommitteeAddress(const CNode& node)
     g_pos_committee_addrs.Note(node.addr.ToStringIP(), PosSteadySeconds());
 }
 
+//! posround and getposmsgs carry at most POS_ROUND_MAX_HASHES hashes: the count
+//! is read, and refused, before anything is allocated for them.
+enum class PosHashesRead { OK, MALFORMED, OVERSIZED };
+PosHashesRead PosReadHashes(CDataStream& vRecv, std::vector<uint256>& out)
+{
+    try {
+        const uint64_t n = ReadCompactSize(vRecv, false);
+        if (n > POS_ROUND_MAX_HASHES) return PosHashesRead::OVERSIZED;
+        out.resize(n);
+        for (uint256& h : out) vRecv >> h;
+    } catch (const std::ios_base::failure&) {
+        return PosHashesRead::MALFORMED;
+    }
+    return vRecv.empty() ? PosHashesRead::OK : PosHashesRead::MALFORMED;
+}
+
 //! A round message decoded whole: a short one, or one with bytes left over,
 //! is malformed.
 template <typename T>
@@ -4496,12 +4512,18 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
     if (msg_type == NetMsgType::POSROUND) {
         PosRoundInventory inv;
-        if (!PosDecodeWhole(vRecv, inv)) {
-            Misbehaving(pfrom.GetId(), 10, "malformed posround");
+        PosHashesRead read = PosHashesRead::MALFORMED;
+        try {
+            vRecv >> inv.query;
+            read = PosReadHashes(vRecv, inv.hashes);
+        } catch (const std::ios_base::failure&) {
+        }
+        if (read == PosHashesRead::OVERSIZED) {
+            Misbehaving(pfrom.GetId(), 20, "oversized posround");
             return;
         }
-        if (inv.hashes.size() > POS_ROUND_MAX_HASHES) {
-            Misbehaving(pfrom.GetId(), 20, "oversized posround");
+        if (read == PosHashesRead::MALFORMED) {
+            Misbehaving(pfrom.GetId(), 10, "malformed posround");
             return;
         }
         const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
@@ -4514,12 +4536,13 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
     if (msg_type == NetMsgType::GETPOSMSGS) {
         std::vector<uint256> hashes;
-        if (!PosDecodeWhole(vRecv, hashes)) {
-            Misbehaving(pfrom.GetId(), 10, "malformed getposmsgs");
+        const PosHashesRead read = PosReadHashes(vRecv, hashes);
+        if (read == PosHashesRead::OVERSIZED) {
+            Misbehaving(pfrom.GetId(), 20, "oversized getposmsgs");
             return;
         }
-        if (hashes.size() > POS_ROUND_MAX_HASHES) {
-            Misbehaving(pfrom.GetId(), 20, "oversized getposmsgs");
+        if (read == PosHashesRead::MALFORMED) {
+            Misbehaving(pfrom.GetId(), 10, "malformed getposmsgs");
             return;
         }
         const std::shared_ptr<PosProducer> prod = GetActivePosProducer();

@@ -10,7 +10,8 @@ so its round engine runs and it never proposes. A mock peer speaks the round
 messages to node1:
 
   * a round message is consumed whole: a short one, or one with a byte left
-    over, costs 10 points; an inventory or fetch of more than 512 hashes 20;
+    over, costs 10 points; an inventory or fetch of more than 512 hashes 20,
+    refused from its count before anything is allocated;
   * while node1's next height is below N nothing is answered, fetched or
     asked (getposround, posround, getposmsgs);
   * once its next height is N, node1 asks its peers what they hold for it,
@@ -173,6 +174,10 @@ class PosRoundMessagesTest(BitcoinTestFramework):
         many = [struct.pack("<I", i) + bytes(28) for i in range(513)]
         self.penalised(node, b"posround", query + ser_hashes(many), "oversized posround")
         self.penalised(node, b"getposmsgs", ser_hashes(many), "oversized getposmsgs")
+        # A count past 512 is refused as it is read, before anything is allocated.
+        huge = b"\xfe" + struct.pack("<I", 1000000)
+        self.penalised(node, b"posround", query + huge, "oversized posround")
+        self.penalised(node, b"getposmsgs", huge, "oversized getposmsgs")
 
         self.log.info("Below N: nothing answered, fetched or asked")
         peer = node.add_p2p_connection(RoundPeer())
