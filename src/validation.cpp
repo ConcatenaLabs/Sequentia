@@ -7015,6 +7015,13 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
 
 static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
 {
+    // SEQUENTIA: a round-bound certificate's leader signature with a second
+    // encoding (high S, lax DER) is refused here with its own reason, before
+    // CheckProof refuses it too, so such a header never enters the index.
+    if (fCheckPOW && block.GetHash() != consensusParams.hashGenesisBlock && PosRoundLeaderSigRefused(block, consensusParams)) {
+        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-posround-leader-sig-noncanonical",
+                             "a round-bound certificate whose leader signature is not strict DER with a low S");
+    }
     // Check proof of work matches claimed amount
     if (fCheckPOW && block.GetHash() != consensusParams.hashGenesisBlock
             && !CheckProof(block, consensusParams)) {

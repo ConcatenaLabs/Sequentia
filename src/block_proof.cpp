@@ -111,6 +111,21 @@ static bool CheckProofGeneric(const CBlockHeader& block, const uint32_t max_bloc
     return GenericVerifyScript(scriptSig, witness, challenge, proof_flags, block);
 }
 
+bool PosRoundLeaderSigCanonical(const std::vector<unsigned char>& sig)
+{
+    return CheckSignatureEncoding(sig, SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S | SCRIPT_NO_SIGHASH_BYTE, nullptr);
+}
+
+bool PosRoundLeaderSigRefused(const CBlockHeader& block, const Consensus::Params& params)
+{
+    if (!g_signed_blocks || !g_con_pos || !g_pos_bls || !g_pos_public_committee || !block.m_dynafed_params.IsNull()) return false;
+    if (!g_con_blockheightinheader || !PosRoundCertsActiveAt(params.hashGenesisBlock, (int)block.block_height)) return false;
+    const std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(block.proof.challenge);
+    if (!parts || !parts->is_bls) return false;
+    const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(block.proof.solution);
+    return cert && !PosRoundLeaderSigCanonical(cert->leader_sig);
+}
+
 bool CheckProof(const CBlockHeader& block, const Consensus::Params& params)
 {
     if (g_signed_blocks) {
@@ -167,6 +182,9 @@ bool CheckProof(const CBlockHeader& block, const Consensus::Params& params)
                     if (round_forms) {
                         std::optional<PosRoundCert> rcert = ParsePosRoundCertSolution(block.proof.solution);
                         if (!rcert) return false;
+                        // One encoding: the round forms' leader signature is
+                        // strict DER with a low S (PosRoundLeaderSigCanonical).
+                        if (!PosRoundLeaderSigCanonical(rcert->leader_sig)) return false;
                         return parts->leader.Verify(block.GetHash(), rcert->leader_sig);
                     }
                     std::optional<PosBlsBitfieldCert> cert = ParsePosBlsBitfieldSolution(block.proof.solution);

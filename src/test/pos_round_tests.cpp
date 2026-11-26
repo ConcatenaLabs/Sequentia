@@ -852,10 +852,9 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation_boundary)
         BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N, 2), N), 5);
     }
     // The legacy form keeps today's looseness: a high-S leader signature passes
-    // its header check below the height and when nothing is scheduled. (The
-    // round forms' high-S twin passes CheckProof too, as the leader's key did
-    // sign; it is refused with its own reason by the certificate rule, before
-    // any pairing: round_certificate_validity.)
+    // its header check below the height and when nothing is scheduled. The round
+    // forms' high-S twin is refused at the header check (and by the certificate
+    // rule too: round_certificate_validity).
     {
         g_pos_round_certs_height = N;
         CBlockHeader h = header_at(N - 1, 0);
@@ -873,9 +872,16 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation_boundary)
         CBlockHeader r = header_at(N, 1);
         auto rc = ParsePosRoundCertSolution(r.proof.solution);
         BOOST_REQUIRE(rc);
+        BOOST_CHECK(CheckProof(r, params));
+        BOOST_CHECK(!PosRoundLeaderSigRefused(r, params));
         rc->leader_sig = HighS(rc->leader_sig);
         r.proof.solution = BuildPosRoundCertSolution(*rc, c.rc.bls.size());
-        BOOST_CHECK(CheckProof(r, params));
+        // The round forms' high-S twin is refused by CheckProof itself, with its
+        // reason named by CheckBlockHeader (PosRoundLeaderSigRefused).
+        BOOST_CHECK(!CheckProof(r, params));
+        BOOST_CHECK(PosRoundLeaderSigRefused(r, params));
+        // The legacy twin above is not a round form: nothing to refuse there.
+        BOOST_CHECK(!PosRoundLeaderSigRefused(h, params));
     }
     // A leader signature over another block fails the round form too.
     {
