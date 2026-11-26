@@ -21,8 +21,12 @@ seconds apart. Under those settings:
   * a withdrawal does not sign for a BLS key the wallet cannot derive, and a delegated
     controller's withdrawal is not refused on behalf of a seat it does not hold;
   * a registration or withdrawal that waits past its expiry leaves the mempool and cannot
-    be bumped; the wallet says why, gives its coins back without an abandon, and the
-    operation is issued again;
+    be bumped; the wallet says why, gives its coins back without an abandon within 20
+    seconds of node time (its recheck interval, inside the minute its messages promise),
+    and the operation is issued again; until it has looked, a withdrawal's bump says the
+    statement expired, and after, that there is no pending withdrawal;
+  * a reorganization back below the expiry makes the statement valid again: the wallet
+    locks the coins again and resends the transaction, which then confirms;
   * bonding and delegating in one step carries one statement and relays.
 """
 
@@ -90,10 +94,16 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         self.start_node(0, extra_args=self.common + self.specs + ["-acceptnonstdtxn=1"])
 
     # ---- blocks ----
-    def produce(self):
+    def produce(self, settle=False):
+        """A block at the next spacing. With `settle`, the wallet's recheck has run at the
+        block's node time before the block is made, so it looks again only once the node
+        clock has moved REJECTION_RECHECK seconds past the block."""
         node = self.nodes[0]
         self.clock += SPACING + 1
         node.setmocktime(self.clock)
+        if settle:
+            # The recheck is a one-second scheduler tick gated on node time.
+            time.sleep(3)
         wifs = [s.wif for s in self.stakers]
         last = None
         for _ in range(6):
@@ -141,13 +151,17 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         trusted = wallet.getbalances()["mine"]["trusted"]
         return trusted.get("bitcoin", trusted.get(self.nodes[0].getsidechaininfo()["pegged_asset"], 0))
 
-    def wait_for_refusal(self, wallet, txid, reason):
-        """The wallet rechecks a transaction the node no longer holds every 20 seconds of node time."""
-        def refused():
-            self.clock += 21
-            self.nodes[0].setmocktime(self.clock)
-            return wallet.gettransaction(txid).get("refused", "").startswith(reason)
-        self.wait_until(refused, timeout=30)
+    def wait_for_refusal_by(self, wallet, txid, reason, since):
+        """The wallet records the refusal, and frees the coins, once node time is one
+        recheck interval past `since`, with no further advance of the node clock."""
+        self.clock = since + REJECTION_RECHECK + 1
+        self.nodes[0].setmocktime(self.clock)
+        self.wait_until(lambda: wallet.gettransaction(txid).get("refused", "").startswith(reason), timeout=10)
+        assert self.clock - since <= 60
+
+    def withdrawing(self, wallet, pub, outpoints):
+        return {(u["txid"], u["vout"]): u["withdrawing"] for u in wallet.liststakeutxos(pub)
+                if (u["txid"], u["vout"]) in outpoints}
 
     def carried_bytes(self, txid, marker):
         """What a statement signed: its expiry and signature, without the output index."""
@@ -198,6 +212,7 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         self.withdrawals(w)
         self.bond_and_delegate(w)
         w = self.expiry_in_the_wallet()
+        self.expiry_undone_by_a_reorganization()
         self.no_floor_exception_for_a_key_it_does_not_hold()
 
     def restarted(self, *extra):
@@ -205,7 +220,19 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         node = self.nodes[0]
         node.setmocktime(self.clock)
         node.loadwallet("w")
-        return node.get_wallet_rpc("w")
+        w = node.get_wallet_rpc("w")
+        self.rechecked(w)
+        return w
+
+    def rechecked(self, w):
+        """A refusal is not kept across a restart: until the wallet's first recheck has
+        asked the node again, the coins of a transaction it refused count as spent. Wait
+        for that look, so a balance read afterwards is the settled one."""
+        def looked():
+            mempool = set(self.nodes[0].getrawmempool())
+            return all("refused" in t for t in w.listtransactions("*", 1000)
+                       if t["confirmations"] == 0 and not t.get("abandoned") and t["txid"] not in mempool)
+        self.wait_until(looked, timeout=10)
 
     def bond_and_delegate(self, w):
         node = self.nodes[0]
@@ -227,13 +254,15 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         node.prioritisetransaction(txid=first["txid"], fee_delta=-10**9)
         self.produce()
         assert first["txid"] in node.getrawmempool()
-        self.produce()
+        self.produce(settle=True)
+        left = self.clock
         assert first["txid"] not in node.getrawmempool()
         assert_raises_rpc_error(-4, "issue the operation again", w.bumpfee, first["txid"])
         assert_raises_rpc_error(-4, "issue the operation again", w.psbtbumpfee, first["txid"])
         assert_equal(w.gettransaction(first["txid"]).get("replaced_by_txid"), None)
-        self.log.info("The wallet says what happened and gives the coins back, with no abandon")
-        self.wait_for_refusal(w, first["txid"], "bad-stake-bls-auth-expired")
+        self.log.info("The wallet says what happened and gives the coins back within 20 s of node time, with no abandon")
+        assert self.spendable(w) < balance_before
+        self.wait_for_refusal_by(w, first["txid"], "bad-stake-bls-auth-expired", left)
         assert "issued again" in w.gettransaction(first["txid"])["refused"]
         assert_equal(self.spendable(w), balance_before)
         self.log.info("Issued again, it confirms")
@@ -245,15 +274,25 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         self.log.info("A withdrawal that waits past its expiry cannot be bumped either, and is issued again")
         for _ in range(UNBONDING + 1):
             self.produce()
+        staked = {(u["txid"], u["vout"]) for u in w.liststakeutxos(staker)}
         pending = w.withdrawstake(staker, Decimal(MIN_STAKE) / COIN)
         assert_equal(len(self.carried_bytes(pending["txid"], b"SEQBLS")), 1)
+        spent = {(i["txid"], i["vout"]) for i in node.getrawtransaction(pending["txid"], True)["vin"]} & staked
+        assert spent
         node.prioritisetransaction(txid=pending["txid"], fee_delta=-10**9)
         self.produce()
-        self.produce()
+        self.produce(settle=True)
+        left = self.clock
         assert pending["txid"] not in node.getrawmempool()
-        assert_raises_rpc_error(-4, "run withdrawstake again", w.bumpwithdrawstakefee)
-        self.wait_for_refusal(w, pending["txid"], "bad-stake-bls-auth-expired")
-        assert_raises_rpc_error(-4, "run withdrawstake again", w.bumpwithdrawstakefee)
+        node.syncwithvalidationinterfacequeue()
+        self.log.info("Before the wallet looks again, the stake shows as withdrawing and the bump says the statement expired")
+        assert_equal(set(self.withdrawing(w, staker, spent).values()), {True})
+        assert_raises_rpc_error(-4, "this withdrawal's stake statement has expired, and a fee bump never signs a new one",
+                                w.bumpwithdrawstakefee)
+        self.log.info("Within 20 s of node time the stake is spendable again, and the bump finds no pending withdrawal")
+        self.wait_for_refusal_by(w, pending["txid"], "bad-stake-bls-auth-expired", left)
+        assert_equal(set(self.withdrawing(w, staker, spent).values()), {False})
+        assert_raises_rpc_error(-4, "there is no pending stake withdrawal to re-send", w.bumpwithdrawstakefee)
         redone = w.withdrawstake(staker, Decimal(MIN_STAKE) / COIN)
         h = self.produce()
         assert redone["txid"] in node.getblock(h)["tx"]
@@ -262,6 +301,50 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         w = self.restarted("-posauthexpiry=20000")
         assert_raises_rpc_error(-8, "-posauthexpiry must be", w.registerstake, staker, RELAYABLE)
         return self.restarted()
+
+    def expiry_undone_by_a_reorganization(self):
+        self.log.info("A reorganization back below the expiry makes an expired statement valid again")
+        w = self.restarted("-posauthexpiry=2")
+        node = self.nodes[0]
+        staker = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        balance_before = self.spendable(w)
+        first = w.registerstake(staker, Decimal(3 * MIN_STAKE) / COIN)
+        locked = self.spendable(w)
+        assert locked < balance_before
+        auth = [o for o in node.getrawtransaction(first["txid"], True)["vout"]
+                if o["scriptPubKey"]["hex"].startswith("6a06" + b"SEQBLS".hex())]
+        assert_equal(len(auth), 1)
+        fields = list(CScript(bytes.fromhex(auth[0]["scriptPubKey"]["hex"])))
+        expiry = CScriptNum.decode(bytes([len(fields[3])]) + fields[3])
+        assert_equal(expiry, node.getblockcount() + 2)
+        node.prioritisetransaction(txid=first["txid"], fee_delta=-10**9)
+        self.produce()
+        evicting = self.produce(settle=True)
+        left = self.clock
+        assert_equal(node.getblockcount(), expiry)
+        assert first["txid"] not in node.getrawmempool()
+        self.wait_for_refusal_by(w, first["txid"], "bad-stake-bls-auth-expired", left)
+        assert_equal(self.spendable(w), balance_before)
+
+        self.log.info("The block that carried the chain past the expiry is undone: the statement is valid again")
+        node.invalidateblock(evicting)
+        assert_equal(node.getblockcount(), expiry - 1)
+        assert first["txid"] not in node.getrawmempool()
+        undone = self.clock
+        self.log.info("Within 20 s of node time the wallet locks the coins again and resends the transaction")
+        self.clock = undone + REJECTION_RECHECK + 1
+        node.setmocktime(self.clock)
+        self.wait_until(lambda: first["txid"] in node.getrawmempool(), timeout=10)
+        assert "refused" not in w.gettransaction(first["txid"])
+        assert_equal(self.spendable(w), locked)
+
+        self.log.info("Resent, it confirms at its expiry height on the new branch (the eviction cleared its lowered priority)")
+        h = self.produce()
+        assert h != evicting
+        assert first["txid"] in node.getblock(h)["tx"]
+        assert_equal(node.getblockcount(), expiry)
+        assert_equal(self.bls_of(staker), first["blspubkey"])
+        assert_equal(self.spendable(w), locked)
 
     def no_floor_exception_for_a_key_it_does_not_hold(self):
         self.log.info("Where no height is set, the floor still stands for a bonded key this wallet does not hold")
@@ -447,6 +530,9 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
 
 
 RELAYABLE_ATOMS = int(RELAYABLE * COIN)
+# The wallet's interval for asking the node again about a transaction it no longer
+# holds (REJECTION_RECHECK_SECONDS, src/wallet/wallet.h).
+REJECTION_RECHECK = 20
 
 if __name__ == '__main__':
     PosStakeAuthWalletTest().main()
