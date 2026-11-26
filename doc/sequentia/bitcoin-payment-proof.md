@@ -666,31 +666,49 @@ and is lost if both stay offline until the refund is valid.
   - what the re-attach thread below puts back in the mempool, the claim and
     then each transaction it brings back with it, is announced as new at once;
   - a claim that stays in the mempool while new tips leave it out is offered
-    again, with the transactions in the mempool that it spends or that spend
-    it. A tip leaves it out when it becomes the tip after the claim was pooled
-    (counted by changes of tip, a block disconnected as well as one connected,
-    so a reorganization that lowers the tip does not reset the count). The
-    claim is offered at the 1st, 2nd, 4th and 8th tips that leave it out, and
-    then at every 8th: never more than 8 tips apart, and 10 times within the 59
-    blocks of section 4.4. At each new tip the claims
-    due are taken by fewest offers so far, then by their own fee per virtual
-    byte: at most 200 distinct claims, and each with its package only when the
-    package, sized before any of it is queued, fits in what is left of one
-    block's virtual size, except the first, which always goes; a claim that
-    does not fit stays due. So a claim that falls due is offered within
-    ⌈Q/200⌉ tips, where Q counts the claims due with no more offers than it,
-    when their packages are small, and within Q tips whatever their size. A
-    claim is forgotten when it leaves the mempool, for any reason.
+    again, with its unconfirmed ancestors and the transactions in the mempool
+    that spend it. The node counts changes of tip, a disconnected block and a
+    new tip alike, and each connected tip that comes after the claim was pooled
+    leaves it out, so a reorganization that lowers the tip does not reset the
+    count. The claim falls due at the 1st and 2nd tips that leave it out, and
+    then at every tip whose height plus the claim's phase (the first byte of its
+    transaction id as stored, the last two hex digits as displayed, modulo 8) is
+    a multiple of 8: never more than 8 tips apart, and the same tips on every
+    node holding it. It stays due until it is offered. At each new tip the node
+    takes the due claims and the transactions spending them in the order block
+    assembly takes them, by the lower of a transaction's own fee per virtual
+    byte and its ancestor package's, highest first, then the claim due longest
+    first, each with the ancestors not yet offered at that tip. It offers each
+    only when its ancestor package fits in what one of its own block templates
+    holds (the assembler's weight limit less the coinbase's reserve) and in
+    what is left of that at this tip. A package no template can hold is never
+    offered and keeps nothing else waiting; one that does not fit in what is
+    left waits, still due. There is no other limit on how many are offered.
+
+  So keeping a due claim from being offered at one tip takes transactions that
+  outrank it and fill the template's room: at least `(C − v) × r` in fees, with
+  `C` the template's room in virtual bytes (98,000 on a chain of
+  400,000-weight blocks), `v` the virtual size of the claim's package and `r`
+  its fee per virtual byte, paid when those transactions are mined, which any
+  producer holding them does first since they outrank the claim. A claim that
+  is not offered stays due, so this is paid again at every tip until it is.
 
   A peer that holds the claim ignores the offer; one that lacks it fetches it;
-  one that refuses it fetches it again only at the tips the schedule offers it,
-  a peer holding another proof of the same transaction included. The re-attach
-  thread does not add what it puts back to the set of transactions offered
-  every 10 to 15 minutes: the announcement and the offer per tip cover it, and
-  a chain making no blocks mines nothing anyway. What the offer tells a peer is
-  which proof of a claim the node holds, at each tip the schedule offers it,
-  and that the node still has it pooled; it does not tell who held it first,
-  since every node holding a claim offers it on the same schedule.
+  one that refuses it, a peer holding another proof of the same transaction
+  included, fetches it from each holder at that holder's first two tips and
+  then at the shared tips, at most once per tip: with two holders a tip apart,
+  at three tips and then every eighth, 5 or 6 times in 20 tips.
+
+  An entry is forgotten when its transaction leaves the mempool: at once when it
+  is replaced, evicted or expires, and, when a block mines it, at that tip's
+  offer (during initial block download, at the first tip after it). A peer that
+  connects, or stops refusing, while no block is made is offered the claim at
+  the first tip after: one block, once. Nothing offers it sooner: the re-attach
+  thread does not add what it puts back to the set offered every 10 to 15
+  minutes, and the node offers nothing on connection. What the offer tells a
+  peer is which proof of a claim the node holds and that it is still pooled; the
+  first two offers date the tip at which the node pooled it, and the later ones,
+  on the shared tips, do not.
 - **The node re-links a fresh proof itself** (node policy, on every node that
   watches Bitcoin; every block producer does). It holds each claim evicted after
   a reorganization, and each claim that a connected block displaced from the

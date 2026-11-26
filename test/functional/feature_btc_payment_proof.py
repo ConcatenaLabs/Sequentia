@@ -160,10 +160,11 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         ] + (extra or [])
 
     def setup_network(self, split=False):
-        self.btc_port = rpc_port(3)
+        # Bitcoin Core on the ports of node index 11, so tests built on this one can run up to 11 nodes.
+        self.btc_port = rpc_port(11)
         btcdir = os.path.join(self.options.tmpdir, "btc")
         os.makedirs(btcdir)
-        self.btc_proc = subprocess.Popen([BITCOIND, "-datadir=" + btcdir, "-regtest", "-port=%d" % p2p_port(3),
+        self.btc_proc = subprocess.Popen([BITCOIND, "-datadir=" + btcdir, "-regtest", "-port=%d" % p2p_port(11),
                                           "-rpcport=%d" % self.btc_port, "-listen=0", "-server", "-debug=rpc",
                                           "-fallbackfee=0.0001", "-printtoconsole=0"],
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
