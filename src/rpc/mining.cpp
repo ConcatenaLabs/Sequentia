@@ -2598,6 +2598,10 @@ static RPCHelpMan signposroundcert()
         throw JSONRPCError(RPC_INVALID_PARAMETER, "The block's parent must be the active tip");
     }
     const int height = tip->nHeight + 1;
+    // Round entries are written only where the round forms are the rule.
+    if (!PosRoundCertsActiveAt(Params().GetConsensus().hashGenesisBlock, height)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "The block's height is below the round-certificate height");
+    }
     const StakeRegistry& reg = StakeRegistry::GetInstance();
     const PosCommitteeSeats committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), height);
     const uint256 hash = block.GetHash();

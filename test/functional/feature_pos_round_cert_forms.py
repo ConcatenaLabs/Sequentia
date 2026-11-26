@@ -34,10 +34,11 @@ real (the test-only signposroundcert) and connected:
     uncertified, until the quorum form reaches the node once more.
 
 Topology: node0 = the parent ("Bitcoin") chain; node1 builds every block with
-nothing scheduled, so its blocks carry the bitfield certificate, and signs the
-round-bound forms for them (its registry is the parent's state when its tip is
-the parent); node2 and node3 have N scheduled.
+nothing scheduled, so its blocks carry the bitfield certificate; node2 and node3
+have N scheduled, and node2 signs the round-bound forms for each block while its
+tip is the block's parent (its registry is then the parent's state).
 """
+from decimal import Decimal
 import os
 import shutil
 import time
@@ -45,9 +46,10 @@ import time
 from test_framework.authproxy import JSONRPCException
 from test_framework.address import byte_to_base58
 from test_framework.key import ECKey
+from test_framework.messages import msg_sendcmpct
 from test_framework.p2p import MESSAGEMAP, P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
+from test_framework.util import assert_equal, assert_raises_rpc_error, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
 
 N = 3
 COMMITTEE = 9
@@ -199,7 +201,8 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         return res["hash"], raw
 
     def sign(self, raw, form, round_number, keys):
-        return self.nodes[1].signposroundcert(raw, form, round_number, keys)
+        # On a node with the height scheduled, whose tip is the block's parent.
+        return self.nodes[2].signposroundcert(raw, form, round_number, keys)
 
     def header(self, node, block_hash):
         h = node.getblockheader(block_hash)
@@ -218,8 +221,23 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
 
         self.log.info("Below N: bitfield certificates, on every node")
         self.advance_parent(PARENT_WARMUP_BLOCKS)
-        for _ in range(N - 1):
+        # A wallet on the producer, funded from the genesis coins, to register a
+        # stake in a later block.
+        producer.createwallet(wallet_name="w", descriptors=True)
+        wallet = producer.get_wallet_rpc("w")
+        genesis = producer.getblock(producer.getblockhash(0), 2)
+        coin = next((tx["txid"], o["n"], int(round(o["value"] * 100000000))) for tx in genesis["tx"] for o in tx["vout"]
+                    if o["scriptPubKey"]["hex"] == "51" and o.get("value", 0) > 0)
+        # The coin's script is OP_TRUE: it needs no signature.
+        fee = Decimal("0.001")
+        fund = producer.createrawtransaction([{"txid": coin[0], "vout": coin[1]}],
+                                             [{wallet.getnewaddress(): Decimal(coin[2]) / 100000000 - fee}, {"fee": fee}])
+        producer.sendrawtransaction(fund)
+        for i in range(N - 1):
             h, raw = self.produce()
+            if i == 0:
+                # Round entries only where the round forms are the rule.
+                assert_raises_rpc_error(-8, "below the round-certificate height", self.sign, raw, "quorum", 0, keys)
             producer.reconsiderblock(h)
             for node in (held, strict):
                 assert_equal(node.submitblock(raw), None)
@@ -243,7 +261,7 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         assert_equal((q_b["hash"], q_b["seats"], q_b["signers"], len(q_b["bitfield"])), (b, 8, 8, 4))
         producer.reconsiderblock(b)
         # The signatures were recorded before the RPC answered.
-        recorded = [e for e in producer.getsigningrecord()["entries"] if e["kind"] == "precommit" and e["hash"] == b]
+        recorded = [e for e in held.getsigningrecord()["entries"] if e["kind"] == "precommit" and e["hash"] == b]
         # (one entry per signer for every attempt above, each of round 0)
         assert len(recorded) >= 8 and len(recorded) % 8 == 0, len(recorded)
         assert all(e["round"] == 0 for e in recorded)
