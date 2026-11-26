@@ -293,6 +293,10 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         asset = CTxOutAsset()
         asset.setToAsset(bytes.fromhex(coin[3])[::-1])
         tx.vout.insert(0, CTxOut(int(coin[2] * 10**8) * 2, bytes.fromhex(script), asset))
+        # The registration carries its staking key's statement, which the staking rule asks for, so
+        # the block is refused for its amounts and not for a missing authorization.
+        auth = builder.getblsauthorization(wif, script, coin[0], coin[1], 0)
+        tx.vout.insert(1, CTxOut(0, bytes.fromhex(auth["script"]), asset))
         return tx.serialize().hex()
 
     def chaintip_status(self, node, block_hash):
