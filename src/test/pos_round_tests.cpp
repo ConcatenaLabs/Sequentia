@@ -21,6 +21,8 @@
 #include <primitives/block.h>
 #include <script/script.h>
 #include <util/strencodings.h>
+#include <univalue.h>
+#include <util/settings.h>
 #include <util/system.h>
 #include <validation.h>
 
@@ -734,6 +736,20 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation)
         BOOST_CHECK_EQUAL(CreateChainParams(args, "elementsregtest")->GetConsensus().pos_round_certs_height, 0);
         args.ForceSetArg("-con_pos_round_certs_height", "-1");
         BOOST_CHECK_EQUAL(CreateChainParams(args, "elementsregtest")->GetConsensus().pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+        // The chains whose rules are pinned refuse the option, as their other
+        // consensus options; the testnet takes only a value meaning "not scheduled".
+        for (const char* value : {"0", "7", "1000000"}) {
+            ArgsManager pinned;
+            pinned.ForceSetArg("-con_pos_round_certs_height", value);
+            BOOST_CHECK_THROW(CreateChainParams(pinned, CBaseChainParams::TESTNET), std::runtime_error);
+            BOOST_CHECK_THROW(CreateChainParams(pinned, CBaseChainParams::SEQUENTIA), std::runtime_error);
+            BOOST_CHECK_THROW(CreateChainParams(pinned, CBaseChainParams::MAIN), std::runtime_error);
+        }
+        ArgsManager unscheduled;
+        unscheduled.ForceSetArg("-con_pos_round_certs_height", "-1");
+        BOOST_CHECK_EQUAL(CreateChainParams(unscheduled, CBaseChainParams::TESTNET)->GetConsensus().pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+        BOOST_CHECK_THROW(CreateChainParams(unscheduled, CBaseChainParams::SEQUENTIA), std::runtime_error);
+        BOOST_CHECK_THROW(CreateChainParams(unscheduled, CBaseChainParams::MAIN), std::runtime_error);
     }
     // SelectParams mirrors the selected chain's height into the globals.
     {
@@ -741,7 +757,9 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation)
         SelectParams("elementsregtest");
         BOOST_CHECK_EQUAL(g_pos_round_certs_height, 12);
         BOOST_CHECK(g_pos_round_certs_genesis.IsNull());
-        gArgs.ForceSetArg("-con_pos_round_certs_height", "-1"); // the default, not scheduled
+        // Unset again: the pinned chains refuse the option even at its default.
+        gArgs.LockSettings([](util::Settings& settings) { settings.forced_settings.erase("con_pos_round_certs_height"); });
+        BOOST_CHECK(!gArgs.IsArgSet("-con_pos_round_certs_height"));
         SelectParams(CBaseChainParams::TESTNET);
         BOOST_CHECK_EQUAL(g_pos_round_certs_height, POS_ROUND_CERTS_NEVER);
         BOOST_CHECK(g_pos_round_certs_genesis == Params().GetConsensus().hashGenesisBlock);
@@ -941,10 +959,14 @@ BOOST_AUTO_TEST_CASE(round_record_round_trip)
     written.push_back(RoundEntry(PosSignKind::ESCAPE_SIG, 8, 0x91, 0, 0xa3));
     written.push_back(RoundEntry(PosSignKind::STORED_PROPOSAL, 8, 0x91, 0, 0xa4));
     written.push_back(RoundEntry(PosSignKind::PRECOMMIT, 9, 0xa1, 0xffffffffu - 1, 0xb1));
+    // The top round is a round like any other (whether an entry has one is its kind's).
+    written.push_back(RoundEntry(PosSignKind::PREVOTE, 10, 0xb1, 0xffffffffu, 0xc1));
+    written.push_back(RoundEntry(PosSignKind::PRECOMMIT, 10, 0xb1, 0xffffffffu, 0xc1));
     for (size_t i = 1; i < written.size(); ++i) BOOST_REQUIRE(PosSigningRecordAppend(written[i]));
     BOOST_CHECK(written[4].round == 0 && written[5].round == 0); // kinds without a round keep none
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(8, Bytes(0x91)), 3u);
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(9, Bytes(0xa1)), 0xffffffffu - 1);
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(10, Bytes(0xb1)), 0xffffffffu);
     BOOST_CHECK(!PosSigningHighestRound(8, Bytes(0x92)).has_value());
     BOOST_CHECK(!PosSigningHighestRound(7, Bytes(0x91)).has_value()); // a share has no round
 
@@ -956,6 +978,8 @@ BOOST_AUTO_TEST_CASE(round_record_round_trip)
     BOOST_CHECK(PosSigningRecordDamage().empty());
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(8, Bytes(0x91)), 3u);
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(9, Bytes(0xa1)), 0xffffffffu - 1);
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(10, Bytes(0xb1)), 0xffffffffu);
+    BOOST_CHECK_EQUAL(loaded.back().round, 0xffffffffu);
     // Round entries do not hold their height in the share-lock (the round
     // engine's lock does, once it exists): nothing is held at height 8.
     for (const PosSigningHeld& h : PosSigningHeldBlocks()) BOOST_CHECK(h.height != 8 && h.height != 9);

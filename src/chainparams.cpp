@@ -574,7 +574,7 @@ public:
         // this node accepts: the first decides whether a sub-quorum block is
         // rejected as bad-pos-escape-stall-too-soon, the second how much of the
         // parent chain is searched for the checkpoints behind the finality floor.
-        for (const char* flag : {"-posbls", "-pospubliccommittee", "-poscommitteesize", "-posvrf", "-posaggcommittee", "-posunbonding", "-posminstake", "-pospayoutnotice", "-posslotinterval", "-poscheckpointdepth", "-posescapestallmtpgap", "-poscheckpointscan", "-con_max_block_sig_size"}) {
+        for (const char* flag : {"-posbls", "-pospubliccommittee", "-poscommitteesize", "-posvrf", "-posaggcommittee", "-posunbonding", "-posminstake", "-pospayoutnotice", "-posslotinterval", "-poscheckpointdepth", "-posescapestallmtpgap", "-poscheckpointscan", "-con_max_block_sig_size", "-con_pos_round_certs_height"}) {
             if (args.IsArgSet(flag)) {
                 throw std::runtime_error(strprintf("%s is a consensus rule of the Sequentia network and cannot be overridden; remove it from the configuration", flag));
             }
@@ -1127,6 +1127,15 @@ public:
             // decides whether a sub-quorum block is rejected outright
             // (bad-pos-escape-stall-too-soon), so a different value forks.
             refuse_int("-posescapestallmtpgap", (int64_t)DEFAULT_POS_ESCAPE_STALL_MTP_GAP);
+            // Read on custom chains only. The round-certificate height is not
+            // scheduled here (below), so only a value meaning "not scheduled"
+            // (negative, as on a custom chain) agrees with the network.
+            if (args.IsArgSet("-con_pos_round_certs_height") && args.GetIntArg("-con_pos_round_certs_height", -1) >= 0) {
+                throw std::runtime_error(
+                    "-con_pos_round_certs_height is a consensus rule of the Sequentia testnet, which has no round-certificate "
+                    "height scheduled; a different value forks this node off in silence. Remove it from the configuration, "
+                    "or use -chain=regtest / a custom chain to experiment.");
+            }
             // A wider checkpoint scan only finds more checkpoints, which can only
             // raise the finality floor; a narrower one can miss the checkpoint
             // that holds it, and accept forks the network refuses.
@@ -3088,6 +3097,10 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
 {
     // Reserved names for non-custom chains
     if (chain == CBaseChainParams::MAIN) {
+        // Bitcoin's own rules: it has no committee certificates to schedule.
+        if (args.IsArgSet("-con_pos_round_certs_height")) {
+            throw std::runtime_error("-con_pos_round_certs_height is only available on custom chains");
+        }
         return std::unique_ptr<CChainParams>(new CMainParams());
     } else if (chain == CBaseChainParams::SEQUENTIA) {
         return std::unique_ptr<CChainParams>(new CSequentiaParams(args));

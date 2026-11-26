@@ -370,9 +370,11 @@ struct PosLockAnswer {
  *        with u;
  *  and no block it signed at this height has an anchor its daemon cannot
  *  judge. Nothing else releases it. An anchor relation the parent chain cannot
- *  answer satisfies neither (i) nor (ii). A member whose record lost an entry
- *  holds the stricter unknown lock instead; that, and the round engine that
- *  calls this, are not built yet. */
+ *  answer satisfies neither (i) nor (ii). A member whose record holds a
+ *  damaged entry does not vote at the heights it may cover at all (it sits
+ *  out, see ReportDamaged in pos_signing_record.cpp), so the predicate is never
+ *  asked there; that rule, and the round engine that calls this, are not built
+ *  yet. */
 PosLockAnswer PosRoundLockAllows(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate);
 
 /** Whether a member may precommit `v` in round `r`: it holds a polka of round r

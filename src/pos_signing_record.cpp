@@ -41,8 +41,8 @@ constexpr uint32_t MAX_PAYLOAD = 32 * 1024 * 1024;
 //! The round-bound kinds' frame ("SGR2"), whose header has a checksum of its own
 //! so that a damaged entry can still say what and where it was:
 //!   magic(4) | header(46) | header checksum(4) | body | entry checksum(4)
-//! header: version(1) kind(1) height(i32) parent(32) round(u32, ROUND_NONE for a
-//!         kind without one) body length(u32)
+//! header: version(1) kind(1) height(i32) parent(32) round(u32; ROUND_NONE for a
+//!         kind without one, whether a kind has one is the kind's) body length(u32)
 //! body:   block(32) anchor height(u32) anchor hash(32) time(i64) signers
 //! The entry checksum covers everything after the magic. A binary that knows
 //! only "SGR1" refuses a file holding one of these (a newer format), so a member
@@ -51,7 +51,7 @@ constexpr uint32_t FRAME_MAGIC_V2 = 0x32524753; // "SGR2"
 constexpr uint8_t ROUND_ENTRY_VERSION = 1;
 constexpr size_t V2_HEADER = 1 + 1 + 4 + 32 + 4 + 4;
 constexpr size_t V2_FIXED = 4 + V2_HEADER + 4;       //!< magic, header, header checksum
-constexpr uint32_t ROUND_NONE = 0xffffffff;
+constexpr uint32_t ROUND_NONE = 0xffffffff; //!< the round field of a kind without one (PosSigningKindHasRound)
 
 struct Stored {
     PosSigningEntry entry;
@@ -122,10 +122,14 @@ void NoteRound(int height, const uint256& parent, uint32_t round) EXCLUSIVE_LOCK
 
 //! SEAM (the recovery of a damaged record, a later phase): every damaged entry
 //! the load finds is reported here, with what its header still tells. The
-//! recovery (abstain for the rest of the entry's round, an unknown lock at that
-//! round) belongs here once the round engine exists; until then the load goes
-//! on with today's behaviour after this call: a damaged entry before the last
-//! stops the start, a damaged last entry holds the next height.
+//! recovery that belongs here is that the member sits out: it sends no
+//! prevote, precommit or nomination at any height the entry may cover, on any
+//! parent, while that height is open or can reopen inside the record's window,
+//! and votes again above those heights, with no operator. With a trustworthy
+//! header the entry covers its own height; without one, every height in the
+//! window. None of that is built in this phase: the load goes on with today's
+//! behaviour after this call (a damaged entry before the last stops the
+//! start, a damaged last entry holds the next height).
 void ReportDamaged(PosSigningDamage d) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     LogPrintf("Signing record: %s\n", d.Describe());
@@ -1125,7 +1129,9 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             }
             bool good = false;
             if (head_ok && version == ROUND_ENTRY_VERSION && PosSigningRoundKind(e.kind) &&
-                (round == ROUND_NONE) != PosSigningKindHasRound(e.kind)) {
+                // Whether an entry has a round is its kind's: every value of a
+                // prevote's or precommit's round is a round, 2^32 - 1 included.
+                (PosSigningKindHasRound(e.kind) || round == ROUND_NONE)) {
                 uint32_t sum;
                 std::memcpy(&sum, &data[pos + V2_FIXED + body_len], 4);
                 if (Checksum(Span<const std::byte>(&data[pos + 4], V2_HEADER + 4 + body_len)) == sum) {
@@ -1146,7 +1152,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     d.kind = e.kind;
                     d.height = e.height;
                     d.parent = e.parent_hash;
-                    if (round != ROUND_NONE) d.round = round;
+                    if (PosSigningKindHasRound(e.kind)) d.round = round;
                     d.last = pos + V2_FIXED + (size_t)body_len + 4 == data.size();
                 } else {
                     d.last = true;
@@ -1174,7 +1180,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                                   "is, start without it only once every height this member signed is certified and buried", where);
                 return false;
             }
-            e.round = round == ROUND_NONE ? 0 : round;
+            e.round = PosSigningKindHasRound(e.kind) ? round : 0;
             if (PosSigningKindHasRound(e.kind)) NoteRound(e.height, e.parent_hash, e.round);
             Stored st;
             st.entry = std::move(e);
