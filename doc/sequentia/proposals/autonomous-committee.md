@@ -368,8 +368,9 @@ A staker registers its BLS key on-chain, once, inside its staking output:
 ```
 
 The proof of possession closes the rogue-key attack and is verified when the
-output is connected (`bad-stake-bls-pop`); a staker has one BLS key
-(`bad-stake-bls-conflict`). Both values are derived deterministically from the
+output is connected (`bad-stake-bls-pop`); a staker has one BLS key in force
+and the registration needs the staking key's authorization (`04-proof-of-stake.md`,
+section 2). Both values are derived deterministically from the
 staking key, so a staker manages one key (`getblsregistration`).
 
 Because the keys are in the registry, the certificate on the bundled chains

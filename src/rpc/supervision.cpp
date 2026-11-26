@@ -81,19 +81,6 @@ static CScript ParseTargetScript(const std::string& target)
     return GetScriptForDestination(dest);
 }
 
-static SupervisionRecordKind ParseRecordKind(const std::string& kind)
-{
-    // "pause" is not a record type. It is a FREEZE naming the wildcard target,
-    // which is the whole reason pause costs no new machinery: signed admission,
-    // the registry, unfreeze-as-spend, reorg handling and mempool eviction all
-    // apply to it unchanged.
-    if (kind == "freeze" || kind == "pause") return SupervisionRecordKind::FREEZE;
-    if (kind == "rotateoperational") return SupervisionRecordKind::ROTATE_OPERATIONAL;
-    if (kind == "rotaterecovery") return SupervisionRecordKind::ROTATE_RECOVERY;
-    throw JSONRPCError(RPC_INVALID_PARAMETER,
-                       "kind must be one of freeze, pause, rotateoperational, rotaterecovery");
-}
-
 static std::string RecordKindName(SupervisionRecordKind kind)
 {
     switch (kind) {
@@ -117,21 +104,16 @@ static void RequireSupervisionScheduled()
 //! signs and the bytes that reach the chain cannot drift apart.
 static SupervisionRecord RecordFromArgs(const JSONRPCRequest& request)
 {
-    SupervisionRecord record;
-    record.kind = ParseRecordKind(request.params[0].get_str());
-    record.asset = ParseAssetArg(request.params[1].get_str());
+    const std::string kind = request.params[0].get_str();
+    const bool rotation = kind == "rotateoperational" || kind == "rotaterecovery";
+    const std::string target = kind == "pause" ? std::string() : request.params[2].get_str();
+    const std::string old_key = rotation ? request.params[3].get_str() : std::string();
 
-    if (record.IsRotation()) {
-        record.SetNewKey(ParseXOnlyKey(request.params[2].get_str(), "newkey"));
-        record.old_key = ParseXOnlyKey(request.params[3].get_str(), "oldkey");
-        if (record.NewKey() == record.old_key) {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "newkey and oldkey are the same key");
-        }
-    } else if (request.params[0].get_str() == "pause") {
-        // Every script for this asset, so there is no target to name.
-        record.target = SUPERVISION_PAUSE_TARGET;
-    } else {
-        record.target = SupervisionTargetHash(ParseTargetScript(request.params[2].get_str()));
+    SupervisionRecord record;
+    std::string error;
+    bool bad_address{false};
+    if (!SupervisionRecordFromFields(kind, request.params[1].get_str(), target, old_key, record, error, bad_address)) {
+        throw JSONRPCError(bad_address ? RPC_INVALID_ADDRESS_OR_KEY : RPC_INVALID_PARAMETER, error);
     }
     return record;
 }

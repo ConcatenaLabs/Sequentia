@@ -134,7 +134,11 @@
 
 <p>the hash read as a 256-bit integer and divided by the staker's weight. Stakers are sorted by ascending ticket, and the committee is the first K of them that have registered a committee key, where K is the smaller of 250 and the number of such stakers.</p>
 
-<p>The committee key is a BLS12-381 key, registered by embedding it, with a proof of possession, inside a staking output. The fields have no effect on spending, and the registry learns them from the unspent-output set just as it learns weight. The proof of possession is checked when the block creating the output connects, and each staker may register one committee key.</p>
+<p>The committee key is a BLS12-381 key, registered by embedding it, with a proof of possession, inside a staking output. The fields have no effect on spending, and the registry learns them from the unspent-output set just as it learns weight. The proof of possession is checked when the block creating the output connects. It shows that the registrant holds the committee key, not that the staking key chose it, so the transaction creating the output also carries the staking key's <em>statement</em>, a zero-value output</p>
+
+<pre>OP_RETURN &lt;"SEQBLS"&gt; &lt;stake_vout&gt; &lt;expiry_height&gt; &lt;signature&gt;</pre>
+
+<p>holding a BIP340 signature by the staking key over the chain's genesis hash, the hash of the staking output's whole script, the outpoint the transaction spends first, and an expiry height. The script fixes the staking key, the committee key and every lock, so whoever funds the output can create only the output the staker named; the outpoint can be spent only once, so the statement serves one transaction on one chain; and a block may carry it only at or below its expiry height. From the rule's activation height, the first block on a new chain, a registration without a valid statement makes its block invalid. A staker's committee key is the one on its newest registering output, one block may give a staker only one, and registrations made before the rule's activation height stay in force until their staker replaces them.</p>
 
 <p>A member certifies a block by signing its hash with its committee key. BLS signatures over the same message aggregate, so a certificate is a bitfield naming the signers within the ordered committee plus one aggregate signature: about three hundred bytes at any committee size, verified in a single check against the registered keys. The block itself is signed by its producer with the ordinary key of its staking output, as the challenge script demands; only certification uses BLS.</p>
 
@@ -234,7 +238,11 @@
 
 <pre>&lt;"SEQDEL"&gt; OP_DROP &lt;signer&gt; OP_DROP &lt;controller&gt; OP_CHECKSIG</pre>
 
-<p>spendable by the controller alone. While the record is unspent, the controller's weight counts toward the signer in sortition, in committee selection, and against the minimum stake. The staking outputs themselves are untouched, and their key can stay offline. Resolution is one hop: weight delegated to a signer that has itself delegated does not follow the second edge, which rules out cycles. Consensus allows one unspent record per controller; a second would leave it ambiguous who may produce with that weight, and a block creating one is invalid.</p>
+<p>spendable by the controller alone. The record's transaction spends a coin only the controller can spend, and carries the controller's statement, an output of the same form as a committee key's,</p>
+
+<pre>OP_RETURN &lt;"SEQREC"&gt; &lt;record_vout&gt; &lt;expiry_height&gt; &lt;signature&gt;</pre>
+
+<p>signed over the record's whole script, the transaction's first input and an expiry height. The record must be an unblinded output, so that the controller can always spend it. While the record is unspent, the controller's weight counts toward the signer in sortition, in committee selection, and against the minimum stake. The staking outputs themselves are untouched, and their key can stay offline. Resolution is one hop: weight delegated to a signer that has itself delegated does not follow the second edge, which rules out cycles. Consensus allows one unspent record per controller; a second would leave it ambiguous who may produce with that weight, and a block creating one is invalid.</p>
 
 <p>Three properties follow.</p>
 
@@ -252,7 +260,7 @@
 
 <pre>&lt;"SEQPAY"&gt; OP_DROP &lt;activation&gt; OP_DROP &lt;mode&gt; OP_DROP &lt;parameter&gt; OP_DROP &lt;signer&gt; OP_CHECKSIG</pre>
 
-<p>spendable by the signer alone. The policy in force at height h is the producer's record with the greatest activation not exceeding h; the required payee R(h) of Section 7 follows from it; and no signer may hold two unspent records with the same activation. There are two modes.</p>
+<p>spendable by the signer alone, and created, like a delegation record, as an unblinded output in a transaction that spends a coin of the signer and carries the signer's <code>SEQREC</code> statement over the record's whole script. The policy in force at height h is the producer's record with the greatest activation not exceeding h; the required payee R(h) of Section 7 follows from it; and no signer may hold two unspent records with the same activation. There are two modes.</p>
 
 <p><strong>Direct.</strong> The parameter is a script, and R(h) is that script: the coinbase must pay the committed destination, and the operator cannot quietly redirect a reward. The rule constrains the destination, not the split; the protocol does not judge whether the destination is fair to anyone. Direct mode is a public commitment with consensus force, not a trustless division.</p>
 

@@ -147,6 +147,7 @@ class PosSplitTest(BitcoinTestFramework):
             CTxOut(record_value, bytes.fromhex(rec["script"])),
             CTxOut(endowment, w0_spk),
             CTxOut(in_amount - record_value - endowment - fee, CScript([0x51])),
+            CTxOut(0, bytes.fromhex(n0.getrecordauthorization(self.a_wif, rec["script"], txid, voutn, 0)["script"])),
             CTxOut(fee),
         ]
         self.change_txid = n0.sendrawtransaction(fund.serialize().hex())

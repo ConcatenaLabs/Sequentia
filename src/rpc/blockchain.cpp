@@ -3887,6 +3887,9 @@ static RPCHelpMan getdelegationscript()
                 "stake. Fund this bare script with a small amount to activate it. While the output is unspent, all\n"
                 "of the controller's stake weight counts for the signer, and the signer is the key that must\n"
                 "produce and sign blocks (and which the coinbase pays).\n"
+                "From the chain's stake-authorization height, the funding output must be unblinded and its\n"
+                "transaction must also carry the controller key's authorization output (getrecordauthorization),\n"
+                "or the record is refused; delegatestake does both.\n"
                 "\nThe signer can NEVER spend the staked coins: only the controller key can. Spending this record\n"
                 "(which only the controller can do) reclaims the rights; spending it and creating another in the\n"
                 "same transaction rotates to a new signer. Because the record is a separate output, this works\n"
@@ -3927,6 +3930,9 @@ static RPCHelpMan getpayoutscript()
     return RPCHelpMan{"getpayoutscript",
                 "\nSEQUENTIA: returns the canonical payout-record script, by which a block producer commits to how\n"
                 "the fees it earns will be paid. Fund this bare script with a small amount to announce the policy.\n"
+                "From the chain's stake-authorization height, the funding output must be unblinded and its\n"
+                "transaction must also carry the signer key's authorization output (getrecordauthorization), or\n"
+                "the record is refused; announcepayout does both.\n"
                 "\nMODES:\n"
                 "  direct  - the coinbase must pay `payout_script`. The operator cannot silently redirect the reward,\n"
                 "            but the chain does not check that the destination shares anything with delegators.\n"
@@ -4447,7 +4453,9 @@ static RPCHelpMan getstakescript()
                 "\nFor Proof-of-Stake chains: returns the canonical staking-output script for a staker public key. "
                 "Sending an explicit Sequence (SEQ) amount to this (bare) script registers that amount as the key's "
                 "on-chain stake while the output remains unspent. Spending it (unbonding) requires the staker's "
-                "signature and csv_blocks of relative-height maturity, enforced by the script itself.\n",
+                "signature and csv_blocks of relative-height maturity, enforced by the script itself. A transaction "
+                "creating a script that carries blspubkey also needs the staker key's authorization output "
+                "(getblsauthorization); registerstake adds it.\n",
                 {
                     {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The staker public key (hex)."},
                     {"csv_blocks", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Height-based unbonding delay, in blocks (BIP68 relative-height CSV, max 65535)."},

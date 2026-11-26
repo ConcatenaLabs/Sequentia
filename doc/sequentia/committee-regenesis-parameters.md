@@ -31,10 +31,14 @@ the flags flip only with the new genesis).
 
 Everything else (slot interval 30 s, min stake 40,000 SEQ, unbonding, the
 anchor-driven seed, the escaping-stall valve, the tiebreak) is unchanged from the
-current SEQUENTIA params. Runtime stakers register their committee BLS key with
-`getblsregistration` + the `blspubkey`/`pop` args on `registerstake` /
-`getstakescript`; genesis/config stakers carry it in the `-staker` spec
-(`<pub>:<weight>:<blspub>:<pop>`).
+current SEQUENTIA params. A runtime staker registers its committee BLS key with
+`registerstake`, which derives the key and signs the staking key's authorization. A
+transaction assembled by hand takes the `blspubkey`/`pop` from `getblsregistration` into
+`getstakescript`, and needs the staking key's authorization output from
+`getblsauthorization` beside the staking output. One standard transaction holds one
+`OP_RETURN`, so it carries one authorization: registering several stakers takes one
+transaction each, as `contrib/sequentia/bootstrap-autonomous-testnet.py` does. Genesis
+and config stakers carry the key in the `-staker` spec (`<pub>:<weight>:<blspub>:<pop>`).
 
 ## Still open (not blocking the parameters)
 
