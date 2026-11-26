@@ -255,6 +255,15 @@ std::optional<PosVote> PosRoundBook::ById(const uint256& id) const
     return std::nullopt;
 }
 
+std::optional<PosVote> PosRoundBook::FiledInSlotOf(const PosVote& vote) const
+{
+    const PosRoundCommitteeView* committee = m_view.committee ? m_view.committee(vote.height, vote.parent) : nullptr;
+    if (!committee || vote.member >= committee->bls.size()) return std::nullopt;
+    const auto it = m_filed.find(Slot{committee->bls[vote.member], vote.height, vote.parent, vote.round, (uint8_t)vote.kind});
+    if (it == m_filed.end()) return std::nullopt;
+    return it->second.vote;
+}
+
 std::vector<std::pair<PosVote, PosVote>> PosRoundBook::Evidence() const
 {
     std::vector<std::pair<PosVote, PosVote>> out;

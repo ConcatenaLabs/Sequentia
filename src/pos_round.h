@@ -193,6 +193,8 @@ public:
     std::vector<uint256> Inventory(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind) const;
     /** A filed vote or evidence by its id. */
     std::optional<PosVote> ById(const uint256& id) const;
+    /** The vote filed in `vote`'s slot, if any (evidence's first half). */
+    std::optional<PosVote> FiledInSlotOf(const PosVote& vote) const;
     /** The evidence pairs kept (the filed vote, then the second one). */
     std::vector<std::pair<PosVote, PosVote>> Evidence() const;
     /** Forget every height below `height`. */

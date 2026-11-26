@@ -151,9 +151,7 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
             if (!fetched || DirectLocked(vote)) {
                 if (v == PosRoundBook::Verdict::EVIDENCE) {
                     // The pair, once: the filed vote and the one that contradicts it.
-                    for (const auto& [first, second] : m_book->Evidence()) {
-                        if (second.SameSigned(vote)) relay.emplace_back(first, peer);
-                    }
+                    if (const std::optional<PosVote> first = m_book->FiledInSlotOf(vote)) relay.emplace_back(*first, peer);
                 }
                 relay.emplace_back(vote, peer);
             }
@@ -317,9 +315,7 @@ void PosRoundEngine::Tick()
                 if (w.peer >= 0) m_last_valid[w.peer] = now;
                 if (!w.fetched || DirectLocked(w.vote)) {
                     if (v == PosRoundBook::Verdict::EVIDENCE) {
-                        for (const auto& [first, second] : m_book->Evidence()) {
-                            if (second.SameSigned(w.vote)) relay.emplace_back(first, w.peer);
-                        }
+                        if (const std::optional<PosVote> first = m_book->FiledInSlotOf(w.vote)) relay.emplace_back(*first, w.peer);
                     }
                     relay.emplace_back(w.vote, w.peer);
                 }
