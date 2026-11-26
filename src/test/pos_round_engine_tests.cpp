@@ -986,4 +986,41 @@ BOOST_AUTO_TEST_CASE(round_engine_unservable_query_keeps_the_slot)
     for (const auto& [peer, q] : env.asked) BOOST_CHECK(q.kind >= 1 && q.kind <= 3);
 }
 
+// O: the same query is never asked of the same peer twice inside its window,
+// whatever flips the active parent (A, B, A).
+BOOST_AUTO_TEST_CASE(round_engine_query_cooldown)
+{
+    Fixture f;
+    f.current = 0;
+    const uint256 a = f.parent, b = H(0x43);
+    FakeEnv env;
+    env.peers = {3};
+    env.Attach(b, f.height, f.committee);
+    env.Attach(a, f.height, f.committee);
+    PosRoundEngine e(env);
+    e.FollowTip();
+    env.steady += 200;
+    e.Tick();
+    for (int flip = 0; flip < 6; ++flip) {
+        env.Attach(flip % 2 == 0 ? b : a, f.height, f.committee);
+        e.FollowTip();
+        env.steady += 200;
+        e.Tick();
+    }
+    std::map<std::pair<uint256, uint8_t>, int> times;
+    for (const auto& [peer, q] : env.asked) {
+        BOOST_CHECK_EQUAL(peer, 3);
+        ++times[{q.parent, q.kind}];
+    }
+    BOOST_CHECK(!times.empty());
+    for (const auto& [key, n] : times) BOOST_CHECK_EQUAL(n, 1);
+    // Past the window, it may be asked again.
+    const size_t before = env.asked.size();
+    env.steady += PosRoundServeBudget::PEER_WINDOW_MS + 1000;
+    env.Attach(b, f.height, f.committee);
+    e.FollowTip();
+    e.Tick();
+    BOOST_CHECK(env.asked.size() > before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

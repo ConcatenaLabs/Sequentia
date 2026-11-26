@@ -226,6 +226,9 @@ private:
     std::vector<Pending> m_pending;          //!< in order of worth
     std::map<int64_t, Asked> m_queries;      //!< at most one outstanding per peer
     std::map<int64_t, int64_t> m_last_asked; //!< peer -> when this node last asked it (its window)
+    //! What each peer was asked within its window: never the same query twice
+    //! in it, whatever flips the active parent.
+    std::map<int64_t, std::deque<std::pair<int64_t, PosRoundQuery>>> m_recent_asks;
 
     std::map<uint256, FetchState> m_fetches;
     std::map<int64_t, std::set<uint256>> m_fetches_by_peer;

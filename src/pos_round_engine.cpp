@@ -254,6 +254,10 @@ void PosRoundEngine::Tick()
         for (auto it = m_last_asked.begin(); it != m_last_asked.end();) {
             it = now - it->second >= ASK_WINDOW_MS ? m_last_asked.erase(it) : std::next(it);
         }
+        for (auto it = m_recent_asks.begin(); it != m_recent_asks.end();) {
+            while (!it->second.empty() && now - it->second.front().first >= ASK_WINDOW_MS) it->second.pop_front();
+            it = it->second.empty() ? m_recent_asks.erase(it) : std::next(it);
+        }
         for (auto it = m_queries.begin(); it != m_queries.end();) {
             if (now - it->second.sent >= QUERY_TIMEOUT_MS) {
                 // Unanswered, so not counted there: that peer may be asked again.
@@ -285,6 +289,11 @@ void PosRoundEngine::Tick()
                     const bool out = std::any_of(m_queries.begin(), m_queries.end(),
                                                  [&](const auto& a) { return a.second.query == q.query; });
                     if (out) continue;
+                    // The same query is never asked of a peer twice in its window.
+                    if (auto r = m_recent_asks.find(p); r != m_recent_asks.end() &&
+                        std::any_of(r->second.begin(), r->second.end(), [&](const auto& a) { return a.second == q.query; })) {
+                        continue;
+                    }
                     // Another peer first: once every peer has been tried, any.
                     if (q.tried.count(p)) {
                         const bool all = std::all_of(peers.begin(), peers.end(), [&](int64_t x) { return q.tried.count(x) > 0; });
@@ -294,6 +303,7 @@ void PosRoundEngine::Tick()
                     q.tried.insert(p);
                     m_queries[p] = Asked{q.query, now};
                     m_last_asked[p] = now;
+                    m_recent_asks[p].emplace_back(now, q.query);
                     asks.emplace_back(p, q.query);
                     break;
                 }
@@ -353,6 +363,7 @@ void PosRoundEngine::ForgetPeer(int64_t peer)
     m_book->ForgetPeer(peer);
     m_queries.erase(peer); // its query is free for the next peer
     m_last_asked.erase(peer);
+    m_recent_asks.erase(peer);
     m_last_valid.erase(peer);
     m_outcomes.erase(peer);
     // Its fetches are given up at once; their queries open again.
@@ -413,6 +424,7 @@ PosRoundEngine::Stats PosRoundEngine::GetStats() const
     s.served_peers = m_serve.Peers();
     std::set<int64_t> peers;
     for (const auto& [p, _] : m_last_asked) peers.insert(p);
+    for (const auto& [p, _] : m_recent_asks) peers.insert(p);
     for (const auto& [p, _] : m_last_valid) peers.insert(p);
     for (const auto& [p, _] : m_outcomes) peers.insert(p);
     for (const auto& [p, _] : m_fetches_by_peer) peers.insert(p);
