@@ -556,7 +556,8 @@ transaction's descendants spend its outputs, which the replacement leaves
 unchanged with its transaction id, so they stay in the pool: a better proof never
 costs a buyer its onward spend or a child paying for the claim's inclusion.
 
-**A proof is preferred over a floor.** Among conflicting spends of one coin:
+**A proof is preferred over a floor.** Among conflicting spends of one coin,
+each judged by what its input on that coin read, never by its other inputs:
 
 - a spend that read only an anchor floor never replaces one whose script read a
   payment proof (`btcpay-floor-replaces-proof`), whatever it pays;
@@ -575,7 +576,10 @@ a coin: a coin that a key can also spend is never held by a cheap proof-path
 spend, signalling or not, since the key spend replaces it by paying more. Two
 payers racing to claim a keyless leaf compete by fee in the same way. Relay refuses records no
 opcode read (6.1), so a spend cannot claim the preference with a proof its script
-does not need. Block assembly takes its transactions from the mempool, which holds
+does not need, and the preference is decided on the contested coin's own input:
+a refund that adds a coin of the seller's own carrying a proof of any payment is
+still a refund there, refused against a pooled claim, and against a pooled
+refund it competes by fee. Block assembly takes its transactions from the mempool, which holds
 one spend per coin, so it follows the same order; a producer that is itself the
 seller can still mine its own refund once it is valid, which consensus allows
 (section 9.7).

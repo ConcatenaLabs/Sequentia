@@ -870,6 +870,27 @@ static BtcPayClass BtcPayClassOf(const CTransaction& tx)
     return floor ? BtcPayClass::FLOOR_ONLY : BtcPayClass::NONE;
 }
 
+//! What the input of `tx` that spends `prevout` read: the class of one input,
+//! not of the transaction. The preference of a proof over a floor (6.2) is
+//! about the contested coin: a spend whose input on that coin reads only a
+//! floor is a refund whatever its other inputs prove, and must not take the
+//! claim's place by adding a proof of anything on a coin of its own.
+static BtcPayClass BtcPayClassOfSpend(const CTransaction& tx, const COutPoint& prevout)
+{
+    for (size_t i = 0; i < tx.vin.size(); ++i) {
+        if (tx.vin[i].prevout != prevout || tx.vin[i].m_is_pegin) continue;
+        if (i >= tx.witness.vtxinwit.size()) return BtcPayClass::NONE;
+        bool floor = false;
+        for (const auto& item : tx.witness.vtxinwit[i].m_pegin_witness.stack) {
+            if (item.empty()) continue;
+            if (item[0] == BtcPayment::RECORD_PAYMENT) return BtcPayClass::PROOF;
+            if (item[0] == BtcPayment::RECORD_FLOOR) floor = true;
+        }
+        return floor ? BtcPayClass::FLOOR_ONLY : BtcPayClass::NONE;
+    }
+    return BtcPayClass::NONE;
+}
+
 //! Relay policy: the one encoding of the records, known types only, in order.
 static bool IsStandardBtcPaymentSlot(const std::vector<std::vector<unsigned char>>& slot)
 {
@@ -1880,7 +1901,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // pin a coin against a key spend that pays more.
     const bool btcpay_rules = m_active_chainstate.m_chain.Tip() &&
         args.m_chainparams.GetConsensus().BtcPaymentActiveAt(m_active_chainstate.m_chain.Height() + 1);
-    const BtcPayClass btcpay_class = btcpay_rules ? BtcPayClassOf(tx) : BtcPayClass::NONE;
+    // Each rule compares the two inputs that spend the contested coin, never
+    // the transactions: what another input of either one proves says nothing
+    // about who may take this coin.
     bool btcpay_all_floor_only = true, btcpay_any_conflict = false;
     for (const CTxIn &txin : tx.vin)
     {
@@ -1890,17 +1913,19 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
                 // Transaction conflicts with a mempool tx, but we're not allowing replacements.
                 return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "bip125-replacement-disallowed");
             }
-            const BtcPayClass theirs = btcpay_rules ? BtcPayClassOf(*ptxConflicting) : BtcPayClass::NONE;
+            const BtcPayClass ours = btcpay_rules ? BtcPayClassOfSpend(tx, txin.prevout) : BtcPayClass::NONE;
+            const BtcPayClass theirs = btcpay_rules ? BtcPayClassOfSpend(*ptxConflicting, txin.prevout) : BtcPayClass::NONE;
+            const bool proof_over_floor = ours == BtcPayClass::PROOF && theirs == BtcPayClass::FLOOR_ONLY;
             if (ptxConflicting->GetHash() != tx.GetHash()) {
-                if (theirs == BtcPayClass::PROOF && btcpay_class == BtcPayClass::FLOOR_ONLY) {
+                if (theirs == BtcPayClass::PROOF && ours == BtcPayClass::FLOOR_ONLY) {
                     return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "btcpay-floor-replaces-proof");
                 }
                 btcpay_any_conflict = true;
-                if (theirs != BtcPayClass::FLOOR_ONLY) btcpay_all_floor_only = false;
+                if (!proof_over_floor) btcpay_all_floor_only = false;
             }
             if (ws.m_btcpay_witness_replace && ptxConflicting->GetHash() == tx.GetHash()) {
                 ws.m_conflicts.insert(ptxConflicting->GetHash());
-            } else if (btcpay_class == BtcPayClass::PROOF && theirs == BtcPayClass::FLOOR_ONLY) {
+            } else if (proof_over_floor) {
                 ws.m_conflicts.insert(ptxConflicting->GetHash());
             } else if (!ws.m_conflicts.count(ptxConflicting->GetHash()))
             {
@@ -1923,7 +1948,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             }
         }
     }
-    ws.m_btcpay_proof_over_floor = btcpay_class == BtcPayClass::PROOF && btcpay_any_conflict && btcpay_all_floor_only;
+    ws.m_btcpay_proof_over_floor = btcpay_any_conflict && btcpay_all_floor_only;
 
     LockPoints lp;
     m_view.SetBackend(m_viewmempool);

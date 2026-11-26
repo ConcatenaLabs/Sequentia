@@ -556,6 +556,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.fixed_lot_take_back()
         self.numbers_and_absent_records()
         self.deep_64_byte()
+        self.refund_with_a_proof()
         self.only_tightens()
 
     def neg_floor(self):
@@ -4315,6 +4316,73 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.force([spend(record)], "bad-btcpay-merkle")
         self.results.append((self.current, "a real 64-byte payment refused where it is (bad-btcpay-tx-64-bytes); one "
                              "level deeper the payment side needs a second preimage, refused bad-btcpay-merkle"))
+
+    # -------------------------------------------- the proof, per contested input
+    def proof_coin(self, sk):
+        """A coin of the caller's own under `OP_INSPECTBTCPAYMENT OP_2DROP <key> OP_CHECKSIG`: any proof of
+        any payment, and its key, open it."""
+        pk = compute_xonly_pubkey(sk)[0]
+        return self.tap_coin([("p", CScript([OP_INSPECTBTCPAYMENT, OP_2DROP, pk, OP_CHECKSIG]))])
+
+    def refund_with_a_proof(self):
+        self.step("N62 (RV105 F1) a refund that adds a proof of anything on another input is still a refund: it "
+                  "never replaces a pending claim, and never evicts a pooled refund without paying for it")
+        self.refund_with_a_proof_against_a_claim()
+        self.refund_with_a_proof_against_a_refund()
+
+    def refund_with_a_proof_against_a_claim(self):
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        # (a) The claim is pooled once R is reached; the seller sends its refund together with a coin of
+        # its own that carries a proof of some other payment, paying ten times the claim's fee.
+        sk = generate_privkey()
+        lock = self.fresh_lock(deadline_in=2, margin=6)
+        ptx, pr, vout = self.paid(lock)
+        self.btc_mine(lock["refund_at"] - b.getblockcount())
+        self.floor_reached(lock["refund_at"])
+        own = self.proof_coin(sk)
+        c = self.claim(lock, pr["record"], vout, fee=5000)
+        node.sendrawtransaction(c.serialize().hex())
+        lockcoin = dict(tap=lock["tap"], txid=lock["txid"], vout=lock["vout"], txout=lock["txout"])
+        x = self.tap_spend([(lockcoin, "refund", [floor_record(lock["refund_at"])], [], lock["sk_s"]),
+                            (own, "p", [self.proof_for(ptx, own["C"], pr["blockhash"])["record"]], [], sk)],
+                           [(lock["asset_amount"] + own["value"] - 50000, self.own_spk()), (50000, b"")])
+        assert_raises_rpc_error(-26, "btcpay-floor-replaces-proof", node.sendrawtransaction, x.serialize().hex())
+        assert c.hash in node.getrawmempool()
+        blk = self.mine(1)[0]
+        assert self.mined_in(c.hash, blk)
+        self.results.append((self.current + " (a)", "refund + a proof on its own coin at fee 50000 refused against the "
+                             "pooled claim at 5000: btcpay-floor-replaces-proof; the claim was mined"))
+        self.log.info("    (a) the refund carrying a proof on another input did not replace the pooled claim")
+
+    def refund_with_a_proof_against_a_refund(self):
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        sk = generate_privkey()
+        # (b) A refund pooled first; a spend whose input on the lock reads only the floor, with a proof on
+        # another input, paying less: it is a refund against a refund, so the fee rules decide.
+        lock = self.fresh_lock(deadline_in=2, margin=6)
+        ptx, pr, vout = self.paid(lock)
+        self.btc_mine(lock["refund_at"] - b.getblockcount())
+        self.floor_reached(lock["refund_at"])
+        own = self.proof_coin(sk)
+        r = self.refund(lock, fee=50000)
+        node.sendrawtransaction(r.serialize().hex())
+        lockcoin = dict(tap=lock["tap"], txid=lock["txid"], vout=lock["vout"], txout=lock["txout"])
+        y = self.tap_spend([(lockcoin, "refund", [floor_record(lock["refund_at"])], [], lock["sk_s"]),
+                            (own, "p", [self.proof_for(ptx, own["C"], pr["blockhash"])["record"]], [], sk)],
+                           [(lock["asset_amount"] + own["value"] - 3000, self.own_spk()), (3000, b"")])
+        assert_raises_rpc_error(-26, "insufficient fee", node.sendrawtransaction, y.serialize().hex())
+        assert r.hash in node.getrawmempool()
+        self.results.append((self.current + " (b)", "a cheaper refund with a proof on another input refused against "
+                             "the pooled refund at 50000: insufficient fee"))
+        self.log.info("    (b) it did not evict the pooled refund without paying for it")
+        # The claim still replaces that pooled refund whatever it pays.
+        c = self.claim(lock, pr["record"], vout, fee=5000)
+        node.sendrawtransaction(c.serialize().hex())
+        pool = node.getrawmempool()
+        assert c.hash in pool and r.hash not in pool
+        assert self.mined_in(c.hash, self.mine(1)[0])
 
     def only_tightens(self):
         self.step("N16 the rule only tightens: a node without it accepts every block, and accepts a claim without proof that this node refuses")
