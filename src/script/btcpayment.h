@@ -42,6 +42,7 @@ static constexpr int FLOOR_DEPTH = 60;
 static constexpr int64_t FIELD_OUTPUT = 0; //!< <index> 0: value, then the output's script
 static constexpr int64_t FIELD_INPUT = 1;  //!< <index> 1: the outpoint the input spends (txid, then 4-byte LE index)
 static constexpr int64_t FIELD_TXID = 2;   //!< 2: the payment's own transaction id
+static constexpr int64_t FIELD_NUM_OUTPUTS = 3; //!< 3: how many outputs the payment has, as a script number
 
 struct Proof {
     uint32_t height{0};       //!< declared Bitcoin height of the proven block (checked against the chain)

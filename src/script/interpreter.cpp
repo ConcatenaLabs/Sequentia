@@ -2282,9 +2282,10 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                         break;
                     }
                     // OP_INSPECTBTCTX: <index> <selector>, or <selector> alone
-                    // for the transaction id. The selector is a script number
-                    // the leaf writes; an index taken from the witness can
-                    // only ever address the field the leaf chose.
+                    // for the transaction id and the number of outputs. The
+                    // selector is a script number the leaf writes; an index
+                    // taken from the witness can only ever address the field
+                    // the leaf chose.
                     if (stack.size() < 1)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
                     const int64_t field = (int64_t)CScriptNum(stacktop(-1), /*fRequireMinimal=*/true).getint();
@@ -2292,6 +2293,15 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                         popstack(stack);
                         const uint256 txid = proof.tx->GetHash();
                         stack.emplace_back(txid.begin(), txid.end());
+                        break;
+                    }
+                    if (field == BtcPayment::FIELD_NUM_OUTPUTS) {
+                        // As Elements' OP_INSPECTNUMOUTPUTS: a script number.
+                        // A leaf compares an index with it before reading that
+                        // output, so it can act on a payment lacking the output
+                        // instead of failing on it.
+                        popstack(stack);
+                        stack.push_back(CScriptNum((int64_t)proof.tx->vout.size()).getvch());
                         break;
                     }
                     if (field != BtcPayment::FIELD_OUTPUT && field != BtcPayment::FIELD_INPUT)

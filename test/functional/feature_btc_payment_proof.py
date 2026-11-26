@@ -31,14 +31,18 @@ from test_framework.messages import (COutPoint, CTransaction, CTxIn, CTxInWitnes
                                      CTxOutValue, tx_from_hex)
 from test_framework.script import (CScript, CScriptOp, OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_DROP, OP_DUP,
                                    OP_EQUAL, OP_EQUALVERIFY, OP_GREATERTHAN, OP_GREATERTHANOREQUAL64, OP_LESSTHANOREQUAL,
-                                   OP_VERIFY, OP_1, OP_2DROP, OP_IF, OP_ENDIF, SIGHASH_DEFAULT, TaprootSignatureHash, taproot_construct)
+                                   OP_VERIFY, OP_1, OP_1ADD, OP_1NEGATE, OP_1SUB, OP_2DROP, OP_BOOLAND, OP_CAT, OP_ELSE,
+                                   OP_IF, OP_ENDIF, OP_INSPECTINPUTASSET, OP_INSPECTINPUTISSUANCE, OP_INSPECTINPUTVALUE,
+                                   OP_INSPECTOUTPUTASSET, OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_INSPECTOUTPUTVALUE, OP_LESSTHAN,
+                                   OP_NIP, OP_NOT, OP_PUSHCURRENTINPUTINDEX, OP_SHA256, OP_SUB64, OP_SWAP,
+                                   SIGHASH_DEFAULT, TaprootSignatureHash, taproot_construct)
 from test_framework.test_framework import BitcoinTestFramework, SkipTest
 from test_framework.util import assert_equal, assert_raises_rpc_error, initialize_datadir, rpc_port, p2p_port
 
 OP_INSPECTBTCPAYMENT = CScriptOp(0xe5)
 OP_INSPECTBTCTX = CScriptOp(0xe6)
 # OP_INSPECTBTCTX's fields, and the depth an anchor floor is judged at (src/script/btcpayment.h).
-FIELD_OUTPUT, FIELD_INPUT, FIELD_TXID = 0, 1, 2
+FIELD_OUTPUT, FIELD_INPUT, FIELD_TXID, FIELD_NUM_OUTPUTS = 0, 1, 2, 3
 FLOOR_DEPTH = 60
 OP_CHECKANCHORHEIGHTVERIFY = CScriptOp(0xe7)
 
@@ -47,6 +51,7 @@ BITCOIND = os.environ.get("PARENT_BITCOIND", "/usr/local/bin/bitcoind")
 REFETCH = "asking peers again for the block(s) left aside"
 NUMS = bytes.fromhex("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0")
 SEQ_NONFINAL_RBF = 0xfffffffd
+NO_PROOF = "No valid proof of a bitcoin payment on this input"
 
 
 def dsha(b):
@@ -393,6 +398,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             only = os.environ.get("BTCPAY_CASES")
             if only:
                 for name in only.split(","):
+                    self.current = name
                     getattr(self, name)()
                 return
             self.test_swap_and_negatives()
@@ -547,6 +553,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.displaced_pooled_child()
         self.displaced_rank_until_reattached()
         self.payment_fields()
+        self.fixed_lot_take_back()
         self.only_tightens()
 
     def neg_floor(self):
@@ -3896,6 +3903,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         prev = bytes.fromhex(raw["vin"][0]["txid"])[::-1]
         prevn = raw["vin"][0]["vout"]
         nin = len(raw["vin"])
+        nout = len(raw["vout"])
         read = [OP_INSPECTBTCPAYMENT, OP_2DROP]
         cases = [
             ("the payment's own id", CScript(read + [FIELD_TXID, OP_INSPECTBTCTX, own, OP_EQUAL]), [], None),
@@ -3905,8 +3913,23 @@ class BtcPaymentProofTest(BitcoinTestFramework):
              prev, OP_EQUAL]), [], "Script failed an OP_EQUALVERIFY operation"),
             ("another id", CScript(read + [FIELD_TXID, OP_INSPECTBTCTX, prev, OP_EQUAL]), [],
              "Script evaluated without error but finished with a false/empty top stack element"),
-            ("an unknown field", CScript(read + [0, 3, OP_INSPECTBTCTX, OP_2DROP, OP_1]), [],
+            ("an unknown field", CScript(read + [0, 4, OP_INSPECTBTCTX, OP_2DROP, OP_1]), [],
              "Unknown field of the proven bitcoin payment"),
+            ("a negative field", CScript(read + [0, OP_1NEGATE, OP_INSPECTBTCTX, OP_2DROP, OP_1]), [],
+             "Unknown field of the proven bitcoin payment"),
+            # The number of outputs: a script number, the selector alone popped.
+            ("the number of outputs", CScript(read + [FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX, nout, OP_EQUAL]), [], None),
+            ("the number of outputs, then the last output by it", CScript(read + [FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX,
+             OP_1SUB, FIELD_OUTPUT, OP_INSPECTBTCTX, OP_2DROP, OP_DROP, OP_1]), [], None),
+            ("the number of outputs as an output index", CScript(read + [FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX, FIELD_OUTPUT,
+             OP_INSPECTBTCTX, OP_2DROP, OP_DROP, OP_1]), [], "Bitcoin payment output index missing or out of range"),
+            ("an index from the witness compared with the number of outputs", CScript(read + [OP_DUP, FIELD_NUM_OUTPUTS,
+             OP_INSPECTBTCTX, OP_LESSTHAN, OP_IF, FIELD_OUTPUT, OP_INSPECTBTCTX, OP_2DROP, OP_DROP, 0, OP_ELSE, OP_DROP,
+             OP_1, OP_ENDIF]), [scriptnum(nout)], None),
+            ("the count selector with an index left under it", CScript(read + [0, FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX,
+             nout, OP_EQUAL]), [], "Stack size must be exactly one after execution"),
+            ("the count selector on an empty stack", CScript([OP_INSPECTBTCPAYMENT, OP_2DROP, OP_INSPECTBTCTX, OP_1]), [],
+             "Operation not valid with the current stack size"),
             ("an input out of range", CScript(read + [nin, FIELD_INPUT, OP_INSPECTBTCTX, OP_2DROP, OP_1]), [],
              "Bitcoin payment input index missing or out of range"),
             # An index from the witness reaches only the field the leaf chose.
@@ -3933,6 +3956,226 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             else:
                 self.force([t], expect)
 
+
+    # ------------------------------------------------------------ CB4 helpers
+    def tap_coin(self, leaves, amount=1):
+        """A coin of `amount` units of the asset under a taproot of `leaves` [(name, script)] with an
+        unspendable key, confirmed. Returns dict(tap, txid, vout, txout, value, C)."""
+        node = self.nodes[0]
+        tap = taproot_construct(NUMS, leaves)
+        txid = node.sendtoaddress(address=program_to_witness(1, tap.scriptPubKey[2:]), amount=amount,
+                                  assetlabel=self.asset, fee_asset_label=self.asset, replaceable=False)
+        t = tx_from_hex(node.getrawtransaction(txid))
+        n = [i for i, o in enumerate(t.vout) if o.scriptPubKey == tap.scriptPubKey][0]
+        blk = self.mine(1)[0]
+        return dict(tap=tap, txid=txid, vout=n, txout=t.vout[n], value=t.vout[n].nValue.getAmount(),
+                    C=self.anchor_of(blk))
+
+    def tap_spend(self, coins, outs, nseq=SEQ_NONFINAL_RBF):
+        """A transaction spending `coins`, each a (coin, leaf name, slot, items before the signature,
+        secret key or None), paying `outs` [(value, spk)] in the asset; each key signs SIGHASH_DEFAULT."""
+        asset = CTxOutAsset(b"\x01" + bytes.fromhex(self.asset)[::-1])
+        t = CTransaction()
+        t.nVersion = 2
+        for coin, _, _, _, _ in coins:
+            t.vin.append(CTxIn(COutPoint(int(coin["txid"], 16), coin["vout"]), nSequence=nseq))
+        for value, spk in outs:
+            t.vout.append(CTxOut(CTxOutValue(value), spk, asset))
+        t.wit.vtxoutwit = [CTxOutWitness() for _ in t.vout]
+        spent = [c["txout"] for c, _, _, _, _ in coins]
+        for k, (coin, name, slot, items, sk) in enumerate(coins):
+            t.wit.vtxinwit.append(CTxInWitness())
+            t.wit.vtxinwit[k].peginWitness.stack = list(slot)
+        for k, (coin, name, slot, items, sk) in enumerate(coins):
+            tap = coin["tap"]
+            leaf = tap.leaves[name]
+            control = bytes([leaf.version + tap.negflag]) + tap.internal_pubkey + leaf.merklebranch
+            stack = list(items)
+            if sk is not None:
+                sighash = TaprootSignatureHash(t, spent, SIGHASH_DEFAULT, self.genesis, k, scriptpath=True,
+                                               script=leaf.script)
+                stack.append(sign_schnorr(sk, sighash))
+            t.wit.vtxinwit[k].scriptWitness.stack = stack + [bytes(leaf.script), control]
+        t.rehash()
+        return t
+
+    def own_spk(self):
+        node = self.nodes[0]
+        return bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
+
+    def mined_in(self, txhash, blk):
+        return txhash in self.nodes[0].getblock(blk)["tx"]
+
+    def btc_seller_coins(self, n, sat):
+        """n confirmed P2WPKH coins of the seller's Bitcoin wallet, each exactly `sat`."""
+        addrs = [self.bseller.getnewaddress(address_type="bech32") for _ in range(n)]
+        txid = self.bminer.sendmany("", {a: Decimal(sat) / Decimal(100000000) for a in addrs})
+        bh = self.btc_mine(1)[0]
+        raw = self.btc_rpc().getrawtransaction(txid, True, bh)
+        out = []
+        for a in addrs:
+            v = [o["n"] for o in raw["vout"] if o["scriptPubKey"].get("address") == a][0]
+            out.append(dict(txid=txid, vout=v, sat=sat, addr=a))
+        return out
+
+    def btc_send_raw(self, inputs, outputs, mine=True):
+        """A Bitcoin transaction of the seller's wallet: `inputs` coins, `outputs` a list of
+        {address: BTC} / {"data": hex} in that order. Returns (txid, blockhash)."""
+        raw = self.bseller.createrawtransaction([{"txid": c["txid"], "vout": c["vout"]} for c in inputs], outputs)
+        signed = self.bseller.signrawtransactionwithwallet(raw)
+        assert signed["complete"]
+        txid = self.btc_rpc().sendrawtransaction(signed["hex"], 0)
+        bh = self.btc_mine(1)[0] if mine else None
+        return txid, bh
+
+    def btc_generate_with(self, signed_hex):
+        """Mine a Bitcoin block holding exactly this transaction, which relay would refuse."""
+        return self.bminer.generateblock(self.bminer.getnewaddress(), [signed_hex])["hash"]
+
+    @staticmethod
+    def outpoint_bytes(txid, n):
+        return bytes.fromhex(txid)[::-1] + struct.pack("<I", n)
+
+    # ----------------------------------------------------------- the fixed lot
+    def lot_fill_leaf(self, u, s, price, feemax):
+        """The fixed lot's fill (CB1's `lot` leaf, its FIXED form): the proven payment spends U at input i
+        (witness), pays at least `price` to the seller's P2WPKH program `s` at output i, and names the
+        destination at output i + 1 (OP_RETURN SHA256(program || version + 2)); the lot (input 0, no
+        issuance) goes to that destination less at most `feemax`, in the same asset."""
+        return CScript([OP_PUSHCURRENTINPUTINDEX, 0, OP_EQUALVERIFY, 0, OP_INSPECTINPUTISSUANCE, 0, OP_EQUALVERIFY,
+                        OP_DUP, FIELD_INPUT, OP_INSPECTBTCTX, OP_CAT, u, OP_EQUALVERIFY,
+                        OP_DUP, FIELD_OUTPUT, OP_INSPECTBTCTX, 0, OP_EQUALVERIFY, s, OP_EQUALVERIFY, le8(price),
+                        OP_GREATERTHANOREQUAL64, OP_VERIFY,
+                        OP_1ADD, FIELD_OUTPUT, OP_INSPECTBTCTX, OP_1NEGATE, OP_EQUALVERIFY, OP_NIP,
+                        0, OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_1ADD, OP_1ADD, OP_CAT, OP_SHA256, bytes.fromhex("6a20"),
+                        OP_SWAP, OP_CAT, OP_SHA256, OP_EQUALVERIFY,
+                        0, OP_INSPECTINPUTVALUE, 1, OP_EQUALVERIFY, le8(feemax), OP_SUB64, OP_VERIFY,
+                        0, OP_INSPECTOUTPUTVALUE, 1, OP_EQUALVERIFY, OP_SWAP, OP_GREATERTHANOREQUAL64, OP_VERIFY,
+                        0, OP_INSPECTINPUTASSET, 1, OP_EQUALVERIFY, 0, OP_INSPECTOUTPUTASSET, 1, OP_EQUALVERIFY,
+                        OP_EQUAL])
+
+    @staticmethod
+    def lot_back_tail(s, price):
+        # [i] -> 1 unless output i pays at least `price` to the program `s` (version 0).
+        return [FIELD_OUTPUT, OP_INSPECTBTCTX, 0, OP_EQUAL, OP_SWAP, s, OP_EQUAL, OP_BOOLAND,
+                OP_SWAP, le8(price), OP_GREATERTHANOREQUAL64, OP_BOOLAND, OP_NOT]
+
+    def lot_back_leaf(self, u, s, price, key, with_count=True):
+        """The take-back: the seller's key, and a proof that U was spent (input i, witness) by a payment
+        whose output i does not pay the price to the seller. Without the count (CM1's leaf) a payment
+        with no output i aborts the script; with it, a payment lacking output i opens the take-back."""
+        head = [key, OP_CHECKSIGVERIFY, OP_DUP, FIELD_INPUT, OP_INSPECTBTCTX, OP_CAT, u, OP_EQUALVERIFY]
+        if not with_count:
+            return CScript(head + self.lot_back_tail(s, price))
+        return CScript(head + [OP_DUP, FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX, OP_LESSTHAN,
+                               OP_IF] + self.lot_back_tail(s, price) + [OP_ELSE, OP_DROP, OP_1, OP_ENDIF])
+
+    def fixed_lot_take_back(self):
+        self.step("N59 the fixed lot: the output-count selector opens the take-back when the bound coin is spent "
+                  "without the expected output, and never while that output pays the price")
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        price, feemax = 50000, 5000
+        s_addr = self.bseller.getnewaddress(address_type="bech32")
+        s = bytes.fromhex(self.bseller.getaddressinfo(s_addr)["witness_program"])
+        sk = generate_privkey()
+        key = compute_xonly_pubkey(sk)[0]
+        dest = self.own_spk()
+        assert dest[0] == 0 and dest[1] == len(dest) - 2
+        digest = hashlib.sha256(dest[2:] + bytes([0 + 2])).digest()
+        us = self.btc_seller_coins(6, 100000)
+        xs = self.btc_seller_coins(2, 100000)
+        big = self.btc_seller_coins(1, 5000000)[0]
+        U = [self.outpoint_bytes(c["txid"], c["vout"]) for c in us + [big]]
+
+        def lot(k, with_count=True):
+            fill = self.lot_fill_leaf(U[k], s, price, feemax)
+            back = self.lot_back_leaf(U[k], s, price, key, with_count)
+            return self.tap_coin([("fill", fill), ("back", back)])
+
+        L1old, L1, L2, L3, L4, L5, L6 = lot(0, False), lot(0), lot(1), lot(2), lot(3), lot(4), lot(6)
+        btc = lambda sat: Decimal(sat) / Decimal(100000000)
+        # P1: U0 at input 1 of a payment with one output (the seller's own sweep, say).
+        p1, bh1 = self.btc_send_raw([xs[0], us[0]], [{self.bseller.getnewaddress(): btc(190000)}])
+        # P2: the honest fill: U1 at input 1, the price at output 1, the destination at output 2.
+        p2, bh2 = self.btc_send_raw([xs[1], us[1]], [{self.bseller.getnewaddress(): btc(140000)}, {s_addr: btc(price)},
+                                                    {"data": digest.hex()}])
+        # P3: the price paid, no destination named (the buyer's own malformed payment).
+        p3, bh3 = self.btc_send_raw([us[2]], [{s_addr: btc(price)}])
+        # P4: one satoshi short, a destination named.
+        p4, bh4 = self.btc_send_raw([us[3]], [{s_addr: btc(price - 1)}, {"data": digest.hex()}])
+        # P5: a spend of U4 of 64 bytes without its witness: valid in a Bitcoin block, refused by relay.
+        raw5 = self.bseller.createrawtransaction([{"txid": us[4]["txid"], "vout": us[4]["vout"]}], [{"data": "abcd"}])
+        sig5 = self.bseller.signrawtransactionwithwallet(raw5)["hex"]
+        assert len(strip_btc_tx(bytes.fromhex(sig5))) == 64
+        bh5 = self.btc_generate_with(sig5)
+        p5 = b.decoderawtransaction(sig5)["txid"]
+        # P6: a spend of a coin bound to L6 of over 100,000 bytes without its witness (3,300 outputs).
+        nout = 3300
+        body = (struct.pack("<i", 2) + b"\x01" + bytes.fromhex(big["txid"])[::-1] + struct.pack("<I", big["vout"]) +
+                b"\x00" + struct.pack("<I", 0xfffffffd) + b"\xfd" + struct.pack("<H", nout) +
+                (struct.pack("<q", 1000) + b"\x16\x00\x14" + s) * nout + struct.pack("<I", 0))
+        sig6 = self.bseller.signrawtransactionwithwallet(body.hex())["hex"]
+        stripped6 = strip_btc_tx(bytes.fromhex(sig6))
+        assert len(stripped6) > 100000
+        bh6 = self.btc_generate_with(sig6)
+        p6 = b.decoderawtransaction(sig6)["txid"]
+        self.mine_anchored(b.getblockcount())
+
+        def rec(p, bh, coin):
+            return self.proof_for(p, coin["C"], bh)["record"]
+
+        def fill(coin, p, bh, i, record=None):
+            return self.tap_spend([(coin, "fill", [record or rec(p, bh, coin)], [scriptnum(i)], None)],
+                                  [(coin["value"] - feemax, dest), (feemax, b"")])
+
+        def back(coin, p, bh, i, record=None):
+            return self.tap_spend([(coin, "back", [record or rec(p, bh, coin)], [scriptnum(i)], sk)],
+                                  [(coin["value"] - 5000, self.own_spk()), (5000, b"")])
+
+        def opens(t, label):
+            node.sendrawtransaction(t.serialize().hex())
+            blk = self.mine(1)[0]
+            assert self.mined_in(t.hash, blk)
+            self.results.append((self.current + " (" + label + ")", "pooled and mined"))
+            self.log.info("    %s: pooled and mined", label)
+
+        def refused(t, label, why):
+            self.log.info("    %s", label)
+            self.force([t], why)
+
+        OUT = "Bitcoin payment output index missing or out of range"
+        FALSE = "Script evaluated without error but finished with a false/empty top stack element"
+        self.log.info("  The stuck coin, before: CM1's take-back reads output i without the count")
+        refused(fill(L1old, p1, bh1, 1), "P1 (U at input 1, one output), fill", OUT)
+        refused(back(L1old, p1, bh1, 1), "P1, CM1's take-back", OUT)
+        self.log.info("  The stuck coin, after: the take-back compares i with the number of outputs first")
+        refused(fill(L1, p1, bh1, 1), "P1, fill", OUT)
+        opens(back(L1, p1, bh1, 1), "P1, the take-back with the count")
+        self.log.info("  The take-back never opens while output i pays the price; the fill does")
+        refused(back(L2, p2, bh2, 1), "P2 (the honest payment), take-back at U's input", FALSE)
+        refused(back(L2, p2, bh2, 0), "P2, take-back naming another input", "Script failed an OP_EQUALVERIFY operation")
+        refused(back(L2, p2, bh2, 2), "P2, take-back naming an input past the last",
+                "Bitcoin payment input index missing or out of range")
+        opens(fill(L2, p2, bh2, 1), "P2, the fill")
+        self.log.info("  Still stuck: the price paid with no destination named (the buyer's own error)")
+        refused(fill(L3, p3, bh3, 0), "P3, fill", OUT)
+        refused(back(L3, p3, bh3, 0), "P3, take-back", FALSE)
+        self.log.info("  A payment one satoshi short: the take-back, as before")
+        refused(fill(L4, p4, bh4, 0), "P4, fill", "Script failed an OP_VERIFY operation")
+        opens(back(L4, p4, bh4, 0), "P4, take-back")
+        self.log.info("  Unprovable spends: neither leaf can ever open, and the lot stays where it is")
+        refused(fill(L5, p5, bh5, 0), "P5 (64 bytes), fill", "bad-btcpay-tx-64-bytes")
+        refused(back(L5, p5, bh5, 0), "P5 (64 bytes), take-back", "bad-btcpay-tx-64-bytes")
+        refused(fill(L6, p6, bh6, 0), "P6 (%d bytes), fill" % len(stripped6), "bad-btcpay-encoding")
+        refused(back(L6, p6, bh6, 0), "P6 (%d bytes), take-back" % len(stripped6), "bad-btcpay-encoding")
+        self.results.append((self.current + " (sizes)", "fill leaf %d bytes, take-back %d bytes (CM1's %d)" %
+                             (len(self.lot_fill_leaf(U[0], s, price, feemax)),
+                              len(self.lot_back_leaf(U[0], s, price, key)),
+                              len(self.lot_back_leaf(U[0], s, price, key, False)))))
+        self.log.info("    leaves: fill %d bytes, take-back %d bytes, CM1's take-back %d bytes",
+                      len(self.lot_fill_leaf(U[0], s, price, feemax)), len(self.lot_back_leaf(U[0], s, price, key)),
+                      len(self.lot_back_leaf(U[0], s, price, key, False)))
 
     def only_tightens(self):
         self.step("N16 the rule only tightens: a node without it accepts every block, and accepts a claim without proof that this node refuses")

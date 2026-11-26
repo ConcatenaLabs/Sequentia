@@ -12,6 +12,9 @@ with generateblock; the node runs -par=1, so a script failure names itself.
 
   op    a tapscript leaf with OP_INSPECTBTCPAYMENT and no proof: valid at H - 1,
         refused at H ("No valid proof of a bitcoin payment on this input");
+  count a leaf reading the payment's number of outputs (OP_INSPECTBTCTX's
+        selector 3) with no proof: the same, since the selector activates with
+        the opcodes;
   slot  an anchor floor no block meets, in the slot of an input whose leaf is
         OP_TRUE: ignored at H - 1, refused at H (bad-anchorlock-not-reached).
 
@@ -39,6 +42,8 @@ from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal
 
 OP_INSPECTBTCPAYMENT = CScriptOp(0xe5)
+OP_INSPECTBTCTX = CScriptOp(0xe6)
+FIELD_NUM_OUTPUTS = 3
 NUMS = bytes.fromhex("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0")
 H = 130
 FEE = 10000
@@ -109,7 +114,9 @@ class BtcPaymentActivationTest(BitcoinTestFramework):
         self.asset = node.dumpassetlabels()["bitcoin"]
         self.generatetoaddress(node, 101, node.getnewaddress(), sync_fun=self.no_op)
         op_leaf = CScript([OP_INSPECTBTCPAYMENT, OP_DROP, OP_DROP, OP_TRUE])
-        coins = {"op": [self.coin(op_leaf) for _ in range(6)], "slot": [self.coin(CScript([OP_TRUE])) for _ in range(6)]}
+        count_leaf = CScript([FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX, OP_DROP, OP_TRUE])
+        coins = {"op": [self.coin(op_leaf) for _ in range(6)], "slot": [self.coin(CScript([OP_TRUE])) for _ in range(6)],
+                 "count": [self.coin(count_leaf) for _ in range(6)]}
         self.generatetoaddress(node, 1, node.getnewaddress(), sync_fun=self.no_op)
         floor = b"\x02" + (999_999).to_bytes(4, "little")
 
@@ -118,18 +125,20 @@ class BtcPaymentActivationTest(BitcoinTestFramework):
         assert_equal(self.dep(), {"type": "buried", "active": False, "height": H})
 
         self.log.info("Block H - 1: the rule is not active; both spends are valid as before")
-        self.block([self.spend(coins["op"][0]), self.spend(coins["slot"][0], [floor])])
+        self.block([self.spend(coins["op"][0]), self.spend(coins["slot"][0], [floor]), self.spend(coins["count"][0])])
         assert_equal(self.dep(), {"type": "buried", "active": True, "height": H})
 
         hm1 = node.getbestblockhash()
 
         self.log.info("Block H: each is refused for the rule's own reason")
         self.block([self.spend(coins["op"][1])], NO_PROOF)
+        self.block([self.spend(coins["count"][1])], NO_PROOF)
         self.block([self.spend(coins["slot"][1], [floor])], "bad-anchorlock-not-reached")
         self.block([])
 
         self.log.info("Block H + 1: still refused")
         self.block([self.spend(coins["op"][2])], NO_PROOF)
+        self.block([self.spend(coins["count"][2])], NO_PROOF)
         self.block([self.spend(coins["slot"][2], [floor])], "bad-anchorlock-not-reached")
         self.block([])
         top = node.getbestblockhash()
@@ -139,7 +148,7 @@ class BtcPaymentActivationTest(BitcoinTestFramework):
         node.invalidateblock(hm1)
         assert_equal(node.getblockcount(), H - 2)
         assert_equal(self.dep()["active"], False)
-        self.block([self.spend(coins["op"][3]), self.spend(coins["slot"][3], [floor])])
+        self.block([self.spend(coins["op"][3]), self.spend(coins["slot"][3], [floor]), self.spend(coins["count"][3])])
         branch_hm1 = node.getbestblockhash()
         self.block([self.spend(coins["op"][4])], NO_PROOF)
         self.block([self.spend(coins["slot"][4], [floor])], "bad-anchorlock-not-reached")
@@ -154,7 +163,7 @@ class BtcPaymentActivationTest(BitcoinTestFramework):
         self.log.info("Reindexed from disk: the H - 1 block is kept, and above H the spends are refused")
         self.restart_node(0, extra_args=self.extra_args[0] + ["-reindex"])
         self.wait_until(lambda: node.getbestblockhash() == top, timeout=60)
-        assert_equal(len(node.getblock(node.getblockhash(H - 1))["tx"]), 3)
+        assert_equal(len(node.getblock(node.getblockhash(H - 1))["tx"]), 4)
         self.block([self.spend(coins["op"][5])], NO_PROOF)
         self.block([self.spend(coins["slot"][5], [floor])], "bad-anchorlock-not-reached")
 

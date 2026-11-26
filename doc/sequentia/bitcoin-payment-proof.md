@@ -381,13 +381,17 @@ numbers they read must be minimally encoded.
   (`SCRIPT_ERR_BTCPAY_MISSING`).
 - **`OP_INSPECTBTCTX`** pops a field selector and reads that field of the
   proven transaction. It fails without a proof (`SCRIPT_ERR_BTCPAY_MISSING`) or
-  for any other selector (`SCRIPT_ERR_BTCPAY_FIELD`).
+  for any other selector (`SCRIPT_ERR_BTCPAY_FIELD`). A new selector turns a
+  script that fails into one that may succeed, so selectors are added only
+  while the opcodes are active on no chain; once they are, a new field takes a
+  new opcode on a free `OP_SUCCESS` slot.
 
   | Selector | Pops then | Pushes | Fails for an index out of range with |
   |---|---|---|---|
   | `0`, an output | an output index | its value as 8 bytes little-endian (the form of Elements' 64-bit arithmetic opcodes), then its script in the form `OP_INSPECTOUTPUTSCRIPTPUBKEY` uses: the witness program and then the witness version for a segwit output, the SHA-256 of the script and then `-1` for any other | `SCRIPT_ERR_BTCPAY_OUTPUT` |
   | `1`, an input | an input index | the outpoint that input spends: its transaction id (32 bytes, in the order the transaction serializes it), then its output index as 4 bytes little-endian, as Elements' `OP_INSPECTINPUTOUTPOINT` pushes it, so that `OP_CAT` of the two is the serialized outpoint | `SCRIPT_ERR_BTCPAY_INPUT` |
   | `2`, the payment itself | nothing | the payment's own transaction id (32 bytes, in serialization order) | |
+  | `3`, the number of outputs | nothing | how many outputs the payment has, as a script number (the form of Elements' `OP_INSPECTNUMOUTPUTS`) | |
 
   Any output can be read, so a script can bind a claim to data in the payment
   (section 8.4) with no further rule; an input's outpoint ties a claim to the
@@ -396,6 +400,30 @@ numbers they read must be minimally encoded.
   an index from its witness can therefore never be made to read another field
   than the one it chose, which a single index ranging over every field (negative
   for inputs, say) would allow.
+
+  **An output that may be absent.** Reading an output past the last fails the
+  script, so a leaf that must act when the payment lacks an output compares the
+  index with the number of outputs first: `<i> OP_DUP 3 OP_INSPECTBTCTX
+  OP_LESSTHAN OP_IF … OP_ELSE … OP_ENDIF`. This is what lets an asset bound to
+  one Bitcoin coin `U` (a fixed lot sold under a published signature on `U`) be
+  taken back when `U` is spent by a transaction that does not pay for it. Its two
+  leaves read the input `i` of the payment that spends `U` (selector `1`, `i`
+  from the witness):
+  - *fill*, keyless: output `i` pays the price to the seller's script, and output
+    `i + 1` names the destination the lot is released to;
+  - *take-back*, the seller's key: output `i` is absent (`i` is not below the
+    number of outputs), or it does not pay the price to the seller's script.
+
+  The two can never both open on one payment: `U` is spent by one input of it,
+  so `i` is fixed, and the take-back's condition is the negation of the fill's
+  first. A buyer whose payment carries the price at `i` cannot lose the lot to
+  the take-back. Some spends of `U` open neither, and the lot then stays where
+  it is for good: one that pays the price but names no destination at `i + 1`
+  (the payer's own error, in which the seller has been paid), and one no proof
+  can carry, a transaction of 64 bytes without its witness or of more than
+  100,000 (checks 1 and 4). Only the holder of `U`'s key can make a spend of `U`
+  without the price output, since a `SIGHASH_SINGLE` signature on `U` signs the
+  output at `U`'s own index; so these cost the seller, and nobody else, the lot.
 - **`OP_CHECKANCHORHEIGHTVERIFY`** reads the top stack item and fails unless the
   input carries an anchor floor exactly equal to it
   (`SCRIPT_ERR_ANCHORLOCK_MISSING`, `SCRIPT_ERR_ANCHORLOCK_UNSATISFIED`). It
