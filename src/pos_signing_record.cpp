@@ -1101,6 +1101,20 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             if (head_ok) {
                 CDataStream hs(head, SER_DISK, CLIENT_VERSION);
                 hs >> version >> e.kind >> e.height >> e.parent_hash >> round >> body_len;
+                // A trustworthy header that names a later entry version, or a
+                // kind this version does not know, was written by a newer
+                // version of this software: never read it as damage (that
+                // would cut out what may be a vote that left), and never
+                // rewrite the file. Refused whether the entry is whole or cut
+                // short: either way a newer binary wrote this record, and
+                // running an older one on it is the downgrade to refuse.
+                if (version > ROUND_ENTRY_VERSION || !PosSigningRoundKind(e.kind)) {
+                    error = strprintf("the signing record %s was written by a newer version of this software (entry format 2, "
+                                      "version %u, kind %u, at byte %u). Start that version again; or, once every height this "
+                                      "member signed is certified and buried, move the file aside to start without it",
+                                      where, (unsigned)version, (unsigned)e.kind, (unsigned)pos);
+                    return false;
+                }
                 head_ok = body_len <= MAX_PAYLOAD;
             }
             if (head_ok && left < V2_FIXED + (size_t)body_len + 4) {

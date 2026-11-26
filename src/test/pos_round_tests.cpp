@@ -14,6 +14,7 @@
 #include <key.h>
 #include <clientversion.h>
 #include <fs.h>
+#include <hash.h>
 #include <streams.h>
 #include <pos.h>
 #include <pos_signing_record.h>
@@ -1078,6 +1079,115 @@ BOOST_AUTO_TEST_CASE(round_record_damage_reports_header_or_not)
     fs::remove(RecFile());
     fs::path dir = gArgs.GetDataDirNet();
     for (const auto& f : fs::directory_iterator(dir)) {
+        if (fs::PathToString(f.path().filename()).rfind("possigned.dat.unreadable-", 0) == 0) fs::remove(f.path());
+    }
+    PosSigningRecordResetForTesting();
+}
+
+namespace {
+//! Rewrite the round entry framed at `at` in `b` with another version and kind,
+//! with both of its checksums made right again: what a later binary would write.
+void Reframe(std::vector<unsigned char>& b, size_t at, uint8_t version, uint8_t kind)
+{
+    const auto sum = [](const unsigned char* p, size_t n) {
+        const uint256 h = Hash(Span<const unsigned char>(p, n));
+        return std::vector<unsigned char>(h.begin(), h.begin() + 4);
+    };
+    b[at + 4] = version;
+    b[at + 5] = kind;
+    const std::vector<unsigned char> hs = sum(&b[at + 4], 46);
+    std::copy(hs.begin(), hs.end(), b.begin() + at + 50);
+    uint32_t body;
+    std::memcpy(&body, &b[at + 4 + 42], 4);
+    const std::vector<unsigned char> es = sum(&b[at + 4], 46 + 4 + body);
+    std::copy(es.begin(), es.end(), b.begin() + at + 54 + body);
+}
+} // namespace
+
+// A round entry of a later version, or of a kind this version does not know,
+// under a trustworthy header: the start is refused as a newer record, whether
+// it is the last entry or not, whole or cut short, and the file is left exactly
+// as it was. A version below the one written stays damage, and an entry cut
+// inside its header stays torn.
+BOOST_AUTO_TEST_CASE(round_record_newer_entries_refuse_the_start)
+{
+    // A prevote then a precommit: the size of the file after each append.
+    const auto two_entries = []() {
+        RecFresh();
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PREVOTE, 8, 0x91, 2, 0xa1)));
+        const size_t a = fs::file_size(RecFile());
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PRECOMMIT, 8, 0x91, 2, 0xa1)));
+        return std::make_pair(a, (size_t)fs::file_size(RecFile()));
+    };
+    struct Case {
+        const char* name;
+        bool last;
+        uint8_t version;
+        uint8_t kind;
+        size_t cut; // bytes cut from the end of the file after the rewrite (0: whole)
+    };
+    const Case cases[] = {
+        {"version 2, last", true, 2, (uint8_t)PosSignKind::PRECOMMIT, 0},
+        {"version 255, last", true, 255, (uint8_t)PosSignKind::PREVOTE, 0},
+        {"kind 13, last", true, 1, 13, 0},
+        {"kind 3 in the round frame, last", true, 1, (uint8_t)PosSignKind::CERTIFIED, 0},
+        {"version 2, before the last", false, 2, (uint8_t)PosSignKind::PREVOTE, 0},
+        {"kind 200, before the last", false, 1, 200, 0},
+        {"version 2, last, cut short in its body", true, 2, (uint8_t)PosSignKind::PRECOMMIT, 30},
+        {"version 2, last, cut short before its checksum", true, 2, (uint8_t)PosSignKind::PRECOMMIT, 2},
+    };
+    for (const Case& c : cases) {
+        BOOST_TEST_MESSAGE(c.name);
+        const auto [end_first, end_second] = two_entries();
+        std::vector<unsigned char> b = RecBytes();
+        BOOST_REQUIRE_EQUAL(b.size(), end_second);
+        // The prevote's frame ends at end_first; the precommit's starts there.
+        const size_t precommit_at = end_first;
+        size_t prevote_at = 0;
+        for (size_t at = 0; at + 4 <= precommit_at; ++at) {
+            if (std::memcmp(&b[at], "SGR2", 4) == 0) prevote_at = at;
+        }
+        BOOST_REQUIRE(prevote_at > 0 && prevote_at < precommit_at);
+        Reframe(b, c.last ? precommit_at : prevote_at, c.version, c.kind);
+        b.resize(b.size() - c.cut);
+        RecWrite(b);
+        std::string error;
+        BOOST_CHECK(!RecReload(error));
+        BOOST_CHECK_MESSAGE(error.find("written by a newer version of this software") != std::string::npos, error);
+        BOOST_CHECK(PosSigningRecordDamage().empty());
+        BOOST_CHECK(RecBytes() == b); // never rewritten
+    }
+
+    // Controls. A version below the one written, under a trustworthy header, is
+    // damage as before (as the last entry: reported and held).
+    {
+        const auto [end_first, end_second] = two_entries();
+        (void)end_second;
+        std::vector<unsigned char> b = RecBytes();
+        Reframe(b, end_first, 0, (uint8_t)PosSignKind::PRECOMMIT);
+        RecWrite(b);
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(RecReload(error), error);
+        const std::vector<PosSigningDamage> d = PosSigningRecordDamage();
+        BOOST_REQUIRE_EQUAL(d.size(), 1U);
+        BOOST_CHECK(d[0].header_trusted);
+        BOOST_CHECK(PosSigningGetDamagedHold().active);
+    }
+    // A newer entry cut inside its header cannot be read: torn, as before.
+    {
+        const auto [end_first, end_second] = two_entries();
+        std::vector<unsigned char> b = RecBytes();
+        Reframe(b, end_first, 2, (uint8_t)PosSignKind::PRECOMMIT);
+        b.resize(end_first + 30);
+        RecWrite(b);
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(RecReload(error), error);
+        BOOST_CHECK(PosSigningRecordDamage().empty());
+        BOOST_CHECK_EQUAL(PosSigningRecordEntries().size(), 1U);
+        (void)end_second;
+    }
+    fs::remove(RecFile());
+    for (const auto& f : fs::directory_iterator(gArgs.GetDataDirNet())) {
         if (fs::PathToString(f.path().filename()).rfind("possigned.dat.unreadable-", 0) == 0) fs::remove(f.path());
     }
     PosSigningRecordResetForTesting();
