@@ -83,8 +83,8 @@ online:
   fresh proof itself for the claims it holds (section 6.3: every claim the
   blocks disconnected by a Bitcoin reorganization 10 blocks deep can carry,
   each for at most 144 Bitcoin blocks), from the
-  variants it kept and, when none of them stands, from a search of Bitcoin's
-  recent blocks for any payment to the script those variants name. That search
+  transaction it holds and, when its payment no longer stands, from a search of
+  Bitcoin's recent blocks for any payment to the script that proof names. That search
   is what brings a held claim back with nobody online, as whitepaper section 5.3
   says a reorganized transaction does.
 - **Wallet libraries** sign the claim exactly as any taproot script-path spend.
@@ -588,52 +588,18 @@ one spend per coin, so it follows the same order; a producer that is itself the
 seller can still mine its own refund once it is valid, which consensus allows
 (section 9.7).
 
-**Valid variants are kept, paid for by their claim's own fee.** A newcomer that
-is valid but does not replace the pooled one (it is not lighter) is still checked
-in full, kept beside it, and then refused as the same transaction. Which proof a
-node pools depends on what reached it first and on who sent a lighter one, both of
-which an outsider controls; a claim mined with one proof also comes back alone
-from a disconnected block. If that proof's payment then leaves Bitcoin's chain,
-another kept variant whose payment stands brings the claim back. So the node
-keeps, per transaction id, variants it has seen valid (accepted, validated beside
-the pooled one, or returned from a disconnected block), within bounds that make
-the claim's own fee, never anyone else's, pay for what it stores:
+**One variant, the one the claim is pooled or was mined with.** A newcomer that
+is valid but does not replace the pooled one (it is not lighter) is refused as
+the same transaction at once, without its scripts being run, and nothing of it is
+kept. Which proof a node pools depends on what reached it first and on who sent a
+lighter one, both of which an outsider controls, and the node cannot tell the
+buyer's payment from the seller's payment to itself: both pay the same script
+the same amount. So the node never relies on which proof it holds. When the
+payment of the claim it holds leaves Bitcoin's chain, it searches Bitcoin for any
+payment to the script that proof names (section 6.3), and finds the buyer's
+payment whatever was pooled.
 
-- **the variant the claim is pooled or was mined with is always kept,** whatever
-  the bounds below say: among the others while they have room for it, as one
-  more beside them when they do not. It is the proof the node needs after a
-  reorganization, whoever sent it and whatever was seen first;
-- **its fee pays for the rest:** the other kept variants' total virtual size, at
-  the minimum relay rate, is at most the claim's fee. The pooled variant is
-  never charged to it, since it paid for its own place in the pool;
-- **one variant per proven Bitcoin block** on each input, and at most 8 in all. A
-  variant proving the same payments as a kept one takes its place (its links
-  reach a later anchor);
-- **the newest seen is the one not kept** when a bound is reached, so nothing a
-  later sender adds can push out a proof already kept;
-- **at most 32 MiB for the claims that are not waiting:** over that, the
-  transaction id paying the least per stored virtual byte is dropped first, as
-  the mempool evicts. The variants of a claim waiting for re-attachment count
-  against the waiting set's own limits instead (section 6.3), so the two
-  together can hold more than 32 MiB. Both count serialized bytes, the measure
-  the block-space arguments use; what the node holds in memory is larger, as
-  section 6.3 measures. Variants stay after their claim is mined, since a
-  reorganization at any depth can bring it back, until the bound drops them.
-
-A variant the node would not keep is refused at once, without its scripts being
-run. To push one claim's kept proofs out of the 32 MiB store, an outsider stores
-about 8.4 million virtual bytes of its own at a higher fee per byte than that
-claim pays: about 14,000 times the fee of a claim storing two proofs.
-
-**No rule over stored variants can beat a seller who is first.** The node cannot
-tell the buyer's payment from the seller's payment to itself: both pay the same
-script the same amount. A seller whose payment sits in the same Bitcoin block as
-the buyer's, or who fills the bounds first, keeps the buyer's proof from being
-stored at all. So the node does not rely on what it stored: when every kept
-variant fails, it searches Bitcoin for any payment to the script those variants
-name (section 6.3), and finds the buyer's payment whatever the store holds.
-
-The bounds and the search are not consensus: they are relay help, and the
+The search is not consensus: it is relay help, and the
 buyer's wallet or completion service can always submit its own proof. **The
 completion service is the guarantee** (section 8.5): it watches the claim until
 its block is final and resubmits a fresh proof of the buyer's own payment after
@@ -670,7 +636,8 @@ and is lost if both stay offline until the refund is valid.
   watches Bitcoin; every block producer does). It holds each claim evicted after
   a reorganization, and each claim that a connected block displaced from the
   mempool by spending its lock coin (the block that mined the refund, say),
-  keyed by transaction id, with the variants of section 6.2, in a waiting set.
+  keyed by transaction id, each with the one transaction it was held with, in a
+  waiting set.
   A claim here is a spend whose script read a payment proof; a lock coin is any
   coin the claim spends with a record. A refund, which reads only a floor, is not
   held when a block mining the claim displaces it: no deadline runs against it
@@ -703,7 +670,7 @@ and is lost if both stay offline until the refund is valid.
     proof, the fee output alone, a 60-byte payment with one-level branches),
     and their bytes: those blocks' weight, since a serialized byte weighs at
     least one unit, plus 256 bytes an entry costs in memory besides its
-    variants. On a chain of 400,000-weight blocks every 60 seconds, and on one
+    transaction. On a chain of 400,000-weight blocks every 60 seconds, and on one
     of 4,000,000-weight blocks every 600, that is 62,500 claims and about
     56 MB;
   - **held by rank within those limits.** A claim that can be tried ranks by
@@ -736,7 +703,7 @@ and is lost if both stay offline until the refund is valid.
     every coin it spends is unspent, which a Bitcoin reorganization can bring
     about at any depth;
   - **forgotten after one window:** a claim not re-attached within 144 Bitcoin
-    blocks of being held is dropped with its variants. By then the search has
+    blocks of being held is dropped. By then the search has
     covered the window below the height it was held at and every block mined
     since, so every payment that could still complete it has been looked for.
 
@@ -769,15 +736,15 @@ and is lost if both stay offline until the refund is valid.
     script it names. Claims nobody can satisfy never use up a tick ahead of one that can;
   - a claim is tried again only when Bitcoin's tip or the chain tip has moved
     since its last try, and each tick stops after 500 ms of work, the rest
-    waiting for the next tick. The budget is checked before every step: each
-    stored variant submitted, each batch of daemon calls, each block the search
+    waiting for the next tick. The budget is checked before every step: the
+    held transaction submitted, each batch of daemon calls, each block the search
     reads, each candidate it tries. What was read and how far each claim got
     are kept, so the next tick goes on from there, and no tick runs past its
     budget by more than one such step;
-  - each kept variant is first submitted as it is, which asks the Bitcoin daemon
-    nothing: a Sequentia reorganization that records the anchor again makes the
-    stored proof valid again;
-  - then each variant gets a fresh proof of the payments it names. The node
+  - the held transaction is first submitted as it is, which asks the Bitcoin
+    daemon nothing: a Sequentia reorganization that records the anchor again
+    makes its proof valid again;
+  - then it gets a fresh proof of the payments it names. The node
     looks for each payment once per Bitcoin tip, however many claims name it:
     first `gettxout` on its outputs (in batches of 64), whose reply gives the
     block's depth, and if they are all spent, among the transactions of the last
@@ -787,8 +754,8 @@ and is lost if both stay offline until the refund is valid.
     headers along Bitcoin's best chain (read in batches and kept per Bitcoin
     tip), refuses if they do not end at that anchor, fills in the coin anchor,
     and submits the claim;
-  - **then a search by paid script.** For each claim whose every variant failed,
-    the node takes the outputs its variants' proofs name (an output of the
+  - **then a search by paid script.** For each claim whose proof failed both
+    ways, the node takes the outputs its proofs name (an output of the
     payment whose index the input's witness carries, which the leaf reads with
     `OP_INSPECTBTCTX`) and searches Bitcoin for any other transaction paying
     the same script. Every such output is a candidate, largest first, and a
@@ -802,7 +769,7 @@ and is lost if both stay offline until the refund is valid.
     input.** An input's verdict never depends on another input's witness (no
     signature hash covers a witness, and no opcode reads another input's
     records), so the node keeps, for each input, the first witness that passes
-    there: the input's proof as a variant carries it, a fresh proof of its own
+    there: the input's proof as the held transaction carries it, a fresh proof of its own
     payment, or a searched candidate, tried in that order. Once every input
     carrying a proof has one, it submits the claim with all of them; a refusal
     drops the input chosen last and the search goes on with that input's next
@@ -837,7 +804,7 @@ and is lost if both stay offline until the refund is valid.
   validated: like the rest of this section it is relay help, and a claim's
   validity stays a pure function of the chain.
 
-  Held claims and variants live in memory only; after a restart the buyer's
+  Held claims live in memory only; after a restart the buyer's
   wallet submits its own proof again.
 
   Measured with claims waiting for a payment that was double-spent (PV13's case),

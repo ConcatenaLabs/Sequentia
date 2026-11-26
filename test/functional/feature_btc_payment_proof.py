@@ -518,7 +518,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.same_txid_replacement()
         self.records_nobody_reads()
         self.every_variant_kept()
-        self.variant_fee_budget()
         self.seller_fills_the_store()
         self.current_variant_kept()
         self.replacement_keeps_descendants()
@@ -533,7 +532,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.measure_distinct_blocks()
         self.opcode_cost()
         self.orphaned_and_longest_links()
-        self.variant_flood()
         self.waiting_set()
         self.waiting_set_holds_the_disconnected_blocks()
         self.claims_not_readmitted()
@@ -1303,106 +1301,10 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             self.results.append((self.current + " (%s)" % order, "pooled with the buyer's proof and mined"))
             self.log.info("    %s: after the seller's payment left Bitcoin's chain, the claim is pooled with the buyer's "
                           "proof and was mined", order)
-        self.variant_bound()
 
     def debug_lines(self, node, needle):
         log = open(os.path.join(node.datadir, "elementsregtest", "debug.log")).read().splitlines()
         return [line for line in log if needle in line]
-
-    def variant_bound(self):
-        """6.2: one variant per proven Bitcoin block, at most 8; when full the
-        newest seen is the one not kept, so the first seen and every earlier one
-        stay. A proof of equal weight never replaces the pooled one (P07, P08)."""
-        node = self.nodes[0]
-        b = self.btc_rpc()
-        lock = self.fresh_lock()
-        pays, blocks = [], []
-        amt = Decimal(lock["amount"]) / Decimal(100000000)
-        for k in range(9):
-            if k == 8:
-                # Two payments of one shape in one block, the lock's output first
-                # in both, so their claims weigh the same.
-                pays.append(self.bbuyer.send(outputs=[{lock["addr"]: amt}], options={"change_position": 1})["txid"])
-                twin = self.bbuyer.send(outputs=[{lock["addr"]: amt}], options={"change_position": 1})["txid"]
-            else:
-                pays.append(self.pay(lock["addr"], lock["amount"]))
-            blocks.append(self.btc_mine(1)[0])
-        self.mine_anchored(b.getblockheader(blocks[-1])["height"])
-        spk = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
-
-        def claim_for(p, bh):
-            return self.claim(lock, self.proof_for(p, lock["C"], bh)["record"], self.vout_paying(p, lock["addr"], bh),
-                              out_spk=spk)
-        latest = claim_for(pays[8], blocks[8])
-        same_block = claim_for(twin, blocks[8])
-        older = [claim_for(pays[k], blocks[k]) for k in range(7, -1, -1)]  # each heavier than the last
-        assert len({c.hash for c in [latest, same_block] + older}) == 1
-        wl = node.decoderawtransaction(latest.serialize().hex())
-        assert_equal(node.decoderawtransaction(same_block.serialize().hex())["weight"], wl["weight"])
-        node.sendrawtransaction(latest.serialize().hex())
-        # P07: an equal-weight proof of another payment does not replace the
-        # pooled one ("strictly lighter, so no loop"), and (c): its Bitcoin block
-        # is proven already, so it is not kept either.
-        assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
-                                same_block.serialize().hex())
-        assert_equal(node.getmempoolentry(latest.hash)["wtxid"], wl["hash"])
-        wsame = node.decoderawtransaction(same_block.serialize().hex())["hash"]
-        assert self.debug_lines(node, "variant %s of %s not kept: a variant proving that Bitcoin block is kept already"
-                                % (wsame, latest.hash)), "the same-block proof was kept"
-        for c in older:
-            assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
-                                    c.serialize().hex())
-            assert_equal(node.getmempoolentry(latest.hash)["wtxid"], wl["hash"])
-        kept = self.debug_lines(node, "variant(s) of %s kept" % latest.hash)
-        assert_equal(len(kept), 8)
-        assert "8 variant(s)" in kept[-1], kept[-1]
-        # P08: when full, the newest seen is the one not kept; nothing is dropped.
-        wnew = node.decoderawtransaction(older[-1].serialize().hex())["hash"]
-        assert self.debug_lines(node, "variant %s of %s not kept: 8 variants are kept already" % (wnew, latest.hash)), \
-            "the ninth distinct block was kept"
-        assert not self.debug_lines(node, ", dropped "), "a kept variant was dropped"
-        self.results.append((self.current + " (bound)", "9 Bitcoin blocks and a second payment in one of them: "
-                             "8 kept, one per block, first seen first; the same-block one and the ninth not kept"))
-        self.log.info("    one variant per proven Bitcoin block, 8 at most, the newest seen not kept; "
-                      "an equal-weight proof does not replace the pooled one")
-        self.mine(1)
-
-    def variant_fee_budget(self):
-        self.step("N30 (PV15 X2 b1, KR144 F2) a claim's kept variants are paid for by its own fee; the one it is "
-                  "pooled with is beside them")
-        node = self.nodes[0]
-        b = self.btc_rpc()
-        lock = self.fresh_lock()
-        pays, blocks = [], []
-        for _ in range(4):
-            pays.append(self.pay(lock["addr"], lock["amount"]))
-            blocks.append(self.btc_mine(1)[0])
-        self.mine_anchored(b.getblockheader(blocks[-1])["height"])
-        spk = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
-        relay_per_kvb = int(node.getnetworkinfo()["relayfee"] * 100000000)
-        recs = [(self.proof_for(pays[k], lock["C"], blocks[k])["record"],
-                 self.vout_paying(pays[k], lock["addr"], blocks[k])) for k in (3, 2, 1, 0)]
-        vs = [node.decoderawtransaction(self.claim(lock, r, v, out_spk=spk).serialize().hex())["vsize"] for r, v in recs]
-        # The fee pays for the storage of the second and third variants (the first is pooled and paid
-        # its own place), not for those two and the pooled one, nor for a fourth.
-        fee = relay_per_kvb * (vs[1] + vs[2]) // 1000 + 1
-        assert relay_per_kvb * (vs[0] + vs[1] + vs[2]) // 1000 > fee
-        assert relay_per_kvb * (vs[1] + vs[2] + vs[3]) // 1000 > fee
-        claims = [self.claim(lock, r, v, out_spk=spk, fee=fee) for r, v in recs]
-        node.sendrawtransaction(claims[0].serialize().hex())
-        for c in claims[1:]:
-            assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
-                                    c.serialize().hex())
-        kept = self.debug_lines(node, "variant(s) of %s kept" % claims[0].hash)
-        assert_equal(len(kept), 3)
-        w3 = node.decoderawtransaction(claims[3].serialize().hex())["hash"]
-        assert self.debug_lines(node, "variant %s of %s not kept: its fee %d pays for" % (w3, claims[0].hash, fee)), \
-            "a variant the claim's fee does not pay for was kept"
-        self.results.append((self.current, "fee %d, vsizes %s: the pooled one and 2 more kept, the fourth not kept "
-                             "(its fee pays for %d vB)" % (fee, vs, fee * 1000 // relay_per_kvb)))
-        self.log.info("    fee %d pays for %d vB: the pooled variant (%d vB) beside two more (%d + %d vB) kept, the "
-                      "fourth (%d vB) not", fee, fee * 1000 // relay_per_kvb, vs[0], vs[1], vs[2], vs[3])
-        self.mine_anchored(b.getblockcount())
 
     def seller_coins(self, k, sat):
         """k coins of the seller's, each of `sat` and a little more, confirmed."""
@@ -1469,7 +1371,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         for c in [cb] + cs[1:]:
             assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
                                     c.serialize().hex())
-        assert_equal(len(self.debug_lines(node, "variant(s) of %s kept" % cb.hash)), 2)
         ws = node.decoderawtransaction(cs[0].serialize().hex())["hash"]
         blk = self.mine_anchored(b.getblockheader(x)["height"])
         blk = node.getbestblockhash()
@@ -1512,8 +1413,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         for c in cs[1:] + [cb]:
             assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
                                     c.serialize().hex())
-        wb = node.decoderawtransaction(cb.serialize().hex())["hash"]
-        assert self.debug_lines(node, "variant %s of %s not kept: 8 variants are kept already" % (wb, cb.hash))
         # Only the pooled proof's block leaves Bitcoin's chain.
         b.invalidateblock(xs[-1])
         self.undo_self_pay(stxs[-1])
@@ -1631,7 +1530,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         if mode == "SAME":
             assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
                                     cb.serialize().hex())
-            assert self.debug_lines(node, "variant %s of %s not kept: a variant proving that Bitcoin block" % (wb, cb.hash))
             mined_with = ws
         else:
             node.sendrawtransaction(cb.serialize().hex())
@@ -1754,100 +1652,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             return payment_record(blk["height"], coin_anchor, header, cbsha, i, merkle_branch(leaves, i),
                                   merkle_branch(leaves, 0), pay, links=links)
         return make
-
-    def variant_flood(self):
-        self.step("N31 (PV15 X2) a flood of other claims' variants does not flush a claim's stored proof")
-        nattack, nlinks, bound = 30, 1000, 2000000
-        self.restart_seq0(["-btcpaymaxvariantbytes=%d" % bound])
-        node = self.nodes[0]
-        b = self.btc_rpc()
-        spk = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
-        # The victim, as in N25 (seller first): the seller's lighter proof
-        # pooled, the buyer's validated and kept.
-        lock = self.fresh_lock(deadline_in=3000)
-        coin = self.seller_coins(1, lock["amount"])[0]
-        ptx = self.pay(lock["addr"], lock["amount"])
-        y = self.btc_mine(1)[0]
-        stx = self.self_pay(coin, lock["addr"])
-        x = self.btc_mine(1)[0]
-        self.mine_anchored(b.getblockheader(x)["height"])
-        cs = self.claim(lock, self.proof_for(stx, lock["C"], x)["record"], self.vout_paying(stx, lock["addr"], x),
-                        out_spk=spk)
-        cb = self.claim(lock, self.proof_for(ptx, lock["C"], y)["record"], self.vout_paying(ptx, lock["addr"], y),
-                        out_spk=spk)
-        ws = node.decoderawtransaction(cs.serialize().hex())["hash"]
-        node.sendrawtransaction(cs.serialize().hex())
-        assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction, cb.serialize().hex())
-        assert_equal(len(self.debug_lines(node, "variant(s) of %s kept" % cb.hash)), 2)
-        # The attacker: coins under a leaf any proof of any payment opens, a light
-        # claim of each pooled at a fee of its own, and heavy variants proving
-        # arbitrary Bitcoin transactions nobody paid anyone for.
-        anyleaf = CScript([OP_INSPECTBTCPAYMENT, OP_2DROP, OP_1])
-        tap = taproot_construct(NUMS, [("any", anyleaf)])
-        addr = program_to_witness(1, tap.scriptPubKey[2:])
-        coins = []
-        for i in range(nattack):
-            if i % 10 == 9:
-                self.mine(1)
-            t = node.sendtoaddress(address=addr, amount=1, assetlabel=self.asset, fee_asset_label=self.asset)
-            coins.append((t, [k for k, o in enumerate(tx_from_hex(node.getrawtransaction(t)).vout)
-                              if o.scriptPubKey == tap.scriptPubKey][0]))
-        self.mine(1)
-        anchors = {t: self.anchor_of(node.getrawtransaction(t, True)["blockhash"]) for t, _ in coins}
-        heavy_src = [self.bminer.sendtoaddress(self.bminer.getnewaddress(), 0.001) for _ in range(2 * nattack)]
-        b0 = self.btc_mine(1)[0]
-        self.btc_mine(nlinks - 1)
-        light_src = [self.bminer.sendtoaddress(self.bminer.getnewaddress(), 0.001) for _ in range(nattack)]
-        top = self.btc_mine(1)[0]
-        self.mine_anchored(b.getblockcount())
-        heavy_rec, light_rec = self.block_records(b0), self.block_records(top)
-        fee = 50000
-        control = bytes([tap.leaves["any"].version + tap.negflag]) + tap.internal_pubkey + tap.leaves["any"].merklebranch
-
-        def spend(coin, record):
-            t = CTransaction()
-            t.nVersion = 2
-            t.vin.append(CTxIn(COutPoint(int(coin[0], 16), coin[1]), nSequence=SEQ_NONFINAL_RBF))
-            asset = CTxOutAsset(b"\x01" + bytes.fromhex(self.asset)[::-1])
-            t.vout.append(CTxOut(CTxOutValue(100000000 - fee), spk, asset))
-            t.vout.append(CTxOut(CTxOutValue(fee), b"", asset))
-            t.wit.vtxinwit.append(CTxInWitness())
-            t.wit.vtxoutwit = [CTxOutWitness() for _ in t.vout]
-            t.wit.vtxinwit[0].peginWitness.stack = [record]
-            t.wit.vtxinwit[0].scriptWitness.stack = [bytes(anyleaf), control]
-            t.rehash()
-            return t
-        heavy_bytes = 0
-        for i, c in enumerate(coins):
-            node.sendrawtransaction(spend(c, light_rec(light_src[i], anchors[c[0]])).serialize().hex())
-            for j in range(2):
-                h = spend(c, heavy_rec(heavy_src[2 * i + j], anchors[c[0]]))
-                heavy_bytes += len(h.serialize())
-                assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
-                                        h.serialize().hex())
-        dropped = self.debug_lines(node, "BtcPayment: variants of ")
-        assert dropped, "the bound was never reached"
-        assert not [line for line in dropped if cb.hash in line], "the victim's variants were dropped"
-        self.log.info("    flood: %d light claims pooled, %d heavy variants (%.1f MB, %d links): %d transaction ids "
-                      "dropped, lowest fee per stored vB first; the victim's kept", nattack, 2 * nattack,
-                      heavy_bytes / 1e6, nlinks, len(dropped))
-        # The seller's payment leaves Bitcoin's chain and is double-spent.
-        tip_anchor = node.getblockheader(node.getbestblockhash())["anchorhash"]
-        b.invalidateblock(x)
-        self.undo_self_pay(stx)
-        self.btc_mine(2)
-        self.watcher_left(tip_anchor)
-        self.mine_anchored(b.getblockcount())
-        self.wait_for(lambda: cb.hash in node.getrawmempool() and node.getmempoolentry(cb.hash)["wtxid"] != ws,
-                      "the claim re-attached after the flood", timeout=60)
-        blk = self.mine_anchored(b.getblockcount())
-        assert cb.hash in node.getblock(blk)["tx"]
-        self.results.append((self.current, "%d heavy variants (%.1f MB) against a %d-byte bound: %d ids dropped, "
-                             "the victim's proof kept; its claim came back with the buyer's proof and was mined"
-                             % (2 * nattack, heavy_bytes / 1e6, bound, len(dropped))))
-        self.log.info("    the victim's claim came back with the buyer's proof and was mined")
-        self.mine(1)
-        self.restart_seq0()
 
     def replacement_keeps_descendants(self):
         self.step("N38 (PV15 X3) a better proof of a pooled claim keeps the claim's children in the pool")

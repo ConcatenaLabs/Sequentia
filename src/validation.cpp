@@ -407,30 +407,12 @@ static bool AnchorRecordedOnBranch(const CBlockIndex* index, uint32_t a, const u
            (first->pprev == nullptr || first->pprev->m_anchor_hash != hash);
 }
 
-//! SEQUENTIA: the bitcoin-payment variants of a transaction id this node has
-//! seen valid (doc/sequentia/bitcoin-payment-proof.md 6.2, 6.3), and the claims
-//! waiting to have a proof re-attached.
-//!
-//! Every variant was valid when seen (accepted, validated in full beside the
-//! pooled one, or taken from a disconnected block). What a transaction id may
-//! keep is paid for by its own fee, never by anyone else's:
-//! - its variants' total virtual size, at the minimum relay rate, is at most its
-//!   fee (the first variant seen is kept whatever its fee: it is the one the
-//!   claim was pooled or mined with);
-//! - one variant per proven Bitcoin block (per input), and at most
-//!   BTCPAY_MAX_VARIANTS in all; a variant proving the same payments as a kept
-//!   one takes its place (its links reach a later anchor);
-//! - when full, the newest seen is the one not kept, so nothing a later sender
-//!   adds can push out a proof already kept;
-//! - the variant the claim is pooled or was mined with is kept whatever the
-//!   bounds above say, as one more beside them: it is the proof the node needs
-//!   after a reorganization, whatever was seen first.
-//! In total at most -btcpaymaxvariantbytes are kept. Over that, the transaction
-//! id paying the least per stored virtual byte is dropped first, as the mempool
-//! evicts. Claims waiting for re-attachment, and their variants, are bounded by
-//! the waiting set's own limits instead (below).
-static constexpr size_t BTCPAY_MAX_VARIANTS = 8;
-static constexpr int64_t BTCPAY_MAX_VARIANT_BYTES = 32 << 20;
+//! SEQUENTIA: the claims waiting to have a proof re-attached (doc 6.3). Each
+//! holds the one transaction it was held with: the one the mempool evicted, the
+//! one a disconnected block returned, or the pooled one a block displaced. No
+//! other variant of a transaction id is kept: when the payment that transaction
+//! proves has left Bitcoin's chain, the search by paid script finds any other
+//! payment that completes it.
 //! Claims waiting for re-attachment (doc 6.3). The set holds every claim the
 //! blocks disconnected by a Bitcoin reorganization BTCPAY_COVERED_BTC_DEPTH
 //! blocks deep can carry. A claim of an attacker's own rides in those blocks and
@@ -447,7 +429,7 @@ static constexpr int64_t BTCPAY_BTC_BLOCK_SECONDS = 600;
 //! 96 bytes outside the witness and about 305 in it, 172 virtual bytes. A
 //! smaller figure only makes the set larger.
 static constexpr int64_t BTCPAY_MIN_CLAIM_VSIZE = 160;
-//! What a held entry costs in memory besides its variants: its node in two
+//! What a held entry costs in memory besides its transaction: its node in two
 //! maps, its key and its lock outpoints.
 static constexpr int64_t BTCPAY_PENDING_ENTRY_BYTES = 256;
 static constexpr int BTCPAY_PENDING_WINDOW = 144;
@@ -456,39 +438,11 @@ static constexpr int BTCPAY_PENDING_WINDOW = 144;
 static constexpr int64_t BTCPAY_LIGHTER_NUM = 1;
 static constexpr int64_t BTCPAY_LIGHTER_DEN = 4;
 static Mutex g_btcpay_pending_mutex;
-//! What a variant proves, per input (null where an input proves nothing): the
-//! payments, and the Bitcoin blocks they are in.
-struct BtcPayKey {
-    std::vector<uint256> payments;
-    std::vector<uint256> blocks;
-    bool operator==(const BtcPayKey& o) const { return payments == o.payments; }
-};
-struct BtcPayVariants {
-    std::vector<CTransactionRef> txs;
-    std::vector<BtcPayKey> keys;
-    //! The variant the claim is pooled or was mined with, when the bounds did
-    //! not admit it to `txs`.
-    CTransactionRef current;
-    BtcPayKey current_key;
-    //! What the variant the claim is pooled or mined with proves, wherever it
-    //! is kept (in `txs` when the bounds admitted it, else as `current`): its
-    //! size is not charged to the claim's fee (6.2).
-    std::optional<BtcPayKey> pooled_key;
-    CAmount fee{0};      //!< the fee value its transaction id pays (every variant pays the same)
-    int64_t vsize{0};    //!< the kept variants' total virtual size
-    int64_t bytes{0};    //!< and their serialized size
-    uint64_t order{0};
-    double Density() const { return vsize > 0 ? (double)fee / (double)vsize : 0.0; }
-};
-static std::map<uint256, BtcPayVariants> g_btcpay_variants GUARDED_BY(g_btcpay_pending_mutex);
-//! (fee per stored virtual byte, order) -> txid: the eviction order.
-static std::map<std::pair<double, uint64_t>, uint256> g_btcpay_by_density GUARDED_BY(g_btcpay_pending_mutex);
-static uint64_t g_btcpay_variant_next GUARDED_BY(g_btcpay_pending_mutex) = 0;
-static int64_t g_btcpay_variant_bytes GUARDED_BY(g_btcpay_pending_mutex) = 0;   //!< of ids not waiting
-//! The waiting set's memory: each entry's own cost and its variants' bytes.
+//! The waiting set's memory: each entry's own cost and its transaction's bytes.
 static int64_t g_btcpay_pending_bytes GUARDED_BY(g_btcpay_pending_mutex) = 0;
 //! A claim waiting for re-attachment.
 struct BtcPayPending {
+    CTransactionRef tx;            //!< the transaction it was held with
     int first_seen{-1};            //!< the Bitcoin height when first held (-1 until the worker sees it)
     double rate{0};                //!< its fee per virtual byte, valued as BtcPayFeeValue values it
     uint64_t order{0};
@@ -522,26 +476,6 @@ static uint64_t g_btcpay_pending_next GUARDED_BY(g_btcpay_pending_mutex) = 0;
 //! Every dependent held, and the waiting claim it depends on.
 static std::map<uint256, uint256> g_btcpay_dependent_of GUARDED_BY(g_btcpay_pending_mutex);
 
-static BtcPayKey BtcPaymentKey(const CTransaction& tx)
-{
-    BtcPayKey key;
-    key.payments.resize(tx.vin.size());
-    key.blocks.resize(tx.vin.size());
-    for (size_t i = 0; i < tx.vin.size() && i < tx.witness.vtxinwit.size(); ++i) {
-        if (tx.vin[i].m_is_pegin) continue;
-        for (const auto& item : tx.witness.vtxinwit[i].m_pegin_witness.stack) {
-            if (item.empty() || item[0] != BtcPayment::RECORD_PAYMENT) continue;
-            BtcPayment::Proof proof;
-            std::string why;
-            if (BtcPayment::ParsePaymentRecord(item, proof, why)) {
-                key.payments[i] = proof.tx->GetHash();
-                key.blocks[i] = proof.block_hash;
-            }
-        }
-    }
-    return key;
-}
-
 static int64_t BtcPayTxBytes(const CTransactionRef& tx) { return ::GetSerializeSize(*tx, PROTOCOL_VERSION); }
 static int64_t BtcPayTxVsize(const CTransaction& tx) { return GetVirtualTransactionSize(tx); }
 
@@ -558,12 +492,6 @@ static CAmount BtcPayFeeValue(const CTransaction& tx)
     if (fees.size() != 1 || fees.begin()->second <= 0) return 0;
     const CAmount value = ExchangeRateMap::GetInstance().ConvertAmountToValue(fees.begin()->second, fees.begin()->first).GetValue();
     return std::clamp<CAmount>(value, 0, MAX_MONEY);
-}
-
-static int64_t BtcPayMaxVariantBytes()
-{
-    static const int64_t limit = std::max<int64_t>(0, gArgs.GetIntArg("-btcpaymaxvariantbytes", BTCPAY_MAX_VARIANT_BYTES));
-    return limit;
 }
 
 //! The waiting set's limits, from this chain's block size and spacing: the
@@ -613,160 +541,7 @@ static void BtcPayEnforcePendingCaps() EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_pending
     }
 }
 
-//! Whether a newcomer with `key`, `vsize` and `fee` would be kept beside the
-//! variants `v` already holds: nullopt if it would, else why not. `refresh` is
-//! set to the slot it would take over (a variant proving the same payments).
-static std::optional<std::string> BtcPayWouldKeep(const BtcPayVariants* v, const BtcPayKey& key, int64_t vsize,
-                                                  CAmount fee, std::optional<size_t>& refresh)
-{
-    refresh.reset();
-    if (v == nullptr || (v->txs.empty() && !v->current)) return std::nullopt;
-    if (v->current && v->current_key == key) return std::string("its payments are known");
-    // The variant the claim is pooled or was mined with paid for its own place
-    // in the pool, so only the others are charged to the claim's fee (6.2),
-    // wherever it is kept.
-    int64_t kept_vsize = v->vsize;
-    if (v->pooled_key) {
-        if (v->current && v->current_key == *v->pooled_key) {
-            kept_vsize -= BtcPayTxVsize(*v->current);
-        } else {
-            for (size_t n = 0; n < v->keys.size(); ++n) {
-                if (v->keys[n] == *v->pooled_key) {
-                    kept_vsize -= BtcPayTxVsize(*v->txs[n]);
-                    break;
-                }
-            }
-        }
-    }
-    for (size_t n = 0; n < v->keys.size(); ++n) {
-        if (v->keys[n] == key) {
-            refresh = n;
-            if (!v->pooled_key || !(*v->pooled_key == key)) kept_vsize -= BtcPayTxVsize(*v->txs[n]);
-            break;
-        }
-        if (v->keys[n].blocks == key.blocks) return std::string("a variant proving that Bitcoin block is kept already");
-    }
-    if (!refresh && v->txs.size() >= BTCPAY_MAX_VARIANTS) return strprintf("%u variants are kept already", (unsigned)BTCPAY_MAX_VARIANTS);
-    const CAmount needed = ::minRelayTxFee.GetFee(kept_vsize + vsize);
-    if (needed > fee) {
-        return strprintf("its fee %d pays for the storage of %d vB, %d vB kept", fee,
-                         ::minRelayTxFee.GetFeePerK() > 0 ? fee * 1000 / ::minRelayTxFee.GetFeePerK() : 0, kept_vsize);
-    }
-    return std::nullopt;
-}
-
-static void BtcPayDropTxid(std::map<uint256, BtcPayVariants>::iterator it) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_pending_mutex)
-{
-    (g_btcpay_pending.count(it->first) ? g_btcpay_pending_bytes : g_btcpay_variant_bytes) -= it->second.bytes;
-    g_btcpay_by_density.erase({it->second.Density(), it->second.order});
-    g_btcpay_variants.erase(it);
-}
-
-//! Keep `tx` if the bounds admit it; with `current`, it is the variant the
-//! claim is pooled or was mined with, which is kept whatever they say.
-static void BtcPaymentNoteVariant(const CTransactionRef& tx, bool current)
-{
-    const BtcPayKey key = BtcPaymentKey(*tx);
-    const int64_t vsize = BtcPayTxVsize(*tx);
-    const int64_t bytes = BtcPayTxBytes(tx);
-    const CAmount fee = BtcPayFeeValue(*tx);
-    LOCK(g_btcpay_pending_mutex);
-    const uint256 txid = tx->GetHash();
-    auto [it, inserted] = g_btcpay_variants.try_emplace(txid);
-    BtcPayVariants& v = it->second;
-    if (inserted) {
-        v.order = g_btcpay_variant_next++;
-    } else {
-        g_btcpay_by_density.erase({v.Density(), v.order});
-    }
-    v.fee = fee;
-    if (current) v.pooled_key = key;
-    const bool waiting = g_btcpay_pending.count(txid);
-    int64_t& counted = waiting ? g_btcpay_pending_bytes : g_btcpay_variant_bytes;
-    const auto take = [&](const CTransactionRef& t, int64_t sign) {
-        v.vsize += sign * BtcPayTxVsize(*t);
-        v.bytes += sign * BtcPayTxBytes(t);
-        counted += sign * BtcPayTxBytes(t);
-    };
-    // The previous current variant, when another takes its place: kept if the
-    // bounds admit it, else dropped.
-    const auto release_current = [&]() {
-        if (!v.current) return;
-        const CTransactionRef old = v.current;
-        const BtcPayKey old_key = v.current_key;
-        take(old, -1);
-        v.current = nullptr;
-        std::optional<size_t> r;
-        const auto why = BtcPayWouldKeep(&v, old_key, BtcPayTxVsize(*old), v.fee, r);
-        if (!why && !r) {
-            v.txs.push_back(old);
-            v.keys.push_back(old_key);
-            take(old, +1);
-        } else {
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: variant %s of %s no longer current, not kept: %s\n",
-                     old->GetWitnessHash().ToString(), txid.ToString(), why ? *why : "its payments are kept");
-        }
-    };
-    std::optional<size_t> refresh;
-    std::optional<std::string> why_not;
-    bool as_current = false;
-    if (current && v.current && v.current_key == key) {
-        take(v.current, -1);
-        v.current = tx;
-        take(tx, +1);
-    } else {
-        why_not = BtcPayWouldKeep(&v, key, vsize, fee, refresh);
-        if (why_not && current) {
-            if (refresh) {
-                why_not.reset();          // the same payments: it takes their slot whatever its size
-            } else {
-                as_current = true;        // kept beside the bounds
-            }
-        }
-        if (why_not && !as_current) {
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: variant %s of %s not kept: %s\n", tx->GetWitnessHash().ToString(),
-                     txid.ToString(), *why_not);
-        } else {
-            if (current) release_current();
-            if (as_current) {
-                v.current = tx;
-                v.current_key = key;
-            } else if (refresh) {
-                take(v.txs[*refresh], -1);
-                v.txs[*refresh] = tx;
-                v.keys[*refresh] = key;
-            } else {
-                v.txs.push_back(tx);
-                v.keys.push_back(key);
-            }
-            take(tx, +1);
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: %u variant(s) of %s kept%s (%d vB, fee %d)\n",
-                     (unsigned)(v.txs.size() + (v.current ? 1 : 0)), txid.ToString(),
-                     as_current ? ", the newest as the one the claim is pooled or mined with" : "", v.vsize, v.fee);
-        }
-    }
-    if (v.txs.empty() && !v.current) {
-        g_btcpay_variants.erase(it);
-        return;
-    }
-    g_btcpay_by_density.emplace(std::make_pair(v.Density(), v.order), txid);
-    if (waiting) {
-        BtcPayEnforcePendingCaps();
-        return;
-    }
-    // Over the bound: the lowest fee per stored virtual byte goes first. The
-    // variants of waiting claims are the waiting set's, under its own limits.
-    for (auto d = g_btcpay_by_density.begin(); g_btcpay_variant_bytes > BtcPayMaxVariantBytes() && d != g_btcpay_by_density.end();) {
-        const uint256 victim = d->second;
-        ++d;
-        if (g_btcpay_pending.count(victim)) continue;
-        LogPrint(BCLog::MEMPOOL, "BtcPayment: variants of %s dropped (%.3f per stored vB)\n", victim.ToString(),
-                 g_btcpay_variants.at(victim).Density());
-        BtcPayDropTxid(g_btcpay_variants.find(victim));
-    }
-}
-
-//! No longer waiting; its variants go back under the store's own bounds.
+//! No longer waiting: the entry, its transaction and its dependents go.
 static void BtcPaymentNotWaiting(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_pending_mutex)
 {
     auto it = g_btcpay_pending.find(txid);
@@ -776,21 +551,14 @@ static void BtcPaymentNotWaiting(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(g
         g_btcpay_dependent_of.erase(d->GetHash());
         g_btcpay_pending_bytes -= BtcPayTxBytes(d) + BTCPAY_PENDING_ENTRY_BYTES;
     }
+    g_btcpay_pending_bytes -= BTCPAY_PENDING_ENTRY_BYTES + (it->second.tx ? BtcPayTxBytes(it->second.tx) : 0);
     g_btcpay_pending.erase(it);
-    g_btcpay_pending_bytes -= BTCPAY_PENDING_ENTRY_BYTES;
-    if (auto v = g_btcpay_variants.find(txid); v != g_btcpay_variants.end()) {
-        g_btcpay_pending_bytes -= v->second.bytes;
-        g_btcpay_variant_bytes += v->second.bytes;
-    }
 }
 
-//! Neither waiting nor stored.
+//! Dropped from the waiting set.
 static void BtcPaymentForget(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_pending_mutex)
 {
     BtcPaymentNotWaiting(txid);
-    auto it = g_btcpay_variants.find(txid);
-    if (it == g_btcpay_variants.end()) return;
-    BtcPayDropTxid(it);
 }
 
 //! Mark a held claim displaced by a block and move it to its place in the
@@ -827,6 +595,9 @@ static void BtcPaymentNotePending(const CTransactionRef& tx, bool displaced = fa
         LOCK(g_btcpay_pending_mutex);
         if (auto held = g_btcpay_pending.find(txid); held != g_btcpay_pending.end()) {
             if (displaced) BtcPaySetDisplaced(held->second, txid);
+            // The newest transaction it is held with is the one to try.
+            g_btcpay_pending_bytes += BtcPayTxBytes(tx) - (held->second.tx ? BtcPayTxBytes(held->second.tx) : 0);
+            held->second.tx = tx;
         } else {
             if (g_btcpay_pending.size() >= BtcPayMaxWaiting()) {
                 const auto lowest = g_btcpay_pending_by_rate.begin();
@@ -857,15 +628,12 @@ static void BtcPaymentNotePending(const CTransactionRef& tx, bool displaced = fa
             p.locks = std::move(locks);
             p.displaced_by_block = displaced;
             g_btcpay_pending_by_rate.emplace(BtcPayRankOf(p), txid);
-            g_btcpay_pending_bytes += BTCPAY_PENDING_ENTRY_BYTES;
-            if (auto v = g_btcpay_variants.find(txid); v != g_btcpay_variants.end()) {
-                g_btcpay_variant_bytes -= v->second.bytes;
-                g_btcpay_pending_bytes += v->second.bytes;
-            }
+            p.tx = tx;
+            g_btcpay_pending_bytes += BTCPAY_PENDING_ENTRY_BYTES + BtcPayTxBytes(tx);
             g_btcpay_pending.emplace(txid, std::move(p));
         }
+        BtcPayEnforcePendingCaps();
     }
-    BtcPaymentNoteVariant(tx, /*current=*/true);
 }
 
 //! A claim the mempool dropped because the block just connected spends its lock
@@ -1797,10 +1565,6 @@ private:
         /** SEQUENTIA: replacing a pooled transaction of the same txid by a lighter or
          *  fresher bitcoin-payment proof (doc/sequentia/bitcoin-payment-proof.md 6.2). */
         bool m_btcpay_witness_replace{false};
-        //! SEQUENTIA: another valid variant of a pooled bitcoin-payment
-        //! transaction that does not replace it: validated in full, kept for
-        //! re-attachment (6.3), and then refused as the same transaction.
-        bool m_btcpay_alternate_only{false};
         //! SEQUENTIA: a spend that read a payment proof, whose every direct
         //! conflict read only a floor: it replaces them whatever their fees.
         bool m_btcpay_proof_over_floor{false};
@@ -2033,31 +1797,11 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
                                  new_rate.GetFeePerK() >= old_rate.GetFeePerK() + ::incrementalRelayFee.GetFeePerK();
             if (pooled_stale || lighter) {
                 ws.m_btcpay_witness_replace = true;
-            } else if (args.m_allow_bip125_replacement && HasBtcPaymentRecords(tx)) {
-                // Not better than the pooled one, but a proof of other payments is
-                // still worth keeping: if the pooled one's payment leaves
-                // Bitcoin's chain, this one may be the proof that stands. One the
-                // store would not keep (known payments, a Bitcoin block already
-                // proven, or no room the claim's own fee pays for) is refused at
-                // once, without the script checks.
-                const BtcPayKey key = BtcPaymentKey(tx);
-                std::optional<std::string> why_not;
-                {
-                    LOCK(g_btcpay_pending_mutex);
-                    const auto v = g_btcpay_variants.find(tx.GetHash());
-                    std::optional<size_t> refresh;
-                    why_not = BtcPayWouldKeep(v == g_btcpay_variants.end() ? nullptr : &v->second, key,
-                                              BtcPayTxVsize(tx), BtcPayFeeValue(tx), refresh);
-                    if (refresh) why_not = "its payments are known";
-                }
-                if (!why_not) {
-                    ws.m_btcpay_witness_replace = ws.m_btcpay_alternate_only = true;
-                } else {
-                    LogPrint(BCLog::MEMPOOL, "BtcPayment: variant %s of %s not kept: %s\n", tx.GetWitnessHash().ToString(),
-                             tx.GetHash().ToString(), *why_not);
-                }
             }
         }
+        // Not better than the pooled one: refused at once, without the script
+        // checks. No other variant is kept; the search by paid script stands in
+        // for one if the pooled proof's payment leaves Bitcoin's chain (6.3).
         if (!ws.m_btcpay_witness_replace) {
             return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-same-nonwitness-data-in-mempool");
         }
@@ -2756,19 +2500,12 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef
 
     if (!ConsensusScriptChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
 
-    if (ws.m_btcpay_alternate_only) {
-        if (!args.m_test_accept) BtcPaymentNoteVariant(ptx, /*current=*/false);
-        ws.m_state.Invalid(TxValidationResult::TX_CONFLICT, "txn-same-nonwitness-data-in-mempool");
-        return MempoolAcceptResult::Failure(ws.m_state);
-    }
-
     // Tx was accepted, but not added
     if (args.m_test_accept) {
         return MempoolAcceptResult::Success(std::move(ws.m_replaced_transactions), ws.m_vsize, ws.m_base_fees);
     }
 
     if (!Finalize(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
-    if (HasBtcPaymentRecords(*ptx)) BtcPaymentNoteVariant(ptx, /*current=*/true);
 
     GetMainSignals().TransactionAddedToMempool(ptx, m_pool.GetAndIncrementSequence());
 
@@ -10660,11 +10397,7 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
                     continue;
                 }
                 std::vector<COutPoint>& others = displaced[txid];
-                const auto v = g_btcpay_variants.find(txid);
-                if (v == g_btcpay_variants.end()) continue;
-                // Every variant of a transaction id spends the same coins.
-                const CTransactionRef tx = v->second.current ? v->second.current :
-                                           v->second.txs.empty() ? nullptr : v->second.txs.front();
+                const CTransactionRef& tx = p.tx;
                 if (!tx) continue;
                 for (const CTxIn& in : tx->vin) {
                     if (in.m_is_pegin || std::find(p.locks.begin(), p.locks.end(), in.prevout) != p.locks.end()) continue;
@@ -10815,9 +10548,8 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
     const auto variants_of = [&](const uint256& txid) {
         std::vector<CTransactionRef> variants;
         LOCK(g_btcpay_pending_mutex);
-        if (auto v = g_btcpay_variants.find(txid); v != g_btcpay_variants.end()) {
-            if (v->second.current) variants.push_back(v->second.current);
-            variants.insert(variants.end(), v->second.txs.begin(), v->second.txs.end());
+        if (auto p = g_btcpay_pending.find(txid); p != g_btcpay_pending.end() && p->second.tx) {
+            variants.push_back(p->second.tx);
         }
         return variants;
     };
