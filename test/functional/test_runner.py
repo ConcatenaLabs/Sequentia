@@ -295,6 +295,7 @@ BASE_SCRIPTS = [
     'feature_pos_bls_large_committee.py',
     'feature_pos_cert_weight.py',
     'feature_pos_cert_malleation.py',
+    'feature_pos_round_cert_boundary.py',
     'feature_pos_template_poison.py',
     'feature_pos_hardening.py',
     'feature_pos_committee_seats.py',
