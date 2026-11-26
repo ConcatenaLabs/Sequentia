@@ -691,17 +691,42 @@ static std::optional<uint256> BtcPaymentDependentRoot(const uint256& txid)
     return it->second;
 }
 
+//! SEQUENTIA: how what the bitcoin-payment machinery puts in the mempool by
+//! itself is announced to peers (doc 6.3). Nothing else would announce it: a
+//! peer learns of a transaction only when someone announces it.
+static Mutex g_btcpay_relay_mutex;
+static std::function<void(const std::vector<CTransactionRef>&)> g_btcpay_relay GUARDED_BY(g_btcpay_relay_mutex);
+
+void SetBtcPayRelay(std::function<void(const std::vector<CTransactionRef>&)> relay)
+{
+    LOCK(g_btcpay_relay_mutex);
+    g_btcpay_relay = std::move(relay);
+}
+
+static void BtcPayRelay(const std::vector<CTransactionRef>& txs)
+{
+    if (txs.empty()) return;
+    std::function<void(const std::vector<CTransactionRef>&)> relay;
+    {
+        LOCK(g_btcpay_relay_mutex);
+        relay = g_btcpay_relay;
+    }
+    if (relay) relay(txs);
+}
+
 //! Once `txid` is back in the mempool: put its dependents back after it, through
 //! the mempool's checks and limits, parents before children, as a same-txid
 //! replacement does (AcceptToMemoryPool). One whose inputs the new branch spent
 //! is refused there.
-static void BtcPaymentRestoreDependents(CChainState& cs, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+//! Returns the dependents it put back, parents first.
+static std::vector<CTransactionRef> BtcPaymentRestoreDependents(CChainState& cs, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     std::list<CTransactionRef> rest;
+    std::vector<CTransactionRef> back_in;
     {
         LOCK(g_btcpay_pending_mutex);
         auto it = g_btcpay_pending.find(txid);
-        if (it == g_btcpay_pending.end() || it->second.dependents.empty()) return;
+        if (it == g_btcpay_pending.end() || it->second.dependents.empty()) return back_in;
         for (const CTransactionRef& d : it->second.dependents) {
             g_btcpay_dependent_of.erase(d->GetHash());
             g_btcpay_pending_bytes -= BtcPayTxBytes(d) + BTCPAY_PENDING_ENTRY_BYTES;
@@ -716,6 +741,7 @@ static void BtcPaymentRestoreDependents(CChainState& cs, const uint256& txid) EX
         for (auto d = rest.begin(); d != rest.end();) {
             const MempoolAcceptResult back = AcceptToMemoryPool(cs, *d, GetTime(), /*bypass_limits=*/false, /*test_accept=*/false);
             if (back.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+                back_in.push_back(*d);
                 d = rest.erase(d);
                 progress = true;
             } else {
@@ -725,6 +751,18 @@ static void BtcPaymentRestoreDependents(CChainState& cs, const uint256& txid) EX
     }
     LogPrint(BCLog::MEMPOOL, "BtcPayment: %u of %u dependent(s) of %s put back after it\n", (unsigned)(total - rest.size()),
              (unsigned)total, txid.ToString());
+    return back_in;
+}
+
+bool BtcPayCarriesProof(const CTransaction& tx)
+{
+    for (size_t i = 0; i < tx.vin.size() && i < tx.witness.vtxinwit.size(); ++i) {
+        if (tx.vin[i].m_is_pegin) continue;
+        for (const auto& item : tx.witness.vtxinwit[i].m_pegin_witness.stack) {
+            if (!item.empty() && item[0] == BtcPayment::RECORD_PAYMENT) return true;
+        }
+    }
+    return false;
 }
 
 static bool HasBtcPaymentRecords(const CTransaction& tx)
@@ -10076,16 +10114,25 @@ void SearchPaidScripts(BtcPayAttacher& a, const std::vector<BtcPayWant>& wants)
 
 bool TrySubmit(CChainState& cs, const CTransactionRef& tx, const uint256& txid, const char* what)
 {
-    LOCK(cs_main);
-    const MempoolAcceptResult res = AcceptToMemoryPool(cs, tx, GetTime(), /*bypass_limits=*/false, /*test_accept=*/false);
-    if (res.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+    std::vector<CTransactionRef> announce;
+    {
+        LOCK(cs_main);
+        const MempoolAcceptResult res = AcceptToMemoryPool(cs, tx, GetTime(), /*bypass_limits=*/false, /*test_accept=*/false);
+        if (res.m_result_type != MempoolAcceptResult::ResultType::VALID) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: re-attach of %s (%s proof) refused: %s\n", txid.ToString(), what,
+                     res.m_state.GetRejectReason());
+            return false;
+        }
         LogPrintf("BtcPayment: re-attached %s proof to %s\n", what, txid.ToString());
-        BtcPaymentRestoreDependents(cs, txid);
-        return true;
+        announce.push_back(tx);
+        for (CTransactionRef& d : BtcPaymentRestoreDependents(cs, txid)) announce.push_back(std::move(d));
     }
-    LogPrint(BCLog::MEMPOOL, "BtcPayment: re-attach of %s (%s proof) refused: %s\n", txid.ToString(), what,
-             res.m_state.GetRejectReason());
-    return false;
+    // Announced to every peer as new: a peer that refused the stale version, or
+    // never had the claim, learns of it only this way (doc 6.3).
+    BtcPayRelay(announce);
+    LogPrint(BCLog::MEMPOOL, "BtcPayment: %s announced to peers with %u dependent(s)\n", txid.ToString(),
+             (unsigned)announce.size() - 1);
+    return true;
 }
 
 //! Whether input `i` of `tx` passes on its own for the block after the active
@@ -10599,8 +10646,9 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             if (auto t = a.tried.find(txid); t != a.tried.end() && t->second == state) continue;
             ++worked;
             if (WITH_LOCK(pool.cs, return pool.exists(GenTxid::Txid(txid)))) {
-                // Someone else submitted it: its dependents follow it as well.
-                WITH_LOCK(cs_main, BtcPaymentRestoreDependents(cs, txid));
+                // Someone else submitted it: its dependents follow it as well,
+                // and are announced (whoever submitted the claim announced it).
+                BtcPayRelay(WITH_LOCK(cs_main, return BtcPaymentRestoreDependents(cs, txid)));
                 LOCK(g_btcpay_pending_mutex);
                 BtcPaymentNotWaiting(txid);
                 pending.erase(txid);

@@ -478,6 +478,11 @@ struct PackageMempoolAcceptResult
  *  (doc/sequentia/bitcoin-payment-proof.md 6.3), on its own thread beside the
  *  anchor watcher and never on its path. Bounded by a time budget per tick. */
 void BtcPaymentReattachTick(ChainstateManager& chainman);
+/** SEQUENTIA: how the node announces to every peer what the re-attach thread
+ *  puts back in the mempool, parents first (doc/sequentia/bitcoin-payment-proof.md 6.3). */
+void SetBtcPayRelay(std::function<void(const std::vector<CTransactionRef>&)> relay);
+/** SEQUENTIA: whether an input of `tx` carries a proof of a bitcoin payment. */
+bool BtcPayCarriesProof(const CTransaction& tx);
 
 MempoolAcceptResult AcceptToMemoryPool(CChainState& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)

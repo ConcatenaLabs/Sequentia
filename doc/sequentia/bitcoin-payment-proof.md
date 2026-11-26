@@ -654,6 +654,21 @@ and is lost if both stay offline until the refund is valid.
   with any child spending it.
 - **A Bitcoin reorganization** changes a claim's validity only through the
   Sequentia reorganization it causes, since validity reads only the chain.
+- **Peers are offered what they may have missed.** A node announces a
+  transaction to its peers only when it accepts it from a peer or from its own
+  user, and a peer that refused a claim (its proof was stale there, its tip or
+  its Bitcoin view was behind) or never received it (it restarted or connected
+  later) is not offered it again. So the node offers claims itself, in two
+  cases, to every peer, past the record of what each peer was already sent:
+  - what the re-attach thread below puts back in the mempool, the claim and
+    then each transaction it brings back with it, is announced as new at once;
+  - a claim still in the mempool once a block is connected without it is
+    offered again after that block, with the transactions in the mempool that
+    it spends or that spend it: highest fee per virtual byte first, at most 200
+    claims and one block's virtual size per new tip.
+
+  A peer that holds the claim ignores the announcement; one that lacks it
+  fetches it; one that still refuses it costs one download per block.
 - **The node re-links a fresh proof itself** (node policy, on every node that
   watches Bitcoin; every block producer does). It holds each claim evicted after
   a reorganization, and each claim that a connected block displaced from the

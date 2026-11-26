@@ -1650,6 +1650,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     node.peerman = PeerManager::make(chainparams, *node.connman, *node.addrman, node.banman.get(),
                                      chainman, *node.mempool, ignores_incoming_txs);
     RegisterValidationInterface(node.peerman.get());
+    // SEQUENTIA: what the bitcoin-payment re-attach thread puts back in the
+    // mempool is announced to every peer (doc/sequentia/bitcoin-payment-proof.md 6.3).
+    SetBtcPayRelay([peerman = node.peerman.get()](const std::vector<CTransactionRef>& txs) {
+        for (const CTransactionRef& tx : txs) peerman->RelayTransaction(tx->GetHash(), tx->GetWitnessHash(), /*reannounce=*/true);
+    });
 
     // sanitize comments per BIP-0014, format user agent and check total size
     std::vector<std::string> uacomments;
