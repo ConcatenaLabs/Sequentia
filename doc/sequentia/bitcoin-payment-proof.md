@@ -596,18 +596,25 @@ the pooled one, or returned from a disconnected block), within bounds that make
 the claim's own fee, never anyone else's, pay for what it stores:
 
 - **the variant the claim is pooled or was mined with is always kept,** whatever
-  the bounds below say, as one more beside them: it is the proof the node needs
-  after a reorganization, whoever sent it and whatever was seen first;
-- **its fee pays for the rest:** the kept variants' total virtual size, at the
-  minimum relay rate, is at most the claim's fee;
+  the bounds below say: among the others while they have room for it, as one
+  more beside them when they do not. It is the proof the node needs after a
+  reorganization, whoever sent it and whatever was seen first;
+- **its fee pays for the rest:** the other kept variants' total virtual size, at
+  the minimum relay rate, is at most the claim's fee. The pooled variant is
+  never charged to it, since it paid for its own place in the pool;
 - **one variant per proven Bitcoin block** on each input, and at most 8 in all. A
   variant proving the same payments as a kept one takes its place (its links
   reach a later anchor);
 - **the newest seen is the one not kept** when a bound is reached, so nothing a
   later sender adds can push out a proof already kept;
-- **at most 32 MiB in all:** over that, the transaction id paying the least per
-  stored virtual byte is dropped first, as the mempool evicts, and claims waiting
-  for re-attachment go last.
+- **at most 32 MiB for the claims that are not waiting:** over that, the
+  transaction id paying the least per stored virtual byte is dropped first, as
+  the mempool evicts. The variants of a claim waiting for re-attachment count
+  against the waiting set's own limits instead (section 6.3), so the two
+  together can hold more than 32 MiB. Both count serialized bytes, the measure
+  the block-space arguments use; what the node holds in memory is larger, as
+  section 6.3 measures. Variants stay after their claim is mined, since a
+  reorganization at any depth can bring it back, until the bound drops them.
 
 A variant the node would not keep is refused at once, without its scripts being
 run. To push one claim's kept proofs out of the 32 MiB store, an outsider stores

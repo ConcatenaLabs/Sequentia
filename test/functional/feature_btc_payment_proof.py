@@ -1367,38 +1367,40 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.mine(1)
 
     def variant_fee_budget(self):
-        self.step("N30 (PV15 X2 b1) a claim's kept variants are paid for by its own fee")
+        self.step("N30 (PV15 X2 b1, KR144 F2) a claim's kept variants are paid for by its own fee; the one it is "
+                  "pooled with is beside them")
         node = self.nodes[0]
         b = self.btc_rpc()
         lock = self.fresh_lock()
         pays, blocks = [], []
-        for _ in range(3):
+        for _ in range(4):
             pays.append(self.pay(lock["addr"], lock["amount"]))
             blocks.append(self.btc_mine(1)[0])
         self.mine_anchored(b.getblockheader(blocks[-1])["height"])
         spk = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
         relay_per_kvb = int(node.getnetworkinfo()["relayfee"] * 100000000)
         recs = [(self.proof_for(pays[k], lock["C"], blocks[k])["record"],
-                 self.vout_paying(pays[k], lock["addr"], blocks[k])) for k in (2, 1, 0)]
+                 self.vout_paying(pays[k], lock["addr"], blocks[k])) for k in (3, 2, 1, 0)]
         vs = [node.decoderawtransaction(self.claim(lock, r, v, out_spk=spk).serialize().hex())["vsize"] for r, v in recs]
-        # The fee pays for the storage of the first two variants, not the third.
-        fee = relay_per_kvb * (vs[0] + vs[1]) // 1000 + 1
+        # The fee pays for the storage of the second and third variants (the first is pooled and paid
+        # its own place), not for those two and the pooled one, nor for a fourth.
+        fee = relay_per_kvb * (vs[1] + vs[2]) // 1000 + 1
         assert relay_per_kvb * (vs[0] + vs[1] + vs[2]) // 1000 > fee
+        assert relay_per_kvb * (vs[1] + vs[2] + vs[3]) // 1000 > fee
         claims = [self.claim(lock, r, v, out_spk=spk, fee=fee) for r, v in recs]
         node.sendrawtransaction(claims[0].serialize().hex())
-        assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
-                                claims[1].serialize().hex())
-        assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
-                                claims[2].serialize().hex())
+        for c in claims[1:]:
+            assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
+                                    c.serialize().hex())
         kept = self.debug_lines(node, "variant(s) of %s kept" % claims[0].hash)
-        assert_equal(len(kept), 2)
-        w2 = node.decoderawtransaction(claims[2].serialize().hex())["hash"]
-        assert self.debug_lines(node, "variant %s of %s not kept: its fee %d pays for" % (w2, claims[0].hash, fee)), \
+        assert_equal(len(kept), 3)
+        w3 = node.decoderawtransaction(claims[3].serialize().hex())["hash"]
+        assert self.debug_lines(node, "variant %s of %s not kept: its fee %d pays for" % (w3, claims[0].hash, fee)), \
             "a variant the claim's fee does not pay for was kept"
-        self.results.append((self.current, "fee %d, vsizes %s: 2 kept, the third not kept (its fee pays for %d vB)" %
-                             (fee, vs, fee * 1000 // relay_per_kvb)))
-        self.log.info("    fee %d pays for %d vB: two variants (%d + %d vB) kept, the third (%d vB) not",
-                      fee, fee * 1000 // relay_per_kvb, vs[0], vs[1], vs[2])
+        self.results.append((self.current, "fee %d, vsizes %s: the pooled one and 2 more kept, the fourth not kept "
+                             "(its fee pays for %d vB)" % (fee, vs, fee * 1000 // relay_per_kvb)))
+        self.log.info("    fee %d pays for %d vB: the pooled variant (%d vB) beside two more (%d + %d vB) kept, the "
+                      "fourth (%d vB) not", fee, fee * 1000 // relay_per_kvb, vs[0], vs[1], vs[2], vs[3])
         self.mine_anchored(b.getblockcount())
 
     def seller_coins(self, k, sat):

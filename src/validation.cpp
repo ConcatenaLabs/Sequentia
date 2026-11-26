@@ -470,6 +470,10 @@ struct BtcPayVariants {
     //! not admit it to `txs`.
     CTransactionRef current;
     BtcPayKey current_key;
+    //! What the variant the claim is pooled or mined with proves, wherever it
+    //! is kept (in `txs` when the bounds admitted it, else as `current`): its
+    //! size is not charged to the claim's fee (6.2).
+    std::optional<BtcPayKey> pooled_key;
     CAmount fee{0};      //!< the fee value its transaction id pays (every variant pays the same)
     int64_t vsize{0};    //!< the kept variants' total virtual size
     int64_t bytes{0};    //!< and their serialized size
@@ -610,11 +614,26 @@ static std::optional<std::string> BtcPayWouldKeep(const BtcPayVariants* v, const
     refresh.reset();
     if (v == nullptr || (v->txs.empty() && !v->current)) return std::nullopt;
     if (v->current && v->current_key == key) return std::string("its payments are known");
+    // The variant the claim is pooled or was mined with paid for its own place
+    // in the pool, so only the others are charged to the claim's fee (6.2),
+    // wherever it is kept.
     int64_t kept_vsize = v->vsize;
+    if (v->pooled_key) {
+        if (v->current && v->current_key == *v->pooled_key) {
+            kept_vsize -= BtcPayTxVsize(*v->current);
+        } else {
+            for (size_t n = 0; n < v->keys.size(); ++n) {
+                if (v->keys[n] == *v->pooled_key) {
+                    kept_vsize -= BtcPayTxVsize(*v->txs[n]);
+                    break;
+                }
+            }
+        }
+    }
     for (size_t n = 0; n < v->keys.size(); ++n) {
         if (v->keys[n] == key) {
             refresh = n;
-            kept_vsize -= BtcPayTxVsize(*v->txs[n]);
+            if (!v->pooled_key || !(*v->pooled_key == key)) kept_vsize -= BtcPayTxVsize(*v->txs[n]);
             break;
         }
         if (v->keys[n].blocks == key.blocks) return std::string("a variant proving that Bitcoin block is kept already");
@@ -653,6 +672,7 @@ static void BtcPaymentNoteVariant(const CTransactionRef& tx, bool current)
         g_btcpay_by_density.erase({v.Density(), v.order});
     }
     v.fee = fee;
+    if (current) v.pooled_key = key;
     const bool waiting = g_btcpay_pending.count(txid);
     int64_t& counted = waiting ? g_btcpay_pending_bytes : g_btcpay_variant_bytes;
     const auto take = [&](const CTransactionRef& t, int64_t sign) {
