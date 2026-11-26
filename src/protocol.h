@@ -306,6 +306,21 @@ extern const char* POSCERT;
  * on the first block and heard nothing for a grace round.
  */
 extern const char* GETPOSCERT;
+/**
+ * SEQUENTIA, from the round-certificate height: the round engine's votes
+ * (pos_round.h). posprevote and posprecommit carry one member's vote for a
+ * block in a numbered round, posvalvesig its escape signature; posnominate a
+ * round proposer's nomination. getposround asks what a peer holds for one
+ * (height, parent, round, kind); posround answers with the hashes; getposmsgs
+ * fetches messages by hash, answered with the messages in their own types.
+ */
+extern const char* POSPREVOTE;
+extern const char* POSPRECOMMIT;
+extern const char* POSNOMINATE;
+extern const char* POSVALVESIG;
+extern const char* GETPOSROUND;
+extern const char* POSROUND;
+extern const char* GETPOSMSGS;
 }; // namespace NetMsgType
 
 /* Get a vector of all valid message types (see above) */

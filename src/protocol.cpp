@@ -50,6 +50,13 @@ const char *GETPOSPROPOSAL="getposprop";
 const char *POSSHARE="posshare";
 const char *POSCERT="poscert";
 const char *GETPOSCERT="getposcert";
+const char *POSPREVOTE="posprevote";
+const char *POSPRECOMMIT="posprecommit";
+const char *POSNOMINATE="posnominate";
+const char *POSVALVESIG="posvalvesig";
+const char *GETPOSROUND="getposround";
+const char *POSROUND="posround";
+const char *GETPOSMSGS="getposmsgs";
 } // namespace NetMsgType
 
 /** All known message types. Keep this in the same order as the list of
@@ -96,6 +103,13 @@ const static std::string allNetMessageTypes[] = {
     NetMsgType::POSSHARE,
     NetMsgType::POSCERT,
     NetMsgType::GETPOSCERT,
+    NetMsgType::POSPREVOTE,
+    NetMsgType::POSPRECOMMIT,
+    NetMsgType::POSNOMINATE,
+    NetMsgType::POSVALVESIG,
+    NetMsgType::GETPOSROUND,
+    NetMsgType::POSROUND,
+    NetMsgType::GETPOSMSGS,
 };
 const static std::vector<std::string> allNetMessageTypesVec(std::begin(allNetMessageTypes), std::end(allNetMessageTypes));
 

@@ -160,9 +160,16 @@ int PosRecertifyBlock(ChainstateManager& chainman, CBlock& block, const CKey& le
  *  best-ranked of its keys as leader and produces a block once that leader's
  *  slot opens (never faster than one slot interval since the parent — the
  *  paper's soft lower-bound cadence floor). */
+class PosRoundEngine;
+class ProducerRoundEnv;
+
 class PosProducer final : public CValidationInterface, public std::enable_shared_from_this<PosProducer>
 {
 public:
+    /** The round engine (pos_round_engine.h): it works only at heights where
+     *  the round-bound certificates are the rule, and holds nothing elsewhere. */
+    PosRoundEngine& RoundEngine() { return *m_round; }
+
     PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
                 const CChainParams& chainparams, CConnman* connman, std::vector<CKey> keys);
     ~PosProducer();
@@ -458,6 +465,11 @@ private:
     //! disagreement from ever becoming a double-sign.
     int64_t m_window_override_ms{0};
     int64_t m_round_override_ms{0};
+
+    //! The node as the round engine sees it, and the engine (declared in this
+    //! order, so the engine goes first).
+    std::unique_ptr<ProducerRoundEnv> m_round_env;
+    std::unique_ptr<PosRoundEngine> m_round;
 
     int64_t m_recovery_wait_ms{30000};
     uint256 m_recovery_hold_tip;                       //!< tip the current hold started under

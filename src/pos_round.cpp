@@ -1,0 +1,303 @@
+// Copyright (c) 2026 The Sequentia developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <pos_round.h>
+
+#include <hash.h>
+#include <pos.h>
+#include <streams.h>
+#include <version.h>
+
+#include <algorithm>
+
+uint256 PosVote::Digest(const uint256& genesis) const
+{
+    switch (kind) {
+    case PosVoteKind::PREVOTE: return PosPrevoteDigest(genesis, height, parent, round, block);
+    case PosVoteKind::PRECOMMIT: return PosPrecommitDigest(genesis, height, parent, round, block);
+    case PosVoteKind::VALVE: return PosValveDigest(genesis, block);
+    }
+    return uint256();
+}
+
+BlsDomain PosVote::Domain() const
+{
+    switch (kind) {
+    case PosVoteKind::PREVOTE: return BlsDomain::PREVOTE;
+    case PosVoteKind::PRECOMMIT: return BlsDomain::PRECOMMIT;
+    case PosVoteKind::VALVE: return BlsDomain::VALVE;
+    }
+    return BlsDomain::PREVOTE;
+}
+
+uint256 PosVote::Id() const
+{
+    CHashWriter hw(SER_NETWORK, PROTOCOL_VERSION);
+    hw << (uint8_t)kind << *this;
+    return hw.GetHash();
+}
+
+bool PosVote::SameSigned(const PosVote& o) const
+{
+    return kind == o.kind && height == o.height && parent == o.parent && round == o.round && block == o.block && sig == o.sig;
+}
+
+std::optional<size_t> PosRoundCommitteeView::CanonicalHolder(const std::vector<unsigned char>& key) const
+{
+    std::optional<size_t> best;
+    for (size_t i = 0; i < bls.size() && i < seats.size(); ++i) {
+        if (bls[i] != key) continue;
+        if (!best || seats[i] > seats[*best]) best = i; // ties keep the lowest index
+    }
+    return best;
+}
+
+bool PosRoundBook::MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut)
+{
+    cut = false;
+    while (!m_failed.empty() && m_failed.front() <= now_ms - 1000) m_failed.pop_front();
+    auto it = m_failed_peer.find(peer);
+    if (it != m_failed_peer.end()) {
+        while (!it->second.empty() && it->second.front() <= now_ms - FAILED_PEER_WINDOW_MS) it->second.pop_front();
+        if (it->second.empty()) {
+            m_failed_peer.erase(it);
+        } else if (it->second.size() >= FAILED_PER_PEER) {
+            cut = true; // its share is spent
+            return false;
+        }
+    }
+    if (m_failed.size() >= FAILED_PER_SECOND) {
+        // The node's budget is spent: an unknown peer is cut, a known one waits.
+        cut = !known;
+        return false;
+    }
+    return true;
+}
+
+void PosRoundBook::NoteFailure(int64_t peer, int64_t now_ms)
+{
+    m_failed.push_back(now_ms);
+    m_failed_peer[peer].push_back(now_ms);
+}
+
+size_t PosRoundBook::FailedLastSecond(int64_t now_ms)
+{
+    while (!m_failed.empty() && m_failed.front() <= now_ms - 1000) m_failed.pop_front();
+    return m_failed.size();
+}
+
+PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms)
+{
+    // 1. Structure and size.
+    if (vote.sig.size() != BLS_SIG_SIZE) return Verdict::PENALIZE;
+    if (vote.kind == PosVoteKind::VALVE && vote.round != 0) return Verdict::PENALIZE;
+    // 2. A parent this node holds the committee for.
+    const PosRoundCommitteeView* committee = m_view.committee ? m_view.committee(vote.height, vote.parent) : nullptr;
+    if (!committee) return Verdict::DROP;
+    // 3. The round window.
+    if (vote.kind != PosVoteKind::VALVE) {
+        const uint32_t current = m_view.current_round ? m_view.current_round(vote.height, vote.parent) : 0;
+        if (vote.round > current && vote.round - current > 1) return Verdict::DROP;
+        if (!fetched && vote.round + 1 < current) return Verdict::DROP;
+    }
+    // 4. The member, and its BLS key: the vote belongs to the key.
+    if (vote.member >= committee->bls.size()) return Verdict::PENALIZE;
+    const std::vector<unsigned char>& key = committee->bls[vote.member];
+    if (key.size() != BLS_PK_SIZE) return Verdict::PENALIZE;
+    const Slot slot{key, vote.height, vote.parent, vote.round, (uint8_t)vote.kind};
+    const uint256 digest = vote.Digest(m_view.genesis);
+    const Span<const unsigned char> msg(digest.begin(), 32);
+    bool cut = false;
+    // 5. A slot already filed.
+    const auto filed = m_filed.find(slot);
+    if (filed != m_filed.end()) {
+        if (filed->second.vote.SameSigned(vote)) return Verdict::DUPLICATE;
+        if (m_evidence.count(slot)) return Verdict::DUPLICATE; // one pair, relayed once
+        if (!MayVerify(peer, known, now_ms, cut)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+        if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
+            NoteFailure(peer, now_ms);
+            return Verdict::PENALIZE;
+        }
+        const uint256 id = vote.Id();
+        m_evidence.emplace(slot, Filed{vote, id});
+        m_evidence_by_id.emplace(id, slot);
+        return Verdict::EVIDENCE;
+    }
+    // 6. Verify, then file.
+    if (!MayVerify(peer, known, now_ms, cut)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+    if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
+        NoteFailure(peer, now_ms);
+        return known ? Verdict::PENALIZE : Verdict::DISCONNECT;
+    }
+    const uint256 id = vote.Id();
+    m_filed.emplace(slot, Filed{vote, id});
+    m_by_id.emplace(id, slot);
+    return Verdict::FILED;
+}
+
+int PosRoundBook::Seats(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind, const uint256& block) const
+{
+    const PosRoundCommitteeView* committee = m_view.committee ? m_view.committee(height, parent) : nullptr;
+    if (!committee) return 0;
+    int seats = 0;
+    for (const auto& [slot, f] : m_filed) {
+        if (std::get<1>(slot) != height || std::get<2>(slot) != parent || std::get<3>(slot) != round ||
+            std::get<4>(slot) != (uint8_t)kind || f.vote.block != block) {
+            continue;
+        }
+        const std::optional<size_t> holder = committee->CanonicalHolder(std::get<0>(slot));
+        if (holder) seats += committee->seats[*holder];
+    }
+    return seats;
+}
+
+std::vector<PosVote> PosRoundBook::Votes(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind) const
+{
+    std::vector<PosVote> out;
+    for (const auto& [slot, f] : m_filed) {
+        if (std::get<1>(slot) == height && std::get<2>(slot) == parent && std::get<3>(slot) == round &&
+            std::get<4>(slot) == (uint8_t)kind) {
+            out.push_back(f.vote);
+        }
+    }
+    return out;
+}
+
+std::vector<uint256> PosRoundBook::Inventory(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind) const
+{
+    std::vector<uint256> out;
+    for (const auto& [slot, f] : m_filed) {
+        if (out.size() >= POS_ROUND_MAX_HASHES) break;
+        if (std::get<1>(slot) == height && std::get<2>(slot) == parent && std::get<3>(slot) == round &&
+            std::get<4>(slot) == (uint8_t)kind) {
+            out.push_back(f.id);
+        }
+    }
+    return out;
+}
+
+std::optional<PosVote> PosRoundBook::ById(const uint256& id) const
+{
+    if (auto it = m_by_id.find(id); it != m_by_id.end()) return m_filed.at(it->second).vote;
+    if (auto it = m_evidence_by_id.find(id); it != m_evidence_by_id.end()) return m_evidence.at(it->second).vote;
+    return std::nullopt;
+}
+
+std::vector<std::pair<PosVote, PosVote>> PosRoundBook::Evidence() const
+{
+    std::vector<std::pair<PosVote, PosVote>> out;
+    for (const auto& [slot, e] : m_evidence) {
+        if (auto f = m_filed.find(slot); f != m_filed.end()) out.emplace_back(f->second.vote, e.vote);
+    }
+    return out;
+}
+
+void PosRoundBook::PruneBelow(uint32_t height)
+{
+    for (auto it = m_filed.begin(); it != m_filed.end();) {
+        if (std::get<1>(it->first) < height) {
+            m_by_id.erase(it->second.id);
+            it = m_filed.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = m_evidence.begin(); it != m_evidence.end();) {
+        if (std::get<1>(it->first) < height) {
+            m_evidence_by_id.erase(it->second.id);
+            it = m_evidence.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void PosRoundServeBudget::Trim(std::deque<std::pair<int64_t, size_t>>& q, size_t& bytes, int64_t since)
+{
+    while (!q.empty() && q.front().first <= since) {
+        bytes -= q.front().second;
+        q.pop_front();
+    }
+}
+
+bool PosRoundServeBudget::TakeInventory(int64_t peer, int64_t now_ms)
+{
+    while (!m_inventories.empty() && m_inventories.front() <= now_ms - 1000) m_inventories.pop_front();
+    Use& u = m_peer[peer];
+    if (u.last_inventory_ms >= 0 && now_ms - u.last_inventory_ms < PEER_WINDOW_MS) return false;
+    if (m_inventories.size() >= INV_PER_SECOND) return false;
+    u.last_inventory_ms = now_ms;
+    m_inventories.push_back(now_ms);
+    return true;
+}
+
+bool PosRoundServeBudget::TakeMessage(int64_t peer, size_t bytes, int64_t now_ms)
+{
+    Use& u = m_peer[peer];
+    Trim(u.msgs, u.bytes, now_ms - PEER_WINDOW_MS);
+    Trim(m_all, m_all_bytes, now_ms - 1000);
+    if (u.msgs.size() >= MSGS_PER_PEER || u.bytes + bytes > BYTES_PER_PEER) return false;
+    if (m_all.size() >= MSGS_PER_SECOND || m_all_bytes + bytes > BYTES_PER_SECOND) return false;
+    u.msgs.emplace_back(now_ms, bytes);
+    u.bytes += bytes;
+    m_all.emplace_back(now_ms, bytes);
+    m_all_bytes += bytes;
+    return true;
+}
+
+void PosRoundServeBudget::Defer(int64_t peer, const std::vector<uint256>& hashes)
+{
+    Use& u = m_peer[peer];
+    for (const uint256& h : hashes) {
+        if (u.deferred.size() >= DEFERRED_PER_PEER) break;
+        u.deferred.push_back(h);
+    }
+}
+
+std::vector<std::pair<int64_t, uint256>> PosRoundServeBudget::DrainDeferred(
+    int64_t now_ms, const std::function<std::optional<size_t>(const uint256&)>& size_of)
+{
+    std::vector<std::pair<int64_t, uint256>> out;
+    bool progress = true;
+    // Round-robin over peers, oldest request first within each.
+    while (progress) {
+        progress = false;
+        for (auto& [peer, u] : m_peer) {
+            while (!u.deferred.empty()) {
+                const uint256 h = u.deferred.front();
+                const std::optional<size_t> bytes = size_of(h);
+                if (!bytes) {
+                    u.deferred.pop_front(); // no longer held: no answer
+                    continue;
+                }
+                if (!TakeMessage(peer, *bytes, now_ms)) break;
+                u.deferred.pop_front();
+                out.emplace_back(peer, h);
+                progress = true;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+void PosRoundServeBudget::ForgetPeer(int64_t peer)
+{
+    m_peer.erase(peer);
+}
+
+void PosRoundBook::DropParent(uint32_t height, const uint256& parent)
+{
+    for (auto* m : {&m_filed, &m_evidence}) {
+        auto& ids = m == &m_filed ? m_by_id : m_evidence_by_id;
+        for (auto it = m->begin(); it != m->end();) {
+            if (std::get<1>(it->first) == height && std::get<2>(it->first) == parent) {
+                ids.erase(it->second.id);
+                it = m->erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}

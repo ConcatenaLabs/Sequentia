@@ -1,0 +1,245 @@
+// Copyright (c) 2026 The Sequentia developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+//
+// SEQUENTIA: the round engine's messages and their admission.
+//
+// From the round-certificate height (pos.h PosRoundCertsActiveAt) a committee
+// signs one height and parent in numbered rounds: a prevote, then a precommit
+// on a quorum of prevotes of that round (a polka), and a certificate is a
+// quorum of one round's precommits. A member that cannot reach a quorum before
+// the Bitcoin condition gives an escape signature (posvalvesig) instead. This
+// file holds those votes as they travel, and the book every producer keeps of
+// them: what it admits, in which order it checks, and how it counts.
+//
+// The order of checks for a vote, each before the next:
+//  1. structure and size (fixed encoding);
+//  2. the parent is one this node holds a committee for at that height;
+//  3. the round window: no round above the current one plus one; on direct
+//     arrival, none below the current one minus one either (older rounds come
+//     only through getposround / getposmsgs);
+//  4. the member index names a member of the parent's committee with a BLS key;
+//     the vote is then attributed to that BLS KEY, never to the index, which is
+//     not signed: it is filed once per (BLS key, height, parent, round, kind)
+//     and counts the seats of the key's canonical holder (the member registered
+//     with that key holding the most seats, ties by the lowest index);
+//  5. a vote already filed in that slot: the same signed content is a
+//     duplicate (whatever index it carries); different content is verified, and
+//     if valid kept and relayed once as equivocation evidence, never counted;
+//  6. otherwise the signature is verified: valid, it is filed (it takes the
+//     slot), counted and relayed; invalid, it is dropped.
+// Nothing is filed before its signature verifies, so a forged vote cannot take
+// an honest member's slot.
+//
+// Failed verifications share one budget: 200 a second for the node, 10 per 10 s
+// for one peer. A peer whose share is spent is disconnected; a bad signature
+// disconnects at once a peer that is not a known committee address (one that
+// relayed a valid committee message in the last 24 hours, or that its operator
+// configured), and costs a known one 10 misbehaviour points.
+
+#ifndef BITCOIN_POS_ROUND_H
+#define BITCOIN_POS_ROUND_H
+
+#include <bls.h>
+#include <serialize.h>
+#include <uint256.h>
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <ios>
+#include <map>
+#include <optional>
+#include <set>
+#include <tuple>
+#include <vector>
+
+/** What a vote is. The network message type carries it (posprevote,
+ *  posprecommit, posvalvesig); it is never on the wire inside the message. */
+enum class PosVoteKind : uint8_t {
+    PREVOTE = 1,
+    PRECOMMIT = 2,
+    VALVE = 3, //!< an escape signature: no round
+};
+
+/** At most this many message hashes in one posround answer or getposmsgs
+ *  request: 512 hashes are 16 KB. */
+static constexpr size_t POS_ROUND_MAX_HASHES = 512;
+
+/** One vote as it travels (§2): height, parent, round (not for an escape
+ *  signature), block hash, member index, and the 96-byte BLS signature, each
+ *  integer little-endian at a fixed width. */
+struct PosVote {
+    PosVoteKind kind{PosVoteKind::PREVOTE};
+    uint32_t height{0};
+    uint256 parent;
+    uint32_t round{0};
+    uint256 block;
+    uint16_t member{0};
+    std::vector<unsigned char> sig;
+
+    template <typename Stream>
+    void Serialize(Stream& s) const
+    {
+        if (sig.size() != BLS_SIG_SIZE) throw std::ios_base::failure("PosVote: signature of the wrong size");
+        s << height << parent;
+        if (kind != PosVoteKind::VALVE) s << round;
+        s << block << member;
+        s.write(MakeByteSpan(sig));
+    }
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        s >> height >> parent;
+        if (kind != PosVoteKind::VALVE) {
+            s >> round;
+        } else {
+            round = 0;
+        }
+        s >> block >> member;
+        sig.resize(BLS_SIG_SIZE);
+        s.read(MakeWritableByteSpan(sig));
+    }
+
+    /** The digest the signature is over (pos.h PosPrevoteDigest and siblings). */
+    uint256 Digest(const uint256& genesis) const;
+    /** The BLS domain the signature is in. */
+    BlsDomain Domain() const;
+    /** The vote's hash, as inventories (posround) and fetches (getposmsgs) name
+     *  it: SHA256d of the kind byte (PosVoteKind) followed by the message's wire
+     *  bytes as above. The kind is in it because a prevote and a precommit with
+     *  the same fields have the same wire bytes. */
+    uint256 Id() const;
+    /** Whether `other` signs the same content (kind, height, parent, round,
+     *  block, signature), whatever member index each carries: one message. */
+    bool SameSigned(const PosVote& other) const;
+};
+
+/** The committee of one height and parent, as the book counts it: each
+ *  member's registered BLS key (empty when it has none) and seats, in member
+ *  (bitfield) order. */
+struct PosRoundCommitteeView {
+    std::vector<std::vector<unsigned char>> bls;
+    std::vector<int> seats;
+    /** The index of `key`'s canonical holder: the member registered with that
+     *  BLS key holding the most seats, ties by the lowest index; nullopt when no
+     *  member has it. */
+    std::optional<size_t> CanonicalHolder(const std::vector<unsigned char>& key) const;
+};
+
+/** The book of votes one node holds. Thread-compatible: the caller locks. */
+class PosRoundBook
+{
+public:
+    enum class Verdict {
+        DROP,       //!< not for us (unknown parent, outside the window): no relay, no penalty
+        DUPLICATE,  //!< already filed: no relay
+        FILED,      //!< new, verified, filed and counted: relay it
+        EVIDENCE,   //!< a second valid vote in a filed slot: relay the pair once, never counted
+        PENALIZE,   //!< provably malformed, or a bad signature from a known committee address: 10 points
+        DISCONNECT, //!< a bad signature from an unknown peer, or a peer past its failed-verification share
+    };
+
+    struct View {
+        uint256 genesis;
+        //! The committee of (height, parent) when this node holds it, else nullptr.
+        std::function<const PosRoundCommitteeView*(uint32_t height, const uint256& parent)> committee;
+        //! The node's current round at (height, parent) (0 before its clock starts).
+        std::function<uint32_t(uint32_t height, const uint256& parent)> current_round;
+    };
+
+    explicit PosRoundBook(View view) : m_view(std::move(view)) {}
+
+    /** Admit a vote from `peer` (any id; -1 for one this node made itself).
+     *  `known` says the peer is a known committee address; `fetched` that the
+     *  vote came through getposmsgs, which lifts the lower edge of the window. */
+    Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms);
+
+    /** The seats behind `block` among the filed votes of (height, parent, round,
+     *  kind), each BLS key counting its canonical holder's seats once. */
+    int Seats(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind, const uint256& block) const;
+    /** The filed votes of (height, parent, round, kind), one per BLS key. */
+    std::vector<PosVote> Votes(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind) const;
+    /** The ids of the filed votes of (height, parent, round, kind), at most
+     *  POS_ROUND_MAX_HASHES (a posround answer). */
+    std::vector<uint256> Inventory(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind) const;
+    /** A filed vote or evidence by its id. */
+    std::optional<PosVote> ById(const uint256& id) const;
+    /** The evidence pairs kept (the filed vote, then the second one). */
+    std::vector<std::pair<PosVote, PosVote>> Evidence() const;
+    /** Forget every height below `height`. */
+    void PruneBelow(uint32_t height);
+    /** Forget the votes and evidence of (height, parent): another parent became
+     *  the active one. The failed-verification budget is kept. */
+    void DropParent(uint32_t height, const uint256& parent);
+
+    /** Failed verifications counted in the last second (for tests and RPC). */
+    size_t FailedLastSecond(int64_t now_ms);
+
+    static constexpr size_t FAILED_PER_SECOND = 200;
+    static constexpr size_t FAILED_PER_PEER = 10;
+    static constexpr int64_t FAILED_PEER_WINDOW_MS = 10000;
+
+private:
+    using Slot = std::tuple<std::vector<unsigned char>, uint32_t, uint256, uint32_t, uint8_t>;
+    struct Filed {
+        PosVote vote;
+        uint256 id;
+    };
+    //! Whether a verification may be spent for `peer` now; sets `cut` when the
+    //! peer must be disconnected rather than served.
+    bool MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut);
+    void NoteFailure(int64_t peer, int64_t now_ms);
+
+    View m_view;
+    std::map<Slot, Filed> m_filed;
+    std::map<Slot, Filed> m_evidence;
+    std::map<uint256, Slot> m_by_id;
+    std::map<uint256, Slot> m_evidence_by_id;
+    std::deque<int64_t> m_failed;                          //!< failure times, the last second
+    std::map<int64_t, std::deque<int64_t>> m_failed_peer;  //!< failure times per peer, the last 10 s
+};
+
+/** What a node serves of round messages, and how fast (§13): a posround
+ *  inventory at most once per peer per 10 s and 20 a second overall; fetched
+ *  messages (getposmsgs) at most 500 and 1 MB per peer per 10 s, 2,000 and
+ *  0.5 MB a second overall, a nomination counted at its full size. A request
+ *  beyond the caps is kept and answered later, oldest first. Thread-compatible. */
+class PosRoundServeBudget
+{
+public:
+    /** Whether an inventory may be answered to `peer` now (and counts it). */
+    bool TakeInventory(int64_t peer, int64_t now_ms);
+    /** Whether one message of `bytes` may be sent to `peer` now (and counts it). */
+    bool TakeMessage(int64_t peer, size_t bytes, int64_t now_ms);
+    /** Keep hashes `peer` asked for that could not be served now. */
+    void Defer(int64_t peer, const std::vector<uint256>& hashes);
+    /** The oldest deferred request of every peer, in order, while the caps allow
+     *  (each one taken counts against them); `size_of` gives a message's size,
+     *  or nullopt when it is no longer held (dropped, no answer). */
+    std::vector<std::pair<int64_t, uint256>> DrainDeferred(int64_t now_ms, const std::function<std::optional<size_t>(const uint256&)>& size_of);
+    void ForgetPeer(int64_t peer);
+
+    static constexpr int64_t PEER_WINDOW_MS = 10000;
+    static constexpr size_t INV_PER_SECOND = 20;
+    static constexpr size_t MSGS_PER_PEER = 500;
+    static constexpr size_t MSGS_PER_SECOND = 2000;
+    static constexpr size_t BYTES_PER_PEER = 1000000;
+    static constexpr size_t BYTES_PER_SECOND = 500000;
+    static constexpr size_t DEFERRED_PER_PEER = 4 * POS_ROUND_MAX_HASHES;
+
+private:
+    struct Use {
+        std::deque<std::pair<int64_t, size_t>> msgs; //!< (time, bytes) within the window
+        size_t bytes{0};
+        int64_t last_inventory_ms{-1};
+        std::deque<uint256> deferred;
+    };
+    static void Trim(std::deque<std::pair<int64_t, size_t>>& q, size_t& bytes, int64_t since);
+    std::map<int64_t, Use> m_peer;
+    std::deque<std::pair<int64_t, size_t>> m_all;
+    size_t m_all_bytes{0};
+    std::deque<int64_t> m_inventories;
+};
+
+#endif // BITCOIN_POS_ROUND_H

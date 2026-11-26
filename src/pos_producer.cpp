@@ -17,6 +17,7 @@
 #include <netmessagemaker.h>
 #include <node/miner.h>
 #include <pos.h>
+#include <pos_round_engine.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
 #include <protocol.h>
@@ -683,6 +684,88 @@ static constexpr int64_t POS_PRODUCER_POLL_MS = 1000;
 //! deliberately withheld costs a bounded pause, never a deadlock.
 static constexpr int64_t POS_CERT_HOLD_MS = 30000;
 
+//! The node, as the round engine sees it (pos_round_engine.h).
+class ProducerRoundEnv final : public PosRoundEnv
+{
+public:
+    ProducerRoundEnv(ChainstateManager& chainman, const CChainParams& params, CConnman* connman)
+        : m_chainman(chainman), m_params(params), m_connman(connman) {}
+
+    uint256 Genesis() const override { return m_params.GetConsensus().hashGenesisBlock; }
+    int64_t NowMs() const override { return GetTimeMillis(); }
+
+    std::optional<Parent> ActiveTip() const override
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip = m_chainman.ActiveChain().Tip();
+        if (!tip || !g_pos_bls || !g_pos_public_committee) return std::nullopt;
+        // The engine works only where the round-bound forms are the rule.
+        if (!PosRoundCertsActiveAt(Genesis(), tip->nHeight + 1)) return std::nullopt;
+        Parent p;
+        p.hash = tip->GetBlockHash();
+        p.height = (uint32_t)tip->nHeight;
+        p.time = tip->GetBlockTime();
+        p.mtp = tip->GetMedianTimePast();
+        p.anchor_height = tip->m_anchor_height;
+        p.anchor_hash = tip->m_anchor_hash;
+        return p;
+    }
+
+    std::optional<PosRoundCommitteeView> Committee(const Parent& parent) const override
+    {
+        const CBlockIndex* pindex;
+        {
+            LOCK(cs_main);
+            pindex = m_chainman.m_blockman.LookupBlockIndex(parent.hash);
+            if (!pindex || pindex != m_chainman.ActiveChain().Tip()) return std::nullopt; // the registry mirrors the tip
+        }
+        const StakeRegistry& reg = StakeRegistry::GetInstance();
+        const PosCommitteeSeats seats = PosPublicCommitteeSeats(reg, PosSeedForChild(pindex), (int)parent.height + 1);
+        PosRoundCommitteeView view;
+        view.seats = seats.seats;
+        for (const CPubKey& m : seats.members) view.bls.push_back(reg.GetBls(m));
+        return view;
+    }
+
+    void Broadcast(const PosVote& vote, int64_t except) override
+    {
+        if (!m_connman) return;
+        const char* type = vote.kind == PosVoteKind::PREVOTE ? NetMsgType::POSPREVOTE
+                         : vote.kind == PosVoteKind::PRECOMMIT ? NetMsgType::POSPRECOMMIT
+                                                               : NetMsgType::POSVALVESIG;
+        m_connman->ForEachNode([&](CNode* pnode) {
+            if (pnode->GetId() == except) return;
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(type, vote));
+        });
+    }
+
+    void AskRound(const PosRoundQuery& query) override
+    {
+        if (!m_connman) return;
+        m_connman->ForEachNode([&](CNode* pnode) {
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::GETPOSROUND, query));
+        });
+    }
+
+    //! Send `vote` to one peer (a fetch reply).
+    void SendTo(int64_t peer, const PosVote& vote)
+    {
+        if (!m_connman) return;
+        const char* type = vote.kind == PosVoteKind::PREVOTE ? NetMsgType::POSPREVOTE
+                         : vote.kind == PosVoteKind::PRECOMMIT ? NetMsgType::POSPRECOMMIT
+                                                               : NetMsgType::POSVALVESIG;
+        m_connman->ForNode(peer, [&](CNode* pnode) {
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(type, vote));
+            return true;
+        });
+    }
+
+private:
+    ChainstateManager& m_chainman;
+    const CChainParams& m_params;
+    CConnman* m_connman;
+};
+
 PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
                          const CChainParams& chainparams, CConnman* connman, std::vector<CKey> keys)
     : m_chainman(chainman), m_mempool(mempool), m_chainparams(chainparams),
@@ -704,6 +787,8 @@ PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
     // formula default (500+25/member window, 700+35/member rounds).
     m_window_override_ms = std::clamp<int64_t>(gArgs.GetIntArg("-poswindowms", 0), 0, 60000);
     m_round_override_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posroundms", 0), 0, 60000);
+    m_round_env = std::make_unique<ProducerRoundEnv>(chainman, chainparams, connman);
+    m_round = std::make_unique<PosRoundEngine>(*m_round_env);
 }
 
 PosProducer::~PosProducer() { Stop(); }
@@ -807,6 +892,11 @@ int64_t PosProducer::Step()
         tip = m_chainman.ActiveChain().Tip();
     }
     if (!tip) return POS_PRODUCER_POLL_MS;
+
+    // The round engine follows the tip at every pass (it holds nothing where the
+    // round-bound forms are not the rule) and serves the fetches its caps held back.
+    m_round->FollowTip();
+    for (const auto& [peer, vote] : m_round->DrainDeferred()) m_round_env->SendTo(peer, vote);
 
     // A parent-chain (Bitcoin) reorganization can roll our anchored tip BACKWARD
     // (validation.cpp invalidates every block whose anchor left the parent's best

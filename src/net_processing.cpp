@@ -19,6 +19,7 @@
 #include <netbase.h>
 #include <netmessagemaker.h>
 #include <pos_producer.h>
+#include <pos_round_engine.h>
 #include <pos_signing_record.h>
 #include <node/blockstorage.h>
 #include <policy/fees.h>
@@ -2669,6 +2670,35 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
     }
 }
 
+namespace {
+//! SEQUENTIA: addresses that relayed a valid committee message (a round vote)
+//! in the last 24 hours. A bad round signature from any other peer, unless the
+//! operator connected it by hand, disconnects it at once (pos_round.h).
+Mutex g_pos_committee_addrs_mutex;
+std::map<CNetAddr, int64_t> g_pos_committee_addrs GUARDED_BY(g_pos_committee_addrs_mutex);
+constexpr int64_t POS_COMMITTEE_ADDR_SECONDS = 24 * 60 * 60;
+
+bool PosKnownCommitteeAddress(const CNode& node)
+{
+    if (node.IsManualConn()) return true;
+    LOCK(g_pos_committee_addrs_mutex);
+    const auto it = g_pos_committee_addrs.find(static_cast<CNetAddr>(node.addr));
+    return it != g_pos_committee_addrs.end() && GetTime() - it->second <= POS_COMMITTEE_ADDR_SECONDS;
+}
+
+void PosNoteCommitteeAddress(const CNode& node)
+{
+    LOCK(g_pos_committee_addrs_mutex);
+    if (g_pos_committee_addrs.size() > 10000) {
+        const int64_t cutoff = GetTime() - POS_COMMITTEE_ADDR_SECONDS;
+        for (auto it = g_pos_committee_addrs.begin(); it != g_pos_committee_addrs.end();) {
+            it = it->second < cutoff ? g_pos_committee_addrs.erase(it) : std::next(it);
+        }
+    }
+    g_pos_committee_addrs[static_cast<CNetAddr>(node.addr)] = GetTime();
+}
+} // namespace
+
 void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDataStream& vRecv,
                                      const std::chrono::microseconds time_received,
                                      const std::atomic<bool>& interruptMsgProc)
@@ -4389,6 +4419,80 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             break;
         case PosGossipAction::Ignore:
             break;
+        }
+        return;
+    }
+
+    // SEQUENTIA, from the round-certificate height: the round engine's votes and
+    // their catch-up (pos_round.h, pos_round_engine.h). The producer judges them;
+    // a node without one neither keeps nor relays them.
+    if (msg_type == NetMsgType::POSPREVOTE || msg_type == NetMsgType::POSPRECOMMIT || msg_type == NetMsgType::POSVALVESIG) {
+        PosVote vote;
+        vote.kind = msg_type == NetMsgType::POSPREVOTE ? PosVoteKind::PREVOTE
+                  : msg_type == NetMsgType::POSPRECOMMIT ? PosVoteKind::PRECOMMIT
+                                                         : PosVoteKind::VALVE;
+        vRecv >> vote;
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod) return;
+        prod->RoundEngine().FollowTip();
+        switch (prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom))) {
+        case PosRoundBook::Verdict::FILED:
+        case PosRoundBook::Verdict::EVIDENCE:
+            PosNoteCommitteeAddress(pfrom);
+            break;
+        case PosRoundBook::Verdict::PENALIZE:
+            Misbehaving(pfrom.GetId(), 10, "invalid round vote");
+            break;
+        case PosRoundBook::Verdict::DISCONNECT:
+            LogPrint(BCLog::NET, "round vote with a bad signature from peer=%d, disconnecting\n", pfrom.GetId());
+            pfrom.fDisconnect = true;
+            break;
+        case PosRoundBook::Verdict::DROP:
+        case PosRoundBook::Verdict::DUPLICATE:
+            break;
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETPOSROUND) {
+        PosRoundQuery query;
+        vRecv >> query;
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod) return;
+        if (const std::optional<PosRoundInventory> inv = prod->RoundEngine().AnswerQuery(query, pfrom.GetId())) {
+            m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSROUND, *inv));
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::POSROUND) {
+        PosRoundInventory inv;
+        vRecv >> inv;
+        if (inv.hashes.size() > POS_ROUND_MAX_HASHES) {
+            Misbehaving(pfrom.GetId(), 20, "oversized posround");
+            return;
+        }
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod) return;
+        const std::vector<uint256> want = prod->RoundEngine().Missing(inv, pfrom.GetId());
+        if (!want.empty()) m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::GETPOSMSGS, want));
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETPOSMSGS) {
+        std::vector<uint256> hashes;
+        vRecv >> hashes;
+        if (hashes.size() > POS_ROUND_MAX_HASHES) {
+            Misbehaving(pfrom.GetId(), 20, "oversized getposmsgs");
+            return;
+        }
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod) return;
+        for (const PosVote& vote : prod->RoundEngine().Serve(hashes, pfrom.GetId())) {
+            const char* type = vote.kind == PosVoteKind::PREVOTE ? NetMsgType::POSPREVOTE
+                             : vote.kind == PosVoteKind::PRECOMMIT ? NetMsgType::POSPRECOMMIT
+                                                                   : NetMsgType::POSVALVESIG;
+            m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(type, vote));
         }
         return;
     }
