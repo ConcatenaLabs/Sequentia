@@ -53,9 +53,16 @@ std::optional<size_t> PosRoundCommitteeView::CanonicalHolder(const std::vector<u
     return best;
 }
 
-bool PosRoundBook::MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut)
+bool PosRoundBook::GlobalSpent(int64_t now_ms)
+{
+    while (!m_failed.empty() && m_failed.front() <= now_ms - 1000) m_failed.pop_front();
+    return m_failed.size() >= FAILED_PER_SECOND;
+}
+
+bool PosRoundBook::MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut, bool& spent)
 {
     cut = false;
+    spent = false;
     while (!m_failed.empty() && m_failed.front() <= now_ms - 1000) m_failed.pop_front();
     auto it = m_failed_peer.find(peer);
     if (it != m_failed_peer.end()) {
@@ -70,6 +77,7 @@ bool PosRoundBook::MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut
     if (m_failed.size() >= FAILED_PER_SECOND) {
         // The node's budget is spent: an unknown peer is cut, a known one waits.
         cut = !known;
+        spent = known;
         return false;
     }
     return true;
@@ -89,6 +97,64 @@ size_t PosRoundBook::FailedLastSecond(int64_t now_ms)
 
 PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms)
 {
+    bool spent = false;
+    const Verdict v = AdmitInner(vote, peer, known, fetched, now_ms, spent);
+    if (!spent) return v;
+    // A known peer's vote waits for the budget, within the bounds.
+    std::deque<Waiting>& q = m_waiting[peer];
+    if (q.size() >= WAITING_PER_PEER || m_waiting_total >= WAITING_TOTAL) {
+        if (q.empty()) m_waiting.erase(peer);
+        return Verdict::DROP;
+    }
+    q.push_back(Waiting{vote, peer, known, fetched});
+    ++m_waiting_total;
+    return Verdict::QUEUED;
+}
+
+std::vector<std::pair<PosRoundBook::Waiting, PosRoundBook::Verdict>> PosRoundBook::DrainWaiting(
+    int64_t now_ms, const std::function<bool(int64_t)>& recent)
+{
+    std::vector<std::pair<Waiting, Verdict>> out;
+    while (m_waiting_total > 0 && !GlobalSpent(now_ms)) {
+        // One pass: each peer's oldest, the recent peers' first.
+        std::vector<int64_t> order;
+        for (const auto& [peer, q] : m_waiting) {
+            if (recent && recent(peer)) order.push_back(peer);
+        }
+        for (const auto& [peer, q] : m_waiting) {
+            if (!recent || !recent(peer)) order.push_back(peer);
+        }
+        bool stopped = false;
+        for (const int64_t peer : order) {
+            if (GlobalSpent(now_ms)) {
+                stopped = true;
+                break;
+            }
+            auto it = m_waiting.find(peer);
+            if (it == m_waiting.end() || it->second.empty()) continue;
+            const Waiting w = it->second.front();
+            it->second.pop_front();
+            --m_waiting_total;
+            if (it->second.empty()) m_waiting.erase(it);
+            bool spent = false;
+            Verdict v = AdmitInner(w.vote, w.peer, w.known, w.fetched, now_ms, spent);
+            if (spent) {
+                // Spent again meanwhile: back to the head of its queue.
+                m_waiting[peer].push_front(w);
+                ++m_waiting_total;
+                stopped = true;
+                break;
+            }
+            out.emplace_back(w, v);
+        }
+        if (stopped) break;
+    }
+    return out;
+}
+
+PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, bool& spent)
+{
+    spent = false;
     // 1. Structure and size.
     if (vote.sig.size() != BLS_SIG_SIZE) return Verdict::PENALIZE;
     if (vote.kind == PosVoteKind::VALVE && vote.round != 0) return Verdict::PENALIZE;
@@ -114,10 +180,10 @@ PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, boo
     if (filed != m_filed.end()) {
         if (filed->second.vote.SameSigned(vote)) return Verdict::DUPLICATE;
         if (m_evidence.count(slot)) return Verdict::DUPLICATE; // one pair, relayed once
-        if (!MayVerify(peer, known, now_ms, cut)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+        if (!MayVerify(peer, known, now_ms, cut, spent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
         if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
             NoteFailure(peer, now_ms);
-            return Verdict::PENALIZE;
+            return known ? Verdict::PENALIZE : Verdict::DISCONNECT;
         }
         const uint256 id = vote.Id();
         m_evidence.emplace(slot, Filed{vote, id});
@@ -125,7 +191,7 @@ PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, boo
         return Verdict::EVIDENCE;
     }
     // 6. Verify, then file.
-    if (!MayVerify(peer, known, now_ms, cut)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+    if (!MayVerify(peer, known, now_ms, cut, spent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
     if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
         NoteFailure(peer, now_ms);
         return known ? Verdict::PENALIZE : Verdict::DISCONNECT;
@@ -300,4 +366,66 @@ void PosRoundBook::DropParent(uint32_t height, const uint256& parent)
             }
         }
     }
+}
+
+void PosRoundBook::Clear()
+{
+    m_filed.clear();
+    m_evidence.clear();
+    m_by_id.clear();
+    m_evidence_by_id.clear();
+    m_waiting.clear();
+    m_waiting_total = 0;
+}
+
+void PosRoundBook::ForgetPeer(int64_t peer)
+{
+    m_failed_peer.erase(peer);
+    if (auto it = m_waiting.find(peer); it != m_waiting.end()) {
+        m_waiting_total -= it->second.size();
+        m_waiting.erase(it);
+    }
+}
+
+void PosRoundBook::Expire(int64_t now_ms)
+{
+    while (!m_failed.empty() && m_failed.front() <= now_ms - 1000) m_failed.pop_front();
+    for (auto it = m_failed_peer.begin(); it != m_failed_peer.end();) {
+        while (!it->second.empty() && it->second.front() <= now_ms - FAILED_PEER_WINDOW_MS) it->second.pop_front();
+        it = it->second.empty() ? m_failed_peer.erase(it) : std::next(it);
+    }
+}
+
+void PosRoundServeBudget::Expire(int64_t now_ms)
+{
+    Trim(m_all, m_all_bytes, now_ms - 1000);
+    while (!m_inventories.empty() && m_inventories.front() <= now_ms - 1000) m_inventories.pop_front();
+    for (auto it = m_peer.begin(); it != m_peer.end();) {
+        Use& u = it->second;
+        Trim(u.msgs, u.bytes, now_ms - PEER_WINDOW_MS);
+        const bool idle = u.msgs.empty() && u.deferred.empty() &&
+                          (u.last_inventory_ms < 0 || now_ms - u.last_inventory_ms >= PEER_WINDOW_MS);
+        it = idle ? m_peer.erase(it) : std::next(it);
+    }
+}
+
+bool PosCommitteeAddressBook::Known(const std::string& addr, int64_t now_s) const
+{
+    const auto it = m_seen.find(addr);
+    return it != m_seen.end() && now_s - it->second <= WINDOW_S;
+}
+
+void PosCommitteeAddressBook::Note(const std::string& addr, int64_t now_s)
+{
+    if (!m_seen.count(addr) && m_seen.size() >= CAP) {
+        for (auto it = m_seen.begin(); it != m_seen.end();) {
+            it = now_s - it->second > WINDOW_S ? m_seen.erase(it) : std::next(it);
+        }
+        if (m_seen.size() >= CAP) {
+            auto oldest = std::min_element(m_seen.begin(), m_seen.end(),
+                                           [](const auto& a, const auto& b) { return a.second < b.second; });
+            m_seen.erase(oldest);
+        }
+    }
+    m_seen[addr] = now_s;
 }

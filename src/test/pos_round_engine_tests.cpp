@@ -4,6 +4,7 @@
 //
 // The round engine: its messages and their admission.
 
+#include <arith_uint256.h>
 #include <bls.h>
 #include <pos.h>
 #include <pos_round.h>
@@ -228,7 +229,7 @@ BOOST_AUTO_TEST_CASE(round_admission_attribution_by_key)
 }
 
 // Failed verifications: 10 per peer per 10 s, then the peer is cut; 200 a second
-// for the node, then unknown peers are cut and known ones wait.
+// for the node, then unknown peers are cut and known ones wait in a queue.
 BOOST_AUTO_TEST_CASE(round_admission_failed_budget)
 {
     Fixture f;
@@ -252,13 +253,92 @@ BOOST_AUTO_TEST_CASE(round_admission_failed_budget)
     }
     BOOST_CHECK_EQUAL(g.book.FailedLastSecond(t + 1), 200u);
     BOOST_CHECK(g.book.Admit(forged2, 99, false, false, t + 2) == V::DISCONNECT); // unknown: cut
-    BOOST_CHECK(g.book.Admit(forged2, 98, true, false, t + 2) == V::DROP);        // known: waits
-    // An honest vote from a known peer waits too while the budget is spent, and
-    // is filed once the second has passed.
-    const PosVote honest = g.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
-    BOOST_CHECK(g.book.Admit(honest, 98, true, false, t + 2) == V::DROP);
-    BOOST_CHECK(g.book.Admit(honest, 98, true, false, t + 1002) == V::FILED);
-    BOOST_CHECK_EQUAL(g.book.FailedLastSecond(t + 1002), 0u);
+    BOOST_CHECK(g.book.Admit(forged2, 98, true, false, t + 2) == V::QUEUED);      // known: waits
+    // An honest vote from a known peer waits too while the budget is spent: it
+    // is neither dropped nor filed, and is filed once the budget frees.
+    const PosVote honest = g.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 1);
+    BOOST_CHECK(g.book.Admit(honest, 98, true, false, t + 2) == V::QUEUED);
+    BOOST_CHECK_EQUAL(g.book.WaitingCount(), 2u);
+    BOOST_CHECK(g.book.DrainWaiting(t + 3, nullptr).empty()); // still spent
+    BOOST_CHECK_EQUAL(g.book.Seats(g.height, g.parent, 3, PosVoteKind::PREVOTE, H(0x81)), 0);
+    const auto done = g.book.DrainWaiting(t + 1002, nullptr);
+    BOOST_REQUIRE_EQUAL(done.size(), 2u);
+    BOOST_CHECK(done[0].second == V::PENALIZE); // the forged one, verified at last
+    BOOST_CHECK(done[1].second == V::FILED);
+    BOOST_CHECK_EQUAL(g.book.Seats(g.height, g.parent, 3, PosVoteKind::PREVOTE, H(0x81)), 5);
+    BOOST_CHECK_EQUAL(g.book.WaitingCount(), 0u);
+    // Step 5 cuts a stranger as step 6 does: a bad second signature for a filed slot.
+    Fixture k;
+    t = 6500000;
+    BOOST_CHECK(k.book.Admit(k.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 2), 1, true, false, t) == V::FILED);
+    PosVote bad_twin = k.Vote(PosVoteKind::PREVOTE, 3, H(0x83), 2);
+    bad_twin.sig = k.Vote(PosVoteKind::PREVOTE, 3, H(0x84), 2).sig;
+    BOOST_CHECK(k.book.Admit(bad_twin, 40, false, false, t) == V::DISCONNECT);
+    BOOST_CHECK(k.book.Admit(bad_twin, 41, true, false, t) == V::PENALIZE);
+}
+
+// The queue: per peer and in all bounded, served round-robin with the peers
+// that sent a valid committee message recently first, dropped with its peer.
+BOOST_AUTO_TEST_CASE(round_admission_waiting_order)
+{
+    Fixture f;
+    int64_t t = 6600000;
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
+    for (int64_t peer = 1000; peer < 1200; ++peer) BOOST_CHECK(f.book.Admit(forged, peer, false, false, t) == V::DISCONNECT);
+    // Peer 5 (not recent) queues members 0 and 1; peer 6 (recent) queues members 2 and 3.
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0), 5, true, false, t) == V::QUEUED);
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 1), 5, true, false, t) == V::QUEUED);
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 2), 6, true, false, t) == V::QUEUED);
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 3), 6, true, false, t) == V::QUEUED);
+    const auto done = f.book.DrainWaiting(t + 1001, [](int64_t p) { return p == 6; });
+    BOOST_REQUIRE_EQUAL(done.size(), 4u);
+    // One per peer per pass, the recent peer first in each pass.
+    BOOST_CHECK(done[0].first.peer == 6 && done[0].first.vote.member == 2);
+    BOOST_CHECK(done[1].first.peer == 5 && done[1].first.vote.member == 0);
+    BOOST_CHECK(done[2].first.peer == 6 && done[2].first.vote.member == 3);
+    BOOST_CHECK(done[3].first.peer == 5 && done[3].first.vote.member == 1);
+    // Bounds: WAITING_PER_PEER for one peer, then dropped; ForgetPeer empties it.
+    Fixture g;
+    for (int64_t peer = 1000; peer < 1200; ++peer) g.book.Admit(forged, peer, false, false, t);
+    size_t queued = 0;
+    for (size_t i = 0; i < PosRoundBook::WAITING_PER_PEER + 5; ++i) {
+        PosVote v = g.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 4);
+        v.block = ArithToUint256(arith_uint256(i + 1));
+        const V verdict = g.book.Admit(v, 7, true, false, t);
+        queued += verdict == V::QUEUED;
+    }
+    BOOST_CHECK_EQUAL(queued, PosRoundBook::WAITING_PER_PEER);
+    g.book.ForgetPeer(7);
+    BOOST_CHECK_EQUAL(g.book.WaitingCount(), 0u);
+    BOOST_CHECK(g.book.DrainWaiting(t + 1001, nullptr).empty());
+}
+
+// The known committee addresses: 24 hours from the last valid message, a
+// manual connection known whatever the book says, at most CAP kept.
+BOOST_AUTO_TEST_CASE(round_committee_address_book)
+{
+    PosCommitteeAddressBook b;
+    const int64_t t = 100000;
+    BOOST_CHECK(!b.Known("10.0.0.1", t));
+    b.Note("10.0.0.1", t);
+    BOOST_CHECK(b.Known("10.0.0.1", t + PosCommitteeAddressBook::WINDOW_S));
+    BOOST_CHECK(!b.Known("10.0.0.1", t + PosCommitteeAddressBook::WINDOW_S + 1));
+    BOOST_CHECK(PosCommitteeAddressBook::KnownPeer(true, b, "10.0.0.9", t));
+    BOOST_CHECK(!PosCommitteeAddressBook::KnownPeer(false, b, "10.0.0.9", t));
+    BOOST_CHECK(PosCommitteeAddressBook::KnownPeer(false, b, "10.0.0.1", t));
+    // The cap: the oldest goes when nothing has expired.
+    PosCommitteeAddressBook c;
+    for (size_t i = 0; i < PosCommitteeAddressBook::CAP; ++i) c.Note("a" + std::to_string(i), t + (int64_t)i);
+    BOOST_CHECK_EQUAL(c.Size(), PosCommitteeAddressBook::CAP);
+    c.Note("new", t + 5000);
+    BOOST_CHECK_EQUAL(c.Size(), PosCommitteeAddressBook::CAP);
+    BOOST_CHECK(!c.Known("a0", t + 5000));
+    BOOST_CHECK(c.Known("a1", t + 5000));
+    BOOST_CHECK(c.Known("new", t + 5000));
+    // Past the window, the expired go first.
+    c.Note("later", t + PosCommitteeAddressBook::WINDOW_S + 5000);
+    BOOST_CHECK(c.Size() < PosCommitteeAddressBook::CAP);
 }
 
 // Inventories and fetches by id; pruning by height.

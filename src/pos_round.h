@@ -33,9 +33,14 @@
 //
 // Failed verifications share one budget: 200 a second for the node, 10 per 10 s
 // for one peer. A peer whose share is spent is disconnected; a bad signature
-// disconnects at once a peer that is not a known committee address (one that
-// relayed a valid committee message in the last 24 hours, or that its operator
-// configured), and costs a known one 10 misbehaviour points.
+// (at step 5 or 6) disconnects at once a peer that is not a known committee
+// address (one that relayed a valid committee message in the last 24 hours, or
+// that its operator configured), and costs a known one 10 misbehaviour points.
+// While the node's budget is spent, a vote that needs a verification waits: a
+// known peer's is queued (per peer, bounded), and the queues are served round-
+// robin once the budget frees, peers that sent a valid committee message in the
+// last 10 minutes first; an unknown peer is disconnected. Every time here is a
+// steady clock's: a step of the wall clock moves no window.
 
 #ifndef BITCOIN_POS_ROUND_H
 #define BITCOIN_POS_ROUND_H
@@ -46,6 +51,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <functional>
 #include <ios>
 #include <map>
@@ -138,6 +144,15 @@ public:
         EVIDENCE,   //!< a second valid vote in a filed slot: relay the pair once, never counted
         PENALIZE,   //!< provably malformed, or a bad signature from a known committee address: 10 points
         DISCONNECT, //!< a bad signature from an unknown peer, or a peer past its failed-verification share
+        QUEUED,     //!< the node's budget is spent: kept to be verified when it frees (DrainWaiting)
+    };
+
+    //! A vote waiting for the budget, with what its admission needs.
+    struct Waiting {
+        PosVote vote;
+        int64_t peer{-1};
+        bool known{false};
+        bool fetched{false};
     };
 
     struct View {
@@ -152,8 +167,15 @@ public:
 
     /** Admit a vote from `peer` (any id; -1 for one this node made itself).
      *  `known` says the peer is a known committee address; `fetched` that the
-     *  vote came through getposmsgs, which lifts the lower edge of the window. */
+     *  vote came through getposmsgs, which lifts the lower edge of the window.
+     *  `now_ms` is a steady clock's. */
     Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms);
+    /** Verify waiting votes while the budget allows: one per peer per pass,
+     *  peers for which `recent` holds first. Each is admitted again from step 1
+     *  (its parent or round may have gone meanwhile); returns each with its
+     *  verdict, never QUEUED. */
+    std::vector<std::pair<Waiting, Verdict>> DrainWaiting(int64_t now_ms, const std::function<bool(int64_t)>& recent);
+    size_t WaitingCount() const { return m_waiting_total; }
 
     /** The seats behind `block` among the filed votes of (height, parent, round,
      *  kind), each BLS key counting its canonical holder's seats once. */
@@ -172,6 +194,14 @@ public:
     /** Forget the votes and evidence of (height, parent): another parent became
      *  the active one. The failed-verification budget is kept. */
     void DropParent(uint32_t height, const uint256& parent);
+    /** Forget every vote and evidence (no height is scheduled any more). */
+    void Clear();
+    /** A peer is gone: its failure times and its waiting votes go. */
+    void ForgetPeer(int64_t peer);
+    /** Trim every peer's failure window (the peers that never return too). */
+    void Expire(int64_t now_ms);
+    /** How many peers have failure times kept (for tests). */
+    size_t FailedPeers() const { return m_failed_peer.size(); }
 
     /** Failed verifications counted in the last second (for tests and RPC). */
     size_t FailedLastSecond(int64_t now_ms);
@@ -179,6 +209,8 @@ public:
     static constexpr size_t FAILED_PER_SECOND = 200;
     static constexpr size_t FAILED_PER_PEER = 10;
     static constexpr int64_t FAILED_PEER_WINDOW_MS = 10000;
+    static constexpr size_t WAITING_PER_PEER = 256;
+    static constexpr size_t WAITING_TOTAL = 4096;
 
 private:
     using Slot = std::tuple<std::vector<unsigned char>, uint32_t, uint256, uint32_t, uint8_t>;
@@ -188,8 +220,11 @@ private:
     };
     //! Whether a verification may be spent for `peer` now; sets `cut` when the
     //! peer must be disconnected rather than served.
-    bool MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut);
+    bool MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut, bool& spent);
     void NoteFailure(int64_t peer, int64_t now_ms);
+    bool GlobalSpent(int64_t now_ms);
+    //! Steps 1 to 6; `spent` reports that the node's budget stopped it.
+    Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, bool& spent);
 
     View m_view;
     std::map<Slot, Filed> m_filed;
@@ -198,6 +233,30 @@ private:
     std::map<uint256, Slot> m_evidence_by_id;
     std::deque<int64_t> m_failed;                          //!< failure times, the last second
     std::map<int64_t, std::deque<int64_t>> m_failed_peer;  //!< failure times per peer, the last 10 s
+    std::map<int64_t, std::deque<Waiting>> m_waiting;      //!< votes waiting for the budget, per peer
+    size_t m_waiting_total{0};
+};
+
+/** The addresses known as committee addresses: each relayed a valid committee
+ *  message within the last 24 hours (steady seconds). At most CAP are kept;
+ *  a new one past it first drops the expired, then the oldest. */
+class PosCommitteeAddressBook
+{
+public:
+    static constexpr int64_t WINDOW_S = 24 * 60 * 60;
+    static constexpr size_t CAP = 4096;
+    bool Known(const std::string& addr, int64_t now_s) const;
+    /** A peer is known when its operator connected it by hand, or when its
+     *  address is in the book. */
+    static bool KnownPeer(bool manual, const PosCommitteeAddressBook& book, const std::string& addr, int64_t now_s)
+    {
+        return manual || book.Known(addr, now_s);
+    }
+    void Note(const std::string& addr, int64_t now_s);
+    size_t Size() const { return m_seen.size(); }
+
+private:
+    std::map<std::string, int64_t> m_seen;
 };
 
 /** What a node serves of round messages, and how fast (§13): a posround
@@ -219,6 +278,9 @@ public:
      *  or nullopt when it is no longer held (dropped, no answer). */
     std::vector<std::pair<int64_t, uint256>> DrainDeferred(int64_t now_ms, const std::function<std::optional<size_t>(const uint256&)>& size_of);
     void ForgetPeer(int64_t peer);
+    /** Drop the state of peers with nothing left in any window. */
+    void Expire(int64_t now_ms);
+    size_t Peers() const { return m_peer.size(); }
 
     static constexpr int64_t PEER_WINDOW_MS = 10000;
     static constexpr size_t INV_PER_SECOND = 20;
