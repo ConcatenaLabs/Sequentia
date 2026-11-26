@@ -557,6 +557,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.numbers_and_absent_records()
         self.deep_64_byte()
         self.refund_with_a_proof()
+        self.descendants_follow()
         self.only_tightens()
 
     def neg_floor(self):
@@ -4385,6 +4386,144 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         pool = node.getrawmempool()
         assert c.hash in pool and r.hash not in pool
         assert self.mined_in(c.hash, self.mine(1)[0])
+
+    # ---------------------------------------------- a claim's descendants follow
+    def anyone_leaf_coin_spk(self):
+        leaf = CScript([OP_1])
+        tap = taproot_construct(NUMS, [("t", leaf)])
+        return tap
+
+    def spend_anyone(self, tap, txid, n, value, spk, fee=3000):
+        asset = CTxOutAsset(b"\x01" + bytes.fromhex(self.asset)[::-1])
+        t = CTransaction()
+        t.nVersion = 2
+        t.vin.append(CTxIn(COutPoint(int(txid, 16), n), nSequence=SEQ_NONFINAL_RBF))
+        t.vout.append(CTxOut(CTxOutValue(value - fee), spk, asset))
+        t.vout.append(CTxOut(CTxOutValue(fee), b"", asset))
+        t.wit.vtxinwit.append(CTxInWitness())
+        t.wit.vtxoutwit = [CTxOutWitness() for _ in t.vout]
+        leaf = tap.leaves["t"]
+        t.wit.vtxinwit[0].scriptWitness.stack = [bytes(leaf.script), bytes([leaf.version + tap.negflag]) +
+                                                 tap.internal_pubkey + leaf.merklebranch]
+        t.rehash()
+        return t
+
+    def descendants_follow(self):
+        self.step("N63 (CB3 R2, RV105 F2) a re-attached claim brings back what spent its outputs: a child and a "
+                  "grandchild of its block; a plain transaction between two claims; a displaced claim's child")
+        self.descendants_of_its_block()
+        self.descendants_between_claims()
+        self.descendants_of_a_displaced_claim()
+
+    def descendants_of_its_block(self):
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        pool = lambda: set(node.getrawmempool())
+        # (1) Fill, child and grandchild in one block; Bitcoin replaces the payment's block and mines the
+        # payment again.
+        t1 = self.anyone_leaf_coin_spk()
+        t2 = self.anyone_leaf_coin_spk()
+        lock = self.fresh_lock(deadline_in=40)
+        ptx, pr, vout = self.paid(lock)
+        c = self.claim(lock, pr["record"], vout, out_spk=bytes(t1.scriptPubKey))
+        k1 = self.spend_anyone(t1, c.hash, 0, c.vout[0].nValue.getAmount(), bytes(t2.scriptPubKey))
+        k2 = self.spend_anyone(t2, k1.hash, 0, k1.vout[0].nValue.getAmount(), self.own_spk())
+        for t in (c, k1, k2):
+            node.sendrawtransaction(t.serialize().hex())
+        blk = self.mine(1)[0]
+        assert all(self.mined_in(t.hash, blk) for t in (c, k1, k2))
+        b.invalidateblock(pr["blockhash"])
+        self.btc_mine(2)
+        self.wait_for(lambda: node.getblockheader(blk)["confirmations"] < 0, "the block is disconnected")
+        self.mine_anchored(b.getblockcount())
+        self.wait_for(lambda: c.hash in pool(), "the claim re-attached", timeout=30)
+        time.sleep(2.2)
+        got = pool()
+        self.log.info("    (1) back with the claim: child %s, grandchild %s", k1.hash in got, k2.hash in got)
+        assert k1.hash in got and k2.hash in got, "the claim came back without its descendants"
+        blk = self.mine(1)[0]
+        assert all(self.mined_in(t.hash, blk) for t in (c, k1, k2))
+        self.results.append((self.current + " (1)", "claim, child and grandchild back in the mempool after the "
+                             "re-attachment and mined in one block"))
+
+    def descendants_between_claims(self):
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        # (2) C1 -> T -> C3: T, a plain transaction, makes C3's lock. Both payments in one Bitcoin block.
+        first = self.fresh_lock(deadline_in=40)
+        third = self.new_lock(first["amount"], first["floor"], first["deadline"], first["refund_at"], asset_amount=1)
+        self.mine(1)
+        p1 = self.pay(first["addr"], first["amount"])
+        p3 = self.pay(third["addr"], third["amount"])
+        bh = self.btc_mine(1)[0]
+        self.mine_anchored(b.getblockheader(bh)["height"])
+        t1 = self.anyone_leaf_coin_spk()
+        c1 = self.claim(first, self.proof_for(p1, first["C"], bh)["record"], self.vout_paying(p1, first["addr"], bh),
+                        out_spk=bytes(t1.scriptPubKey))
+        node.sendrawtransaction(c1.serialize().hex())
+        assert self.mined_in(c1.hash, self.mine(1)[0])
+        T = self.spend_anyone(t1, c1.hash, 0, c1.vout[0].nValue.getAmount(), bytes(third["tap"].scriptPubKey))
+        node.sendrawtransaction(T.serialize().hex())
+        assert self.mined_in(T.hash, self.mine(1)[0])
+        third.update(txid=T.hash, vout=0, txout=T.vout[0], asset_amount=T.vout[0].nValue.getAmount())
+        third["C"] = self.lock_coin_anchor(third)
+        c3 = self.claim(third, self.proof_for(p3, third["C"], bh)["record"], self.vout_paying(p3, third["addr"], bh))
+        node.sendrawtransaction(c3.serialize().hex())
+        assert self.mined_in(c3.hash, self.mine(1)[0])
+        tip = node.getbestblockhash()
+        forgotten_before = len(self.debug_lines(node, "no longer waits"))
+        b.invalidateblock(bh)
+        self.btc_mine(2)
+        self.wait_for(lambda: node.getblockheader(tip)["confirmations"] < 0, "the three blocks are disconnected")
+        self.mine_anchored(b.getblockcount())
+        mined = lambda t: self.known(t) and node.getrawtransaction(t.hash, True).get("confirmations", 0) > 0
+        blocks = 0
+        while not all(mined(t) for t in (c1, T, c3)):
+            if blocks >= 12:
+                break
+            time.sleep(2.2)
+            self.mine(1)
+            blocks += 1
+        state = {name: mined(t) for name, t in (("C1", c1), ("T", T), ("C3", c3))}
+        forgotten = [line for line in self.debug_lines(node, "no longer waits")[forgotten_before:] if c3.hash in line]
+        self.log.info("    (2) after %d blocks: %s; C3 forgotten: %s", blocks, state, bool(forgotten))
+        assert all(state.values()), "C1 -> T -> C3 did not come back whole: %s" % state
+        assert_equal(forgotten, [])
+        self.results.append((self.current + " (2)", "C1, T and C3 back and mined in %d blocks, none forgotten" % blocks))
+
+    def descendants_of_a_displaced_claim(self):
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        pool = lambda: set(node.getrawmempool())
+        # (3) A claim displaced by the block that mined the refund, with a pooled child: both return when
+        # that block is undone.
+        lock = self.fresh_lock(deadline_in=2, margin=0)
+        ptx, pr, vout = self.paid(lock)
+        t1 = self.anyone_leaf_coin_spk()
+        claim = self.claim(lock, pr["record"], vout, out_spk=bytes(t1.scriptPubKey))
+        node.sendrawtransaction(claim.serialize().hex())
+        child = self.spend_anyone(t1, claim.hash, 0, claim.vout[0].nValue.getAmount(), self.own_spk())
+        refund = self.refund(lock)
+        self.btc_mine(max(0, lock["refund_at"] - b.getblockcount()))
+        while self.anchor_of(node.getbestblockhash()) < lock["refund_at"]:
+            self.force([])
+        first_at = self.first_anchored_at(lock["refund_at"])
+        while node.getblockcount() < first_at + FLOOR_DEPTH - 1:
+            self.force([])
+        node.sendrawtransaction(child.serialize().hex())
+        assert claim.hash in pool() and child.hash in pool()
+        blk = self.force([refund])
+        assert claim.hash not in pool() and child.hash not in pool()
+        node.invalidateblock(blk)
+        self.wait_for(lambda: claim.hash in pool(), "the displaced claim back in the mempool", timeout=20)
+        time.sleep(1.2)
+        self.log.info("    (3) the displaced claim is back; its child: %s", child.hash in pool())
+        assert child.hash in pool(), "the displaced claim came back without its child"
+        mined_blk = self.mine(1)[0]
+        assert self.mined_in(claim.hash, mined_blk) and self.mined_in(child.hash, mined_blk)
+        # This node invalidated a block its peer still holds: one more block makes its branch the longer.
+        self.mine(1)
+        self.results.append((self.current + " (3)", "the displaced claim and its pooled child back and mined together"))
 
     def only_tightens(self):
         self.step("N16 the rule only tightens: a node without it accepts every block, and accepts a claim without proof that this node refuses")

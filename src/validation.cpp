@@ -498,6 +498,11 @@ struct BtcPayPending {
     //! returns if the block leaves the chain; tried only when every coin it
     //! spends is unspent. It keeps the displaced rank for as long as it waits.
     bool displaced_by_block{false};
+    //! The transactions that spent its outputs when it was held (from the
+    //! disconnected blocks and the mempool), parents before children: put back
+    //! through the mempool's checks once the claim is re-attached (6.3).
+    std::vector<CTransactionRef> dependents;
+    int64_t dependents_vsize{0};
 };
 static std::map<uint256, BtcPayPending> g_btcpay_pending GUARDED_BY(g_btcpay_pending_mutex);
 //! (rank, order) -> txid: the lowest is dropped first.
@@ -514,6 +519,8 @@ static std::pair<double, uint64_t> BtcPayRankOf(const BtcPayPending& p)
     return {p.displaced_by_block ? BTCPAY_DISPLACED_RANK : p.rate, p.order};
 }
 static uint64_t g_btcpay_pending_next GUARDED_BY(g_btcpay_pending_mutex) = 0;
+//! Every dependent held, and the waiting claim it depends on.
+static std::map<uint256, uint256> g_btcpay_dependent_of GUARDED_BY(g_btcpay_pending_mutex);
 
 static BtcPayKey BtcPaymentKey(const CTransaction& tx)
 {
@@ -597,7 +604,8 @@ static void BtcPaymentForget(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(g_btc
 static void BtcPayEnforcePendingCaps() EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_pending_mutex)
 {
     while (!g_btcpay_pending_by_rate.empty() &&
-           (g_btcpay_pending_by_rate.size() > BtcPayMaxWaiting() || g_btcpay_pending_bytes > BtcPayPendingCaps().bytes)) {
+           (g_btcpay_pending_by_rate.size() + g_btcpay_dependent_of.size() > BtcPayMaxWaiting() ||
+            g_btcpay_pending_bytes > BtcPayPendingCaps().bytes)) {
         const auto lowest = g_btcpay_pending_by_rate.begin();
         LogPrint(BCLog::MEMPOOL, "BtcPayment: %s dropped from the waiting set (%.3f per vB): %u claims, %d bytes wait\n",
                  lowest->second.ToString(), lowest->first.first, (unsigned)g_btcpay_pending_by_rate.size(), g_btcpay_pending_bytes);
@@ -764,6 +772,10 @@ static void BtcPaymentNotWaiting(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(g
     auto it = g_btcpay_pending.find(txid);
     if (it == g_btcpay_pending.end()) return;
     g_btcpay_pending_by_rate.erase(BtcPayRankOf(it->second));
+    for (const CTransactionRef& d : it->second.dependents) {
+        g_btcpay_dependent_of.erase(d->GetHash());
+        g_btcpay_pending_bytes -= BtcPayTxBytes(d) + BTCPAY_PENDING_ENTRY_BYTES;
+    }
     g_btcpay_pending.erase(it);
     g_btcpay_pending_bytes -= BTCPAY_PENDING_ENTRY_BYTES;
     if (auto v = g_btcpay_variants.find(txid); v != g_btcpay_variants.end()) {
@@ -862,6 +874,88 @@ static void BtcPaymentNotePending(const CTransactionRef& tx, bool displaced = fa
 static void BtcPaymentNoteDisplaced(const CTransactionRef& tx)
 {
     BtcPaymentNotePending(tx, /*displaced=*/true);
+}
+
+//! Whether `txid` waits for re-attachment.
+static bool BtcPaymentIsWaiting(const uint256& txid)
+{
+    LOCK(g_btcpay_pending_mutex);
+    return g_btcpay_pending.count(txid) > 0;
+}
+
+//! Keep `tx`, which spends an output of the waiting claim `root` (or of one of
+//! its dependents), to be put back once `root` is re-attached. Within the
+//! mempool's own descendant limits, which the put-back applies again, and
+//! counted against the waiting set's limits: these transactions ride in the
+//! same disconnected blocks as the claim, whose block space sizes the set.
+//! Returns whether it is kept.
+static bool BtcPaymentNoteDependent(const uint256& root, const CTransactionRef& tx)
+{
+    const int64_t max_count = gArgs.GetIntArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT) - 1;
+    const int64_t max_vsize = gArgs.GetIntArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT) * 1000;
+    const int64_t vsize = BtcPayTxVsize(*tx);
+    LOCK(g_btcpay_pending_mutex);
+    auto it = g_btcpay_pending.find(root);
+    if (it == g_btcpay_pending.end() || g_btcpay_dependent_of.count(tx->GetHash())) return false;
+    BtcPayPending& p = it->second;
+    if ((int64_t)p.dependents.size() >= max_count || p.dependents_vsize + vsize > max_vsize) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not kept to follow %s: past the descendant limits (%u, %d vB)\n",
+                 tx->GetHash().ToString(), root.ToString(), (unsigned)p.dependents.size(), p.dependents_vsize);
+        return false;
+    }
+    p.dependents.push_back(tx);
+    p.dependents_vsize += vsize;
+    g_btcpay_dependent_of.emplace(tx->GetHash(), root);
+    g_btcpay_pending_bytes += BtcPayTxBytes(tx) + BTCPAY_PENDING_ENTRY_BYTES;
+    LogPrint(BCLog::MEMPOOL, "BtcPayment: %s kept to follow %s back (%u dependent(s))\n", tx->GetHash().ToString(),
+             root.ToString(), (unsigned)p.dependents.size());
+    BtcPayEnforcePendingCaps();
+    return true;
+}
+
+//! The waiting claim a held dependent follows, if `txid` is one.
+static std::optional<uint256> BtcPaymentDependentRoot(const uint256& txid)
+{
+    LOCK(g_btcpay_pending_mutex);
+    const auto it = g_btcpay_dependent_of.find(txid);
+    if (it == g_btcpay_dependent_of.end()) return std::nullopt;
+    return it->second;
+}
+
+//! Once `txid` is back in the mempool: put its dependents back after it, through
+//! the mempool's checks and limits, parents before children, as a same-txid
+//! replacement does (AcceptToMemoryPool). One whose inputs the new branch spent
+//! is refused there.
+static void BtcPaymentRestoreDependents(CChainState& cs, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    std::list<CTransactionRef> rest;
+    {
+        LOCK(g_btcpay_pending_mutex);
+        auto it = g_btcpay_pending.find(txid);
+        if (it == g_btcpay_pending.end() || it->second.dependents.empty()) return;
+        for (const CTransactionRef& d : it->second.dependents) {
+            g_btcpay_dependent_of.erase(d->GetHash());
+            g_btcpay_pending_bytes -= BtcPayTxBytes(d) + BTCPAY_PENDING_ENTRY_BYTES;
+            rest.push_back(d);
+        }
+        it->second.dependents.clear();
+        it->second.dependents_vsize = 0;
+    }
+    const size_t total = rest.size();
+    for (bool progress = true; progress && !rest.empty();) {
+        progress = false;
+        for (auto d = rest.begin(); d != rest.end();) {
+            const MempoolAcceptResult back = AcceptToMemoryPool(cs, *d, GetTime(), /*bypass_limits=*/false, /*test_accept=*/false);
+            if (back.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+                d = rest.erase(d);
+                progress = true;
+            } else {
+                ++d;
+            }
+        }
+    }
+    LogPrint(BCLog::MEMPOOL, "BtcPayment: %u of %u dependent(s) of %s put back after it\n", (unsigned)(total - rest.size()),
+             (unsigned)total, txid.ToString());
 }
 
 static bool HasBtcPaymentRecords(const CTransaction& tx)
@@ -1357,11 +1451,47 @@ void CChainState::MaybeUpdateMempoolForReorg(
     // SEQUENTIA: a claim that cannot be valid where this reorganization ends
     // waits for re-attachment at once, without the mempool's checks (6.3).
     const bool divert = fAddToMempool && final_tip && m_params.GetConsensus().BtcPaymentActiveAt(final_tip->nHeight + 1);
+    // Claims are held only where the rule binds the next block: before its
+    // height a slot's bytes are ignored by consensus and mean nothing.
+    const CBlockIndex* judged_tip = final_tip ? final_tip : m_chain.Tip();
+    const bool btcpay_hold = fAddToMempool && judged_tip &&
+                             m_params.GetConsensus().BtcPaymentActiveAt(judged_tip->nHeight + 1);
     unsigned diverted = 0;
+    // A held claim's descendants follow it back (6.3): each transaction of the
+    // disconnected blocks refused only because a held claim (or a transaction
+    // kept to follow one) made its inputs, and the pooled descendants that
+    // removeRecursive takes with either. `root_of` maps each to its claim.
+    std::map<uint256, uint256> root_of;
+    unsigned followers = 0;
+    const auto keep_pooled_descendants = [&](const CTransaction& tx, const uint256& root) EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs) {
+        CTxMemPool::setEntries children, all;
+        for (uint32_t n = 0; n < tx.vout.size(); ++n) {
+            const auto next = m_mempool->mapNextTx.find(COutPoint(tx.GetHash(), n));
+            if (next == m_mempool->mapNextTx.end()) continue;
+            if (const auto e = m_mempool->GetIter(next->second->GetHash())) children.insert(*e);
+        }
+        for (CTxMemPool::txiter c : children) m_mempool->CalculateDescendants(c, all);
+        std::vector<CTxMemPool::txiter> ordered(all.begin(), all.end());
+        std::sort(ordered.begin(), ordered.end(), [](CTxMemPool::txiter x, CTxMemPool::txiter y) {
+            return x->GetCountWithAncestors() < y->GetCountWithAncestors();
+        });
+        for (CTxMemPool::txiter e : ordered) {
+            if (BtcPaymentNoteDependent(root, e->GetSharedTx())) {
+                root_of.emplace(e->GetTx().GetHash(), root);
+                ++followers;
+            }
+        }
+    };
+    const auto hold_claim = [&](const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs) {
+        BtcPaymentNotePending(tx);
+        if (!BtcPaymentIsWaiting(tx->GetHash())) return;
+        root_of[tx->GetHash()] = tx->GetHash();
+        keep_pooled_descendants(*tx, tx->GetHash());
+    };
     auto it = disconnectpool.queuedTx.get<insertion_order>().rbegin();
     while (it != disconnectpool.queuedTx.get<insertion_order>().rend()) {
         if (divert && HasBtcPaymentRecords(**it) && BtcPayProofAbove(**it, final_tip->m_anchor_height)) {
-            BtcPaymentNotePending(*it);
+            hold_claim(*it);
             m_mempool->removeRecursive(**it, MemPoolRemovalReason::REORG);
             ++diverted;
             ++it;
@@ -1374,8 +1504,25 @@ void CChainState::MaybeUpdateMempoolForReorg(
                     MempoolAcceptResult::ResultType::VALID) {
             // If the transaction doesn't make it in to the mempool, remove any
             // transactions that depend on it (which would now be orphans).
-            // SEQUENTIA: a bitcoin-payment claim is kept for re-attachment (6.3).
-            if (fAddToMempool && HasBtcPaymentRecords(**it)) BtcPaymentNotePending(*it);
+            // SEQUENTIA: a bitcoin-payment claim is kept for re-attachment (6.3),
+            // and a transaction spending what a held claim made follows it.
+            if (btcpay_hold && HasBtcPaymentRecords(**it)) {
+                hold_claim(*it);
+            } else if (btcpay_hold && !(*it)->IsCoinBase()) {
+                std::optional<uint256> root;
+                for (const CTxIn& in : (*it)->vin) {
+                    if (in.m_is_pegin) continue;
+                    if (const auto r = root_of.find(in.prevout.hash); r != root_of.end()) {
+                        root = r->second;
+                        break;
+                    }
+                }
+                if (root && BtcPaymentNoteDependent(*root, *it)) {
+                    root_of.emplace((*it)->GetHash(), *root);
+                    ++followers;
+                    keep_pooled_descendants(**it, *root);
+                }
+            }
             m_mempool->removeRecursive(**it, MemPoolRemovalReason::REORG);
         } else if (m_mempool->exists(GenTxid::Txid((*it)->GetHash()))) {
             vHashUpdate.push_back((*it)->GetHash());
@@ -1385,6 +1532,10 @@ void CChainState::MaybeUpdateMempoolForReorg(
     if (diverted) {
         LogPrint(BCLog::MEMPOOL, "BtcPayment: %u claim(s) of a disconnected block held for re-attachment: their proofs "
                  "link to anchors above %u, where this reorganization ends\n", diverted, final_tip->m_anchor_height);
+    }
+    if (followers) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %u transaction(s) spending what held claims made kept to follow them back\n",
+                 followers);
     }
     disconnectpool.queuedTx.clear();
     // AcceptToMemoryPool/addUnchecked all assume that new mempool entries have
@@ -6323,6 +6474,25 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
                 }
             }
         }
+        // Their pooled descendants follow them back (6.3), parents first.
+        std::map<uint256, std::vector<CTransactionRef>> btcpay_followers;
+        if (!btcpay_displaced.empty()) {
+            LOCK(m_mempool->cs);
+            for (const CTransactionRef& tx : btcpay_displaced) {
+                const auto e = m_mempool->GetIter(tx->GetHash());
+                if (!e) continue;
+                CTxMemPool::setEntries all;
+                m_mempool->CalculateDescendants(*e, all);
+                std::vector<CTxMemPool::txiter> ordered;
+                for (CTxMemPool::txiter d : all) {
+                    if (d != *e) ordered.push_back(d);
+                }
+                std::sort(ordered.begin(), ordered.end(), [](CTxMemPool::txiter x, CTxMemPool::txiter y) {
+                    return x->GetCountWithAncestors() < y->GetCountWithAncestors();
+                });
+                for (CTxMemPool::txiter d : ordered) btcpay_followers[tx->GetHash()].push_back(d->GetSharedTx());
+            }
+        }
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight, pindexNew);
         disconnectpool.removeForBlock(blockConnecting.vtx);
         for (const CTransactionRef& tx : btcpay_displaced) {
@@ -6330,6 +6500,9 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
             LogPrint(BCLog::MEMPOOL, "BtcPayment: %s displaced by block %s, held for re-attachment\n",
                      tx->GetHash().ToString(), pindexNew->GetBlockHash().ToString());
             BtcPaymentNoteDisplaced(tx);
+            for (const CTransactionRef& d : btcpay_followers[tx->GetHash()]) {
+                if (!m_mempool->exists(GenTxid::Txid(d->GetHash()))) BtcPaymentNoteDependent(tx->GetHash(), d);
+            }
         }
         for (const CTransactionRef& tx : btcpay_lost_other) {
             if (btcpay_seen_lock.count(tx->GetHash()) || m_mempool->exists(GenTxid::Txid(tx->GetHash()))) continue;
@@ -10156,6 +10329,7 @@ bool TrySubmit(CChainState& cs, const CTransactionRef& tx, const uint256& txid, 
     const MempoolAcceptResult res = AcceptToMemoryPool(cs, tx, GetTime(), /*bypass_limits=*/false, /*test_accept=*/false);
     if (res.m_result_type == MempoolAcceptResult::ResultType::VALID) {
         LogPrintf("BtcPayment: re-attached %s proof to %s\n", what, txid.ToString());
+        BtcPaymentRestoreDependents(cs, txid);
         return true;
     }
     LogPrint(BCLog::MEMPOOL, "BtcPayment: re-attach of %s (%s proof) refused: %s\n", txid.ToString(), what,
@@ -10478,7 +10652,11 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             for (const auto& [txid, p] : g_btcpay_pending) {
                 held.emplace_back(txid, p.locks);
                 if (!p.displaced_by_block) {
+                    // So do the transactions kept to follow it back: a claim
+                    // whose lock a plain transaction in the middle of a chain
+                    // makes waits with the claim that transaction follows.
                     may_return.insert(txid);
+                    for (const CTransactionRef& d : p.dependents) may_return.insert(d->GetHash());
                     continue;
                 }
                 std::vector<COutPoint>& others = displaced[txid];
@@ -10675,6 +10853,8 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             if (auto t = a.tried.find(txid); t != a.tried.end() && t->second == state) continue;
             ++worked;
             if (WITH_LOCK(pool.cs, return pool.exists(GenTxid::Txid(txid)))) {
+                // Someone else submitted it: its dependents follow it as well.
+                WITH_LOCK(cs_main, BtcPaymentRestoreDependents(cs, txid));
                 LOCK(g_btcpay_pending_mutex);
                 BtcPaymentNotWaiting(txid);
                 pending.erase(txid);

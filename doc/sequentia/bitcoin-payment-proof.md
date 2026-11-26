@@ -667,11 +667,25 @@ and is lost if both stay offline until the refund is valid.
   a reorganization, and each claim that a connected block displaced from the
   mempool by spending its lock coin (the block that mined the refund, say),
   keyed by transaction id, with the variants of section 6.2, in a waiting set.
-  A lock coin here is any coin the claim spends with a record. A pooled claim
+  A claim here is a spend whose script read a payment proof; a lock coin is any
+  coin the claim spends with a record. A refund, which reads only a floor, is not
+  held when a block mining the claim displaces it: no deadline runs against it
+  (a floor met on a branch stays met there), and its owner's wallet or the cancel
+  service resubmits it as any conflicted transaction. A pooled claim
   that a block displaced by spending only another coin it spends (its fee
   input, say) is not held: its lock coins stay unspent, so they cannot show
   when that block leaves the chain, and it can never be mined while that block
-  stands. The set is:
+  stands. Nothing is held while the rule is not active for the next block. **A
+  claim's descendants follow it:** each transaction that spent its outputs when
+  it was held, from the disconnected blocks or the mempool (and their own
+  descendants), is kept with it, within the mempool's descendant limits
+  (`-limitdescendantcount`, `-limitdescendantsize`) and counted against the
+  set's limits, and is put back through the mempool's checks, parents first,
+  once the claim is back in the mempool. A buyer's onward spend therefore returns
+  with its claim, and a plain transaction between two claims of a chain (a
+  claim, a spend of its output making the next lock, that lock's claim) waits
+  with them rather than leaving the second claim's lock coin unmade for good. The
+  set is:
   - **as large as the disconnected blocks can make it.** Claims of an
     attacker's own that nobody can complete (they prove its own Bitcoin
     transaction, which it double-spends) ride in the very blocks the
@@ -739,7 +753,9 @@ and is lost if both stay offline until the refund is valid.
   (section 8.5), which is the guarantee.
 
   The work runs on its own thread, beside the anchor watcher and never on its
-  path, so nothing it does delays an anchor-driven reorganization:
+  path. It takes the chain lock for one step at a time (a submission, an
+  input's check, a chunk of the sweep), so an anchor-driven reorganization waits
+  at most for the step under way:
   - held claims that may still complete are tried before those that cannot,
     and each group highest fee per virtual byte first, displaced claims among
     the others by their fee: the fee orders the tries, never the evictions. A
