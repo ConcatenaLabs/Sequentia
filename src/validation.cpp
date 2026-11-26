@@ -3918,7 +3918,9 @@ bool CheckTemplateTxScripts(const CTransaction& tx, const CCoinsViewCache& view,
 {
     AssertLockHeld(cs_main);
     const unsigned int flags = NextBlockPolicyScriptFlags(tip, params);
-    PrecomputedTransactionData txdata;
+    // ELEMENTS: a taproot signature hash commits to the genesis block, so the
+    // precomputed data needs it, as the mempool's own (MemPoolAccept::Workspace).
+    PrecomputedTransactionData txdata(Params().HashGenesisBlock());
     return CheckInputScripts(tx, state, view, flags, /*cacheSigStore=*/false, /*cacheFullScriptStore=*/false, txdata);
 }
 
