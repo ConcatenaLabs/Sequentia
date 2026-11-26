@@ -10,12 +10,18 @@ valve-eligible block (the escape form, uncertified). Here both are signed for
 real (the test-only signposroundcert) and connected:
 
   * at N, a quorum form connects and is certified: in the header, as the
-    active tip, and final after the window. An escape form on the same block is
-    refused: its anchor is not three Bitcoin blocks past its parent's.
+    active tip, and final after the window. Its signers leave out the member
+    of the bitfield's last byte, which is then all zero and still sent: the
+    bitfield is one bit per member, rounded up to whole bytes. An escape form
+    on the same block is refused: its anchor is not three Bitcoin blocks past
+    its parent's.
   * at N + 1, after the parent chain moves three blocks, an escape form signed
     by every seat connects and stays uncertified (it never certifies, whatever
     its seats) and not final. A node that asks a longer median-time gap refuses
     it (bad-pos-escape-stall-too-soon).
+  * a header for that block arrives first with a quorum form whose aggregate is
+    garbage: it is held in the index, but the escape body connects and is
+    served as it is, never covered by that header.
   * a quorum form for that block arrives as a certificate message: it replaces
     the escape form (even with fewer seats) and the block is certified and
     final. An escape form arriving for a block held with the quorum form
@@ -24,6 +30,8 @@ real (the test-only signposroundcert) and connected:
     connected first, holds the escape form: a fresh node that syncs only from
     it holds the quorum form. Both keep their answers across a restart.
   * the chain reorganizes below N and back: every answer is the same again.
+  * a reindex reads the stored bodies only: the block is the escape form again,
+    uncertified, until the quorum form reaches the node once more.
 
 Topology: node0 = the parent ("Bitcoin") chain; node1 builds every block with
 nothing scheduled, so its blocks carry the bitfield certificate, and signs the
@@ -42,6 +50,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
 
 N = 3
+COMMITTEE = 9
 PARENT_BLOCK_SECONDS = 600
 PARENT_WARMUP_BLOCKS = 12
 WINDOW_MS = 3000
@@ -70,6 +79,30 @@ class msg_poscert:
         return "msg_poscert(%d bytes)" % len(self.payload)
 
 
+class msg_rawheaders:
+    """A `headers` message carrying one already-serialized header."""
+    msgtype = b"headers"
+
+    def __init__(self, header=b""):
+        self.header = header
+
+    def serialize(self):
+        return b"\x01" + self.header + b"\x00"
+
+    def __repr__(self):
+        return "msg_rawheaders(%d bytes)" % len(self.header)
+
+
+def garbage_aggregate(header_hex):
+    """The header with one byte of its certificate's aggregate flipped. The solution
+    ends the header: <agg push 4c60 + 96> <bitfield push 02 + 2> <seats OP_n>."""
+    h = bytearray(bytes.fromhex(header_hex))
+    at = h.rfind(b"\x4c\x60")
+    assert_equal(len(h) - at, 2 + 96 + 3 + 1)
+    h[at + 2 + 10] ^= 0x01
+    return bytes(h)
+
+
 class CertPeer(P2PInterface):
     """A mock peer that sends certificates and fetches nothing."""
 
@@ -87,7 +120,7 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 4
-        self.stakers = [make_staker() for _ in range(4)]
+        self.stakers = [make_staker() for _ in range(COMMITTEE)]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -96,7 +129,7 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         args = [
             "-port=%d" % p2p_port(i), "-rpcport=%d" % rpc_port(i),
             "-validatepegin=0", "-anyonecanspendaremine=1", "-signblockscript=51",
-            "-con_pos=1", "-posvrf=1", "-posbls=1", "-pospubliccommittee=1", "-poscommitteesize=5",
+            "-con_pos=1", "-posvrf=1", "-posbls=1", "-pospubliccommittee=1", "-poscommitteesize=%d" % COMMITTEE,
             "-posslotinterval=1", "-con_max_block_sig_size=8000",
             "-con_blocksubsidy=0", "-initialfreecoins=1000000000000", "-con_connect_genesis_outputs=1",
             "-acceptnonstdtxn=1", "-par=1", "-posfinalitydelayms=%d" % WINDOW_MS,
@@ -145,7 +178,7 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
             parent.setmocktime(self.parent_time)
             self.generatetoaddress(parent, 1, addr, sync_fun=self.no_op)
 
-    def produce(self, signers=3):
+    def produce(self, signers=COMMITTEE - 1):
         """A block on node1's tip with a bitfield certificate; node1 then steps back to its parent,
         so that its registry is the parent's state for signing the round-bound forms."""
         node = self.nodes[1]
@@ -182,7 +215,6 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         MESSAGEMAP[b"poscert"] = msg_poscert
         _, producer, held, strict = self.nodes
         keys = [w for w, _ in self.stakers]
-        three = keys[:3]
 
         self.log.info("Below N: bitfield certificates, on every node")
         self.advance_parent(PARENT_WARMUP_BLOCKS)
@@ -200,16 +232,25 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         # Not valve-eligible: the parent chain has not moved since the parent.
         esc_b = self.sign(b_raw, "escape", 0, keys)
         assert_equal(held.submitblock(esc_b["hex"]), "bad-posround-escape-not-eligible")
-        q_b = self.sign(b_raw, "quorum", 0, three)
-        assert_equal((q_b["hash"], q_b["seats"], q_b["signers"]), (b, 3, 3))
+        # Every member but the one in the bitfield's last byte (member 8).
+        for absent in keys:
+            q_b = self.sign(b_raw, "quorum", 0, [k for k in keys if k != absent])
+            if q_b["bitfield"].endswith("00"):
+                break
+        else:
+            raise AssertionError("no member sits in the last byte")
+        signers = [k for k in keys if k != absent]
+        assert_equal((q_b["hash"], q_b["seats"], q_b["signers"], len(q_b["bitfield"])), (b, 8, 8, 4))
         producer.reconsiderblock(b)
         # The signatures were recorded before the RPC answered.
         recorded = [e for e in producer.getsigningrecord()["entries"] if e["kind"] == "precommit" and e["hash"] == b]
-        assert_equal(sorted(e["round"] for e in recorded), [0, 0, 0])
+        # (one entry per signer for every attempt above, each of round 0)
+        assert len(recorded) >= 8 and len(recorded) % 8 == 0, len(recorded)
+        assert all(e["round"] == 0 for e in recorded)
         for node in (held, strict):
             assert_equal(node.submitblock(q_b["hex"]), None)
             assert_equal(node.getbestblockhash(), b)
-            assert_equal(self.header(node, b), (True, True, 3))
+            assert_equal(self.header(node, b), (True, True, 8))
             assert_equal(self.tip_status(node, b), "active")
             assert_equal(node.getblock(b, 0), q_b["hex"])
         self.wait_until(lambda: held.getposfinality()["finalized_height"] == N, timeout=60)
@@ -220,34 +261,53 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         self.advance_parent(3)
         e, e_raw = self.produce()
         esc_e = self.sign(e_raw, "escape", 0, keys)
-        q_e = self.sign(e_raw, "quorum", 1, three)
+        q_e = self.sign(e_raw, "quorum", 1, signers)
         producer.reconsiderblock(e)
         assert held.getblockheader(b)["anchorheight"] == b_anchor
-        assert_equal(esc_e["seats"], 4)
+        assert_equal(esc_e["seats"], COMMITTEE)
         # node3 asks for a median-time gap the parent chain has not reached.
         assert_equal(strict.submitblock(esc_e["hex"]), "bad-pos-escape-stall-too-soon")
         assert_equal(strict.getbestblockhash(), b)
+        # A header relayed first, carrying a quorum form with a garbage aggregate
+        # (its leader signature is good, so it passes the header check).
+        garbage = garbage_aggregate(q_e["header"])
+        relay = held.add_p2p_connection(CertPeer())
+        relay.send_message(msg_rawheaders(garbage))
+        relay.sync_with_ping()
+        assert_equal(held.getblockheader(e, False), garbage.hex())
+        held.disconnect_p2ps()
         assert_equal(held.submitblock(esc_e["hex"]), None)
         assert_equal(held.getbestblockhash(), e)
         assert held.getblockheader(e)["anchorheight"] >= b_anchor + 3, "not valve-eligible"
-        # Four seats of four, and still uncertified: the form decides, not the count.
-        assert_equal(self.header(held, e), (False, True, 4))
+        # Every seat, and still uncertified: the form decides, not the count.
+        assert_equal(self.header(held, e), (False, True, COMMITTEE))
+        # The index holds the garbage header; the body connected and served is the
+        # escape form: a header never covers a stored body.
+        assert_equal(held.getblockheader(e, False), garbage.hex())
+        assert_equal(held.getblock(e, 0), esc_e["hex"])
+        # Connected again from the disk, the block is read back as stored too.
+        held.invalidateblock(e)
+        assert_equal(held.getbestblockhash(), b)
+        held.reconsiderblock(e)
+        self.wait_until(lambda: held.getbestblockhash() == e, timeout=30)
+        assert_equal(self.header(held, e), (False, True, COMMITTEE))
+        assert_equal(held.getblock(e, 0), esc_e["hex"])
         assert_equal(self.tip_status(held, e), "active")
         time.sleep(WINDOW_MS / 1000 + 2)
         assert_equal(held.getposfinality()["finalized_height"], N)
 
         self.log.info("A quorum form for the escape block arrives as a certificate: it replaces it")
         peer = held.add_p2p_connection(CertPeer())
-        with held.assert_debug_log(["certificate of %s (height %d) upgraded from 4 to 3 member(s), now certified" % (e, N + 1)]):
+        with held.assert_debug_log(["certificate of %s (height %d) upgraded from %d to 8 member(s), now certified" % (e, N + 1, COMMITTEE)]):
             peer.send_message(msg_poscert(bytes.fromhex(q_e["header"])))
-            self.wait_until(lambda: self.header(held, e) == (True, True, 3), timeout=30)
+            self.wait_until(lambda: self.header(held, e) == (True, True, 8), timeout=30)
         self.wait_until(lambda: held.getposfinality()["finalized_height"] == N + 1, timeout=60)
         assert_equal(held.getposfinality()["finalized_hash"], e)
         assert_equal(held.getblockheader(e, False), q_e["header"])
         # Never the reverse: an escape form for a block held with the quorum form.
         peer.send_message(msg_poscert(bytes.fromhex(esc_e["header"])))
         peer.sync_with_ping()
-        assert_equal(self.header(held, e), (True, True, 3))
+        assert_equal(self.header(held, e), (True, True, 8))
         assert_equal(held.getblockheader(e, False), q_e["header"])
         held.disconnect_p2ps()
 
@@ -255,8 +315,8 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         assert_equal(held.getblock(e, 0), q_e["hex"])
         self.restart_node(2, extra_args=self.anchored_args(2, True))
         assert_equal(held.getbestblockhash(), e)
-        assert_equal(self.header(held, e), (True, True, 3))
-        assert_equal(self.header(held, b), (True, True, 3))
+        assert_equal(self.header(held, e), (True, True, 8))
+        assert_equal(self.header(held, b), (True, True, 8))
         assert_equal(held.getblock(e, 0), q_e["hex"])
         # A fresh node that syncs only from it.
         self.stop_node(3)
@@ -265,11 +325,11 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         self.connect_nodes(3, 2)
         self.sync_blocks([held, strict])
         assert_equal(strict.getbestblockhash(), e)
-        assert_equal(self.header(strict, e), (True, True, 3))
+        assert_equal(self.header(strict, e), (True, True, 8))
         assert_equal(strict.getblock(e, 0), q_e["hex"])
         self.restart_node(3, extra_args=self.anchored_args(3, True))
-        assert_equal(self.header(strict, e), (True, True, 3))
-        self.disconnect_nodes(3, 2) if strict.getpeerinfo() else None
+        assert_equal(self.header(strict, e), (True, True, 8))
+        self.disconnect_nodes(3, 2)
 
         self.log.info("A reorganization below N and back")
         below = held.getblockhash(N - 1)
@@ -277,10 +337,22 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         assert_equal(held.getblockcount(), N - 2)
         held.reconsiderblock(below)
         self.wait_until(lambda: held.getbestblockhash() == e, timeout=30)
-        assert_equal(self.header(held, b), (True, True, 3))
-        assert_equal(self.header(held, e), (True, True, 3))
+        assert_equal(self.header(held, b), (True, True, 8))
+        assert_equal(self.header(held, e), (True, True, 8))
         assert_equal(held.getblock(e, 0), q_e["hex"])
         assert_equal(self.tip_status(held, e), "active")
+
+        self.log.info("A reindex reads the stored bodies: the escape form again, until the quorum form returns")
+        self.restart_node(2, extra_args=self.anchored_args(2, True) + ["-reindex"])
+        self.wait_until(lambda: held.getbestblockhash() == e, timeout=60)
+        assert_equal(self.header(held, e), (False, True, COMMITTEE))
+        assert_equal(held.getblock(e, 0), esc_e["hex"])
+        assert_equal(self.header(held, b), (True, True, 8))
+        peer = held.add_p2p_connection(CertPeer())
+        peer.send_message(msg_poscert(bytes.fromhex(q_e["header"])))
+        self.wait_until(lambda: self.header(held, e) == (True, True, 8), timeout=30)
+        assert_equal(held.getblock(e, 0), q_e["hex"])
+        held.disconnect_p2ps()
 
 
 if __name__ == '__main__':
