@@ -554,6 +554,8 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.displaced_rank_until_reattached()
         self.payment_fields()
         self.fixed_lot_take_back()
+        self.numbers_and_absent_records()
+        self.deep_64_byte()
         self.only_tightens()
 
     def neg_floor(self):
@@ -4176,6 +4178,143 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.log.info("    leaves: fill %d bytes, take-back %d bytes, CM1's take-back %d bytes",
                       len(self.lot_fill_leaf(U[0], s, price, feemax)), len(self.lot_back_leaf(U[0], s, price, key)),
                       len(self.lot_back_leaf(U[0], s, price, key, False)))
+
+    # ------------------------------------------------- script numbers, records
+    def numbers_and_absent_records(self):
+        self.step("N60 non-minimal script numbers at the opcodes that read one, each opcode without its record, "
+                  "a payment record on a segwit v0 input, a declared height that would overflow")
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        ptx = self.pay(self.bbuyer.getnewaddress(address_type="bech32"), 10000000)
+        bh = self.btc_mine(1)[0]
+        self.mine_anchored(b.getblockheader(bh)["height"])
+        nout = len(b.getrawtransaction(ptx, True, bh)["vout"])
+        read = [OP_INSPECTBTCPAYMENT, OP_2DROP]
+        UNKNOWN = "unknown error"
+        proof = lambda C: [self.proof_for(ptx, C, bh)["record"]]
+        cases = [
+            # OP_INSPECTBTCTX: the selector and the index, each minimal and not.
+            ("selector 0, minimal", read + [0, FIELD_OUTPUT, OP_INSPECTBTCTX, OP_2DROP, OP_DROP, OP_1], proof, None),
+            ("selector 0 as 0x00", read + [0, b"\x00", OP_INSPECTBTCTX, OP_2DROP, OP_DROP, OP_1], proof, UNKNOWN),
+            ("output index 0 as 0x00", read + [b"\x00", FIELD_OUTPUT, OP_INSPECTBTCTX, OP_2DROP, OP_DROP, OP_1], proof,
+             UNKNOWN),
+            ("input index 0 as 0x00", read + [b"\x00", FIELD_INPUT, OP_INSPECTBTCTX, OP_2DROP, OP_1], proof, UNKNOWN),
+            ("the count selector, minimal", read + [FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX, nout, OP_EQUAL], proof, None),
+            ("the count selector as 0x0300", read + [b"\x03\x00", OP_INSPECTBTCTX, OP_DROP, OP_1], proof, UNKNOWN),
+            ("selector 2 as 0x0200", read + [b"\x02\x00", OP_INSPECTBTCTX, OP_DROP, OP_1], proof, UNKNOWN),
+            # OP_CHECKANCHORHEIGHTVERIFY: its floor, minimal and not.
+            ("a floor of 5, minimal", [5, OP_CHECKANCHORHEIGHTVERIFY, OP_DROP, OP_1], [floor_record(5)], None),
+            ("a floor of 5 as 0x0500", [b"\x05\x00", OP_CHECKANCHORHEIGHTVERIFY, OP_DROP, OP_1], [floor_record(5)],
+             UNKNOWN),
+            # Each opcode without the record it reads.
+            ("OP_INSPECTBTCTX, empty slot", [FIELD_TXID, OP_INSPECTBTCTX, OP_DROP, OP_1], [], NO_PROOF),
+            ("OP_INSPECTBTCTX, a floor only", [FIELD_TXID, OP_INSPECTBTCTX, OP_DROP, OP_1], [floor_record(0)], NO_PROOF),
+            ("OP_INSPECTBTCTX count, empty slot", [FIELD_NUM_OUTPUTS, OP_INSPECTBTCTX, OP_DROP, OP_1], [], NO_PROOF),
+            ("OP_CHECKANCHORHEIGHTVERIFY, empty slot", [0, OP_CHECKANCHORHEIGHTVERIFY, OP_DROP, OP_1], [],
+             "No anchor floor on this input"),
+            ("OP_CHECKANCHORHEIGHTVERIFY, a proof only", [0, OP_CHECKANCHORHEIGHTVERIFY, OP_DROP, OP_1], proof,
+             "No anchor floor on this input"),
+            ("OP_INSPECTBTCPAYMENT, a floor only", [OP_INSPECTBTCPAYMENT, OP_2DROP, OP_1], [floor_record(0)], NO_PROOF),
+        ]
+        for label, ops, slot, expect in cases:
+            coin = self.tap_coin([("l", CScript(ops))])
+            t = self.tap_spend([(coin, "l", slot(coin["C"]) if callable(slot) else slot, [], None)],
+                               [(coin["value"] - 5000, self.own_spk()), (5000, b"")])
+            self.log.info("    %s", label)
+            if expect is None:
+                assert self.mined_in(t.hash, self.force([t]))
+                self.results.append((self.current + " (" + label + ")", "mined"))
+            else:
+                self.force([t], expect)
+        # A payment record on a segwit v0 input: the opcodes cannot run there, and the node checks the
+        # record all the same. A true one is valid in a block (relay refuses it: no opcode read it); a
+        # false one is refused for its own reason.
+        ws = CScript([OP_1])
+        wsh = CScript([0, hashlib.sha256(bytes(ws)).digest()])
+        for label, wrong in (("a true proof on a P2WSH input", False), ("a proof with a false coin anchor on a P2WSH input", True)):
+            txid = node.sendtoaddress(address=program_to_witness(0, wsh[2:]), amount=1, assetlabel=self.asset,
+                                      fee_asset_label=self.asset)
+            C = self.anchor_of(self.mine(1)[0])
+            t0 = tx_from_hex(node.getrawtransaction(txid))
+            n = [i for i, o in enumerate(t0.vout) if o.scriptPubKey == wsh][0]
+            asset = CTxOutAsset(b"\x01" + bytes.fromhex(self.asset)[::-1])
+            t = CTransaction()
+            t.nVersion = 2
+            t.vin.append(CTxIn(COutPoint(int(txid, 16), n), nSequence=SEQ_NONFINAL_RBF))
+            t.vout.append(CTxOut(CTxOutValue(100000000 - 5000), self.own_spk(), asset))
+            t.vout.append(CTxOut(CTxOutValue(5000), b"", asset))
+            t.wit.vtxinwit.append(CTxInWitness())
+            t.wit.vtxoutwit = [CTxOutWitness() for _ in t.vout]
+            t.wit.vtxinwit[0].peginWitness.stack = [self.proof_for(ptx, C + 1 if wrong else C, bh)["record"]]
+            t.wit.vtxinwit[0].scriptWitness.stack = [bytes(ws)]
+            t.rehash()
+            self.log.info("    %s", label)
+            if wrong:
+                self.force([t], "bad-btcpay-coin-anchor")
+            else:
+                assert_raises_rpc_error(-26, "Bitcoin payment record not read by any executed opcode",
+                                        node.sendrawtransaction, t.serialize().hex())
+                assert self.mined_in(t.hash, self.force([t]))
+                self.results.append((self.current + " (" + label + ")", "relay refused it, unread; a block took it"))
+        # A declared height whose sum with the links would pass 2^32 - 1. With headers that really
+        # link, such a sum cannot reach a recorded anchor: the links end at a real block, so the proven
+        # block is a real ancestor at the true height. The guard (validation.cpp, check 5) is refused
+        # with the same reason as any false height.
+        pr = self.proof_for(ptx, 0, bh, link=False)
+        self.btc_mine(1)
+        top = b.getblockhash(pr["height"] + 1)
+        links = [bytes.fromhex(b.getblockheader(top, False))]
+        self.mine_anchored(pr["height"] + 1)
+        coin = self.tap_coin([("l", CScript(read + [OP_1]))])
+        cs = hashlib.sha256(pr["coinbase"]).digest()
+        for label, h in (("declared height 2^32 - 1 with one link", 0xffffffff),
+                         ("declared height one above the true one, one link", pr["height"] + 1)):
+            record = payment_record(h, coin["C"], pr["header"], cs, pr["index"], pr["pbranch"], pr["cbranch"],
+                                    pr["payment"], links=links)
+            t = self.tap_spend([(coin, "l", [record], [], None)], [(coin["value"] - 5000, self.own_spk()), (5000, b"")])
+            self.log.info("    %s", label)
+            self.force([t], "bad-btcpay-not-in-anchor-chain")
+        record = payment_record(pr["height"], coin["C"], pr["header"], cs, pr["index"], pr["pbranch"], pr["cbranch"],
+                                pr["payment"], links=links)
+        t = self.tap_spend([(coin, "l", [record], [], None)], [(coin["value"] - 5000, self.own_spk()), (5000, b"")])
+        assert self.mined_in(t.hash, self.force([t]))
+
+    def deep_64_byte(self):
+        self.step("N61 a real 64-byte Bitcoin transaction in a real block: refused as a payment where it is, and as "
+                  "an inner node over an invented payment one level deeper")
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        coin = self.btc_seller_coins(1, 100000)[0]
+        raw = self.bseller.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], [{"data": "abcd"}])
+        signed = self.bseller.signrawtransactionwithwallet(raw)["hex"]
+        t64 = strip_btc_tx(bytes.fromhex(signed))
+        assert len(t64) == 64
+        assert_raises_rpc_error(-26, "tx-size-small", b.sendrawtransaction, signed)
+        # The block holds the coinbase, a filler and the 64-byte transaction, so it sits at index 2.
+        filler = self.bminer.sendtoaddress(self.bminer.getnewaddress(), 1)
+        bh = self.bminer.generateblock(self.bminer.getnewaddress(), [filler, signed])["hash"]
+        self.mine_anchored(b.getblockheader(bh)["height"])
+        lock = self.tap_coin([("l", CScript([OP_INSPECTBTCPAYMENT, OP_2DROP, OP_1]))])
+        txid64 = dsha(t64)[::-1].hex()
+        pr = self.proof_for(txid64, lock["C"], bh)
+        assert pr["index"] == 2 and len(pr["pbranch"]) == 2
+        spend = lambda record: self.tap_spend([(lock, "l", [record], [], None)],
+                                              [(lock["value"] - 5000, self.own_spk()), (5000, b"")])
+        self.log.info("    the 64-byte transaction proven where it is")
+        self.force([spend(pr["record"])], "bad-btcpay-tx-64-bytes")
+        # Too deep: read its 64 bytes as two child hashes and claim a payment X under the left one. The
+        # payment side holds only if dsha(X) equals those 32 bytes (4-byte version, 0x01 and 27 bytes of
+        # an existing transaction id): a second preimage, not built. Any parseable X therefore fails the
+        # merkle check first; the coinbase side would also need a 64-byte coinbase whose first 32 bytes
+        # are SHA256(s) for the `s` the record carries (28 fixed bytes of a SHA-256 output).
+        x = strip_btc_tx(bytes.fromhex(b.getrawtransaction(filler, False, bh)))
+        cs = hashlib.sha256(pr["coinbase"]).digest()
+        record = payment_record(pr["height"], lock["C"], pr["header"], cs, pr["index"] << 1, [t64[32:]] + pr["pbranch"],
+                                [bytes(32)] + pr["cbranch"], x, links=pr["links"])
+        self.log.info("    an invented payment one level under it")
+        self.force([spend(record)], "bad-btcpay-merkle")
+        self.results.append((self.current, "a real 64-byte payment refused where it is (bad-btcpay-tx-64-bytes); one "
+                             "level deeper the payment side needs a second preimage, refused bad-btcpay-merkle"))
 
     def only_tightens(self):
         self.step("N16 the rule only tightens: a node without it accepts every block, and accepts a claim without proof that this node refuses")
