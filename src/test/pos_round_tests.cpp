@@ -524,6 +524,28 @@ BOOST_AUTO_TEST_CASE(round_certificate_validity)
         d.sks[3] = d.sks[1];
         BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 1, 3})), "bad-posround-bitfield-duplicate");
         BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 2})), "ok:5"); // the rest of that committee is fine
+        // A lone bit for a key's holder that is not its canonical one is the same
+        // duplicate: members 1 and 3 hold one seat each, so member 1 (the lower
+        // index) is the key's holder, and a certificate may not name member 3.
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 2, 3})), "bad-posround-bitfield-duplicate");
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 1, 2})), "ok:6");
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::ESCAPE, 0, {3})), "bad-posround-bitfield-duplicate");
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::ESCAPE, 0, {1})), "ok:1");
+    }
+    // A five-seat member V and a one-seat member C registered with one key: V is
+    // the canonical holder. A certificate naming C with V's signature is refused
+    // even where its seats reach the quorum; the same naming V is accepted.
+    {
+        Committee d;
+        d.rc.seats = {3, 5, 2, 1};
+        d.rc.bls[3] = d.rc.bls[1];
+        d.sks[3] = d.sks[1];
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 2, 3})), "bad-posround-bitfield-duplicate");
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 1, 2})), "ok:10");
+        // A copier holding more seats than the key's registrant becomes its holder.
+        d.rc.seats = {3, 1, 2, 5};
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 1, 2})), "bad-posround-bitfield-duplicate");
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 2, 3})), "ok:10");
     }
     // A member with no registered key.
     {

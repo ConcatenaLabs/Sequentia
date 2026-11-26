@@ -2987,14 +2987,24 @@ int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& 
     if (cert.bitfield.size() != (committee.bls.size() + 7) / 8) { reason = "bad-posround-bitfield-length"; return -1; }
     std::vector<std::vector<unsigned char>> keys;
     std::set<std::vector<unsigned char>> named;
+    // Each BLS key's canonical holder: of the members registered with it, the
+    // one holding the most seats, ties by the lowest index. A vote belongs to
+    // its key, and counts its canonical holder's seats; a certificate may name
+    // only that holder, so tally and certificate always count the same seats.
+    std::map<std::vector<unsigned char>, size_t> holder;
+    for (size_t i = 0; i < committee.bls.size(); ++i) {
+        const auto [it, fresh] = holder.emplace(committee.bls[i], i);
+        if (!fresh && committee.seats[i] > committee.seats[it->second]) it->second = i;
+    }
     int seats = 0;
     for (size_t i = 0; i < committee.bls.size(); ++i) {
         if (!PosBitfieldTest(cert.bitfield, i)) continue;
         const std::vector<unsigned char>& bls = committee.bls[i];
         if (bls.size() != BLS_PK_SIZE) { reason = "bad-posround-member-unregistered"; return -1; }
         // One key, one signature, however many seats it holds: a key named by
-        // two bits would count its seats twice for one signature.
-        if (!named.insert(bls).second) { reason = "bad-posround-bitfield-duplicate"; return -1; }
+        // two bits would count its seats twice for one signature, and a bit for
+        // a holder that is not the key's canonical one is the same duplicate.
+        if (holder.at(bls) != i || !named.insert(bls).second) { reason = "bad-posround-bitfield-duplicate"; return -1; }
         keys.push_back(bls);
         seats += committee.seats[i];
     }
