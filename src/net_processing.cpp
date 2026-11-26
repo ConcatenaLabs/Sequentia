@@ -1860,8 +1860,8 @@ void PeerManagerImpl::ReofferBtcPayClaims(int height)
             LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %s announced\n", height, selected[i]->GetHash().ToString());
         }
     }
-    LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %u claim(s) offered again to peers (%u transaction(s)); %u due, %u "
-             "tracked; the selection holds %u transaction(s), made in %d us; %d us in all\n", height,
+    LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %u claim(s) offered again to peers (%u transaction(s)); %u due, %u tracked; the selection holds %u transaction(s), made in %d us; %d us in all\n",
+             height,
              (unsigned)offered.size(), (unsigned)chosen.size(), (unsigned)due.size(), (unsigned)tracked,
              (unsigned)selected.size(), select_us, GetTimeMicros() - start);
 }

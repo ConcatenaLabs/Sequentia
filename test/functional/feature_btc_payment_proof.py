@@ -170,7 +170,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cookie = os.path.join(btcdir, "regtest", ".cookie")
         self.wait_until(lambda: os.path.exists(cookie), timeout=60)
-        self.btc_user, self.btc_pass = open(cookie).read().strip().split(":", 1)
+        self.btc_user, self.btc_pass = open(cookie, encoding="utf8").read().strip().split(":", 1)
 
         def up():
             try:
@@ -409,7 +409,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
 
     def write_results(self):
         path = os.path.join(self.options.tmpdir, "results.json")
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf8") as f:
             json.dump(self.results, f, indent=1)
         self.log.info("results in %s", path)
 
@@ -466,9 +466,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             return b.sendrawtransaction(wallet.signrawtransactionwithwallet(new)["hex"])
         raw = b.getrawtransaction(txid, True)
         ins = [{"txid": i["txid"], "vout": i["vout"]} for i in raw["vin"]]
-        total = sum(self.bbuyer.gettransaction(i["txid"])["details"] and
-                    Decimal(b.getrawtransaction(i["txid"], True)["vout"][i["vout"]]["value"]) for i in ins) \
-            if False else None
         # Fund from the same inputs back to the buyer, at a higher fee.
         vin_value = Decimal(0)
         for i in ins:
@@ -857,7 +854,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         tx = tx_from_hex(node.getrawtransaction(txid))
         vout = [i for i, o in enumerate(tx.vout) if o.scriptPubKey == tap.scriptPubKey][0]
         C = self.anchor_of(node.getrawtransaction(txid, True)["blockhash"])
-        lockish = dict(txid=txid, vout=vout, txout=tx.vout[vout], tap=tap, cov=cov, asset_amount=100000000)
 
         def spend(rec):
             t = CTransaction()
@@ -1335,7 +1331,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.log.info("    an equal-weight proof (%d WU) of another payment did not replace the pooled one", w1["weight"])
 
     def debug_lines(self, node, needle):
-        log = open(os.path.join(node.datadir, "elementsregtest", "debug.log")).read().splitlines()
+        log = open(os.path.join(node.datadir, "elementsregtest", "debug.log"), encoding="utf8").read().splitlines()
         return [line for line in log if needle in line]
 
     def seller_coins(self, k, sat):
@@ -2164,7 +2160,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
                                  "-printtoconsole=0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cookie = os.path.join(d1, "regtest", ".cookie")
         self.wait_until(lambda: os.path.exists(cookie), timeout=60)
-        u1, p1 = open(cookie).read().strip().split(":", 1)
+        u1, p1 = open(cookie, encoding="utf8").read().strip().split(":", 1)
         url1 = "http://%s:%s@127.0.0.1:%d" % (urllib.parse.quote(u1), urllib.parse.quote(p1), port1)
         peer = "127.0.0.1:%d" % p2p1
 
@@ -2461,7 +2457,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         return time.time() - t0
 
     def btc_rpc_count(self, method):
-        log = open(os.path.join(self.options.tmpdir, "btc", "regtest", "debug.log")).read()
+        log = open(os.path.join(self.options.tmpdir, "btc", "regtest", "debug.log"), encoding="utf8").read()
         return log.count("method=" + method + " ")
 
     def anchoring_first(self):
@@ -2780,7 +2776,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.connect_nodes(2, 0)
         self.sync_blocks([self.nodes[0], self.nodes[2]], timeout=600)
         t_sync = time.time() - t0
-        log = open(os.path.join(self.nodes[2].datadir, "elementsregtest", "debug.log")).read().splitlines()
+        log = open(os.path.join(self.nodes[2].datadir, "elementsregtest", "debug.log"), encoding="utf8").read().splitlines()
         lines = [l for l in log if "BtcPayment:" in l and "%d distinct" % n in l]
         self.log.info("    cold node: %s", lines[-1] if lines else "(no bench line)")
         self.results.append((self.current, {"claims": n, "weight": weight, "warm_build_s": round(t_build, 2),
@@ -3497,7 +3493,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.step("N56 (KR9) a displaced spend whose other coin a pooled child spends keeps the displaced rank: it is "
                   "tried, refused, and crowds no claim out")
         node = self.nodes[0]
-        b = self.btc_rpc()
         self.restart_seq0(["-btcpaymaxwaiting=1"])
         reserve_addr = node.getnewaddress()
         reserve = node.sendtoaddress(address=reserve_addr, amount=100, assetlabel=self.asset, fee_asset_label=self.asset)
@@ -4123,7 +4118,6 @@ class BtcPaymentProofTest(BitcoinTestFramework):
     def deep_64_byte(self):
         self.step("N61 a real 64-byte Bitcoin transaction in a real block: refused as a payment where it is, and as "
                   "an inner node over an invented payment one level deeper")
-        node = self.nodes[0]
         b = self.btc_rpc()
         coin = self.btc_seller_coins(1, 100000)[0]
         raw = self.bseller.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], [{"data": "abcd"}])

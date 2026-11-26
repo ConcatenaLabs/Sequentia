@@ -21,7 +21,7 @@ from decimal import Decimal
 
 import re
 
-from feature_btc_payment_proof import BtcPaymentProofTest, SIGHASH_DEFAULT, TaprootSignatureHash, sign_schnorr, scriptnum
+from feature_btc_payment_proof import BtcPaymentProofTest, SIGHASH_DEFAULT, TaprootSignatureHash, sign_schnorr
 from test_framework.script import CScript, OP_CHECKMULTISIG
 from test_framework.address import program_to_witness
 from test_framework.messages import tx_from_hex
@@ -312,7 +312,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             pays += [txid] * len(group)
             if k % 120 == 110:
                 self.btc_mine(1)
-        bh = self.btc_mine(1)[0]
+        self.btc_mine(1)
         self.mine_anchored(self.btc_rpc().getblockcount())
         claims = []
         proofs = {}
@@ -394,7 +394,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
     def bitcoin_returns_to_the_first_branch(self):
         """Bitcoin replaces the claim's payment block, then returns to it: the claim comes back each time with the
         proof of the branch Bitcoin is on, and is mined."""
-        n0, n2 = self.nodes[0], self.nodes[2]
+        n2 = self.nodes[2]
         lock, ptx, pr, claim, kid = self.pooled_on_claimant_only()
         b = self.btc_rpc()
         first = pr["blockhash"]
@@ -409,6 +409,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
                 break
             time.sleep(0.3)
         self.sync_blocks()
+
         def pooled_or_mined():
             if claim.hash in n2.getrawmempool():
                 return True
@@ -531,7 +532,6 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         n0.sendrawtransaction(heavy.serialize().hex())
         n0.sendrawtransaction(cb.serialize().hex())
         watcher = n0.add_p2p_connection(InvWatcher())
-        since = len(self.offer_lines(n0))
         wanted = {heavy.getwtxid(), cb.getwtxid(), parent.getwtxid()}
         seen = set()
         for _ in range(3):
@@ -877,7 +877,6 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         info = n0.getmempoolinfo()
         rows = []
         for _ in range(2):
-            since = len(self.offer_lines(n0))
             self.empty_block_on(0)
             h = n0.getblockcount()
             self.wait_for(lambda: self.debug_lines(n0, "BtcPayment: tip %d: " % h), "the tip's offer")

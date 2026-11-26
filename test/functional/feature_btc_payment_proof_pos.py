@@ -85,7 +85,7 @@ class BtcPaymentProofPosTest(BtcPaymentProofTest):
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cookie = os.path.join(btcdir, "regtest", ".cookie")
         self.wait_until(lambda: os.path.exists(cookie), timeout=60)
-        self.btc_user, self.btc_pass = open(cookie).read().strip().split(":", 1)
+        self.btc_user, self.btc_pass = open(cookie, encoding="utf8").read().strip().split(":", 1)
 
         def up():
             try:

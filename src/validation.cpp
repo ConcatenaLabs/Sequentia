@@ -606,11 +606,11 @@ static void BtcPaymentNotePending(const CTransactionRef& tx, bool displaced = fa
                                               lowest->first.first == BTCPAY_DISPLACED_RANK;
                 if (lowest == g_btcpay_pending_by_rate.end() || (displaced ? !lowest_displaced : (!lowest_displaced && rate <= lowest->first.first))) {
                     if (displaced) {
-                        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held for re-attachment: %u claims wait, none of "
-                                 "them displaced by a block\n", txid.ToString(), (unsigned)g_btcpay_pending.size());
+                        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held for re-attachment: %u claims wait, none of them displaced by a block\n",
+                                 txid.ToString(), (unsigned)g_btcpay_pending.size());
                     } else {
-                        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held for re-attachment: %u claims wait, none paying "
-                                 "less than its %.3f per vB\n", txid.ToString(), (unsigned)g_btcpay_pending.size(), rate);
+                        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held for re-attachment: %u claims wait, none paying less than its %.3f per vB\n",
+                                 txid.ToString(), (unsigned)g_btcpay_pending.size(), rate);
                     }
                     return;
                 }
@@ -1337,8 +1337,8 @@ void CChainState::MaybeUpdateMempoolForReorg(
         ++it;
     }
     if (diverted) {
-        LogPrint(BCLog::MEMPOOL, "BtcPayment: %u claim(s) of a disconnected block held for re-attachment: their proofs "
-                 "link to anchors above %u, where this reorganization ends\n", diverted, final_tip->m_anchor_height);
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %u claim(s) of a disconnected block held for re-attachment: their proofs link to anchors above %u, where this reorganization ends\n",
+                 diverted, final_tip->m_anchor_height);
     }
     if (followers) {
         LogPrint(BCLog::MEMPOOL, "BtcPayment: %u transaction(s) spending what held claims made kept to follow them back\n",
@@ -6295,8 +6295,8 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         }
         for (const CTransactionRef& tx : btcpay_lost_other) {
             if (btcpay_seen_lock.count(tx->GetHash()) || m_mempool->exists(GenTxid::Txid(tx->GetHash()))) continue;
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s lost a coin it spends without a record to block %s; not held, its "
-                     "lock coins being unspent\n", tx->GetHash().ToString(), pindexNew->GetBlockHash().ToString());
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s lost a coin it spends without a record to block %s; not held, its lock coins being unspent\n",
+                     tx->GetHash().ToString(), pindexNew->GetBlockHash().ToString());
         }
         // SEQUENTIA: where the coinbase maturity rises at a height (the
         // testnet's 100 -> 1,000, CoinbaseMaturityAt), a resident spend that
@@ -10360,8 +10360,8 @@ bool SearchBelowWindow(BtcPayAttacher& a, CChainState& cs, const uint256& txid, 
     bool done = false;
     const auto log_read = [&] {
         if (read) {
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: searched %u Bitcoin block(s) below the shared window for %s, down to %d; "
-                     "%u block(s) cached\n", read, txid.ToString(), next + 1, (unsigned)a.block_txids.size());
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: searched %u Bitcoin block(s) below the shared window for %s, down to %d; %u block(s) cached\n",
+                     read, txid.ToString(), next + 1, (unsigned)a.block_txids.size());
         }
     };
     try {
@@ -10504,13 +10504,13 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             LOCK(g_btcpay_pending_mutex);
             for (const uint256& txid : freed) {
                 if (auto p = g_btcpay_pending.find(txid); p != g_btcpay_pending.end()) {
-                    LogPrint(BCLog::MEMPOOL, "BtcPayment: %s to be tried: the coins it spends are unspent on the active "
-                             "chain; it keeps the displaced rank until it is back in the mempool\n", txid.ToString());
+                    LogPrint(BCLog::MEMPOOL, "BtcPayment: %s to be tried: the coins it spends are unspent on the active chain; it keeps the displaced rank until it is back in the mempool\n",
+                             txid.ToString());
                 }
             }
             for (const auto& [txid, other] : other_spent) {
-                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s stays displaced: its lock coins are unspent on the active chain, "
-                         "but %s, which it spends without a record, is spent there\n", txid.ToString(), other.ToString());
+                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s stays displaced: its lock coins are unspent on the active chain, but %s, which it spends without a record, is spent there\n",
+                         txid.ToString(), other.ToString());
                 a.untried.insert(txid);
             }
             for (const auto& [txid, lock] : spent) {
@@ -10526,8 +10526,8 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             }
         }
         if (!held.empty()) {
-            LogPrint(BCLog::BENCH, "BtcPayment: lock-coin sweep of %u waiting claim(s) in %u chunk(s): %.2f ms, the chain "
-                     "lock held at most %.2f ms at a time; %u forgotten\n", (unsigned)held.size(),
+            LogPrint(BCLog::BENCH, "BtcPayment: lock-coin sweep of %u waiting claim(s) in %u chunk(s): %.2f ms, the chain lock held at most %.2f ms at a time; %u forgotten\n",
+                     (unsigned)held.size(),
                      (unsigned)((held.size() + SWEEP_CHUNK - 1) / SWEEP_CHUNK), (GetTimeMicros() - sweep_start) * 0.001,
                      longest_us * 0.001, (unsigned)forgotten);
         }
