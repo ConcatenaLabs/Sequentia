@@ -333,6 +333,7 @@ BASE_SCRIPTS = [
     'feature_pos_reconcile_verified.py',
     'feature_pos_reconcile_release.py',
     'feature_pos_reconcile_pruned.py',
+    'feature_pos_reconcile_key_rotation.py',
     'feature_pos_replaced_anchor_signing.py',
     'feature_pos_below_quorum_after_round.py',
     'feature_pos_finality_restart.py',
