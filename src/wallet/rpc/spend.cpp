@@ -2446,6 +2446,8 @@ RPCHelpMan delegatestake()
                 "this staker's own online key -- WITHOUT moving the staked coins. This funds a delegation record\n"
                 "(see getdelegationscript) naming the controller and the signer. While it is unspent the\n"
                 "controller's whole stake weight counts for the signer, who must produce and sign the blocks.\n"
+                "The record's transaction also carries the controller key's signed statement, which every record\n"
+                "needs from the chain's stake-authorization height (see getrecordauthorization).\n"
                 "\nThe signer can NEVER spend the staked coins: only the controller's key appears in the record's\n"
                 "signature check, and the staking outputs are not touched at all. Because the record is a separate\n"
                 "output, this works even while the stake itself is frozen by a vesting lock, and it lets the key\n"
@@ -2991,7 +2993,9 @@ RPCHelpMan announcepayout()
                 "an earlier policy: the one in force at a height is the announced policy with the greatest\n"
                 "activation at or below it, so a pending change and the current rule coexist until the switch.\n"
                 "\nThe record is spendable by the signer, so this wallet must hold the signer's key -- otherwise the\n"
-                "announcement could never be withdrawn.\n",
+                "announcement could never be withdrawn. The record's transaction also carries the signer key's\n"
+                "signed statement, which every record needs from the chain's stake-authorization height (see\n"
+                "getrecordauthorization).\n",
                 {
                     {"mode", RPCArg::Type::STR, RPCArg::Optional::NO, "\"direct\", \"lottery\" or \"split\"."},
                     {"signer", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The block-producing public key this binds (hex). Defaults to this wallet's staker key when it has exactly one."},
