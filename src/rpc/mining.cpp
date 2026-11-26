@@ -1995,7 +1995,9 @@ static RPCHelpMan getsigningrecord()
                 {},
                 RPCResult{RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::ARR, "entries", "", {{RPCResult::Type::OBJ, "", "", {
-                        {RPCResult::Type::STR, "kind", "share, proposal, certified, leader, partial, recertify, or unreadable (the stand-in for an unreadable last entry)"},
+                        {RPCResult::Type::STR, "kind", "share, proposal, certified, leader, partial, recertify, or unreadable (the stand-in for an unreadable last entry); "
+                                                       "from the round-certificate height also prevote, precommit, escape or storedproposal"},
+                        {RPCResult::Type::NUM, "round", /*optional=*/true, "the round of a prevote or a precommit"},
                         {RPCResult::Type::STR_HEX, "hash", "the block signed"},
                         {RPCResult::Type::NUM, "height", "its height, -1 when unknown"},
                         {RPCResult::Type::STR_HEX, "parent", "its parent"},
@@ -2036,11 +2038,13 @@ static RPCHelpMan getsigningrecord()
                 RPCExamples{HelpExampleCli("getsigningrecord", "")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
-    static const char* const kinds[] = {"?", "share", "proposal", "certified", "leader", "partial", "recertify", "unreadable", "chain"};
+    static const char* const kinds[] = {"?", "share", "proposal", "certified", "leader", "partial", "recertify", "unreadable", "chain",
+                                        "prevote", "precommit", "escape", "storedproposal"};
     UniValue entries(UniValue::VARR);
     for (const PosSigningEntry& e : PosSigningRecordEntries()) {
         UniValue o(UniValue::VOBJ);
-        o.pushKV("kind", kinds[e.kind < 9 ? e.kind : 0]);
+        o.pushKV("kind", kinds[e.kind < 13 ? e.kind : 0]);
+        if (PosSigningKindHasRound(e.kind)) o.pushKV("round", (uint64_t)e.round);
         o.pushKV("hash", e.block_hash.GetHex());
         o.pushKV("height", e.height);
         o.pushKV("parent", e.parent_hash.GetHex());

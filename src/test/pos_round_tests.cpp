@@ -12,7 +12,11 @@
 #include <chainparams.h>
 #include <crypto/sha256.h>
 #include <key.h>
+#include <clientversion.h>
+#include <fs.h>
+#include <streams.h>
 #include <pos.h>
+#include <pos_signing_record.h>
 #include <primitives/block.h>
 #include <script/script.h>
 #include <util/strencodings.h>
@@ -23,6 +27,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -715,5 +721,236 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation_boundary)
     BOOST_CHECK(CheckProof(header_at(N, 0), params));
     BOOST_CHECK(CheckProof(header_at(N, 1), params));
 }
+
+namespace {
+const uint256 REC_GENESIS{std::vector<unsigned char>(32, 0xee)};
+fs::path RecFile() { return gArgs.GetDataDirNet() / "possigned.dat"; }
+void RecFresh()
+{
+    fs::remove(RecFile());
+    PosSigningRecordResetForTesting();
+    std::string error;
+    BOOST_REQUIRE(PosSigningRecordLoad(REC_GENESIS, error));
+}
+bool RecReload(std::string& error)
+{
+    PosSigningRecordResetForTesting();
+    return PosSigningRecordLoad(REC_GENESIS, error);
+}
+std::vector<unsigned char> RecBytes()
+{
+    std::vector<unsigned char> b(fs::file_size(RecFile()));
+    FILE* f = fsbridge::fopen(RecFile(), "rb");
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(fread(b.data(), 1, b.size(), f), b.size());
+    fclose(f);
+    return b;
+}
+void RecWrite(const std::vector<unsigned char>& b)
+{
+    FILE* f = fsbridge::fopen(RecFile(), "wb");
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(fwrite(b.data(), 1, b.size(), f), b.size());
+    fclose(f);
+}
+CPubKey RecKey()
+{
+    const std::vector<unsigned char> secret(32, 0x07);
+    CKey k;
+    k.Set(secret.begin(), secret.end(), true);
+    return k.GetPubKey();
+}
+PosSigningEntry RoundEntry(PosSignKind kind, int height, unsigned char parent, uint32_t round, unsigned char block)
+{
+    return PosSigningRoundEntryFor(kind, height, Bytes(parent), round, Bytes(block), 1000 + height, Bytes(0x60), RecKey());
+}
+bool SameEntry(const PosSigningEntry& a, const PosSigningEntry& b)
+{
+    return a.kind == b.kind && a.block_hash == b.block_hash && a.height == b.height && a.parent_hash == b.parent_hash &&
+           a.round == b.round && a.anchor_height == b.anchor_height && a.anchor_hash == b.anchor_hash && a.time == b.time &&
+           a.signers == b.signers && a.spends == b.spends;
+}
+} // namespace
+
+// Every round-bound kind survives a restart beside the legacy kinds, in order;
+// a file of legacy entries only is still today's format, byte for byte.
+BOOST_AUTO_TEST_CASE(round_record_round_trip)
+{
+    RecFresh();
+    PosSigningEntry share;
+    share.kind = (uint8_t)PosSignKind::SHARE;
+    share.block_hash = Bytes(0x90);
+    share.height = 7;
+    share.parent_hash = Bytes(0x91);
+    share.anchor_height = 1007;
+    share.anchor_hash = Bytes(0x92);
+    share.time = 5;
+    BOOST_REQUIRE(PosSigningRecordAppend(share));
+    // Legacy only: the chain entry and the share, each "SGR1" | length | payload | checksum.
+    {
+        const std::vector<unsigned char> b = RecBytes();
+        const std::string v2 = "SGR2";
+        BOOST_CHECK(std::search(b.begin(), b.end(), v2.begin(), v2.end()) == b.end());
+        CDataStream stream(SER_DISK, CLIENT_VERSION);
+        stream << share;
+        const std::vector<unsigned char> payload(UCharCast(stream.data()), UCharCast(stream.data()) + stream.size());
+        const size_t tail = 4 + 4 + payload.size() + 4;
+        BOOST_REQUIRE(b.size() > tail);
+        BOOST_CHECK(std::equal(b.end() - tail, b.end() - tail + 4, (const unsigned char*)"SGR1"));
+        uint32_t len;
+        std::memcpy(&len, &b[b.size() - tail + 4], 4);
+        BOOST_CHECK_EQUAL(len, payload.size());
+        BOOST_CHECK(std::equal(b.end() - tail + 8, b.end() - 4, payload.begin()));
+    }
+    std::vector<PosSigningEntry> written{share};
+    written.push_back(RoundEntry(PosSignKind::PREVOTE, 8, 0x91, 0, 0xa1));
+    written.push_back(RoundEntry(PosSignKind::PRECOMMIT, 8, 0x91, 0, 0xa1));
+    written.push_back(RoundEntry(PosSignKind::PREVOTE, 8, 0x91, 3, 0xa2));
+    written.push_back(RoundEntry(PosSignKind::ESCAPE_SIG, 8, 0x91, 0, 0xa3));
+    written.push_back(RoundEntry(PosSignKind::STORED_PROPOSAL, 8, 0x91, 0, 0xa4));
+    written.push_back(RoundEntry(PosSignKind::PRECOMMIT, 9, 0xa1, 0xffffffffu - 1, 0xb1));
+    for (size_t i = 1; i < written.size(); ++i) BOOST_REQUIRE(PosSigningRecordAppend(written[i]));
+    BOOST_CHECK(written[4].round == 0 && written[5].round == 0); // kinds without a round keep none
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(8, Bytes(0x91)), 3u);
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(9, Bytes(0xa1)), 0xffffffffu - 1);
+    BOOST_CHECK(!PosSigningHighestRound(8, Bytes(0x92)).has_value());
+    BOOST_CHECK(!PosSigningHighestRound(7, Bytes(0x91)).has_value()); // a share has no round
+
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(RecReload(error), error);
+    const std::vector<PosSigningEntry> loaded = PosSigningRecordEntries();
+    BOOST_REQUIRE_EQUAL(loaded.size(), written.size());
+    for (size_t i = 0; i < written.size(); ++i) BOOST_CHECK_MESSAGE(SameEntry(loaded[i], written[i]), "entry " << i);
+    BOOST_CHECK(PosSigningRecordDamage().empty());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(8, Bytes(0x91)), 3u);
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(9, Bytes(0xa1)), 0xffffffffu - 1);
+    // Round entries do not hold their height in the share-lock (the round
+    // engine's lock does, once it exists): nothing is held at height 8.
+    for (const PosSigningHeld& h : PosSigningHeldBlocks()) BOOST_CHECK(h.height != 8 && h.height != 9);
+    fs::remove(RecFile());
+    PosSigningRecordResetForTesting();
+}
+
+// A torn round entry is dropped as a write that never completed, wherever the
+// write stopped: inside the header, inside the body, before the last checksum.
+BOOST_AUTO_TEST_CASE(round_record_torn_tail)
+{
+    for (const size_t keep : {1, 3, 4, 20, 53, 54, 80, 120}) {
+        RecFresh();
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PRECOMMIT, 8, 0x91, 2, 0xa1)));
+        const std::vector<unsigned char> before = RecBytes();
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PREVOTE, 8, 0x91, 4, 0xa2)));
+        std::vector<unsigned char> b = RecBytes();
+        const size_t frame = b.size() - before.size();
+        BOOST_REQUIRE(keep < frame);
+        b.resize(before.size() + keep);
+        RecWrite(b);
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(RecReload(error), error);
+        BOOST_CHECK_EQUAL(PosSigningRecordEntries().size(), 1U);
+        BOOST_CHECK(PosSigningRecordDamage().empty());
+        BOOST_CHECK(!PosSigningGetDamagedHold().active);
+        BOOST_CHECK_EQUAL(*PosSigningHighestRound(8, Bytes(0x91)), 2u); // the torn vote never left
+        // Rewritten without the torn bytes.
+        BOOST_CHECK(RecBytes() == before);
+    }
+    fs::remove(RecFile());
+    PosSigningRecordResetForTesting();
+}
+
+// A flipped byte in a round entry's body: its header is intact, so the load
+// reports what and where it was; a flipped byte in its header: reported as
+// untrustworthy. Either way today's behaviour follows: as the last entry it
+// holds the next height, before the last it stops the start.
+BOOST_AUTO_TEST_CASE(round_record_damage_reports_header_or_not)
+{
+    const auto damaged_last = [](size_t offset_in_frame, bool expect_header) {
+        RecFresh();
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PREVOTE, 8, 0x91, 2, 0xa1)));
+        const size_t before = fs::file_size(RecFile());
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PRECOMMIT, 8, 0x91, 6, 0xa2)));
+        std::vector<unsigned char> b = RecBytes();
+        b[before + offset_in_frame] ^= 0x01;
+        RecWrite(b);
+        std::string error;
+        BOOST_REQUIRE_MESSAGE(RecReload(error), error);
+        const std::vector<PosSigningDamage> d = PosSigningRecordDamage();
+        BOOST_REQUIRE_EQUAL(d.size(), 1U);
+        BOOST_CHECK_EQUAL(d[0].header_trusted, expect_header);
+        BOOST_CHECK_EQUAL(d[0].offset, before);
+        BOOST_CHECK(d[0].last);
+        if (expect_header) {
+            BOOST_CHECK_EQUAL(d[0].kind, (uint8_t)PosSignKind::PRECOMMIT);
+            BOOST_CHECK_EQUAL(d[0].height, 8);
+            BOOST_CHECK(d[0].parent == Bytes(0x91));
+            BOOST_REQUIRE(d[0].round);
+            BOOST_CHECK_EQUAL(*d[0].round, 6u);
+            BOOST_CHECK(d[0].Describe().find("kind 10 at (height 8") != std::string::npos);
+            // The damaged precommit's round still counts for the highest round.
+            BOOST_CHECK_EQUAL(*PosSigningHighestRound(8, Bytes(0x91)), 6u);
+        } else {
+            BOOST_CHECK(!d[0].round.has_value());
+            BOOST_CHECK(d[0].Describe().find("header not trustworthy") != std::string::npos);
+            BOOST_CHECK_EQUAL(*PosSigningHighestRound(8, Bytes(0x91)), 2u);
+        }
+        // Today's behaviour behind the report: the damaged last entry holds.
+        BOOST_CHECK(PosSigningGetDamagedHold().active);
+        BOOST_CHECK_EQUAL(PosSigningRecordEntries().size(), 2U); // the prevote and the stand-in
+        BOOST_CHECK_EQUAL(PosSigningRecordEntries().back().kind, (uint8_t)PosSignKind::UNREADABLE);
+    };
+    damaged_last(4 + 46 + 4 + 10, /*expect_header=*/true);  // the block hash, in the body
+    damaged_last(4 + 46 + 4 + 70, /*expect_header=*/true);  // the time, in the body
+    damaged_last(4 + 46 + 4 + 2, /*expect_header=*/true);
+    damaged_last(4 + 3, /*expect_header=*/false);           // the height, in the header
+    damaged_last(4 + 1, /*expect_header=*/false);           // the kind
+    damaged_last(4 + 46 + 1, /*expect_header=*/false);      // the header's checksum
+
+    // Before the last entry: reported, then the start stops, as today.
+    for (const size_t at : {size_t{4 + 46 + 4 + 10}, size_t{4 + 3}}) {
+        RecFresh();
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PREVOTE, 8, 0x91, 5, 0xa1)));
+        const size_t first = fs::file_size(RecFile());
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PRECOMMIT, 8, 0x91, 6, 0xa2)));
+        BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PREVOTE, 9, 0xa2, 1, 0xb1)));
+        std::vector<unsigned char> b = RecBytes();
+        b[first + at] ^= 0x01;
+        RecWrite(b);
+        std::string error;
+        BOOST_CHECK(!RecReload(error));
+        BOOST_CHECK(error.find("is damaged at byte") != std::string::npos);
+        const std::vector<PosSigningDamage> d = PosSigningRecordDamage();
+        BOOST_REQUIRE_EQUAL(d.size(), 1U);
+        BOOST_CHECK(!d[0].last);
+        BOOST_CHECK_EQUAL(d[0].header_trusted, at > 4 + 46 + 4);
+        if (d[0].header_trusted) BOOST_CHECK_EQUAL(*d[0].round, 6u);
+    }
+
+    // A damaged legacy entry has no header checksum: never trusted.
+    {
+        RecFresh();
+        PosSigningEntry share;
+        share.kind = (uint8_t)PosSignKind::SHARE;
+        share.block_hash = Bytes(0x90);
+        share.height = 7;
+        BOOST_REQUIRE(PosSigningRecordAppend(share));
+        std::vector<unsigned char> b = RecBytes();
+        b[b.size() - 8] ^= 0x01; // inside the share's payload
+        RecWrite(b);
+        std::string error;
+        BOOST_REQUIRE(RecReload(error));
+        const std::vector<PosSigningDamage> d = PosSigningRecordDamage();
+        BOOST_REQUIRE_EQUAL(d.size(), 1U);
+        BOOST_CHECK(!d[0].header_trusted);
+        BOOST_CHECK(d[0].last);
+        BOOST_CHECK(PosSigningGetDamagedHold().active);
+    }
+    fs::remove(RecFile());
+    fs::path dir = gArgs.GetDataDirNet();
+    for (const auto& f : fs::directory_iterator(dir)) {
+        if (fs::PathToString(f.path().filename()).rfind("possigned.dat.unreadable-", 0) == 0) fs::remove(f.path());
+    }
+    PosSigningRecordResetForTesting();
+}
+
 
 BOOST_AUTO_TEST_SUITE_END()

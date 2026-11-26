@@ -109,7 +109,7 @@ class PosSigningRecordFileTest(PosSigningRecordRpcTest):
 
     def mark_newer(self, data):
         pos, _ = frames(data)[-1]
-        data[pos + 3] = ord("2")
+        data[pos + 3] = ord("3")  # "SGR2" is the round-bound entries' frame, which this version reads
 
     def other_chain(self, data):
         pos, n = frames(data)[0]

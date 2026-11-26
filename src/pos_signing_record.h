@@ -100,7 +100,19 @@ enum class PosSignKind : uint8_t {
     RECERTIFY = 6,  //!< a new certificate for an existing block (recertifyposblock, test chains only)
     UNREADABLE = 7, //!< stands for a last entry found whole but unreadable at a start (height: the floor of its hold)
     CHAIN = 8,      //!< the record's first entry: block_hash is the chain's genesis hash
+    // From the round-certificate height (pos.h PosRoundCert): one entry per vote,
+    // in their own frame (PosSigningRoundKind), with the round in a header that
+    // has a checksum of its own.
+    PREVOTE = 9,         //!< a prevote: height, parent, round, block (and the block's anchor, for retention)
+    PRECOMMIT = 10,      //!< a precommit: height, parent, round, block, anchor
+    ESCAPE_SIG = 11,     //!< an escape signature: height, parent, block, anchor
+    STORED_PROPOSAL = 12, //!< a leader's stored proposal on one anchor: height, parent, anchor, block
 };
+
+/** Whether `kind` is one of the round-bound kinds, written in the second frame
+ *  format, and whether it names a round. */
+bool PosSigningRoundKind(uint8_t kind);
+bool PosSigningKindHasRound(uint8_t kind);
 
 /** One signing event: what was signed, by which keys, and what the block spends. */
 struct PosSigningEntry {
@@ -114,6 +126,10 @@ struct PosSigningEntry {
     std::vector<CPubKey> signers;
     //! What the block spends: each non-coinbase input's outpoint and the spending transaction's id.
     std::vector<std::pair<COutPoint, uint256>> spends;
+    //! The round of a prevote or a precommit. Round-bound kinds only: it is
+    //! written in their frame's header, never by SERIALIZE_METHODS below, which
+    //! is the legacy entries' format byte for byte.
+    uint32_t round{0};
 
     SERIALIZE_METHODS(PosSigningEntry, obj)
     {
@@ -132,6 +148,42 @@ struct PosSigningEntry {
 
 /** Build an entry for `block` at `height` signed by `signers`. */
 PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int height, std::vector<CPubKey> signers);
+
+/** Build a round-bound entry (`kind` one of PREVOTE, PRECOMMIT, ESCAPE_SIG,
+ *  STORED_PROPOSAL; `round` is kept for the first two only) by `key`. Like every
+ *  entry it is appended and synced (PosSigningRecordAppend) after the signature
+ *  is made and before the message leaves: sign, append, sync, send.
+ *
+ *  These entries are recorded, loaded and retained like the others, but the
+ *  share-lock does not hold their heights (PosSigningEntry::Locks is false for
+ *  them): what they bind is the round engine's, through the lock
+ *  (PosRoundLockAllows) and the rules across heights, none of which runs yet. */
+PosSigningEntry PosSigningRoundEntryFor(PosSignKind kind, int height, const uint256& parent, uint32_t round,
+                                        const uint256& block, uint32_t anchor_height, const uint256& anchor_hash,
+                                        const CPubKey& key);
+
+/** The highest round of any entry recorded at (`height`, `parent`): its prevotes
+ *  and precommits, and a damaged entry whose header was still trustworthy. A
+ *  member must never act there in a lower round, whatever its clock says.
+ *  nullopt when nothing with a round is recorded there. */
+std::optional<uint32_t> PosSigningHighestRound(int height, const uint256& parent);
+
+/** A damaged entry found by the last load: either its header (kind, height,
+ *  parent, round) passed its own checksum though the entry did not, so it is
+ *  known what and where it was; or not even the header can be trusted (any
+ *  damaged legacy entry, whose frame has no header checksum). */
+struct PosSigningDamage {
+    bool header_trusted{false};
+    uint8_t kind{0};
+    int height{-1};
+    uint256 parent;
+    std::optional<uint32_t> round;
+    uint64_t offset{0};   //!< where in the file the entry starts
+    bool last{false};     //!< nothing readable follows it
+    std::string Describe() const;
+};
+/** The damaged entries the last load found (today it stops at the first). */
+std::vector<PosSigningDamage> PosSigningRecordDamage();
 
 /** Load possigned.dat from the data directory for the chain whose genesis is
  *  `genesis`. Returns false, with `error` set to what to do, when the file

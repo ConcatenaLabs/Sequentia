@@ -17,6 +17,7 @@
 #include <util/time.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -36,6 +37,21 @@ namespace {
 //! Each entry on disk: magic, payload length, payload, the payload's checksum.
 constexpr uint32_t FRAME_MAGIC = 0x31524753; // "SGR1"
 constexpr uint32_t MAX_PAYLOAD = 32 * 1024 * 1024;
+
+//! The round-bound kinds' frame ("SGR2"), whose header has a checksum of its own
+//! so that a damaged entry can still say what and where it was:
+//!   magic(4) | header(46) | header checksum(4) | body | entry checksum(4)
+//! header: version(1) kind(1) height(i32) parent(32) round(u32, ROUND_NONE for a
+//!         kind without one) body length(u32)
+//! body:   block(32) anchor height(u32) anchor hash(32) time(i64) signers
+//! The entry checksum covers everything after the magic. A binary that knows
+//! only "SGR1" refuses a file holding one of these (a newer format), so a member
+//! that recorded a vote cannot be started on a binary that would ignore it.
+constexpr uint32_t FRAME_MAGIC_V2 = 0x32524753; // "SGR2"
+constexpr uint8_t ROUND_ENTRY_VERSION = 1;
+constexpr size_t V2_HEADER = 1 + 1 + 4 + 32 + 4 + 4;
+constexpr size_t V2_FIXED = 4 + V2_HEADER + 4;       //!< magic, header, header checksum
+constexpr uint32_t ROUND_NONE = 0xffffffff;
 
 struct Stored {
     PosSigningEntry entry;
@@ -95,6 +111,27 @@ uint64_t g_file_bytes GUARDED_BY(g_mutex){0};
 uint64_t g_dropped_bytes GUARDED_BY(g_mutex){0};
 bool g_failed GUARDED_BY(g_mutex){false};
 PosSigningRecordStats g_stats GUARDED_BY(g_mutex);
+std::vector<PosSigningDamage> g_damage GUARDED_BY(g_mutex);
+std::map<std::pair<int, uint256>, uint32_t> g_high_round GUARDED_BY(g_mutex);
+
+void NoteRound(int height, const uint256& parent, uint32_t round) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    auto [it, fresh] = g_high_round.emplace(std::make_pair(height, parent), round);
+    if (!fresh) it->second = std::max(it->second, round);
+}
+
+//! SEAM (the recovery of a damaged record, a later phase): every damaged entry
+//! the load finds is reported here, with what its header still tells. The
+//! recovery (abstain for the rest of the entry's round, an unknown lock at that
+//! round) belongs here once the round engine exists; until then the load goes
+//! on with today's behaviour after this call: a damaged entry before the last
+//! stops the start, a damaged last entry holds the next height.
+void ReportDamaged(PosSigningDamage d) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    LogPrintf("Signing record: %s\n", d.Describe());
+    if (d.header_trusted && d.round) NoteRound(d.height, d.parent, *d.round);
+    g_damage.push_back(std::move(d));
+}
 
 fs::path RecordPath() { return gArgs.GetDataDirNet() / "possigned.dat"; }
 fs::path RecordTmpPath() { return gArgs.GetDataDirNet() / "possigned.dat.new"; }
@@ -107,8 +144,27 @@ uint32_t Checksum(Span<const std::byte> payload)
     return c;
 }
 
+std::vector<std::byte> FrameV2(const PosSigningEntry& entry)
+{
+    CDataStream body(SER_DISK, CLIENT_VERSION);
+    body << entry.block_hash << entry.anchor_height << entry.anchor_hash << entry.time << entry.signers;
+    CDataStream head(SER_DISK, CLIENT_VERSION);
+    head << ROUND_ENTRY_VERSION << entry.kind << entry.height << entry.parent_hash
+         << (PosSigningKindHasRound(entry.kind) ? entry.round : ROUND_NONE) << (uint32_t)body.size();
+    assert(head.size() == V2_HEADER);
+    CDataStream out(SER_DISK, CLIENT_VERSION);
+    out << FRAME_MAGIC_V2;
+    out.write(MakeByteSpan(head));
+    out << Checksum(MakeByteSpan(head));
+    out.write(MakeByteSpan(body));
+    const std::vector<std::byte> sofar(MakeByteSpan(out).begin() + 4, MakeByteSpan(out).end());
+    out << Checksum(sofar);
+    return std::vector<std::byte>(MakeByteSpan(out).begin(), MakeByteSpan(out).end());
+}
+
 std::vector<std::byte> Frame(const PosSigningEntry& entry)
 {
+    if (PosSigningRoundKind(entry.kind)) return FrameV2(entry);
     CDataStream payload(SER_DISK, CLIENT_VERSION);
     payload << entry;
     CDataStream out(SER_DISK, CLIENT_VERSION);
@@ -811,6 +867,58 @@ bool PosSigningEntry::Locks() const
            kind == (uint8_t)PosSignKind::RECERTIFY;
 }
 
+bool PosSigningRoundKind(uint8_t kind)
+{
+    return kind == (uint8_t)PosSignKind::PREVOTE || kind == (uint8_t)PosSignKind::PRECOMMIT ||
+           kind == (uint8_t)PosSignKind::ESCAPE_SIG || kind == (uint8_t)PosSignKind::STORED_PROPOSAL;
+}
+
+bool PosSigningKindHasRound(uint8_t kind)
+{
+    return kind == (uint8_t)PosSignKind::PREVOTE || kind == (uint8_t)PosSignKind::PRECOMMIT;
+}
+
+PosSigningEntry PosSigningRoundEntryFor(PosSignKind kind, int height, const uint256& parent, uint32_t round,
+                                        const uint256& block, uint32_t anchor_height, const uint256& anchor_hash,
+                                        const CPubKey& key)
+{
+    assert(PosSigningRoundKind((uint8_t)kind));
+    PosSigningEntry e;
+    e.kind = (uint8_t)kind;
+    e.block_hash = block;
+    e.height = height;
+    e.parent_hash = parent;
+    e.round = PosSigningKindHasRound(e.kind) ? round : 0;
+    e.anchor_height = anchor_height;
+    e.anchor_hash = anchor_hash;
+    e.time = GetTime();
+    e.signers = {key};
+    return e;
+}
+
+std::optional<uint32_t> PosSigningHighestRound(int height, const uint256& parent)
+{
+    LOCK(g_mutex);
+    const auto it = g_high_round.find(std::make_pair(height, parent));
+    if (it == g_high_round.end()) return std::nullopt;
+    return it->second;
+}
+
+std::string PosSigningDamage::Describe() const
+{
+    if (!header_trusted) {
+        return strprintf("an entry damaged at byte %u, header not trustworthy%s", (unsigned)offset, last ? " (the last entry)" : "");
+    }
+    return strprintf("an entry damaged at byte %u: kind %d at (height %d, parent %s, round %s)%s", (unsigned)offset, (int)kind,
+                     height, parent.GetHex(), round ? strprintf("%u", *round) : std::string("none"), last ? " (the last entry)" : "");
+}
+
+std::vector<PosSigningDamage> PosSigningRecordDamage()
+{
+    LOCK(g_mutex);
+    return g_damage;
+}
+
 PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int height, std::vector<CPubKey> signers)
 {
     PosSigningEntry e;
@@ -855,6 +963,8 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
     g_held.clear();
     g_certified_heights.clear();
     g_hold = PosSigningDamagedHold{};
+    g_damage.clear();
+    g_high_round.clear();
     g_genesis = genesis;
     g_file_bytes = 0;
     g_dropped_bytes = 0;
@@ -885,11 +995,12 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         std::memcpy(&m, &data[at], 4);
         return m;
     };
-    // A frame mark of a later format: "SGR" followed by a digit above 1.
+    // A frame mark of a later format: "SGR" followed by a digit above 2.
     const auto newer = [](uint32_t m) {
         const uint8_t v = m >> 24;
-        return (m & 0x00FFFFFF) == (FRAME_MAGIC & 0x00FFFFFF) && v > '1' && v <= '9';
+        return (m & 0x00FFFFFF) == (FRAME_MAGIC & 0x00FFFFFF) && v > '2' && v <= '9';
     };
+    const auto any_frame = [](uint32_t m) { return m == FRAME_MAGIC || m == FRAME_MAGIC_V2; };
     size_t pos = 0;
     bool torn = false;
     bool damaged = false;
@@ -904,6 +1015,95 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                               "Start that version again; or, once every height this member signed is certified and "
                               "buried, move the file aside to start without it", where, (char)(magic >> 24));
             return false;
+        }
+        if (left >= 4 && magic == FRAME_MAGIC_V2) {
+            // A round-bound entry (FrameV2). Cut short inside its fixed part,
+            // or before the end its trusted header gives: a write that never
+            // completed, as below.
+            if (left < V2_FIXED) {
+                torn = true;
+                LogPrintf("Signing record: dropping a last entry cut short (%u bytes): a write that never completed\n",
+                          (unsigned)left);
+                break;
+            }
+            const Span<const std::byte> head(&data[pos + 4], V2_HEADER);
+            uint32_t head_sum;
+            std::memcpy(&head_sum, &data[pos + 4 + V2_HEADER], 4);
+            PosSigningEntry e;
+            uint8_t version = 0;
+            uint32_t round = 0, body_len = 0;
+            bool head_ok = Checksum(head) == head_sum;
+            if (head_ok) {
+                CDataStream hs(head, SER_DISK, CLIENT_VERSION);
+                hs >> version >> e.kind >> e.height >> e.parent_hash >> round >> body_len;
+                head_ok = body_len <= MAX_PAYLOAD;
+            }
+            if (head_ok && left < V2_FIXED + (size_t)body_len + 4) {
+                torn = true;
+                LogPrintf("Signing record: dropping a last entry cut short (%u bytes): a write that never completed\n",
+                          (unsigned)left);
+                break;
+            }
+            bool good = false;
+            if (head_ok && version == ROUND_ENTRY_VERSION && PosSigningRoundKind(e.kind) &&
+                (round == ROUND_NONE) != PosSigningKindHasRound(e.kind)) {
+                uint32_t sum;
+                std::memcpy(&sum, &data[pos + V2_FIXED + body_len], 4);
+                if (Checksum(Span<const std::byte>(&data[pos + 4], V2_HEADER + 4 + body_len)) == sum) {
+                    try {
+                        CDataStream bs(Span<const std::byte>(&data[pos + V2_FIXED], body_len), SER_DISK, CLIENT_VERSION);
+                        bs >> e.block_hash >> e.anchor_height >> e.anchor_hash >> e.time >> e.signers;
+                        good = bs.empty();
+                    } catch (const std::exception&) {
+                        good = false;
+                    }
+                }
+            }
+            if (!good) {
+                PosSigningDamage d;
+                d.header_trusted = head_ok;
+                d.offset = pos;
+                if (head_ok) {
+                    d.kind = e.kind;
+                    d.height = e.height;
+                    d.parent = e.parent_hash;
+                    if (round != ROUND_NONE) d.round = round;
+                    d.last = pos + V2_FIXED + (size_t)body_len + 4 == data.size();
+                } else {
+                    d.last = true;
+                    for (size_t at = pos + 1; at + 4 <= data.size(); ++at) {
+                        if (any_frame(magic_at(at))) {
+                            d.last = false;
+                            break;
+                        }
+                    }
+                }
+                const bool last = d.last;
+                ReportDamaged(std::move(d));
+                // Today's behaviour, as for a legacy entry (below).
+                if (!last) {
+                    error = strprintf("the signing record %s is damaged at byte %u. Once every height this member signed is "
+                                      "certified and buried, move the file aside to start without it", where, (unsigned)pos);
+                    return false;
+                }
+                damaged = true;
+                damaged_bytes = left;
+                break;
+            }
+            if (!chain_seen) {
+                error = strprintf("the signing record %s names no chain. Move it aside if it is not this chain's; if it "
+                                  "is, start without it only once every height this member signed is certified and buried", where);
+                return false;
+            }
+            e.round = round == ROUND_NONE ? 0 : round;
+            if (PosSigningKindHasRound(e.kind)) NoteRound(e.height, e.parent_hash, e.round);
+            Stored st;
+            st.entry = std::move(e);
+            st.bytes = V2_FIXED + (size_t)body_len + 4;
+            g_file_bytes += st.bytes;
+            g_entries.push_back(std::move(st));
+            pos += V2_FIXED + (size_t)body_len + 4;
+            continue;
         }
         if (left >= 8) std::memcpy(&len, &data[pos + 4], 4);
         // Cut short: fewer bytes than any whole entry, or a frame whose length
@@ -944,12 +1144,17 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             } else {
                 last = true;
                 for (size_t at = pos + 1; at + 4 <= data.size(); ++at) {
-                    if (magic_at(at) == FRAME_MAGIC) {
+                    if (any_frame(magic_at(at))) {
                         last = false;
                         break;
                     }
                 }
             }
+            // A legacy frame has no header checksum: nothing in it can be trusted.
+            PosSigningDamage d;
+            d.offset = pos;
+            d.last = last;
+            ReportDamaged(std::move(d));
             if (!last) {
                 error = strprintf("the signing record %s is damaged at byte %u. Once every height this member signed is "
                                   "certified and buried, move the file aside to start without it", where, (unsigned)pos);
@@ -1086,6 +1291,7 @@ bool PosSigningRecordAppend(const PosSigningEntry& entry)
             g_file_bytes += s.bytes;
             g_entries.push_back(std::move(s));
             HoldEntry(entry, /*from_disk=*/false);
+            if (PosSigningKindHasRound(entry.kind)) NoteRound(entry.height, entry.parent_hash, entry.round);
             const int64_t us = SteadyUs() - t0;
             ++g_stats.appends;
             g_stats.last_append_us = us;
@@ -1478,4 +1684,6 @@ void PosSigningRecordResetForTesting()
     g_dropped_bytes = 0;
     g_failed = false;
     g_stats = PosSigningRecordStats{};
+    g_damage.clear();
+    g_high_round.clear();
 }

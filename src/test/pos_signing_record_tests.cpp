@@ -297,6 +297,7 @@ BOOST_AUTO_TEST_CASE(a_record_of_another_chain_or_a_newer_format_stops_the_start
     BOOST_CHECK(!PosSigningRecordLoad(Hash32(0xdd), error));
     BOOST_CHECK(error.find("belongs to another chain") != std::string::npos);
     // A later format's mark on the last entry: refused, not dropped as torn.
+    // ("SGR2" is the round-bound entries' frame, which this version reads.)
     BOOST_REQUIRE(Reload(error));
     const long entry_at = (long)(fs::file_size(RecordFile()) - PosSigningRecordGetStats().live_bytes);
     FILE* f = fsbridge::fopen(RecordFile(), "r+b");
@@ -304,7 +305,7 @@ BOOST_AUTO_TEST_CASE(a_record_of_another_chain_or_a_newer_format_stops_the_start
     BOOST_REQUIRE_EQUAL(fseek(f, entry_at + 3, SEEK_SET), 0);
     BOOST_REQUIRE_EQUAL(fgetc(f), '1');
     BOOST_REQUIRE_EQUAL(fseek(f, entry_at + 3, SEEK_SET), 0);
-    fputc('2', f);
+    fputc('3', f);
     fclose(f);
     BOOST_CHECK(!Reload(error));
     BOOST_CHECK(error.find("newer version") != std::string::npos);
