@@ -655,20 +655,42 @@ and is lost if both stay offline until the refund is valid.
 - **A Bitcoin reorganization** changes a claim's validity only through the
   Sequentia reorganization it causes, since validity reads only the chain.
 - **Peers are offered what they may have missed.** A node announces a
-  transaction to its peers only when it accepts it from a peer or from its own
-  user, and a peer that refused a claim (its proof was stale there, its tip or
-  its Bitcoin view was behind) or never received it (it restarted or connected
-  later) is not offered it again. So the node offers claims itself, in two
-  cases, to every peer, past the record of what each peer was already sent:
+  transaction to its peers when it accepts it from a peer or from its own user,
+  and offers a transaction its own user submitted again every 10 to 15 minutes
+  until a peer fetches it. A peer that refused a claim (its proof was stale
+  there, its tip or its Bitcoin view was behind, or it holds another proof of
+  the same transaction) or never received it (it restarted, or connected later)
+  is not offered it again by that. So the node offers claims itself, in two
+  cases, to every peer that takes transactions, past the record of what each
+  peer was already sent:
   - what the re-attach thread below puts back in the mempool, the claim and
     then each transaction it brings back with it, is announced as new at once;
-  - a claim still in the mempool once a block is connected without it is
-    offered again after that block, with the transactions in the mempool that
-    it spends or that spend it: highest fee per virtual byte first, at most 200
-    claims and one block's virtual size per new tip.
+  - a claim that stays in the mempool while new tips leave it out is offered
+    again, with the transactions in the mempool that it spends or that spend
+    it. A tip leaves it out when it becomes the tip after the claim was pooled
+    (counted by changes of tip, a block disconnected as well as one connected,
+    so a reorganization that lowers the tip does not reset the count). The
+    claim is offered at the 1st, 2nd, 4th and 8th tips that leave it out, and
+    then at every 8th: never more than 8 tips apart, and 10 times within the 59
+    blocks of section 4.4. At each new tip the claims
+    due are taken by fewest offers so far, then by their own fee per virtual
+    byte: at most 200 distinct claims, and each with its package only when the
+    package, sized before any of it is queued, fits in what is left of one
+    block's virtual size, except the first, which always goes; a claim that
+    does not fit stays due. So a claim that falls due is offered within
+    ⌈Q/200⌉ tips, where Q counts the claims due with no more offers than it,
+    when their packages are small, and within Q tips whatever their size. A
+    claim is forgotten when it leaves the mempool, for any reason.
 
-  A peer that holds the claim ignores the announcement; one that lacks it
-  fetches it; one that still refuses it costs one download per block.
+  A peer that holds the claim ignores the offer; one that lacks it fetches it;
+  one that refuses it fetches it again only at the tips the schedule offers it,
+  a peer holding another proof of the same transaction included. The re-attach
+  thread does not add what it puts back to the set of transactions offered
+  every 10 to 15 minutes: the announcement and the offer per tip cover it, and
+  a chain making no blocks mines nothing anyway. What the offer tells a peer is
+  which proof of a claim the node holds, at each tip the schedule offers it,
+  and that the node still has it pooled; it does not tell who held it first,
+  since every node holding a claim offers it on the same schedule.
 - **The node re-links a fresh proof itself** (node policy, on every node that
   watches Bitcoin; every block producer does). It holds each claim evicted after
   a reorganization, and each claim that a connected block displaced from the

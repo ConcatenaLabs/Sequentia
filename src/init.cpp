@@ -285,6 +285,7 @@ void Shutdown(NodeContext& node)
 
     // After the threads that potentially access these pointers have been stopped,
     // destruct and reset all to nullptr.
+    SetBtcPayRelay(nullptr);
     node.peerman.reset();
     node.connman.reset();
     node.banman.reset();

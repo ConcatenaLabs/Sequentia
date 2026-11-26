@@ -321,6 +321,7 @@ public:
     void NewPoWValidBlock(const CBlockIndex *pindex, const std::shared_ptr<const CBlock>& pblock) override;
     void PosCertificateToRelay(const CBlockHeader& header) override;
     void TransactionAddedToMempool(const CTransactionRef& tx, uint64_t mempool_sequence) override;
+    void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) override;
 
     /** Implement NetEventsInterface */
     void InitializeNode(const CNode* pnode) override;
@@ -346,14 +347,27 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** SEQUENTIA: pooled transactions that carry a proof of a bitcoin payment,
-     *  with the best height when each was pooled (doc/sequentia/bitcoin-payment-proof.md
-     *  6.3). Pruned as they leave the mempool. */
+     *  and when each is offered to peers again (doc/sequentia/bitcoin-payment-proof.md
+     *  6.3). An entry is written when its transaction is pooled and removed when
+     *  it leaves the mempool, for whatever reason. */
+    struct BtcPayOffer {
+        uint256 wtxid;
+        uint64_t pooled_epoch{0}; //!< m_btcpay_tip_epoch when pooled
+        uint32_t left_out{0};     //!< tips since then that left it out
+        uint32_t offers{0};       //!< times offered again
+        uint32_t next_due{1};     //!< the left_out at which it is next offered
+    };
     Mutex m_btcpay_claims_mutex;
-    std::map<uint256, int> m_btcpay_claims GUARDED_BY(m_btcpay_claims_mutex);
+    std::map<uint256, BtcPayOffer> m_btcpay_claims GUARDED_BY(m_btcpay_claims_mutex);
+    /** SEQUENTIA: counts every change of tip, a block disconnected as well as a
+     *  new tip: only moves forward, so a reorganization that lowers the tip never
+     *  makes a pooled claim look newer than the tips that left it out. */
+    uint64_t m_btcpay_tip_epoch GUARDED_BY(m_btcpay_claims_mutex){0};
     /** SEQUENTIA: offer again to every peer the claims that stayed in the mempool
-     *  while the block at `height` was connected without them, with their
-     *  in-mempool ancestors and descendants: highest fee rate first, at most one
-     *  block's virtual size and BTCPAY_REOFFER_MAX claims per new tip. */
+     *  while tips were connected without them, with their in-mempool ancestors
+     *  and descendants, on a thinning schedule (BtcPayReofferGap): fewest offers
+     *  first, then the claim's own fee rate; at most BTCPAY_REOFFER_MAX claims
+     *  and one block's virtual size per new tip. */
     void ReofferBtcPayClaims(int height) EXCLUSIVE_LOCKS_REQUIRED(!m_btcpay_claims_mutex);
 
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
@@ -1620,8 +1634,13 @@ void PeerManagerImpl::BlockDisconnected(const std::shared_ptr<const CBlock> &blo
     // block's worth of transactions in it, but that should be fine, since
     // presumably the most common case of relaying a confirmed transaction
     // should be just after a new block containing it is found.
-    LOCK(m_recent_confirmed_transactions_mutex);
-    m_recent_confirmed_transactions.reset();
+    {
+        LOCK(m_recent_confirmed_transactions_mutex);
+        m_recent_confirmed_transactions.reset();
+    }
+    // SEQUENTIA: a disconnected block is a change of tip too (ReofferBtcPayClaims).
+    LOCK(m_btcpay_claims_mutex);
+    ++m_btcpay_tip_epoch;
 }
 
 // All of the following cache a recent block, and are protected by cs_most_recent_block
@@ -1704,6 +1723,7 @@ void PeerManagerImpl::NewPoWValidBlock(const CBlockIndex *pindex, const std::sha
  */
 void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload)
 {
+    WITH_LOCK(m_btcpay_claims_mutex, ++m_btcpay_tip_epoch);
     SetBestHeight(pindexNew->nHeight);
     SetServiceFlagsIBDCache(!fInitialDownload);
 
@@ -1745,53 +1765,78 @@ void PeerManagerImpl::TransactionAddedToMempool(const CTransactionRef& tx, uint6
 {
     if (!BtcPayCarriesProof(*tx)) return;
     LOCK(m_btcpay_claims_mutex);
-    m_btcpay_claims.emplace(tx->GetHash(), m_best_height.load());
+    // Written, not kept: a claim pooled again starts its schedule afresh.
+    BtcPayOffer& o = m_btcpay_claims[tx->GetHash()];
+    o = BtcPayOffer{};
+    o.wtxid = tx->GetWitnessHash();
+    o.pooled_epoch = m_btcpay_tip_epoch;
 }
 
-//! Claims offered again per new tip, at most: with their packages, within one
-//! block's virtual size as well.
+void PeerManagerImpl::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason, uint64_t)
+{
+    LOCK(m_btcpay_claims_mutex);
+    const auto it = m_btcpay_claims.find(tx->GetHash());
+    if (it != m_btcpay_claims.end() && it->second.wtxid == tx->GetWitnessHash()) m_btcpay_claims.erase(it);
+}
+
+//! Claims offered again per new tip, at most: distinct claims, and with their
+//! packages within one block's virtual size as well.
 static constexpr size_t BTCPAY_REOFFER_MAX = 200;
+//! The left-out tips a claim waits after its n-th offer before the next: 1, 2,
+//! 4, then 8 for ever. Offered at left-out tips 1, 2, 4, 8, 16, 24, ...: 10 times
+//! in 60 tips, never more than 8 tips apart.
+static uint32_t BtcPayReofferGap(uint32_t offers)
+{
+    return offers <= 1 ? 1 : offers == 2 ? 2 : offers == 3 ? 4 : 8;
+}
 
 void PeerManagerImpl::ReofferBtcPayClaims(int height)
 {
-    std::vector<std::pair<uint256, int>> claims;
+    // Every claim pooled before this tip and still pooled was left out of it.
+    struct Candidate {
+        uint256 txid;
+        uint32_t offers;
+        double rate;
+    };
+    std::vector<std::pair<uint256, BtcPayOffer>> claims;
     {
         LOCK(m_btcpay_claims_mutex);
         if (m_btcpay_claims.empty()) return;
-        claims.assign(m_btcpay_claims.begin(), m_btcpay_claims.end());
+        for (auto& [txid, o] : m_btcpay_claims) {
+            if (o.pooled_epoch < m_btcpay_tip_epoch) ++o.left_out;
+            claims.emplace_back(txid, o);
+        }
     }
-    struct Candidate {
-        uint256 txid;
-        double rate;
-    };
-    std::vector<Candidate> candidates;
+    std::vector<Candidate> due;
     std::vector<uint256> gone;
-    for (const auto& [txid, pooled_at] : claims) {
+    size_t pooled = 0;
+    for (const auto& [txid, o] : claims) {
         const TxMempoolInfo info = m_mempool.info(GenTxid::Txid(txid));
-        if (!info.tx) {
+        if (!info.tx || !BtcPayCarriesProof(*info.tx)) {
             gone.push_back(txid);
             continue;
         }
-        // Only a claim pooled before this block, which the block left out.
-        if (pooled_at >= height) continue;
-        candidates.push_back({txid, (double)info.fee_value / (double)std::max<size_t>(1, info.vsize)});
+        ++pooled;
+        if (o.left_out == 0 || o.left_out < o.next_due) continue;
+        due.push_back({txid, o.offers, (double)info.fee_value / (double)std::max<size_t>(1, info.vsize)});
     }
-    if (!gone.empty()) {
-        LOCK(m_btcpay_claims_mutex);
-        for (const uint256& t : gone) m_btcpay_claims.erase(t);
-    }
-    if (candidates.empty()) return;
-    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.rate > b.rate; });
+    // Fewest offers first, then the claim's own fee rate: no set of other claims
+    // keeps a due claim waiting longer than the claims due with no more offers
+    // than it, BTCPAY_REOFFER_MAX of them a tip.
+    std::sort(due.begin(), due.end(), [](const Candidate& a, const Candidate& b) {
+        return a.offers != b.offers ? a.offers < b.offers : a.rate > b.rate;
+    });
     const Consensus::Params& consensus = m_chainparams.GetConsensus();
     const int64_t budget = (consensus.nMaxBlockWeight ? consensus.nMaxBlockWeight : MAX_BLOCK_WEIGHT) / WITNESS_SCALE_FACTOR;
     int64_t used = 0;
-    size_t offered = 0, announced = 0;
     std::vector<std::pair<uint256, uint256>> announce;
-    std::set<uint256> seen;
+    std::set<uint256> seen, offered;
+    size_t skipped = 0;
     {
         LOCK(m_mempool.cs);
-        for (const Candidate& c : candidates) {
-            if (offered >= BTCPAY_REOFFER_MAX || used >= budget) break;
+        for (const Candidate& c : due) {
+            if (offered.size() >= BTCPAY_REOFFER_MAX) break;
+            if (offered.count(c.txid)) continue;
             const std::optional<CTxMemPool::txiter> it = m_mempool.GetIter(c.txid);
             if (!it) continue;
             CTxMemPool::setEntries package, descendants;
@@ -1804,23 +1849,43 @@ void PeerManagerImpl::ReofferBtcPayClaims(int height)
             std::sort(ordered.begin(), ordered.end(), [](const CTxMemPool::txiter& a, const CTxMemPool::txiter& b) {
                 return a->GetCountWithAncestors() < b->GetCountWithAncestors();
             });
-            ++offered;
+            // Sized before any of it is queued: a package that does not fit in
+            // what is left of the budget waits for a later tip, except the first.
+            int64_t size = 0;
+            for (const CTxMemPool::txiter& e : ordered) {
+                if (!seen.count(e->GetTx().GetHash())) size += e->GetTxSize();
+            }
+            if (!announce.empty() && used + size > budget) {
+                ++skipped;
+                continue;
+            }
+            used += size;
             for (const CTxMemPool::txiter& e : ordered) {
                 if (!seen.insert(e->GetTx().GetHash()).second) continue;
-                used += e->GetTxSize();
                 announce.emplace_back(e->GetTx().GetHash(), e->GetTx().GetWitnessHash());
+                if (BtcPayCarriesProof(e->GetTx())) offered.insert(e->GetTx().GetHash());
             }
         }
     }
     {
-        LOCK(cs_main);
-        for (const auto& [txid, wtxid] : announce) {
-            _RelayTransaction(txid, wtxid, /*reannounce=*/true);
-            ++announced;
+        LOCK(m_btcpay_claims_mutex);
+        for (const uint256& t : gone) m_btcpay_claims.erase(t);
+        for (const uint256& t : offered) {
+            const auto it = m_btcpay_claims.find(t);
+            if (it == m_btcpay_claims.end()) continue;
+            BtcPayOffer& o = it->second;
+            ++o.offers;
+            o.next_due = o.left_out + BtcPayReofferGap(o.offers);
         }
     }
-    LogPrint(BCLog::MEMPOOL, "BtcPayment: %u claim(s) left out of block %d offered again to peers (%u transaction(s), %d vB)\n",
-             (unsigned)offered, height, (unsigned)announced, used);
+    if (announce.empty()) return;
+    {
+        LOCK(cs_main);
+        for (const auto& [txid, wtxid] : announce) _RelayTransaction(txid, wtxid, /*reannounce=*/true);
+    }
+    LogPrint(BCLog::MEMPOOL, "BtcPayment: %u claim(s) left out of block %d offered again to peers (%u transaction(s), %d vB); "
+             "%u due, %u pooled, %u package(s) waiting for room\n", (unsigned)offered.size(), height,
+             (unsigned)announce.size(), used, (unsigned)due.size(), (unsigned)pooled, (unsigned)skipped);
 }
 
 /**
