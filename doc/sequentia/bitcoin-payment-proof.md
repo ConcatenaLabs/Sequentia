@@ -665,35 +665,46 @@ and is lost if both stay offline until the refund is valid.
   peer was already sent:
   - what the re-attach thread below puts back in the mempool, the claim and
     then each transaction it brings back with it, is announced as new at once;
-  - a claim that stays in the mempool while new tips leave it out is offered
-    again, with its unconfirmed ancestors and the transactions in the mempool
-    that spend it. The node counts changes of tip, a disconnected block and a
-    new tip alike, and each connected tip that comes after the claim was pooled
-    leaves it out, so a reorganization that lowers the tip does not reset the
-    count. The claim falls due at the 1st and 2nd tips that leave it out, and
-    then at every tip whose height plus the claim's phase (the first byte of its
-    transaction id as stored, the last two hex digits as displayed, modulo 8) is
-    a multiple of 8: never more than 8 tips apart, and the same tips on every
-    node holding it. It stays due until it is offered. At each new tip at which
-    some claim is due, and only then, the node makes the selection its own
-    block assembler would make for the next block (the same package selection,
-    with its weight, signature-operation, record, supervision and per-
-    transaction rules, at the tip's own anchor, without asking the Bitcoin
-    daemon and without a coinbase, signature or block check), and offers each
-    due claim that selection holds, in its order, with the selection's
-    transactions it spends and that spend it. A due claim the selection does
-    not hold cannot be mined now; it is not offered, and stays due.
+  - a claim that stays in the mempool while new tips leave it out falls due to
+    be offered again. The node counts changes of tip, a disconnected block and
+    a new tip alike, and each connected tip that comes after the claim was
+    pooled leaves it out, so a reorganization that lowers the tip does not reset
+    the count. The claim falls due at the 1st and 2nd tips that leave it out,
+    and then at every tip whose height plus the claim's phase (the first byte of
+    its transaction id as stored, the last two hex digits as displayed, modulo
+    8) is a multiple of 8: by increasing height never more than 8 heights apart,
+    and at the same heights on every node holding it; tips that come back to
+    heights already passed (after a reorganization) can pass without the shared
+    phase. It stays due until it is offered. At each new tip at which some claim
+    is due, and only then (never during initial block download), the node makes
+    the selection its own block assembler would make for the next block (the
+    same package selection, with its weight, signature-operation, record,
+    supervision and per-transaction rules, at the tip's own anchor, without
+    asking the Bitcoin daemon and without a coinbase, signature or block check),
+    and offers each due claim that selection holds, in its order, with those of
+    its unconfirmed ancestors and of the transactions spending it that the
+    selection holds. A due claim the selection does not hold is not offered, and
+    stays due for as long as that lasts. The selection is built with this
+    node's own block options (`-blockmaxweight`, `-blockmintxfee`): a holder
+    that sets a smaller block or a higher fee floor than the producers' offers
+    fewer claims; only its own offers are affected, and holders at the defaults
+    offer them.
 
-  So whatever is offered ahead of a claim, or keeps it out of the offer, is in
-  the node's own next block ahead of it: any producer applying the same rules
-  mines it first, and it pays its fee on the room it takes there. Keeping a due
-  claim out of one tip's offer takes transactions that the selection prefers
-  and that fill its room: at least `(C − v) × r` in fees, with `C` the
-  selection's room in virtual bytes (98,000 on a chain of 400,000-weight
-  blocks), `v` the virtual size of the claim's package and `r` its fee per
-  virtual byte, paid when they are mined; the claim stays due, so this is paid
-  again at every tip until it is offered. Nothing that no template would
-  include takes room or counts for anything.
+  So whatever is offered ahead of a claim is in the node's own next block ahead
+  of it, and any producer applying the same rules mines it first. For a due
+  claim the selection would take if it had the room, keeping it out of one
+  tip's offer takes transactions that the selection prefers and that fill its
+  room: at least `(C − v) × r` in fees, with `C` the selection's room in virtual
+  bytes (98,000 on a chain of 400,000-weight blocks), `v` the virtual size of
+  the claim's package and `r` its fee per virtual byte. Those fees are paid when
+  the transactions are mined, by a producer that holds them; at a later tip the
+  claim is kept out again only by what then fills the room. A claim the
+  selection would not take even with the room is kept out at no cost to anyone,
+  because no producer with the same rules would mine it either: one paying less
+  than the block's fee floor, a package no block can hold, a claim whose record
+  conflicts with one the selection takes first. Such a claim takes no room and
+  displaces nothing, but it stays due, so while it is pooled every node holding
+  it runs one selection at every tip (below).
 
   What the selection cannot see is what other producers would refuse: a claim
   paying its fee in an asset this node values and the producers do not, or
@@ -704,30 +715,41 @@ and is lost if both stay offline until the refund is valid.
   The node keeps, for each pooled claim, when it was pooled (as a count of
   tips), its offers and whether it is due: an entry is written when the claim
   is pooled and dropped when it leaves the mempool, including when a block
-  mines it, so the record is never larger than the mempool's claims, which pay
-  the mempool's own price for room. A tip with nothing due costs one pass over
-  that record. A tip with something due costs one selection, holding the chain
-  and mempool locks for its duration on the thread that delivers new tips: about
-  1 millisecond for a selection of 554 transactions from a pool of 3,301, six
-  blocks deep.
-  The selection stops once the block is nearly full and 1,000 packages in a row
-  have not fitted, so its cost follows the block's size rather than the pool's;
-  a pool whose remaining transactions are all too large for the room left is
-  walked to its end, as block assembly walks it.
+  mines it, so the record holds no more entries than the mempool holds claims.
+  Its own bytes, about 130 a claim, are outside `-maxmempool`: about 20 MB at a
+  full pool of minimum-fee claims (about 150,000). A tip with nothing due costs
+  one pass over that record. A tip with something due costs one selection,
+  holding the chain and mempool locks for its duration on the thread that
+  delivers new tips: about 1 millisecond for a selection of 554 transactions
+  from a pool of 3,301, six blocks deep. The selection stops once the block is
+  within 4,000 weight of full and 1,000 packages in a row have not fitted;
+  packages refused by the per-transaction or block-rule tests are skipped
+  without counting toward the 1,000. Its worst case is therefore one walk of
+  the whole pool per tip, bounded by `-maxmempool`: about 60 nanoseconds an
+  entry, about 6 to 7 milliseconds for 100,000 entries. Anyone can cause it at
+  the mempool's own price: one claim no block can hold keeps a selection
+  running at every tip, and a pool of packages each too large for the room
+  left, or each refused by those tests, is walked to its end. Such packages are
+  never mined, so their fees are never paid; they need only the mempool's
+  minimum fee rate to stay pooled. Block assembly walks such a pool the same way
+  when a producer builds its template.
 
   A peer that holds the claim ignores the offer; one that lacks it fetches it;
   one that refuses it, a peer holding another proof of the same transaction
   included, fetches it from each holder at that holder's first two tips and
-  then at the shared tips, at most once per tip: with two holders a tip apart,
-  at three tips and then every eighth, 5 or 6 times in 20 tips.
+  then at the shared tips, at most once per tip, at each of them at which the
+  holder's selection holds the claim: with two holders a tip apart, at three
+  tips and then every eighth, 5 or 6 times in 20 tips.
 
   A peer that connects, or stops refusing, while no block is made is offered
-  the claim at the first tip after: one block, once. Nothing offers it sooner: the re-attach
-  thread does not add what it puts back to the set offered every 10 to 15
-  minutes, and the node offers nothing on connection. What the offer tells a
-  peer is which proof of a claim the node holds and that it is still pooled; the
-  first two offers date the tip at which the node pooled it, and the later ones,
-  on the shared tips, do not.
+  the claim at the first tip after it at which the claim is due and the
+  selection holds it: within 8 increasing heights while the selection holds
+  it, and not while it does not. Nothing offers it sooner: the re-attach thread
+  does not add what it puts back to the set offered every 10 to 15 minutes, and
+  the node offers nothing on connection. What the offer tells a peer is which
+  proof of a claim the node holds and that it is still pooled; the first two
+  offers date the tip at which the node pooled it, and the later ones, on the
+  shared tips, do not.
 - **The node re-links a fresh proof itself** (node policy, on every node that
   watches Bitcoin; every block producer does). It holds each claim evicted after
   a reorganization, and each claim that a connected block displaced from the
