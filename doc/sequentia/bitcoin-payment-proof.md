@@ -599,6 +599,16 @@ payment of the claim it holds leaves Bitcoin's chain, it searches Bitcoin for an
 payment to the script that proof names (section 6.3), and finds the buyer's
 payment whatever was pooled.
 
+Holding one proof costs two cases the node no longer recovers by itself. The
+first is a second payment to the same script that lies more than 144 Bitcoin
+blocks below the tip when the claimed one leaves Bitcoin's chain, beyond the
+search's window. In the swap both lie within `F < h <= D`, so this takes a
+Bitcoin reorganization of about 137 blocks. The second is a leaf that accepts
+payments to several scripts: it is recovered automatically only through the
+scripts its held transaction's own proofs name. In both, the buyer's wallet or
+completion service resubmits its own proof (section 8.5), as it does after
+every reorganization.
+
 The search is not consensus: it is relay help, and the
 buyer's wallet or completion service can always submit its own proof. **The
 completion service is the guarantee** (section 8.5): it watches the claim until
