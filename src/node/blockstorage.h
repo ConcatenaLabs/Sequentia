@@ -11,6 +11,7 @@
 #include <txdb.h>
 
 #include <atomic>
+#include <optional>
 #include <cstdint>
 #include <vector>
 
@@ -195,6 +196,20 @@ void UnlinkPrunedFiles(const std::set<int>& setFilesToPrune);
 /** Functions for disk access for blocks */
 bool ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos, const Consensus::Params& consensusParams);
 bool ReadBlockFromDisk(CBlock& block, const CBlockIndex* pindex, const Consensus::Params& consensusParams);
+
+/** SEQUENTIA: from the round-certificate height, the quorum certificate this
+ *  node's index entry holds for `pindex`, when the index says the block is
+ *  certified by it: the certificate the block is served and read back with.
+ *  A block connected with an escape certificate keeps that one in its stored
+ *  body (its undo data is addressed by the file the body sits in) when a
+ *  quorum certificate for it is adopted later (PosUpgradeCertificate), so
+ *  ReadBlockFromDisk(pindex) puts this certificate over an escape one, and
+ *  every reader (block relay, compact blocks, RPC, REST, indexes, a reconnect)
+ *  sees the block as this node judges it. nullopt below that height (the
+ *  bitfield certificate is served as stored), for a trimmed index entry, and
+ *  whenever the index does not hold a verified quorum form. A reindex reads
+ *  the stored bodies only, so it loses an adopted certificate. */
+std::optional<CScript> PosServedCertificate(const CBlockIndex* pindex, const Consensus::Params& consensusParams);
 bool ReadRawBlockFromDisk(std::vector<uint8_t>& block, const FlatFilePos& pos, const CMessageHeader::MessageStartChars& message_start);
 // ELEMENTS:
 

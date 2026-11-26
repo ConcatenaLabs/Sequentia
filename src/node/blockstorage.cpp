@@ -13,6 +13,7 @@
 #include <flatfile.h>
 #include <fs.h>
 #include <hash.h>
+#include <pos.h>
 #include <pow.h>
 #include <reverse_iterator.h>
 #include <shutdown.h>
@@ -820,7 +821,28 @@ bool ReadBlockFromDisk(CBlock& block, const CBlockIndex* pindex, const Consensus
         return error("ReadBlockFromDisk(CBlock&, CBlockIndex*): GetHash() doesn't match index for %s at %s",
                 pindex->ToString(), block_pos.ToString());
     }
+    // SEQUENTIA: a quorum certificate adopted after the block connected with an
+    // escape certificate is the one this node holds it by (PosServedCertificate).
+    if (const std::optional<CScript> served = PosServedCertificate(pindex, consensusParams)) {
+        const std::optional<PosRoundCert> stored = ParsePosRoundCertSolution(block.proof.solution);
+        if (stored && stored->form == PosRoundCertForm::ESCAPE) block.proof.solution = *served;
+    }
     return true;
+}
+
+std::optional<CScript> PosServedCertificate(const CBlockIndex* pindex, const Consensus::Params& consensusParams)
+{
+    if (!g_con_pos || !g_pos_public_committee || pindex == nullptr) return std::nullopt;
+    if (!PosRoundCertsActiveAt(consensusParams.hashGenesisBlock, pindex->nHeight)) return std::nullopt;
+    LOCK(cs_main);
+    // Certified by the form it holds: set when a body was measured or a
+    // verified quorum certificate adopted (validation.cpp PosNoteRoundCertForm).
+    if (!(pindex->nStatus & BLOCK_POS_CERT_DECIDED) || !(pindex->nStatus & BLOCK_POS_CERTIFIED)) return std::nullopt;
+    if (pindex->trimmed() || pindex->is_dynafed_block()) return std::nullopt;
+    const CScript& solution = pindex->get_proof().solution;
+    const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(solution);
+    if (!cert || cert->form != PosRoundCertForm::QUORUM) return std::nullopt;
+    return solution;
 }
 
 bool ReadRawBlockFromDisk(std::vector<uint8_t>& block, const FlatFilePos& pos, const CMessageHeader::MessageStartChars& message_start)

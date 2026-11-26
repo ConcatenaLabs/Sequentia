@@ -20,6 +20,9 @@ real (the test-only signposroundcert) and connected:
     the escape form (even with fewer seats) and the block is certified and
     final. An escape form arriving for a block held with the quorum form
     changes nothing.
+  * the node serves the block with the quorum form although its stored body,
+    connected first, holds the escape form: a fresh node that syncs only from
+    it holds the quorum form. Both keep their answers across a restart.
   * the chain reorganizes below N and back: every answer is the same again.
 
 Topology: node0 = the parent ("Bitcoin") chain; node1 builds every block with
@@ -248,6 +251,26 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         assert_equal(held.getblockheader(e, False), q_e["header"])
         held.disconnect_p2ps()
 
+        self.log.info("The block is served with the quorum form, though its stored body holds the escape form")
+        assert_equal(held.getblock(e, 0), q_e["hex"])
+        self.restart_node(2, extra_args=self.anchored_args(2, True))
+        assert_equal(held.getbestblockhash(), e)
+        assert_equal(self.header(held, e), (True, True, 3))
+        assert_equal(self.header(held, b), (True, True, 3))
+        assert_equal(held.getblock(e, 0), q_e["hex"])
+        # A fresh node that syncs only from it.
+        self.stop_node(3)
+        shutil.rmtree(os.path.join(self.nodes[3].datadir, "elementsregtest"))
+        self.start_node(3, extra_args=self.anchored_args(3, True))
+        self.connect_nodes(3, 2)
+        self.sync_blocks([held, strict])
+        assert_equal(strict.getbestblockhash(), e)
+        assert_equal(self.header(strict, e), (True, True, 3))
+        assert_equal(strict.getblock(e, 0), q_e["hex"])
+        self.restart_node(3, extra_args=self.anchored_args(3, True))
+        assert_equal(self.header(strict, e), (True, True, 3))
+        self.disconnect_nodes(3, 2) if strict.getpeerinfo() else None
+
         self.log.info("A reorganization below N and back")
         below = held.getblockhash(N - 1)
         held.invalidateblock(below)
@@ -256,6 +279,7 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         self.wait_until(lambda: held.getbestblockhash() == e, timeout=30)
         assert_equal(self.header(held, b), (True, True, 3))
         assert_equal(self.header(held, e), (True, True, 3))
+        assert_equal(held.getblock(e, 0), q_e["hex"])
         assert_equal(self.tip_status(held, e), "active")
 
 
