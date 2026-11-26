@@ -988,8 +988,9 @@ accepted assets the claim can draw on, like any other.
 ### 8.2 The timeline
 
 1. The two sides agree the asset, the amount, the price, `D` and `R`, and the
-   seller's key. The seller's wallet sets `D = (Bitcoin tip) + 6` and
-   `R = D`.
+   seller's key. The seller's wallet sets `D = (Bitcoin tip) + 6 + z`, where
+   `z` is the number of Bitcoin blocks the buyer chooses to wait on top of `L`
+   before paying (step 3; 0 by default), and `R = D`.
 2. The seller sends the lock. It is mined in a block anchored at `L`.
 3. **The buyer's wallet checks before it pays:**
    - the lock's script, leaf for leaf, against the agreed terms, and that the
@@ -997,29 +998,35 @@ accepted assets the claim can draw on, like any other.
    - that `F <= L`, that `F` is below Bitcoin's tip in its own view (every
      honest lock meets this), and that `D` leaves room to confirm a payment;
    - that producers accept the asset the claim's fee is paid in (section 8.1);
-   - that the lock's block is final: at or below the node's finalized height
-     (`getposfinality`'s `finalized_height`), so it is certified by a full quorum
-     and no sibling block can replace it except through Bitcoin;
-   - that Bitcoin's tip is uncontested in the buyer's view, and that the lock's
-     unburied ancestry holds no transaction a Bitcoin reorganization can make
-     fail for good (a payment-proof claim, a peg-in, a stake record).
+   - that the lock's block has a **certified child** on the wallet's best chain,
+     the tip is live, and the lock's anchor is on Bitcoin's best chain in the
+     wallet's own view. A certified child tells the lock's block apart from a
+     sibling that another set of signers certified, which Bitcoin depth cannot:
+     without it an observer can see the lock's block final while the committee
+     finalizes a respend;
+   - that the lock's unburied ancestry holds no transaction a Bitcoin
+     reorganization can make fail for good (a payment-proof claim, a peg-in, a
+     stake record).
 
-     No wait is imposed on either chain: the buyer pays as soon as these checks
-     pass. A Bitcoin reorganization that replaces `L` takes the lock out of the
+     The buyer pays as soon as these checks pass: no wait is imposed on either
+     chain. A Bitcoin reorganization that replaces `L` takes the lock out of the
      chain, and a seller who leads a height of the chain that replaces it can
      then mine a respend of the lock's inputs, so that the buyer's payment buys
-     nothing (section 9.4). A buyer covers a reorganization of `d` blocks by
-     paying only once `d` Bitcoin blocks are on top of `L`, which a wallet may
-     offer as a setting a person turns on.
+     nothing (section 9.4). Bitcoin depth is the buyer's own setting: a buyer
+     covers a reorganization of `z` blocks by paying only once `z` Bitcoin
+     blocks are on top of `L`, a setting a person turns on, and `D` grows by
+     the same `z` (step 1).
 4. **The buyer signs the claim, and a cancel, before it pays.** The claim pays
    the asset to the buyer, its fee in an accepted asset (section 8.1). It signs
    two tiers of the same claim (section 8.5): the going rate with headroom, and
    a top tier sized so that keeping the claim out costs more than the swap is
    worth. The cancel spends the payment's own inputs back to the buyer
-   at a high fee. The wallet hands the claims and the cancel to the
-   counterparty, and the claims, the cancel and the signed payment to its
-   completion service, which it does before it broadcasts the payment
-   (section 8.5).
+   at a high fee. The wallet hands the claims to the counterparty, and the
+   claims, the cancel and the signed payment to its completion service and to
+   other holders, none of them the counterparty, before it broadcasts the
+   payment (section 8.5). The cancel never goes to the counterparty, who could
+   fire it at the buyer's expense when the price moves; nor to a service whose
+   operator also sells.
 5. **The buyer pays** the seller's address at least the amount, with an ordinary
    Bitcoin transaction, at a fee for the next block, and with `nLockTime` at
    least `F`, so that no Bitcoin reorganization, however deep, can mine it at or
@@ -1190,6 +1197,8 @@ broadcasts the payment, and the service:
   swap's value and the ceiling is a fixed rate, so the top tier of any swap worth
   more than a few dozen reference units would be refused, leaving a buyer whose
   going tier cannot land with no tier that can;
+- broadcasts no payment it holds once Bitcoin's tip has passed `D - 3`, so a
+  payment it sends has three blocks to confirm;
 - if two blocks before `D` no claim proving a payment confirmed in the lock's
   heights is pooled or mined, broadcasts the cancels of every payment it holds
   that is not confirmed. A claim the node accepted once and no longer holds
@@ -1425,8 +1434,8 @@ and which otherwise needs a reorganization replacing block `F`), or one that
 reaches the lock's anchor block while the seller leads a height of the chain
 that replaces it. A
 reorganization that leaves the lock's anchor block in place and mines the payment
-again above `F` and at most `D` costs the buyer nothing, unless a quorum is
-dishonest.
+again above `F` and at most `D` costs the buyer nothing, once the lock's block
+has a certified child on the buyer's best chain (section 8.2, step 3).
 
 **9.5 A seller who fills the blocks.** The seller pays higher fees than the
 claim's on every block from the payment's first anchor until the refund is valid,
@@ -1471,8 +1480,8 @@ happens with a chance of about `s^60`.
 
 **9.8 A reorganization at each step.** Before the lock is mined, nothing is at
 stake. Between the lock and the payment, the buyer has not paid; if the lock's
-block leaves the chain, the buyer waits for it to be mined again and final
-again. With the payment unconfirmed, nothing on either chain refers to it. After
+block leaves the chain, the buyer waits for it to be mined again and checks it
+again (section 8.2, step 3) before it pays. With the payment unconfirmed, nothing on either chain refers to it. After
 the payment, as in 9.3 and 9.4. After the refund, a reorganization that
 disconnects it lets it in again only 60 blocks after the new branch's first block
 anchored at `R`, and a claim on a valid payment gets those blocks first. A node
@@ -1515,7 +1524,7 @@ selling one is choosing an amount. No protocol, rail, lock or proof is named,
 and nothing is offered as a choice.
 
 - **Buying.** "Buy 100 XYZ for 0.0123 BTC." One button. The wallet pays as soon
-  as the seller's lock is in a final block, with no step of its own on the page
+  as the seller's lock passes its checks, with no step of its own on the page
   (section 8.2): "Paying 0.0123 BTC. Your XYZ arrives a minute or two after Bitcoin
   confirms the payment, usually within 20 minutes." Then "Bitcoin confirmed your
   payment. Receiving 100 XYZ", and the purchase shows as done, with the balance,
