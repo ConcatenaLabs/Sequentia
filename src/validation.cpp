@@ -406,6 +406,13 @@ static bool IsCurrentForFeeEstimation(CChainState& active_chainstate) EXCLUSIVE_
     return true;
 }
 
+//! SEQUENTIA: whether a block at `height` of this chain carries a round-bound
+//! certificate (pos.h PosRoundCertsActiveAt) rather than the bitfield one.
+static bool PosRoundCertsAt(int height)
+{
+    return PosRoundCertsActiveAt(Params().GetConsensus().hashGenesisBlock, height);
+}
+
 //! SEQUENTIA PoS: bumped whenever the PosCarriesQuorum() answer of a block on
 //! an active chain changes, so the finality pass never trusts a floor laid down
 //! under another answer. A block is judged before it joins the active chain, so
@@ -433,6 +440,16 @@ static std::optional<bool> PosJudgeCertified(const CBlockIndex* pindex, int pare
     if (by_parent) *by_parent = false;
     // A block whose keys were never measured (header only) names nobody.
     if (pindex->pprev == nullptr || pindex->m_pos_countersigs == 0) return false;
+    if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight)) {
+        // Round-bound forms: the FORM answers, not the count. A valid quorum
+        // form carries its parent's quorum by consensus, and an escape form
+        // never certifies, however many seats signed it. The form was read
+        // from the certificate when the block was measured or a fuller one
+        // adopted (PosNoteRoundCertForm), and kept in the status bits, which
+        // a restart reads back.
+        if (pindex->nStatus & BLOCK_POS_CERT_DECIDED) return (pindex->nStatus & BLOCK_POS_CERTIFIED) != 0;
+        return std::nullopt;
+    }
     if (!g_pos_public_committee) return (int)pindex->m_pos_countersigs >= parent_quorum;
     // Under the BLS committee a block that cannot escape a stall is valid only
     // with its parent's quorum on its certificate (CheckPosStakeRules:
@@ -470,6 +487,22 @@ static void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, st
             if (chainstate->m_chain.Contains(pindex)) ++g_pos_cert_epoch;
         }
     }
+}
+
+//! SEQUENTIA PoS: from the round-certificate height, record in `pindex`'s
+//! status bits whether the certificate it now holds (`header`'s) is the quorum
+//! form or the escape form: what PosJudgeCertified answers for such a block.
+//! Returns true when the bits changed. Below that height it does nothing.
+[[nodiscard]] static bool PosNoteRoundCertForm(CBlockIndex* pindex, const CBlockHeader& header)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    if (!g_pos_public_committee || !PosRoundCertsAt(pindex->nHeight)) return false;
+    const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
+    uint32_t bits = 0;
+    if (cert) bits = BLOCK_POS_CERT_DECIDED | (cert->form == PosRoundCertForm::QUORUM ? BLOCK_POS_CERTIFIED : 0);
+    if ((pindex->nStatus & (BLOCK_POS_CERT_DECIDED | BLOCK_POS_CERTIFIED)) == bits) return false;
+    pindex->nStatus = (pindex->nStatus & ~(uint32_t)(BLOCK_POS_CERT_DECIDED | BLOCK_POS_CERTIFIED)) | bits;
+    return true;
 }
 
 //! SEQUENTIA PoS: judge `pindex` against `parent_quorum` and record the answer.
@@ -2977,6 +3010,31 @@ int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& 
     return seats;
 }
 
+int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
+                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form)
+{
+    std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
+    if (!cert) { reason = "bad-posround-malformed"; return -1; }
+    if (form) *form = cert->form;
+    const int height = pindexPrev->nHeight + 1;
+    const PosCommitteeSeats committee = PosPublicCommitteeSeats(registry, PosSeedForChild(pindexPrev), height);
+    PosRoundCommittee rc;
+    rc.seats = committee.seats;
+    rc.bls.reserve(committee.members.size());
+    for (const CPubKey& member : committee.members) rc.bls.push_back(registry.GetBls(member));
+    PosRoundCertContext ctx;
+    ctx.genesis = Params().GetConsensus().hashGenesisBlock;
+    ctx.height = (uint32_t)height;
+    ctx.parent = pindexPrev->GetBlockHash();
+    ctx.block = header.GetHash();
+    ctx.quorum = PosSlotQuorumAt(registry, height);
+    // The anchor-height half of valve eligibility; the caller adds the
+    // parent-chain time half (CheckEscapingStallMtpGap) for the escape form.
+    ctx.valve_eligible = g_con_bitcoin_anchor &&
+        PosEscapingStallAllowed(pindexPrev->m_anchor_height, header.m_anchor_height);
+    return PosCheckRoundCertificate(*cert, rc, ctx, reason);
+}
+
 bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, int height,
                        const Consensus::Params& params, PosRecordState& st, std::string& reason,
                        std::string& debug)
@@ -3454,7 +3512,28 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
         // mark the hash failed: AcceptBlock leaves an unstored block unmarked,
         // and ConnectTip drops a stored body (DiscardBlockData) so the block is
         // fetched again. The relaying peer is still punished.
-        if (!fJustCheck && !block.proof.solution.empty()) {
+        if (!fJustCheck && !block.proof.solution.empty() && PosRoundCertsAt(pindexPrev->nHeight + 1)) {
+            // From the round-certificate height: a quorum of precommits of
+            // one round, or escape signatures on a valve-eligible block. The
+            // bitfield certificate below stays the rule beneath that height.
+            std::string reason;
+            PosRoundCertForm form{PosRoundCertForm::QUORUM};
+            if (PosVerifyRoundCertificate(block, pindexPrev, registry, reason, &form) < 0) {
+                return state.Invalid(BlockValidationResult::BLOCK_MUTATED, reason, "invalid round-bound BLS certificate");
+            }
+            // The escape form is valve-eligible only with the parent-chain
+            // time gap as well (anchor.h, incident 2026-07-17), whatever its
+            // seats: it is never a quorum certificate.
+            if (form == PosRoundCertForm::ESCAPE) {
+                switch (CheckEscapingStallMtpGap(pindexPrev->m_anchor_hash, block.m_anchor_hash, pindexPrev->nHeight + 1)) {
+                case EscapeStallTimeVerdict::ALLOWED: break;
+                case EscapeStallTimeVerdict::TOO_SOON:
+                    return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-escape-stall-too-soon", "escape certificate without the escaping-stall parent-chain time gap");
+                case EscapeStallTimeVerdict::UNKNOWN:
+                    return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-escape-stall-unverifiable", "cannot verify the escaping-stall parent-chain time gap");
+                }
+            }
+        } else if (!fJustCheck && !block.proof.solution.empty()) {
             std::string reason;
             const int signers = PosVerifyBitfieldCertificate(block, pindexPrev, registry, reason);
             if (signers < 0) {
@@ -3614,10 +3693,16 @@ static bool CheckPosStakeRulesAtAccept(const CBlock& block, BlockValidationState
     return true; // defer to connect time
 }
 
-int PosCertificateMembers(const CBlockHeader& header)
+int PosCertificateMembers(const CBlockHeader& header, int height)
 {
     std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(header.proof.challenge);
     if (!parts || !parts->is_bls) return 0;
+    if (g_pos_public_committee && PosRoundCertsAt(height)) {
+        // Round-bound forms: the seats either form carries. Whether they
+        // certify is the form's, not the count's (PosRoundCertFormAt).
+        if (auto cert = ParsePosRoundCertSolution(header.proof.solution)) return cert->seats;
+        return 0;
+    }
     if (g_pos_public_committee) {
         // Bitfield certificate: the seats it carries, else the signer count.
         if (auto cert = ParsePosBlsBitfieldSolution(header.proof.solution)) {
@@ -3668,11 +3753,14 @@ static void SetPosForkChoiceKeys(ChainstateManager& chainman, CBlockIndex* pinde
         for (const PosVrfMember& m : members) distinct.insert(m.pubkey);
         count = distinct.size();
     } else if (parts->is_bls) {
-        count = (size_t)PosCertificateMembers(block);
+        count = (size_t)PosCertificateMembers(block, pindex->nHeight);
     } else {
         count = parts->committee.size();
     }
     pindex->m_pos_countersigs = (uint16_t)std::min<size_t>(count, (size_t)PosMaxCommitteeMembers());
+    // From the round-certificate height the form decides (PosJudgeCertified);
+    // the index entry is written with the block data, as below.
+    (void)PosNoteRoundCertForm(pindex, block);
     // Certified against the quorum of the parent's stake state, never this
     // node's tip: provisional when that quorum is not known yet. The index
     // entry is written with the block data (ReceivedBlockTransactions).
@@ -5011,13 +5099,33 @@ static CBlockIndex* PosUpgradableBlock(ChainstateManager& chainman, const uint25
     return pindex;
 }
 
+//! Whether `header`'s certificate should replace the one `pindex` holds (an
+//! upgradable block, PosUpgradableBlock). Below the round-certificate height:
+//! it names more members. From it: it is the quorum form (the block holds the
+//! escape form, or PosUpgradableBlock would have refused it), or both are the
+//! escape form and it carries more seats. A quorum form is never replaced by an
+//! escape form: the count only grows.
+static bool PosOutranksHeldCertificate(const CBlockIndex* pindex, const CBlockHeader& header)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    const int members = std::min(PosCertificateMembers(header, pindex->nHeight), PosMaxCommitteeMembers());
+    if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight)) {
+        const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
+        if (!cert) return false;
+        if (cert->form == PosRoundCertForm::QUORUM) return true;
+        const bool held_quorum = (pindex->nStatus & BLOCK_POS_CERT_DECIDED) && (pindex->nStatus & BLOCK_POS_CERTIFIED);
+        return !held_quorum && members > (int)pindex->m_pos_countersigs;
+    }
+    return members > (int)pindex->m_pos_countersigs;
+}
+
 bool PosCertificateIsFuller(ChainstateManager& chainman, const CBlockHeader& header)
 {
     if (!g_con_pos) return false;
     LOCK(::cs_main);
     const CBlockIndex* pindex = PosUpgradableBlock(chainman, header.GetHash());
     if (!pindex) return false;
-    return std::min(PosCertificateMembers(header), PosMaxCommitteeMembers()) > (int)pindex->m_pos_countersigs;
+    return PosOutranksHeldCertificate(pindex, header);
 }
 
 bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& header)
@@ -5026,13 +5134,14 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
     LOCK(::cs_main);
     CBlockIndex* pindex = PosUpgradableBlock(chainman, header.GetHash());
     if (!pindex) return false;
-    const int members = std::min(PosCertificateMembers(header), PosMaxCommitteeMembers());
+    const int members = std::min(PosCertificateMembers(header, pindex->nHeight), PosMaxCommitteeMembers());
     const int before = pindex->m_pos_countersigs;
-    if (members <= before) return false;
+    if (!PosOutranksHeldCertificate(pindex, header)) return false;
 
     const bool carried = pindex->PosCarriesQuorum();
     pindex->m_pos_countersigs = (uint16_t)members;
     (void)pindex->SetProofSolution(header.proof.solution);
+    (void)PosNoteRoundCertForm(pindex, header); // marked dirty below
     // Judged again against the quorum of the parent's stake state, exactly as
     // on arrival; PosSetCertified keeps the candidate sets ordered.
     (void)PosRecordCertified(chainman, pindex, PosQuorumAfter(pindex->pprev));
@@ -5313,8 +5422,17 @@ class PosRivalVerifier
         }
         // Out-ranking the tip as well, by fork choice's own comparator: the
         // release then moves the node at once.
-        const int signers = PosCertificateMembers(block);
-        if (p->nHeight >= required_height && (signers > 0 ? signers : (int)p->m_pos_countersigs) >= quorum &&
+        const int signers = PosCertificateMembers(block, p->nHeight);
+        bool carries = (signers > 0 ? signers : (int)p->m_pos_countersigs) >= quorum;
+        if (g_pos_public_committee && PosRoundCertsAt(p->nHeight)) {
+            // From the round-certificate height only the quorum form carries
+            // the quorum, whatever an escape form's seats: the body's, just
+            // verified, or a quorum form adopted for the block since.
+            const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(block.proof.solution);
+            carries = (cert && cert->form == PosRoundCertForm::QUORUM) ||
+                      ((p->nStatus & BLOCK_POS_CERT_DECIDED) && (p->nStatus & BLOCK_POS_CERTIFIED));
+        }
+        if (p->nHeight >= required_height && carries &&
             CBlockIndexWorkComparator()(chainstate.m_chain.Tip(), p)) {
             return p;
         }

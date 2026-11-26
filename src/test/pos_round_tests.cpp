@@ -6,11 +6,18 @@
 // two certificate forms and their validity rule, the activation height, the
 // signing record's round entries, and the lock.
 
+#include <block_proof.h>
 #include <bls.h>
+#include <chain.h>
+#include <chainparams.h>
 #include <crypto/sha256.h>
+#include <key.h>
 #include <pos.h>
+#include <primitives/block.h>
 #include <script/script.h>
 #include <util/strencodings.h>
+#include <util/system.h>
+#include <validation.h>
 
 #include <test/util/setup_common.h>
 
@@ -119,6 +126,29 @@ void RawPush(CScript& s, opcodetype op, const std::vector<unsigned char>& data)
     }
     s.insert(s.end(), data.begin(), data.end());
 }
+
+//! Restores the globals the activation and proof tests change.
+struct GlobalsGuard {
+    int round_height{g_pos_round_certs_height};
+    uint256 round_genesis{g_pos_round_certs_genesis};
+    bool con_pos{g_con_pos}, bls{g_pos_bls}, pub{g_pos_public_committee}, signed_blocks{g_signed_blocks};
+    bool height_in_header{g_con_blockheightinheader};
+    int size{g_pos_committee_size}, hardening{g_pos_hardening_height};
+    uint64_t min_stake{g_pos_min_stake};
+    ~GlobalsGuard()
+    {
+        g_pos_round_certs_height = round_height;
+        g_pos_round_certs_genesis = round_genesis;
+        g_con_pos = con_pos;
+        g_pos_bls = bls;
+        g_pos_public_committee = pub;
+        g_signed_blocks = signed_blocks;
+        g_con_blockheightinheader = height_in_header;
+        g_pos_committee_size = size;
+        g_pos_hardening_height = hardening;
+        g_pos_min_stake = min_stake;
+    }
+};
 
 } // namespace
 
@@ -458,6 +488,232 @@ BOOST_AUTO_TEST_CASE(round_certificate_validity)
         y.form = PosRoundCertForm::QUORUM;
         BOOST_CHECK_EQUAL(c.Check(y), "bad-posround-agg-invalid");
     }
+}
+
+// The registry-bound verifier derives the committee, its seats and its quorum
+// from the parent's stake state, as ConnectBlock and the certificate message do.
+BOOST_AUTO_TEST_CASE(round_certificate_verified_against_registry)
+{
+    GlobalsGuard guard;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 9;
+    g_pos_hardening_height = 1;
+    g_pos_min_stake = 0;
+    StakeRegistry reg;
+    std::map<std::vector<unsigned char>, std::vector<unsigned char>> sk_of; // BLS public key -> secret
+    for (int i = 0; i < 12; ++i) {
+        CKey k;
+        k.MakeNewKey(true);
+        const std::vector<unsigned char> sk = Seed((unsigned char)(40 + i));
+        const std::vector<unsigned char> pk = *BlsDerivePubKey(sk);
+        reg.SetStake(k.GetPubKey(), 1000 * (i + 1));
+        reg.SetBls(k.GetPubKey(), pk);
+        sk_of[pk] = sk;
+    }
+    uint256 parent_hash = Bytes(0x41);
+    CBlockIndex parent;
+    parent.nHeight = 49;
+    parent.phashBlock = &parent_hash;
+    parent.m_anchor_height = 1000;
+    parent.m_anchor_hash = Bytes(0x61);
+    const PosCommitteeSeats committee = PosPublicCommitteeSeats(reg, PosSeedForChild(&parent), 50);
+    const int quorum = PosSlotQuorumAt(reg, 50);
+    BOOST_CHECK_EQUAL(committee.total, 9);
+    BOOST_CHECK_EQUAL(quorum, PosPublicQuorum(9));
+
+    CBlockHeader header;
+    header.hashPrevBlock = parent_hash;
+    header.m_anchor_height = 1001;
+    header.m_anchor_hash = Bytes(0x62);
+    const uint256 hash = header.GetHash();
+    const uint256 genesis = Params().GetConsensus().hashGenesisBlock;
+    // Sign with members in bitfield order until the quorum is reached.
+    const auto build = [&](PosRoundCertForm form, uint32_t round, int want_seats) {
+        PosRoundCert cert;
+        cert.form = form;
+        cert.leader_sig = std::vector<unsigned char>(70, 0x30);
+        cert.round = round;
+        cert.bitfield = {0};
+        std::vector<std::vector<unsigned char>> sigs;
+        const uint256 digest = form == PosRoundCertForm::QUORUM ? PosPrecommitDigest(genesis, 50, parent_hash, round, hash)
+                                                                : PosValveDigest(genesis, hash);
+        for (size_t i = 0; i < committee.members.size() && cert.seats < want_seats; ++i) {
+            const std::vector<unsigned char> pk = reg.GetBls(committee.members[i]);
+            sigs.push_back(*BlsSignIn(form == PosRoundCertForm::QUORUM ? BlsDomain::PRECOMMIT : BlsDomain::VALVE,
+                                      sk_of.at(pk), Span<const unsigned char>(digest.begin(), 32)));
+            PosBitfieldSet(cert.bitfield, i);
+            cert.seats += committee.seats[i];
+        }
+        cert.agg_sig = *BlsAggregate(sigs);
+        return cert;
+    };
+    std::string reason;
+    PosRoundCertForm form{PosRoundCertForm::ESCAPE};
+    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::QUORUM, 4, quorum));
+    const int seats = PosVerifyRoundCertificate(header, &parent, reg, reason, &form);
+    BOOST_CHECK_MESSAGE(seats >= quorum, reason);
+    BOOST_CHECK(form == PosRoundCertForm::QUORUM);
+    // The anchor is one Bitcoin block past the parent's: not valve-eligible.
+    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::ESCAPE, 0, 1));
+    {
+        const bool anchoring = g_con_bitcoin_anchor;
+        g_con_bitcoin_anchor = true;
+        BOOST_CHECK_EQUAL(PosVerifyRoundCertificate(header, &parent, reg, reason, &form), -1);
+        BOOST_CHECK_EQUAL(reason, "bad-posround-escape-not-eligible");
+        BOOST_CHECK(form == PosRoundCertForm::ESCAPE);
+        g_con_bitcoin_anchor = anchoring;
+    }
+    // Below the quorum.
+    header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::QUORUM, 4, 1));
+    BOOST_CHECK_EQUAL(PosVerifyRoundCertificate(header, &parent, reg, reason), -1);
+    BOOST_CHECK_EQUAL(reason, "bad-posround-quorum");
+    // A bitfield certificate is not a round form.
+    header.proof.solution = BuildPosBlsBitfieldSolution(std::vector<unsigned char>(70, 0x30), std::vector<unsigned char>(96, 0), {1}, 1);
+    BOOST_CHECK_EQUAL(PosVerifyRoundCertificate(header, &parent, reg, reason), -1);
+    BOOST_CHECK_EQUAL(reason, "bad-posround-malformed");
+}
+
+// Activation: the predicate, the chains' parameters, and the boundary on a
+// custom chain in both directions.
+BOOST_AUTO_TEST_CASE(round_certificate_activation)
+{
+    GlobalsGuard guard;
+    const uint256 g = Bytes(0x01), other = Bytes(0x02);
+
+    g_pos_round_certs_height = POS_ROUND_CERTS_NEVER;
+    g_pos_round_certs_genesis.SetNull();
+    for (int h : {0, 1, 10, 1000000, std::numeric_limits<int>::max()}) BOOST_CHECK(!PosRoundCertsActiveAt(g, h));
+    // Not scheduled stays not scheduled on another genesis too, in this phase.
+    g_pos_round_certs_genesis = g;
+    for (int h : {0, 1, 10, 1000000}) BOOST_CHECK(!PosRoundCertsActiveAt(other, h));
+
+    g_pos_round_certs_height = 10;
+    g_pos_round_certs_genesis.SetNull();
+    BOOST_CHECK(!PosRoundCertsActiveAt(g, 9));
+    BOOST_CHECK(PosRoundCertsActiveAt(g, 10));
+    BOOST_CHECK(PosRoundCertsActiveAt(g, 11));
+    // Bound to a genesis: the height applies there; elsewhere, from the first block.
+    g_pos_round_certs_genesis = g;
+    BOOST_CHECK(!PosRoundCertsActiveAt(g, 9));
+    BOOST_CHECK(PosRoundCertsActiveAt(g, 10));
+    BOOST_CHECK(PosRoundCertsActiveAt(other, 1));
+    BOOST_CHECK(PosRoundCertsActiveAt(other, 9));
+    // 0: from the first block.
+    g_pos_round_certs_height = 0;
+    g_pos_round_certs_genesis.SetNull();
+    BOOST_CHECK(PosRoundCertsActiveAt(g, 1));
+
+    // The chains as they ship: nothing scheduled, the testnet bound to its genesis.
+    {
+        ArgsManager empty;
+        const auto test = CreateChainParams(empty, CBaseChainParams::TESTNET);
+        BOOST_CHECK_EQUAL(test->GetConsensus().pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+        BOOST_CHECK(test->GetConsensus().pos_round_certs_chain_genesis == test->GetConsensus().hashGenesisBlock);
+        BOOST_CHECK(!test->GetConsensus().pos_round_certs_chain_genesis.IsNull());
+        const auto main = CreateChainParams(empty, CBaseChainParams::SEQUENTIA);
+        BOOST_CHECK_EQUAL(main->GetConsensus().pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+        const auto custom = CreateChainParams(empty, "elementsregtest");
+        BOOST_CHECK_EQUAL(custom->GetConsensus().pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+        BOOST_CHECK(custom->GetConsensus().pos_round_certs_chain_genesis.IsNull());
+        ArgsManager args;
+        args.ForceSetArg("-con_pos_round_certs_height", "7");
+        BOOST_CHECK_EQUAL(CreateChainParams(args, "elementsregtest")->GetConsensus().pos_round_certs_height, 7);
+        args.ForceSetArg("-con_pos_round_certs_height", "0");
+        BOOST_CHECK_EQUAL(CreateChainParams(args, "elementsregtest")->GetConsensus().pos_round_certs_height, 0);
+        args.ForceSetArg("-con_pos_round_certs_height", "-1");
+        BOOST_CHECK_EQUAL(CreateChainParams(args, "elementsregtest")->GetConsensus().pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+    }
+    // SelectParams mirrors the selected chain's height into the globals.
+    {
+        gArgs.ForceSetArg("-con_pos_round_certs_height", "12");
+        SelectParams("elementsregtest");
+        BOOST_CHECK_EQUAL(g_pos_round_certs_height, 12);
+        BOOST_CHECK(g_pos_round_certs_genesis.IsNull());
+        gArgs.ForceSetArg("-con_pos_round_certs_height", "-1"); // the default, not scheduled
+        SelectParams(CBaseChainParams::TESTNET);
+        BOOST_CHECK_EQUAL(g_pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+        BOOST_CHECK(g_pos_round_certs_genesis == Params().GetConsensus().hashGenesisBlock);
+        SelectParams(CBaseChainParams::MAIN);
+    }
+}
+
+// The boundary as the header checks see it: at N - 1 only the bitfield
+// certificate passes CheckProof and counts for fork choice, at N only the
+// round forms, and with nothing scheduled the round forms pass nowhere.
+BOOST_AUTO_TEST_CASE(round_certificate_activation_boundary)
+{
+    GlobalsGuard guard;
+    g_signed_blocks = true;
+    g_con_pos = true;
+    g_pos_bls = true;
+    g_pos_public_committee = true;
+    g_con_blockheightinheader = true;
+    const int N = 20;
+    Consensus::Params params = Params().GetConsensus();
+    params.max_block_signature_size = 100000;
+
+    CKey leader;
+    leader.MakeNewKey(true);
+    const Committee c;
+    const auto header_at = [&](int height, int form) {
+        // form 0: bitfield certificate; 1: quorum form; 2: escape form
+        CBlockHeader h;
+        h.hashPrevBlock = Bytes(0x41);
+        h.block_height = (uint32_t)height;
+        h.proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(leader.Sign(h.GetHash(), sig));
+        if (form == 0) {
+            h.proof.solution = BuildPosBlsBitfieldSolution(sig, c.Agg({0, 2}, h.GetHash(), std::nullopt), {0x05}, 5);
+        } else {
+            PosRoundCert cert = c.Cert(form == 1 ? PosRoundCertForm::QUORUM : PosRoundCertForm::ESCAPE, 1, {0, 2});
+            cert.leader_sig = sig;
+            h.proof.solution = BuildPosRoundCertSolution(cert);
+        }
+        return h;
+    };
+    // Both directions at the boundary.
+    for (const uint256& bound : {uint256(), Params().GetConsensus().hashGenesisBlock}) {
+        g_pos_round_certs_height = N;
+        g_pos_round_certs_genesis = bound;
+        BOOST_CHECK(CheckProof(header_at(N - 1, 0), params));
+        BOOST_CHECK(!CheckProof(header_at(N - 1, 1), params));
+        BOOST_CHECK(!CheckProof(header_at(N - 1, 2), params));
+        BOOST_CHECK(!CheckProof(header_at(N, 0), params));
+        BOOST_CHECK(CheckProof(header_at(N, 1), params));
+        BOOST_CHECK(CheckProof(header_at(N, 2), params));
+        BOOST_CHECK(CheckProof(header_at(N + 1, 1), params));
+        // Fork choice's count reads the form of the block's own height.
+        BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N - 1, 0), N - 1), 5);
+        BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N - 1, 1), N - 1), 0);
+        BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N, 0), N), 0);
+        BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N, 1), N), 5);
+        BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N, 2), N), 5);
+    }
+    // A leader signature over another block fails the round form too.
+    {
+        CBlockHeader h = header_at(N, 1);
+        h.hashPrevBlock = Bytes(0x42);
+        BOOST_CHECK(!CheckProof(h, params));
+    }
+    // Not scheduled: the legacy rule at every height, as today.
+    g_pos_round_certs_height = POS_ROUND_CERTS_NEVER;
+    for (int h : {N - 1, N, N + 1}) {
+        BOOST_CHECK(CheckProof(header_at(h, 0), params));
+        BOOST_CHECK(!CheckProof(header_at(h, 1), params));
+        BOOST_CHECK(!CheckProof(header_at(h, 2), params));
+        BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(h, 0), h), 5);
+        BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(h, 1), h), 0);
+    }
+    // A chain whose headers carry no height accepts either form at CheckProof
+    // once a height is scheduled (the connect-time check holds the form to the
+    // block's real height); with none scheduled, only the legacy one.
+    g_con_blockheightinheader = false;
+    BOOST_CHECK(CheckProof(header_at(N, 0), params));
+    BOOST_CHECK(!CheckProof(header_at(N, 1), params));
+    g_pos_round_certs_height = N;
+    BOOST_CHECK(CheckProof(header_at(N, 0), params));
+    BOOST_CHECK(CheckProof(header_at(N, 1), params));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

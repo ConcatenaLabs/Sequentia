@@ -2483,6 +2483,7 @@ bool PosProducer::TryConnectCertified()
 //! How many committee members a certificate names (for logging only).
 static int PopulatedSignerCount(const CBlockHeader& header)
 {
+    if (auto cert = ParsePosRoundCertSolution(header.proof.solution)) return cert->seats;
     if (auto cert = ParsePosBlsBitfieldSolution(header.proof.solution)) {
         return cert->seats >= 0 ? cert->seats : (int)PosBitfieldPopcount(cert->bitfield);
     }
@@ -2538,7 +2539,26 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
     // block is deliberately second-class (never immediately final, loses
     // fork-choice to quorum siblings) and must not suppress production.
     int signer_count = 0;
-    if (g_pos_public_committee) {
+    if (g_pos_public_committee && PosRoundCertsActiveAt(consensus.hashGenesisBlock, height)) {
+        // Round-bound forms, verified by the same helper as ConnectBlock, and
+        // judged as the bitfield form below: only a structure that does not
+        // decode is objective; the rest is the registry's, so it is the peer's
+        // fault only for a child of our tip. Only the quorum form pins anyone:
+        // an escape certificate is uncertified, like a below-quorum one.
+        std::string reason;
+        PosRoundCertForm form{PosRoundCertForm::QUORUM};
+        const int seats = PosVerifyRoundCertificate(header, parent, reg, reason, &form);
+        if (seats < 0) {
+            if (reason == "bad-posround-malformed") return PosGossipAction::Invalid;
+            if (parent_is_tip) {
+                LOCK(cs_main);
+                if (parent == chainman.ActiveChain().Tip()) return PosGossipAction::Invalid;
+            }
+            return PosGossipAction::Ignore;
+        }
+        if (form != PosRoundCertForm::QUORUM) return PosGossipAction::Ignore;
+        signer_count = seats;
+    } else if (g_pos_public_committee) {
         // Bitfield certificate: aggregate + membership verified against the
         // registry via the SAME helper as ConnectBlock (so gossip-accept and
         // block-validation cannot diverge). Registry-dependent failures are

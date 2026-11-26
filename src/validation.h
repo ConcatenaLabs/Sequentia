@@ -275,9 +275,10 @@ extern int64_t g_pos_finality_hold_ms;
 bool PosNoteCompetingCertificate(const uint256& hash, int height);
 
 /** The number of committee members (seats, under the public committee) a BLS
- *  certificate names, as the fork-choice keys measure it; 0 for any other
- *  form. */
-int PosCertificateMembers(const CBlockHeader& header);
+ *  certificate for a block at `height` names, as the fork-choice keys measure
+ *  it; 0 for any other form. From the round-certificate height, the seat total
+ *  of either round-bound form. */
+int PosCertificateMembers(const CBlockHeader& header, int height);
 
 /** Whether `header`'s certificate names more members than the one this node
  *  holds for the same block: true only for a block whose body is stored here,

@@ -945,6 +945,9 @@ std::optional<PosBlsBitfieldCert> ParsePosBlsBitfieldSolution(const CScript& sol
 
 // --- Round-bound certificates ---
 
+int g_pos_round_certs_height = POS_ROUND_CERTS_NEVER;
+uint256 g_pos_round_certs_genesis;
+
 namespace {
 //! SHA256 of `tag` followed by the fields, written as pos.h lays them out.
 class RoundDigest
@@ -994,6 +997,13 @@ uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256
 uint256 PosValveDigest(const uint256& genesis, const uint256& block)
 {
     return RoundDigest("SEQ/VALVE/1").Hash(genesis).Hash(block).Final();
+}
+
+bool PosRoundCertsActiveAt(const uint256& genesis, int height)
+{
+    if (g_pos_round_certs_height == POS_ROUND_CERTS_NEVER) return false;
+    if (!g_pos_round_certs_genesis.IsNull() && g_pos_round_certs_genesis != genesis) return true;
+    return height >= g_pos_round_certs_height;
 }
 
 namespace {

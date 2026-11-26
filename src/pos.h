@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <atomic>
 #include <optional>
@@ -1250,6 +1251,17 @@ std::optional<PosBlsBitfieldCert> ParsePosBlsBitfieldSolution(const CScript& sol
 int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
                                  const StakeRegistry& registry, std::string& reason);
 
+/** The round-bound counterpart of PosVerifyBitfieldCertificate, for a block at
+ *  or above the round-certificate height: decodes the certificate, derives the
+ *  committee and its quorum from the registry at `pindexPrev`'s stake state,
+ *  and applies PosCheckRoundCertificate with the anchor-height half of valve
+ *  eligibility (the caller checks the parent-chain time half for the escape
+ *  form). Sets `form` when the certificate decodes. Returns the seat total, or
+ *  -1 with `reason` set (bad-posround-malformed when it does not decode). */
+enum class PosRoundCertForm : uint8_t;
+int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
+                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form = nullptr);
+
 /** Test bit i (LSB-first) of a signer bitfield. */
 bool PosBitfieldTest(const std::vector<unsigned char>& bitfield, size_t i);
 /** Set bit i (LSB-first) of a signer bitfield, growing it as needed. */
@@ -1287,6 +1299,22 @@ uint256 PosPrecommitDigest(const uint256& genesis, uint32_t height, const uint25
 uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round,
                           const uint256& block, int32_t vr);
 uint256 PosValveDigest(const uint256& genesis, const uint256& block);
+
+/** The round-certificate height, mirrored from Consensus::Params by
+ *  chainparams.cpp (this module cannot see chainparams), and the genesis hash it
+ *  was written for (null: bound to none). POS_ROUND_CERTS_NEVER: not scheduled. */
+static constexpr int POS_ROUND_CERTS_NEVER = std::numeric_limits<int>::max();
+extern int g_pos_round_certs_height;
+extern uint256 g_pos_round_certs_genesis;
+
+/** Whether a block at `height` of the chain whose genesis hash is `genesis` is
+ *  certified by the round-bound forms (PosRoundCert) rather than the bitfield
+ *  certificate. Never while the height is POS_ROUND_CERTS_NEVER. A height
+ *  bound to another chain's genesis does not apply here, and the chain has the
+ *  rule from its first block, as every fresh chain should. Otherwise from the
+ *  height on; every height below keeps the bitfield certificate for good, so a
+ *  reorganization that returns below it validates by the old rule. */
+bool PosRoundCertsActiveAt(const uint256& genesis, int height);
 
 /** The two certificate forms from the round-certificate height. */
 enum class PosRoundCertForm : uint8_t {

@@ -154,6 +154,21 @@ bool CheckProof(const CBlockHeader& block, const Consensus::Params& params)
                     // Here, verify only the self-contained parts: the size bound
                     // and the leader's ECDSA signature over the block hash.
                     if (block.proof.solution.size() > params.max_block_signature_size) return false;
+                    // From the round-certificate height the certificate is
+                    // one of the round-bound forms instead, chosen by the
+                    // height the header states (ContextualCheckBlockHeader
+                    // holds that to the real one). A chain whose headers carry
+                    // no height accepts either form here; the certificate check
+                    // at connect (CheckPosStakeRules) parses the form of the
+                    // block's real height, and fails any other.
+                    const bool round_forms = g_con_blockheightinheader
+                        ? PosRoundCertsActiveAt(params.hashGenesisBlock, (int)block.block_height)
+                        : g_pos_round_certs_height != POS_ROUND_CERTS_NEVER && !ParsePosBlsBitfieldSolution(block.proof.solution);
+                    if (round_forms) {
+                        std::optional<PosRoundCert> rcert = ParsePosRoundCertSolution(block.proof.solution);
+                        if (!rcert) return false;
+                        return parts->leader.Verify(block.GetHash(), rcert->leader_sig);
+                    }
                     std::optional<PosBlsBitfieldCert> cert = ParsePosBlsBitfieldSolution(block.proof.solution);
                     if (!cert) return false;
                     return parts->leader.Verify(block.GetHash(), cert->leader_sig);
