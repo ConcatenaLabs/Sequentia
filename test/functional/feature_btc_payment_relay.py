@@ -231,7 +231,8 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         assert claim.hash in n0.getrawmempool()
         self.mine_on(2)
         self.sync_blocks([n0, n2])
-        assert self.wait_pooled(n2, [claim.hash]), "not offered at the first tip after the lowered one"
+        # The offer reaches node 2 after its relay delay (several seconds to an inbound peer).
+        assert self.wait_pooled(n2, [claim.hash], timeout=60), "not offered at the first tip after the lowered one"
         n0.reconsiderblock(drop)
         n2.reconsiderblock(drop)
         self.connect_nodes(0, 1)
@@ -651,7 +652,10 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         self.log.info("    offers of b: %s; their tips together %s (expected %s); node 0 downloaded b %d times",
                       offers, union, expected, got)
         assert_equal(union, expected)
-        assert 1 <= got <= len(expected), (got, expected)
+        # Each offer costs node 0 at most one download. An offer that reaches node 0 only after its next tip (relay
+        # delays run to seconds, and tips come every few here) is fetched again there, since the filter of recent
+        # refusals is cleared at every tip, so the count is bounded by the offers, not by the tips they share.
+        assert 1 <= got <= len(offers["node 2"]) + len(offers["node 3"]), (got, offers)
         self.disconnect_nodes(3, 0)  # node 3 stays connected to node 2, and syncs through it
         self.connect_nodes(0, 1)
         self.mine_on(2)
