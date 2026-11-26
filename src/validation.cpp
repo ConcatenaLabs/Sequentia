@@ -411,8 +411,9 @@ static bool AnchorRecordedOnBranch(const CBlockIndex* index, uint32_t a, const u
 //! holds the one transaction it was held with: the one the mempool evicted, the
 //! one a disconnected block returned, or the pooled one a block displaced. No
 //! other variant of a transaction id is kept: when the payment that transaction
-//! proves has left Bitcoin's chain, the search by paid script finds any other
-//! payment that completes it.
+//! proves has left Bitcoin's chain, the search by paid script looks, in the
+//! recent window, for another payment to the script of an output its witness
+//! names. What that misses is the claimant's to resubmit (doc 6.2).
 //! Claims waiting for re-attachment (doc 6.3). The set holds every claim the
 //! blocks disconnected by a Bitcoin reorganization BTCPAY_COVERED_BTC_DEPTH
 //! blocks deep can carry. A claim of an attacker's own rides in those blocks and
@@ -527,7 +528,7 @@ static size_t BtcPayMaxWaiting()
 static void BtcPaymentForget(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_pending_mutex);
 
 //! Over either limit, the lowest-ranked waiting claim goes first, with its
-//! variants: the displaced ones (BTCPAY_DISPLACED_RANK, printed as -1), then the
+//! dependents: the displaced ones (BTCPAY_DISPLACED_RANK, printed as -1), then the
 //! one paying the least per virtual byte.
 static void BtcPayEnforcePendingCaps() EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_pending_mutex)
 {
@@ -1800,8 +1801,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             }
         }
         // Not better than the pooled one: refused at once, without the script
-        // checks. No other variant is kept; the search by paid script stands in
-        // for one if the pooled proof's payment leaves Bitcoin's chain (6.3).
+        // checks. No other variant is kept; if the pooled proof's payment leaves
+        // Bitcoin's chain, the search by paid script stands in for one within
+        // the limits doc 6.2 states, and the claimant resubmits beyond them.
         if (!ws.m_btcpay_witness_replace) {
             return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-same-nonwitness-data-in-mempool");
         }
@@ -9509,8 +9511,8 @@ void ChainstateManager::MaybeRebalanceCaches()
 // thread, never on the anchor watcher's path, so nothing it does can delay an
 // anchor-driven reorganization. Each tick has a time budget; payments are
 // looked up once per Bitcoin tip; a claim is tried again only when either tip
-// has moved since its last try; and each claim's stored variants are tried as
-// they are before any fresh proof is built.
+// has moved since its last try; and each claim's held transaction is tried as
+// it is before any fresh proof is built.
 namespace {
 UniValue BtcRpc(const std::string& method, const UniValue& params)
 {
@@ -9533,8 +9535,8 @@ struct BtcPayFound {
     uint256 block;
 };
 
-//! How far one claim's tries went at a pair of tips: the stored variants first,
-//! then each with a fresh proof. A tick stopped by its budget goes on from here.
+//! How far one claim's tries went at a pair of tips: the held transaction as it
+//! is first, then with a fresh proof. A tick stopped by its budget goes on from here.
 struct BtcPayClaimProgress {
     std::pair<uint256, uint256> state;
     size_t step{0};
@@ -9972,7 +9974,7 @@ void MatchBtcBlock(const Sidechain::Bitcoin::CBlock& block, const std::set<uint2
     }
 }
 
-//! A waiting claim whose stored variants all failed: the tips it was last
+//! A waiting claim whose held transaction failed both ways: the tips it was last
 //! searched at, and the candidates tried there. Only the worker thread touches it.
 struct BtcPayWaiting {
     std::pair<uint256, uint256> searched;
@@ -10182,7 +10184,7 @@ bool TryCandidate(BtcPayAttacher& a, CChainState& cs, const uint256& txid, BtcPa
     return BtcPaySubmitChosen(cs, txid, waiting, w.variant, w.input, "a searched");
 }
 
-//! The claim's own proofs, input by input: each as a variant carries it, then
+//! The claim's own proofs, input by input: each as the held transaction carries it, then
 //! each with a fresh proof of its own payment. What passes is kept for the
 //! search of the other inputs. Once per pair of tips.
 bool BtcPayTryOwn(BtcPayAttacher& a, CChainState& cs, const uint256& txid, BtcPayWaiting& waiting,
@@ -10190,7 +10192,7 @@ bool BtcPayTryOwn(BtcPayAttacher& a, CChainState& cs, const uint256& txid, BtcPa
 {
     if (variants.empty()) return false;
     const std::set<size_t> inputs = BtcPayProofInputs(*variants[0]);
-    if (inputs.size() < 2) return false;   // one input: the stored and fresh variants above already tried it
+    if (inputs.size() < 2) return false;   // one input: the held and the fresh proof above already tried it
     for (const bool fresh : {false, true}) {
         for (const CTransactionRef& v : variants) {
             for (size_t i : inputs) {
@@ -10220,7 +10222,7 @@ bool BtcPayTryOwn(BtcPayAttacher& a, CChainState& cs, const uint256& txid, BtcPa
     }
     return false;
 }
-//! What a held claim names, read once from its variants: the payments its
+//! What a held claim names, read once from its held transaction: the payments its
 //! proofs prove (with the height each proof declares), the outputs the search
 //! looks for, and the lowest floor it carries, to which its own search reaches
 //! below the shared window (INT_MAX when it carries none).
@@ -10530,7 +10532,7 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
     }
     // One search window: a claim waits while the search covers the blocks a
     // payment for it can be in, from a window below the height it was first
-    // held at to a window above it; then it is forgotten with its variants.
+    // held at to a window above it; then it is forgotten.
     {
         LOCK(g_btcpay_pending_mutex);
         std::vector<uint256> expired;
@@ -10594,8 +10596,8 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             }
             const std::vector<CTransactionRef> variants = variants_of(txid);
             bool done = false;
-            // The stored variants first, as they are: no Bitcoin daemon is asked.
-            // Then each with a fresh proof of the payments it names. The budget is
+            // The held transaction first, as it is: no Bitcoin daemon is asked.
+            // Then with a fresh proof of the payments it names. The budget is
             // checked before every step, and a tick it stops goes on from that step.
             BtcPayClaimProgress& prog = a.progress[txid];
             if (prog.state != state) {
@@ -10631,11 +10633,12 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
                 g_btcpay_waiting[txid];
             }
         }
-        // Every stored variant failed: try every transaction the scan found
-        // paying a script those proofs name. The node cannot tell the buyer's
-        // payment from the seller's (same script, same amount), so the order
-        // the variants arrived in must not decide; this finds the buyer's
-        // payment whatever the store holds.
+        // The held proof failed both ways: try every transaction the scan found
+        // paying a script that proof names at an output its witness names. The
+        // node cannot tell the buyer's payment from the seller's (same script,
+        // same amount), so which proof was pooled must not decide; within the
+        // window this finds the buyer's payment whatever was pooled. A witness
+        // naming no output gives the search nothing to look for (doc 6.2).
         for (const uint256& txid : *group) {
             if (!pending.count(txid)) continue;
             const auto wit = g_btcpay_waiting.find(txid);

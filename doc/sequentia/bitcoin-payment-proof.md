@@ -86,7 +86,7 @@ online:
   transaction it holds and, when its payment no longer stands, from a search of
   Bitcoin's recent blocks for any payment to the script that proof names. That search
   is what brings a held claim back with nobody online, as whitepaper section 5.3
-  says a reorganized transaction does.
+  says a reorganized transaction does, in the cases section 6.2 lists.
 - **Wallet libraries** sign the claim exactly as any taproot script-path spend.
 
 The taproot annex, which every signature commits to, was rejected: with it, each
@@ -594,27 +594,39 @@ the same transaction at once, without its scripts being run, and nothing of it i
 kept. Which proof a node pools depends on what reached it first and on who sent a
 lighter one, both of which an outsider controls, and the node cannot tell the
 buyer's payment from the seller's payment to itself: both pay the same script
-the same amount. So the node never relies on which proof it holds. When the
-payment of the claim it holds leaves Bitcoin's chain, it searches Bitcoin for any
-payment to the script that proof names (section 6.3), and finds the buyer's
-payment whatever was pooled.
+the same amount.
 
-Holding one proof costs two cases the node no longer recovers by itself. The
-first is a second payment to the same script that lies more than 144 Bitcoin
-blocks below the tip when the claimed one leaves Bitcoin's chain, beyond the
-search's window. In the swap both lie within `F < h <= D`, so this takes a
-Bitcoin reorganization of about 137 blocks. The second is a leaf that accepts
-payments to several scripts: it is recovered automatically only through the
-scripts its held transaction's own proofs name. In both, the buyer's wallet or
-completion service resubmits its own proof (section 8.5), as it does after
-every reorganization.
+**What the node's own recovery covers** (section 6.3), from the one transaction it
+holds for a claim:
+
+- the payment that transaction proves, mined again anywhere: found at any depth
+  while one of its outputs is unspent, otherwise within the 144 most recent
+  Bitcoin blocks;
+- another payment to the script of an output the witness names (the claim's
+  output index), within the 144 most recent Bitcoin blocks.
+
+It does not cover four cases:
+
+- a leaf whose witness names no output (one that checks only the height, the
+  transaction id or an input), for which no other payment is looked for;
+- another payment more than 144 Bitcoin blocks below the tip when the held one
+  leaves Bitcoin's chain. In the swap both lie within `F < h <= D`, so this
+  takes a Bitcoin reorganization of about 137 blocks;
+- a leaf that accepts payments to several scripts, searched only for the scripts
+  its held proof names;
+- a node whose Bitcoin daemon cannot be reached, which tries nothing until it
+  answers.
+
+In each of these the claimant's wallet or its completion service resubmits its
+own proof. The node's recovery is a convenience; the guarantee of section 8.5
+does not rest on it.
 
 The search is not consensus: it is relay help, and the
 buyer's wallet or completion service can always submit its own proof. **The
 completion service is the guarantee** (section 8.5): it watches the claim until
 its block is final and resubmits a fresh proof of the buyer's own payment after
 every reorganization that disconnects it. **The node's search is what brings a
-claim it holds back with nobody online.** What remains for an attacker is what
+claim it holds back with nobody online,** in the cases above. What remains for an attacker is what
 section 9.3 already accepts: taking the buyer's payment itself out of Bitcoin's
 chain, or making it pay another script, which leaves the buyer with its
 bitcoin; a buyer's payment older than the search's window (section 6.3) when the
@@ -929,9 +941,9 @@ behind Bitcoin's tip, an anchor held at a contested height for as long as a
 Bitcoin fork lasts and then jumping past `D` in one block, or a stall, up to
 the limit section 4.4 states. Without
 `D`, a payment mined just before the refund became valid would race it. Once the
-claim is signed, its completion service and every node that watches Bitcoin
-bring it back after a reorganization (sections 6.3, 8.5), so the 60 blocks cover
-only the chain's own timing.
+claim is signed, its completion service brings it back after a reorganization
+(section 8.5), and every node that watches Bitcoin does in the cases section 6.2
+lists, so the 60 blocks cover only the chain's own timing.
 
 **Who signs what.** The seller signs the lock, from its own coins, and the refund
 if it comes to it. The buyer signs the claim. With the default signature hash the

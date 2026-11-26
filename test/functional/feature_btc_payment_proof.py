@@ -518,6 +518,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.same_txid_replacement()
         self.records_nobody_reads()
         self.every_variant_kept()
+        self.equal_weight_never_replaces()
         self.seller_fills_the_store()
         self.current_variant_kept()
         self.replacement_keeps_descendants()
@@ -1269,18 +1270,18 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             ws = node.decoderawtransaction(cs.serialize().hex())["hash"]
             if order == "buyer first":
                 # The seller's proof is lighter, but by less than a quarter: it
-                # does not replace the buyer's; it is validated and kept.
+                # does not replace the buyer's, and is refused.
                 node.sendrawtransaction(cb.serialize().hex())
                 assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
                                         cs.serialize().hex())
                 assert_equal(node.getmempoolentry(cb.hash)["wtxid"], wb)
-                self.log.info("    buyer first: the seller's lighter proof (%d WU against %d) is kept, the buyer's "
-                              "stays pooled", node.decoderawtransaction(cs.serialize().hex())["weight"],
+                self.log.info("    buyer first: the seller's lighter proof (%d WU against %d) is refused, the "
+                              "buyer's stays pooled", node.decoderawtransaction(cs.serialize().hex())["weight"],
                               node.decoderawtransaction(cb.serialize().hex())["weight"])
             else:
                 node.sendrawtransaction(cs.serialize().hex())
-                # The heavier buyer's proof does not replace the seller's, but is
-                # validated and kept.
+                # The heavier buyer's proof does not replace the seller's, and is
+                # refused: only the search can bring the claim back with it.
                 assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction,
                                         cb.serialize().hex())
                 assert_equal(node.getmempoolentry(cs.hash)["wtxid"], ws)
@@ -1301,6 +1302,36 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             self.results.append((self.current + " (%s)" % order, "pooled with the buyer's proof and mined"))
             self.log.info("    %s: after the seller's payment left Bitcoin's chain, the claim is pooled with the buyer's "
                           "proof and was mined", order)
+
+    def equal_weight_never_replaces(self):
+        self.step("N26 (PV15 P07) an equal-weight proof of another payment never replaces the pooled one")
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        lock = self.fresh_lock()
+        amt = Decimal(lock["amount"]) / Decimal(100000000)
+        # Two payments of one shape in one block, the lock's output first in
+        # both, so their claims weigh the same.
+        first = self.bbuyer.send(outputs=[{lock["addr"]: amt}], options={"change_position": 1})["txid"]
+        twin = self.bbuyer.send(outputs=[{lock["addr"]: amt}], options={"change_position": 1})["txid"]
+        bh = self.btc_mine(1)[0]
+        self.mine_anchored(b.getblockheader(bh)["height"])
+        spk = self.own_spk()
+        c1 = self.claim(lock, self.proof_for(first, lock["C"], bh)["record"], self.vout_paying(first, lock["addr"], bh),
+                        out_spk=spk)
+        c2 = self.claim(lock, self.proof_for(twin, lock["C"], bh)["record"], self.vout_paying(twin, lock["addr"], bh),
+                        out_spk=spk)
+        assert c1.hash == c2.hash
+        w1 = node.decoderawtransaction(c1.serialize().hex())
+        w2 = node.decoderawtransaction(c2.serialize().hex())
+        assert_equal(w1["weight"], w2["weight"])
+        assert w1["hash"] != w2["hash"]
+        node.sendrawtransaction(c1.serialize().hex())
+        assert_raises_rpc_error(-26, "txn-same-nonwitness-data-in-mempool", node.sendrawtransaction, c2.serialize().hex())
+        assert_equal(node.getmempoolentry(c1.hash)["wtxid"], w1["hash"])
+        assert self.mined_in(c1.hash, self.mine(1)[0])
+        self.results.append((self.current, "an equal-weight proof of the twin payment was refused; the pooled one stayed "
+                             "and was mined"))
+        self.log.info("    an equal-weight proof (%d WU) of another payment did not replace the pooled one", w1["weight"])
 
     def debug_lines(self, node, needle):
         log = open(os.path.join(node.datadir, "elementsregtest", "debug.log")).read().splitlines()
@@ -1343,16 +1374,17 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         time.sleep(1.5)  # one more watcher tick: nothing left to drop
 
     def seller_fills_the_store(self):
-        self.step("N32 (PV15 X2 c) the seller's own payments against the per-id bound")
+        self.step("N32 (PV15 X2 c) the seller's own payments, many in one Bitcoin block and in many, against the "
+                  "buyer's: the claim comes back with a proof that stands")
         node = self.nodes[0]
         b = self.btc_rpc()
         spk = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
 
-        # (a) The seller's proof pooled, the buyer's kept, then 7 more payments
-        # of the seller's in the same Bitcoin block: they take no slot. The claim
-        # is mined; that block leaves Bitcoin's chain with every payment of the
-        # seller's double-spent; the node brings the claim back with the buyer's
-        # proof.
+        # (a) The seller's proof pooled, then the buyer's and 7 more payments of
+        # the seller's in the same Bitcoin block, all refused. The claim is
+        # mined; that block leaves Bitcoin's chain with every payment of the
+        # seller's double-spent; the search brings the claim back with the
+        # buyer's proof.
         lock = self.fresh_lock()
         coins = self.seller_coins(8, lock["amount"])
         ptx = self.pay(lock["addr"], lock["amount"])
