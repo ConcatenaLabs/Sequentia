@@ -685,6 +685,19 @@ and is lost if both stay offline until the refund is valid.
     offered and keeps nothing else waiting; one that does not fit in what is
     left waits, still due. There is no other limit on how many are offered.
 
+  The work is bounded twice. At most 10,000 claims are tracked for the offer;
+  when that many are, a newly pooled claim takes the place of the lowest-ranked
+  one if it ranks higher and is not tracked otherwise, ranked from its mempool
+  entry alone: the lower of its own fee rate and its ancestor package's, or the
+  rate of its ancestors, itself and all its descendants together when that is
+  higher. So pushing a claim out of the tracked set takes claims that outrank
+  it, as offering does. At each tip the node reads every tracked claim's entry
+  once, sorts the due ones by that rank, and walks the ancestors and
+  descendants of at most 2,000 of them, stopping once the template's room is
+  used up; the rest stay due. One tip costs about 0.6 microseconds a tracked
+  claim and 8 microseconds a claim walked, about 25 milliseconds at the bounds,
+  with the mempool locked for that time.
+
   So keeping a due claim from being offered at one tip takes transactions that
   outrank it and fill the template's room: at least `(C − v) × r` in fees, with
   `C` the template's room in virtual bytes (98,000 on a chain of

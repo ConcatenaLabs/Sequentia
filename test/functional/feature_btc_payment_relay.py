@@ -77,7 +77,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
                     "offered_after_a_restart", "lagging_producer_offered_after_it_catches_up",
                     "bitcoin_returns_to_the_first_branch", "unmineable_package_never_offered",
                     "repooled_claims_do_not_jump_the_queue", "holders_offer_on_the_same_tips",
-                    "map_follows_the_mempool"]:
+                    "map_follows_the_mempool", "tracked_set_keeps_the_best"]:
                 self.step(name)
                 getattr(self, name)()
         finally:
@@ -99,7 +99,16 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
 
     def mine_on(self, i, n=1):
         node = self.nodes[i]
-        return self.generatetoaddress(node, n, node.getnewaddress(), sync_fun=self.no_op)
+        for _ in range(30):
+            try:
+                return self.generatetoaddress(node, n, node.getnewaddress(), sync_fun=self.no_op)
+            except JSONRPCException as e:
+                # The producer will not build on a parent whose anchor Bitcoin just replaced; its watcher is
+                # disconnecting it.
+                if "no longer on the parent chain" not in e.error["message"]:
+                    raise
+                time.sleep(1)
+        raise AssertionError("the producer never got past a replaced anchor")
 
     def pooled_on_claimant_only(self):
         """A paid lock, its claim and the claim's child pooled on node 0 while node 2 is away."""
@@ -751,6 +760,40 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         self.connect_nodes(0, 2)
         self.sync_blocks()
         self.results.append((self.current, "one entry through a replacement; none once mined"))
+
+    def tracked_set_keeps_the_best(self):
+        """A3b: at most -btcpayreoffertracked claims are tracked for the offer; a newcomer ranking above the lowest
+        takes its place, one ranking below every tracked claim is not tracked."""
+        n0 = self.nodes[0]
+        self.restart_node(0, self.seq_args(["-btcpayreoffertracked=3"]))
+        n0.loadwallet("w")
+        n0.setfeeexchangerates(self.nodes[2].getfeeexchangerates())
+        self.connect_nodes(0, 1)
+        locks = [self.fresh_lock() for _ in range(5)]
+        paid = self.paid_claims(locks, [6000, 9000, 12000, 3000, 15000])
+        claims = [c for c, rec, v in paid]
+        for c in claims:
+            n0.sendrawtransaction(c.serialize().hex())
+        assert self.debug_lines(n0, "claim %s not tracked for the per-tip offer" % claims[3].hash), "3000 was tracked"
+        assert self.debug_lines(n0, "claim %s (" % claims[0].hash), "6000 was not dropped"
+        since = len(self.offer_lines(n0))
+        self.empty_block_on(0)
+        h = n0.getblockcount()
+        self.wait_for(lambda: len(self.offer_lines(n0, since)) >= 1, "the tip's offer line")
+        time.sleep(0.5)
+        offered = [i for i, c in enumerate(claims) if self.debug_lines(n0, "tip %d: claim %s offered again" % (h, c.hash))]
+        self.log.info("    tracked and offered: fees %s", [[6000, 9000, 12000, 3000, 15000][i] for i in offered])
+        assert_equal(offered, [1, 2, 4])
+        self.restart_node(0, self.seq_args())
+        n0.loadwallet("w")
+        n0.setfeeexchangerates(self.nodes[2].getfeeexchangerates())
+        self.connect_nodes(0, 1)
+        self.connect_nodes(2, 0)
+        self.connect_nodes(3, 2) if len(self.nodes) > 3 else None
+        for _ in range(2):
+            self.mine(1)
+            self.sync_blocks()
+        self.results.append((self.current, "max 3: kept the claims paying 9000, 12000, 15000"))
 
 
 if __name__ == '__main__':

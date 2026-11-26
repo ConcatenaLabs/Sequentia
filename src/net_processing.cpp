@@ -358,9 +358,12 @@ private:
         uint32_t offers{0};       //!< times offered again
         bool due{false};          //!< to be offered at the next tip with room
         uint32_t due_since{0};    //!< the left_out at which it fell due
+        double rank{0};           //!< BtcPayMiningRank when last read
     };
     Mutex m_btcpay_claims_mutex;
     std::map<uint256, BtcPayOffer> m_btcpay_claims GUARDED_BY(m_btcpay_claims_mutex);
+    //! The tracked claims by rank, lowest first: which one makes room when full.
+    std::set<std::pair<double, uint256>> m_btcpay_claims_by_rank GUARDED_BY(m_btcpay_claims_mutex);
     /** SEQUENTIA: counts every change of tip, a block disconnected as well as a
      *  new tip: only moves forward, so a reorganization that lowers the tip never
      *  makes a pooled claim look newer than the tips that left it out. */
@@ -1763,22 +1766,75 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
     ReofferBtcPayClaims(pindexNew->nHeight);
 }
 
+//! A pooled transaction's standing in block assembly, read from its mempool
+//! entry without walking anything: the lower of its own fee rate and its
+//! ancestor package's (how BlockAssembler ranks it), or the rate of its
+//! ancestors, itself and all its descendants together when that is higher (a
+//! child paying for it, as assembly takes the child's package).
+static double BtcPayMiningRank(const CTxMemPoolEntry& e)
+{
+    const double own = (double)e.GetModifiedFee() / (double)std::max<size_t>(1, e.GetTxSize());
+    const double anc = (double)e.GetModFeesWithAncestors().GetValue() / (double)std::max<uint64_t>(1, e.GetSizeWithAncestors());
+    const double all_fee = (double)e.GetModFeesWithAncestors().GetValue() + (double)e.GetModFeesWithDescendants().GetValue() -
+                           (double)e.GetModifiedFee();
+    const double all_size = (double)e.GetSizeWithAncestors() + (double)e.GetSizeWithDescendants() - (double)e.GetTxSize();
+    return std::max(std::min(own, anc), all_fee / std::max(1.0, all_size));
+}
+
+//! Claims tracked for the per-tip offer, at most (-btcpayreoffertracked, a
+//! testing option): when full, a newcomer takes the place of the lowest-ranked
+//! one if it ranks higher, and is not tracked otherwise.
+static size_t BtcPayTrackedMax()
+{
+    static const size_t n = (size_t)std::max<int64_t>(1, gArgs.GetIntArg("-btcpayreoffertracked", 10000));
+    return n;
+}
+
 void PeerManagerImpl::TransactionAddedToMempool(const CTransactionRef& tx, uint64_t)
 {
     if (!BtcPayCarriesProof(*tx)) return;
+    double rank = 0;
+    {
+        LOCK(m_mempool.cs);
+        const std::optional<CTxMemPool::txiter> it = m_mempool.GetIter(tx->GetHash());
+        if (!it || (*it)->GetTx().GetWitnessHash() != tx->GetWitnessHash()) return;
+        rank = BtcPayMiningRank(**it);
+    }
     LOCK(m_btcpay_claims_mutex);
+    const uint256 txid = tx->GetHash();
+    if (const auto old = m_btcpay_claims.find(txid); old != m_btcpay_claims.end()) {
+        m_btcpay_claims_by_rank.erase({old->second.rank, txid});
+        m_btcpay_claims.erase(old);
+    }
+    if (m_btcpay_claims.size() >= BtcPayTrackedMax()) {
+        const auto lowest = m_btcpay_claims_by_rank.begin();
+        if (lowest->first >= rank) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: claim %s not tracked for the per-tip offer: %u tracked, none ranking "
+                     "below its %.3f per vB\n", txid.ToString(), (unsigned)m_btcpay_claims.size(), rank);
+            return;
+        }
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: claim %s (%.3f per vB) no longer tracked for the per-tip offer, for %s\n",
+                 lowest->second.ToString(), lowest->first, txid.ToString());
+        m_btcpay_claims.erase(lowest->second);
+        m_btcpay_claims_by_rank.erase(lowest);
+    }
     // Written, not kept: a claim pooled again starts its schedule afresh.
-    BtcPayOffer& o = m_btcpay_claims[tx->GetHash()];
+    BtcPayOffer& o = m_btcpay_claims[txid];
     o = BtcPayOffer{};
     o.wtxid = tx->GetWitnessHash();
     o.pooled_epoch = m_btcpay_tip_epoch;
+    o.rank = rank;
+    m_btcpay_claims_by_rank.emplace(rank, txid);
 }
 
 void PeerManagerImpl::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason, uint64_t)
 {
     LOCK(m_btcpay_claims_mutex);
     const auto it = m_btcpay_claims.find(tx->GetHash());
-    if (it != m_btcpay_claims.end() && it->second.wtxid == tx->GetWitnessHash()) m_btcpay_claims.erase(it);
+    if (it != m_btcpay_claims.end() && it->second.wtxid == tx->GetWitnessHash()) {
+        m_btcpay_claims_by_rank.erase({it->second.rank, it->first});
+        m_btcpay_claims.erase(it);
+    }
 }
 
 //! Every claim's offers after its first two left-out tips fall on the tips all
@@ -1796,8 +1852,15 @@ static int64_t BtcPayTemplateCapacity(const Consensus::Params& consensus)
     return limit - (int64_t)node::COINBASE_RESERVED_WEIGHT;
 }
 
+//! Due claims whose packages are looked at per tip, at most: each costs an
+//! ancestor walk and a descendant walk under the mempool's lock.
+static constexpr size_t BTCPAY_REOFFER_CONSIDERED = 2000;
+//! Below this much room left (the smallest claim's weight), a tip offers no more.
+static constexpr int64_t BTCPAY_REOFFER_MIN_WEIGHT = 160 * WITNESS_SCALE_FACTOR;
+
 void PeerManagerImpl::ReofferBtcPayClaims(int height)
 {
+    const int64_t start = GetTimeMicros();
     // Every claim pooled before this tip and still pooled was left out of it. It
     // falls due at its 1st and 2nd left-out tips, then at the tips whose height
     // plus its phase is a multiple of BTCPAY_REOFFER_PERIOD, the same on every
@@ -1819,85 +1882,103 @@ void PeerManagerImpl::ReofferBtcPayClaims(int height)
             if (o.due) due_for.emplace(txid, o.left_out - o.due_since);
         }
     }
-    std::vector<uint256> gone;
-    for (const uint256& txid : all) {
-        const TxMempoolInfo info = m_mempool.info(GenTxid::Txid(txid));
-        if (!info.tx || !BtcPayCarriesProof(*info.tx)) {
-            gone.push_back(txid);
-            due_for.erase(txid);
-        }
-    }
     const int64_t capacity = BtcPayTemplateCapacity(m_chainparams.GetConsensus());
     int64_t used = 0;
     std::vector<std::pair<uint256, uint256>> announce;
     std::set<uint256> seen, offered;
-    size_t waiting = 0, never = 0;
-    if (!due_for.empty()) {
+    std::vector<uint256> gone;
+    std::vector<std::pair<uint256, double>> ranks;
+    size_t waiting = 0, never = 0, considered = 0;
+    {
         LOCK(m_mempool.cs);
-        // Each due claim, and each transaction in the mempool spending it, ranked
-        // as block assembly ranks them: by the lower of its own fee rate and its
-        // ancestor package's, highest first; then by how long its claim has been
-        // due. Each goes with the ancestors not yet offered at this tip.
-        struct Candidate {
+        // One pass over the tracked claims, reading each entry's rank: no walks.
+        struct Due {
             CTxMemPool::txiter it;
-            double score;
+            double rank;
             uint32_t due_tips;
         };
-        std::vector<Candidate> candidates;
-        std::set<uint256> listed;
-        for (const auto& [txid, due_tips] : due_for) {
+        std::vector<Due> due;
+        for (const uint256& txid : all) {
             const std::optional<CTxMemPool::txiter> it = m_mempool.GetIter(txid);
-            if (!it) continue;
-            CTxMemPool::setEntries family;
-            m_mempool.CalculateDescendants(*it, family); // includes the claim itself
-            for (const CTxMemPool::txiter& e : family) {
-                if (!listed.insert(e->GetTx().GetHash()).second) continue;
-                const double own = (double)e->GetModifiedFee() / (double)std::max<size_t>(1, e->GetTxSize());
-                const double package = (double)e->GetModFeesWithAncestors().GetValue() /
-                                       (double)std::max<uint64_t>(1, e->GetSizeWithAncestors());
-                candidates.push_back({e, std::min(own, package), due_tips});
+            if (!it || !BtcPayCarriesProof((*it)->GetTx())) {
+                gone.push_back(txid);
+                continue;
             }
+            const double rank = BtcPayMiningRank(**it);
+            ranks.emplace_back(txid, rank);
+            if (const auto d = due_for.find(txid); d != due_for.end()) due.push_back({*it, rank, d->second});
         }
-        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-            return a.score != b.score ? a.score > b.score : a.due_tips > b.due_tips;
+        // In the order block assembly takes them, then the one due longest.
+        std::sort(due.begin(), due.end(), [](const Due& a, const Due& b) {
+            return a.rank != b.rank ? a.rank > b.rank : a.due_tips > b.due_tips;
         });
-        for (const Candidate& c : candidates) {
-            if (seen.count(c.it->GetTx().GetHash())) continue;
+        const uint64_t no_limit = std::numeric_limits<uint64_t>::max();
+        std::string dummy;
+        // Adds `e` with its ancestors not yet offered at this tip, when the whole
+        // ancestor package fits a template and the new part fits what is left.
+        const auto offer = [&](CTxMemPool::txiter e, bool is_claim) EXCLUSIVE_LOCKS_REQUIRED(m_mempool.cs) {
             CTxMemPool::setEntries unit;
-            std::string dummy;
-            const uint64_t no_limit = std::numeric_limits<uint64_t>::max();
-            m_mempool.CalculateMemPoolAncestors(*c.it, unit, no_limit, no_limit, no_limit, no_limit, dummy, false);
-            unit.insert(c.it);
-            // What a template would have to hold to include it, and what is new
-            // at this tip.
+            m_mempool.CalculateMemPoolAncestors(*e, unit, no_limit, no_limit, no_limit, no_limit, dummy, false);
+            unit.insert(e);
             int64_t whole = 0, fresh = 0;
-            for (const CTxMemPool::txiter& e : unit) {
-                whole += WITNESS_SCALE_FACTOR * (int64_t)e->GetTxSize();
-                if (!seen.count(e->GetTx().GetHash())) fresh += WITNESS_SCALE_FACTOR * (int64_t)e->GetTxSize();
+            for (const CTxMemPool::txiter& x : unit) {
+                whole += WITNESS_SCALE_FACTOR * (int64_t)x->GetTxSize();
+                if (!seen.count(x->GetTx().GetHash())) fresh += WITNESS_SCALE_FACTOR * (int64_t)x->GetTxSize();
             }
             if (whole >= capacity) {
                 ++never; // no block this node builds can hold it
-                continue;
+                return false;
             }
             if (used + fresh >= capacity) {
-                ++waiting; // stays due
-                continue;
+                if (is_claim) ++waiting; // a claim stays due
+                return false;
             }
             used += fresh;
             std::vector<CTxMemPool::txiter> ordered(unit.begin(), unit.end());
             std::sort(ordered.begin(), ordered.end(), [](const CTxMemPool::txiter& a, const CTxMemPool::txiter& b) {
                 return a->GetCountWithAncestors() < b->GetCountWithAncestors();
             });
-            for (const CTxMemPool::txiter& e : ordered) {
-                if (!seen.insert(e->GetTx().GetHash()).second) continue;
-                announce.emplace_back(e->GetTx().GetHash(), e->GetTx().GetWitnessHash());
-                if (due_for.count(e->GetTx().GetHash())) offered.insert(e->GetTx().GetHash());
+            for (const CTxMemPool::txiter& x : ordered) {
+                if (!seen.insert(x->GetTx().GetHash()).second) continue;
+                announce.emplace_back(x->GetTx().GetHash(), x->GetTx().GetWitnessHash());
+                if (due_for.count(x->GetTx().GetHash())) offered.insert(x->GetTx().GetHash());
+            }
+            return true;
+        };
+        // Walks only for the claims considered, and none once the room is gone.
+        for (const Due& d : due) {
+            if (capacity - used < BTCPAY_REOFFER_MIN_WEIGHT || considered >= BTCPAY_REOFFER_CONSIDERED) break;
+            ++considered;
+            if (seen.count(d.it->GetTx().GetHash())) continue;
+            if (!offer(d.it, true)) continue;
+            // The transactions spending it, parents first, while they fit.
+            CTxMemPool::setEntries family;
+            m_mempool.CalculateDescendants(d.it, family);
+            std::vector<CTxMemPool::txiter> ordered(family.begin(), family.end());
+            std::sort(ordered.begin(), ordered.end(), [](const CTxMemPool::txiter& a, const CTxMemPool::txiter& b) {
+                return a->GetCountWithAncestors() < b->GetCountWithAncestors();
+            });
+            for (const CTxMemPool::txiter& x : ordered) {
+                if (!seen.count(x->GetTx().GetHash())) offer(x, false);
             }
         }
+        waiting += due.size() - std::min(due.size(), considered);
     }
     {
         LOCK(m_btcpay_claims_mutex);
-        for (const uint256& t : gone) m_btcpay_claims.erase(t);
+        for (const uint256& t : gone) {
+            const auto it = m_btcpay_claims.find(t);
+            if (it == m_btcpay_claims.end()) continue;
+            m_btcpay_claims_by_rank.erase({it->second.rank, t});
+            m_btcpay_claims.erase(it);
+        }
+        for (const auto& [t, rank] : ranks) {
+            const auto it = m_btcpay_claims.find(t);
+            if (it == m_btcpay_claims.end() || it->second.rank == rank) continue;
+            m_btcpay_claims_by_rank.erase({it->second.rank, t});
+            it->second.rank = rank;
+            m_btcpay_claims_by_rank.emplace(rank, t);
+        }
         for (const uint256& t : offered) {
             const auto it = m_btcpay_claims.find(t);
             if (it == m_btcpay_claims.end()) continue;
@@ -1915,9 +1996,10 @@ void PeerManagerImpl::ReofferBtcPayClaims(int height)
         }
     }
     LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %u claim(s) offered again to peers (%u transaction(s), %d weight); "
-             "%u due, %u pooled; %u waiting for room, %u larger than a block\n", height, (unsigned)offered.size(),
-             (unsigned)announce.size(), used, (unsigned)due_for.size(), (unsigned)(all.size() - gone.size()),
-             (unsigned)waiting, (unsigned)never);
+             "%u due, %u pooled; %u waiting for room, %u larger than a block; %u considered, %d us\n", height,
+             (unsigned)offered.size(), (unsigned)announce.size(), used, (unsigned)due_for.size(),
+             (unsigned)(all.size() - gone.size()), (unsigned)waiting, (unsigned)never, (unsigned)considered,
+             GetTimeMicros() - start);
 }
 
 /**
