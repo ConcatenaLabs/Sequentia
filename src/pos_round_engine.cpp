@@ -36,9 +36,38 @@ PosRoundEngine::PosRoundEngine(PosRoundEnv& env) : m_env(env)
     m_book = std::make_unique<PosRoundBook>(std::move(view));
 }
 
-uint32_t PosRoundEngine::CurrentRoundLocked(uint32_t, const uint256&) const
+uint32_t PosRoundEngine::CurrentRoundLocked(uint32_t height, const uint256& parent) const
 {
-    return 0;
+    if (!m_parent || !m_schedule || parent != m_parent->hash || height != m_parent->height + 1) return 0;
+    return m_schedule->At(m_env.NowMs()).round;
+}
+
+std::optional<PosRoundSchedule::Position> PosRoundEngine::Position() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!WorkingLocked() || !m_schedule) return std::nullopt;
+    return m_schedule->At(m_env.NowMs());
+}
+
+std::optional<PosRoundSchedule::Position> PosRoundEngine::ActingPosition() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!WorkingLocked() || !m_schedule) return std::nullopt;
+    const PosRoundSchedule::Position p = m_schedule->At(m_env.NowMs());
+    if (m_highest_acted && p.round < *m_highest_acted) return std::nullopt;
+    return p;
+}
+
+void PosRoundEngine::NoteActed(uint32_t round)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_highest_acted || round > *m_highest_acted) m_highest_acted = round;
+}
+
+std::optional<PosRoundSchedule> PosRoundEngine::Schedule() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_schedule;
 }
 
 bool PosRoundEngine::DirectLocked(const PosVote& vote) const
@@ -107,6 +136,8 @@ void PosRoundEngine::FollowTip()
         if (m_parent) m_book->Clear();
         m_parent.reset();
         m_committee.reset();
+        m_schedule.reset();
+        m_highest_acted.reset();
         ClearRequestsLocked();
         return;
     }
@@ -125,6 +156,13 @@ void PosRoundEngine::FollowTip()
         // what it answers): its window is free for the new parent's queries.
         for (const auto& [peer, asked] : m_queries) m_last_asked.erase(peer);
         ClearRequestsLocked();
+        // One schedule per (height, parent), from the parent alone: a member
+        // whose best parent changes mid-height takes the new parent's clock round.
+        PosRoundSchedule sched;
+        sched.origin_ms = work->parent.origin_ms;
+        sched.window_us = work->parent.window_ms * 1000;
+        m_schedule = sched;
+        m_highest_acted.reset();
     }
     // Every newly observed working parent is caught up on, whatever brought it:
     // a new height, a switch, a restart, a parent connected late.

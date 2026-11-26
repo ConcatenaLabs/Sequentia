@@ -10,6 +10,7 @@
 #include <version.h>
 
 #include <algorithm>
+#include <limits>
 
 uint256 PosVote::Digest(const uint256& genesis) const
 {
@@ -169,8 +170,9 @@ PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer
     // 3. The round window.
     if (vote.kind != PosVoteKind::VALVE) {
         const uint32_t current = m_view.current_round ? m_view.current_round(vote.height, vote.parent) : 0;
+        // By subtraction, so nothing wraps at the top of the round numbers.
         if (vote.round > current && vote.round - current > 1) return Verdict::DROP;
-        if (!fetched && vote.round + 1 < current) return Verdict::DROP;
+        if (!fetched && current > vote.round && current - vote.round > 1) return Verdict::DROP;
     }
     // 4. The member, and its BLS key: the vote belongs to the key.
     if (vote.member >= committee->bls.size()) return Verdict::PENALIZE;
@@ -463,4 +465,136 @@ void PosCommitteeAddressBook::Note(const std::string& addr, int64_t now_s)
         }
     }
     m_seen[addr] = now_s;
+}
+
+int64_t PosRoundSchedule::StepUs(uint32_t r) const
+{
+    // s(0)·(5/4)^r, exact in 128 bits until the cap, which it reaches by round 18
+    // at s(0) = 2.36 s (and by round 41 even at 1 ms).
+    __int128 num = step0_us;
+    __int128 den = 1;
+    for (uint32_t i = 0; i < r; ++i) {
+        num *= 5;
+        den *= 4;
+        if (num / den >= STEP_CAP_US) return STEP_CAP_US;
+    }
+    return (int64_t)(num / den);
+}
+
+int64_t PosRoundSchedule::LengthUs(uint32_t r) const
+{
+    return r == 0 ? window_us + 2 * StepUs(0) : 4 * StepUs(r);
+}
+
+int64_t PosRoundSchedule::StartUs(uint32_t r) const
+{
+    int64_t t = 0;
+    uint32_t i = 0;
+    for (; i < r; ++i) {
+        const int64_t len = LengthUs(i);
+        if (i > 0 && StepUs(i) == STEP_CAP_US) {
+            // Every round from here lasts four capped steps.
+            return t + (int64_t)(r - i) * 4 * STEP_CAP_US;
+        }
+        t += len;
+    }
+    return t;
+}
+
+PosRoundSchedule::Position PosRoundSchedule::At(int64_t now_ms) const
+{
+    Position p;
+    const int64_t off_us = (now_ms - origin_ms) * 1000;
+    if (off_us < 0) {
+        p.step_end_ms = origin_ms;
+        return p;
+    }
+    // Find the round: walk until the cap, then divide.
+    uint32_t r = 0;
+    int64_t start = 0;
+    while (true) {
+        if (r > 0 && StepUs(r) == STEP_CAP_US) {
+            const int64_t len = 4 * STEP_CAP_US;
+            const int64_t k = (off_us - start) / len;
+            r += (uint32_t)std::min<int64_t>(k, (int64_t)std::numeric_limits<uint32_t>::max() - r);
+            start += k * len;
+            break;
+        }
+        const int64_t len = LengthUs(r);
+        if (off_us < start + len) break;
+        start += len;
+        if (r == std::numeric_limits<uint32_t>::max()) break;
+        ++r;
+    }
+    p.round = r;
+    const int64_t s = StepUs(r);
+    const int64_t propose = r == 0 ? window_us : 2 * s;
+    const int64_t into = off_us - start;
+    int64_t step_start, step_end;
+    if (into < propose) {
+        p.step = Step::PROPOSE;
+        step_start = start;
+        step_end = start + propose;
+    } else if (into < propose + s) {
+        p.step = Step::PREVOTE;
+        step_start = start + propose;
+        step_end = start + propose + s;
+    } else {
+        p.step = Step::PRECOMMIT;
+        step_start = start + propose + s;
+        step_end = start + propose + 2 * s;
+    }
+    p.step_start_ms = origin_ms + step_start / 1000;
+    p.step_end_ms = origin_ms + (step_end + 999) / 1000;
+    return p;
+}
+
+int64_t PosRoundSchedule::PrevoteStartMs(uint32_t r) const
+{
+    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r))) / 1000;
+}
+
+int64_t PosRoundSchedule::PrecommitStartMs(uint32_t r) const
+{
+    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r)) + StepUs(r)) / 1000;
+}
+
+int64_t PosRoundSchedule::EndMs(uint32_t r) const
+{
+    return origin_ms + (StartUs(r) + LengthUs(r) + 999) / 1000;
+}
+
+int64_t PosRoundSchedule::NominateAtMs(uint32_t r) const
+{
+    return origin_ms + (StartUs(r) + StepUs(r)) / 1000;
+}
+
+bool PosRoundSchedule::NominationCounts(uint32_t r, int64_t received_ms) const
+{
+    const Position p = At(received_ms);
+    if (p.step == Step::BEFORE) return true;
+    return p.round < r || (p.round == r && p.step == Step::PROPOSE);
+}
+
+bool PosRoundSchedule::MayPrevote(uint32_t r, int64_t now_ms) const
+{
+    const Position p = At(now_ms);
+    return p.round == r && p.step == Step::PREVOTE;
+}
+
+bool PosRoundSchedule::PrevotesCount(uint32_t r, int64_t now_ms) const
+{
+    const Position p = At(now_ms);
+    return p.step == Step::BEFORE || p.round <= r;
+}
+
+bool PosRoundSchedule::MayPrecommit(uint32_t r, int64_t now_ms) const
+{
+    const Position p = At(now_ms);
+    return p.round == r && p.step == Step::PRECOMMIT;
+}
+
+bool PosRoundStampInBound(int64_t stamp_s, int64_t now_ms)
+{
+    return stamp_s * 1000 <= now_ms + POS_PARENT_AHEAD_SLACK_SECONDS * 1000;
 }

@@ -459,6 +459,9 @@ struct FakeEnv final : public PosRoundEnv {
         Parent p;
         p.hash = parent;
         p.height = height - 1;
+        // The clock stays in round 0 for ten minutes: rounds are the schedule case's.
+        p.origin_ms = now;
+        p.window_ms = 600000;
         tip = p;
         committees[parent] = committee;
     }
@@ -1063,6 +1066,117 @@ BOOST_AUTO_TEST_CASE(round_engine_query_cooldown)
     e.FollowTip();
     e.Tick();
     BOOST_CHECK(env.asked.size() > before);
+}
+
+// The rounds' arithmetic at the 250-seat window (6.75 s) and s(0) = 2.36 s:
+// the step lengths, their growth and cap, the round edges, the clock's
+// position, and the round never going back within a run.
+BOOST_AUTO_TEST_CASE(round_schedule_arithmetic)
+{
+    PosRoundSchedule s;
+    s.origin_ms = 1000000;
+    s.window_us = 6750000;
+    s.step0_us = 2360000;
+    BOOST_CHECK_EQUAL(s.StepUs(0), 2360000);
+    BOOST_CHECK_EQUAL(s.StepUs(1), 2950000);
+    BOOST_CHECK_EQUAL(s.StepUs(2), 3687500);
+    BOOST_CHECK_EQUAL(s.StepUs(17), 104805053); // 2.36 s · 1.25^17, floored to the microsecond
+    BOOST_CHECK_EQUAL(s.StepUs(18), PosRoundSchedule::STEP_CAP_US);
+    BOOST_CHECK_EQUAL(s.StepUs(1000), PosRoundSchedule::STEP_CAP_US);
+    BOOST_CHECK_EQUAL(s.LengthUs(0), 6750000 + 2 * 2360000); // 11.47 s
+    BOOST_CHECK_EQUAL(s.LengthUs(1), 4 * 2950000);
+    BOOST_CHECK_EQUAL(s.LengthUs(18), 480000000);
+    // Round 16 ends about 1,641.15 s after E; round 17 lasts about 419.2 s (§15, L-b).
+    BOOST_CHECK(std::llabs(s.StartUs(17) - 1641150000) < 100000);
+    BOOST_CHECK(std::llabs(s.LengthUs(17) - 419200000) < 100000);
+    // Past the cap the start is arithmetic, and agrees with walking round by round.
+    int64_t walk = 0;
+    for (uint32_t r = 0; r < 40; ++r) {
+        BOOST_CHECK_EQUAL(s.StartUs(r), walk);
+        walk += s.LengthUs(r);
+    }
+    // The clock's position: before E, the window, the steps, the edges themselves.
+    using St = PosRoundSchedule::Step;
+    BOOST_CHECK(s.At(999999).step == St::BEFORE);
+    BOOST_CHECK(s.At(1000000).round == 0 && s.At(1000000).step == St::PROPOSE);
+    BOOST_CHECK(s.At(1006749).step == St::PROPOSE);
+    BOOST_CHECK(s.At(1006750).step == St::PREVOTE);
+    BOOST_CHECK_EQUAL(s.PrevoteStartMs(0), 1006750);
+    BOOST_CHECK(s.At(1009110).step == St::PRECOMMIT);
+    BOOST_CHECK_EQUAL(s.PrecommitStartMs(0), 1009110);
+    BOOST_CHECK_EQUAL(s.EndMs(0), 1011470);
+    BOOST_CHECK(s.At(1011469).round == 0);
+    const PosRoundSchedule::Position r1 = s.At(1011470);
+    BOOST_CHECK(r1.round == 1 && r1.step == St::PROPOSE);
+    BOOST_CHECK_EQUAL(r1.step_start_ms, 1011470);
+    BOOST_CHECK_EQUAL(r1.step_end_ms, 1011470 + 5900);
+    BOOST_CHECK_EQUAL(s.NominateAtMs(1), 1011470 + 2950);
+    BOOST_CHECK(s.At(1011470 + 5900).step == St::PREVOTE);
+    BOOST_CHECK(s.At(1011470 + 8850).step == St::PRECOMMIT);
+    BOOST_CHECK(s.At(1011470 + 11800).round == 2);
+    // The step edges: a nomination for round 1 counts until its propose step
+    // ends; a prevote is sent within the prevote step; prevotes count until the
+    // precommit step ends; a precommit is sent within the precommit step.
+    BOOST_CHECK(s.NominationCounts(1, 1011470 + 5899));
+    BOOST_CHECK(!s.NominationCounts(1, 1011470 + 5900));
+    BOOST_CHECK(s.NominationCounts(1, 1005000)); // early, from round 0
+    BOOST_CHECK(!s.MayPrevote(1, 1011470 + 5899));
+    BOOST_CHECK(s.MayPrevote(1, 1011470 + 5900));
+    BOOST_CHECK(!s.MayPrevote(1, 1011470 + 8850));
+    BOOST_CHECK(s.PrevotesCount(1, 1011470 + 11799));
+    BOOST_CHECK(!s.PrevotesCount(1, 1011470 + 11800));
+    BOOST_CHECK(!s.MayPrecommit(1, 1011470 + 8849));
+    BOOST_CHECK(s.MayPrecommit(1, 1011470 + 8850));
+    BOOST_CHECK(!s.MayPrecommit(1, 1011470 + 11800));
+    BOOST_CHECK(s.MayPrevote(0, 1006750) && !s.MayPrevote(0, 1006749));
+    // The stamp bound: 5 s ahead of the member's own clock, not a millisecond more.
+    BOOST_CHECK(PosRoundStampInBound(1005, 1000000));
+    BOOST_CHECK(!PosRoundStampInBound(1006, 1000999));
+    BOOST_CHECK(PosRoundStampInBound(1006, 1001000));
+    BOOST_CHECK(PosRoundStampInBound(850, 1000000)); // behind the clock: no bound here (consensus has the floor)
+    // Far into the capped rounds.
+    const int64_t at = s.origin_ms + (s.StartUs(1000) + 1) / 1000 + 1;
+    BOOST_CHECK_EQUAL(s.At(at).round, 1000u);
+    BOOST_CHECK(s.At(at).step == St::PROPOSE);
+
+    // The engine: the round follows the clock; it never goes back within a run.
+    Fixture f;
+    FakeEnv env;
+    PosRoundEnv::Parent p;
+    p.hash = f.parent;
+    p.height = f.height - 1;
+    p.origin_ms = 1000000;
+    p.window_ms = 6750;
+    env.tip = p;
+    env.committees[f.parent] = f.committee;
+    PosRoundEngine engine(env);
+    env.now = 999000;
+    engine.FollowTip();
+    BOOST_CHECK(engine.Position()->step == St::BEFORE);
+    env.now = 1011470 + 6000;
+    BOOST_CHECK_EQUAL(engine.Position()->round, 1u);
+    BOOST_CHECK(engine.ActingPosition());
+    engine.NoteActed(1);
+    // A clock that steps back into round 0: the member waits, it does not act.
+    env.now = 1005000;
+    BOOST_CHECK_EQUAL(engine.Position()->round, 0u);
+    BOOST_CHECK(!engine.ActingPosition());
+    env.now = 1011470 + 12000;
+    BOOST_CHECK_EQUAL(engine.ActingPosition()->round, 2u);
+    // The guard is per (height, parent): another parent starts afresh.
+    p.hash = H(0x46);
+    env.committees[p.hash] = f.committee;
+    env.tip = p;
+    engine.FollowTip();
+    env.now = 1005000;
+    BOOST_CHECK(engine.ActingPosition());
+    // The window reads the clock's round: rounds above current + 1 are dropped.
+    p.hash = f.parent;
+    env.tip = p;
+    engine.FollowTip();
+    env.now = 1011470 + 6000; // round 1
+    BOOST_CHECK(engine.OnVote(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0), 1, true) == V::DROP);
+    BOOST_CHECK(engine.OnVote(f.Vote(PosVoteKind::PREVOTE, 2, H(0x81), 0), 1, true) == V::FILED);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

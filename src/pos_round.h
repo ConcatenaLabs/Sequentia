@@ -272,6 +272,63 @@ private:
     std::map<std::string, int64_t> m_barred; //!< demoted, and when
 };
 
+/** The rounds of one height and parent (§5), the same for every member: they
+ *  are a function of the clock and of the origin E, which every member computes
+ *  from the parent alone (the earliest stamp consensus allows a slot-0 leader on
+ *  it). Round 0 runs a collection window from E, then a prevote step and a
+ *  precommit step of s(0) each; round r >= 1 runs a propose step of 2·s(r)
+ *  (round proposers send at its midpoint), then a prevote step and a precommit
+ *  step of s(r); s(r) = min(s(0)·1.25^r, 120 s). Messages never move a round.
+ *  Integer microseconds throughout, so every member computes the same edges. */
+struct PosRoundSchedule {
+    int64_t origin_ms{0};       //!< E
+    int64_t window_us{0};       //!< round 0's collection window
+    int64_t step0_us{2360000};  //!< s(0)
+
+    static constexpr int64_t STEP_CAP_US = 120000000;
+
+    enum class Step { BEFORE, PROPOSE, PREVOTE, PRECOMMIT };
+    struct Position {
+        uint32_t round{0};
+        Step step{Step::BEFORE};
+        int64_t step_start_ms{0};
+        int64_t step_end_ms{0};
+    };
+
+    /** s(r): min(s(0)·5^r / 4^r, 120 s), exact. */
+    int64_t StepUs(uint32_t r) const;
+    /** How long round r lasts: the window plus two steps for round 0, four steps after. */
+    int64_t LengthUs(uint32_t r) const;
+    /** Where round r starts, from E. */
+    int64_t StartUs(uint32_t r) const;
+    /** The round and step the clock shows at `now_ms` (BEFORE until E). */
+    Position At(int64_t now_ms) const;
+    /** When round r's prevote step and precommit step start, and when it ends (ms). */
+    int64_t PrevoteStartMs(uint32_t r) const;
+    int64_t PrecommitStartMs(uint32_t r) const;
+    int64_t EndMs(uint32_t r) const;
+    /** When a round proposer sends its nomination for round r >= 1: the
+     *  midpoint of the propose step. */
+    int64_t NominateAtMs(uint32_t r) const;
+
+    // The step edges (§5), each read against this member's clock. After a step
+    // ends a member still relays that step's messages; it no longer acts on them.
+    /** A nomination for round r counts if it arrived before r's propose step ended. */
+    bool NominationCounts(uint32_t r, int64_t received_ms) const;
+    /** A member sends its own prevote of round r within r's prevote step. */
+    bool MayPrevote(uint32_t r, int64_t now_ms) const;
+    /** Prevotes of round r count towards a polka until r's precommit step ends
+     *  (they may arrive after the prevote step). */
+    bool PrevotesCount(uint32_t r, int64_t now_ms) const;
+    /** A member precommits on a polka of round r held before r's precommit step ends. */
+    bool MayPrecommit(uint32_t r, int64_t now_ms) const;
+};
+
+/** The stamp bound (§5): a member prevotes, and an honest proposer nominates,
+ *  no block stamped more than POS_PARENT_AHEAD_SLACK_SECONDS ahead of its own
+ *  clock, whatever its trust in that clock. */
+bool PosRoundStampInBound(int64_t stamp_s, int64_t now_ms);
+
 /** What a node serves of round messages, and how fast (§13): a posround
  *  inventory at most once per peer per 10 s and 20 a second overall; fetched
  *  messages (getposmsgs) at most 500 and 1 MB per peer per 10 s, 2,000 and

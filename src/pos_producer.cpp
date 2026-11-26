@@ -685,6 +685,9 @@ static constexpr int64_t POS_PRODUCER_POLL_MS = 1000;
 static constexpr int64_t POS_CERT_HOLD_MS = 30000;
 
 //! The node, as the round engine sees it (pos_round_engine.h).
+static int64_t GossipStampFloor(const Consensus::Params& cparams, const CBlockIndex* tip,
+                                int64_t median_time_past, int height, uint64_t slot);
+
 class ProducerRoundEnv final : public PosRoundEnv
 {
 public:
@@ -715,6 +718,10 @@ public:
         w.parent.mtp = tip->GetMedianTimePast();
         w.parent.anchor_height = tip->m_anchor_height;
         w.parent.anchor_hash = tip->m_anchor_hash;
+        // E: the earliest stamp consensus allows a slot-0 leader on this
+        // parent, the same for every member; round 0 opens with today's window.
+        w.parent.origin_ms = 1000 * GossipStampFloor(m_params.GetConsensus(), tip, w.parent.mtp, tip->nHeight + 1, 0);
+        w.parent.window_ms = PosSigningWindowMs();
         const StakeRegistry& reg = StakeRegistry::GetInstance();
         const PosCommitteeSeats seats = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), tip->nHeight + 1);
         PosRoundCommitteeView view;

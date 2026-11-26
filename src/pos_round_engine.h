@@ -92,6 +92,11 @@ public:
         int64_t mtp{0};     //!< its median time past
         uint32_t anchor_height{0};
         uint256 anchor_hash;
+        //! E: the earliest stamp consensus allows a slot-0 leader on this
+        //! parent, the origin of its child's rounds (wall ms).
+        int64_t origin_ms{0};
+        //! Round 0's collection window (ms).
+        int64_t window_ms{0};
     };
     //! The active tip and the committee of its child, read together (one
     //! snapshot of the tip and the stake registry, which mirrors it); the
@@ -160,8 +165,19 @@ public:
 
     /** The height and parent the engine works on, if any. */
     std::optional<std::pair<uint32_t, uint256>> Working() const;
-    /** The current round at (height, parent): 0 until the clock runs. */
+    /** The current round at (height, parent): the clock's round at the
+     *  working (height, parent), 0 for any other. */
     uint32_t CurrentRound(uint32_t height, const uint256& parent) const;
+    /** Where the clock is in the rounds of the working height, if any. */
+    std::optional<PosRoundSchedule::Position> Position() const;
+    /** The round the member may act in now: the clock's, unless that is below
+     *  the highest round it acted in at this (height, parent) in this run
+     *  (rounds never go back: it then waits, and nullopt says so). */
+    std::optional<PosRoundSchedule::Position> ActingPosition() const;
+    /** Note that the member acted (prevoted or precommitted) in `round`. */
+    void NoteActed(uint32_t round);
+    /** The schedule of the working height. */
+    std::optional<PosRoundSchedule> Schedule() const;
     /** Tallies and votes, for the voting logic, RPC and tests. */
     int Seats(uint32_t round, PosVoteKind kind, const uint256& block) const;
     std::vector<PosVote> Votes(uint32_t round, PosVoteKind kind) const;
@@ -219,6 +235,8 @@ private:
     mutable std::mutex m_mutex;
     std::optional<PosRoundEnv::Parent> m_parent; //!< the active tip, whose child the engine works on
     std::optional<PosRoundCommitteeView> m_committee;
+    std::optional<PosRoundSchedule> m_schedule;
+    std::optional<uint32_t> m_highest_acted; //!< at the working (height, parent), in this run
     std::unique_ptr<PosRoundBook> m_book;
     PosRoundServeBudget m_serve;
     int64_t m_last_tick{-1};
