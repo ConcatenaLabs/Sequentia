@@ -1374,6 +1374,18 @@ void CChainState::MaybeUpdateMempoolForReorg(
                                          m_chain.Tip()->m_anchor_hash, nullptr, reason) != BtcPayVerdict::OK) {
                 LogPrintf("Evicting %s from the mempool after a reorg: %s\n", tx.GetHash().ToString(), reason);
                 BtcPaymentNotePending(it->GetSharedTx());
+                // Its pooled descendants, which the eviction takes with it,
+                // wait with it and come back after it (6.3), parents first.
+                if (BtcPaymentIsWaiting(tx.GetHash())) {
+                    CTxMemPool::setEntries all;
+                    m_mempool->CalculateDescendants(it, all);
+                    all.erase(it);
+                    std::vector<CTxMemPool::txiter> ordered(all.begin(), all.end());
+                    std::sort(ordered.begin(), ordered.end(), [](CTxMemPool::txiter x, CTxMemPool::txiter y) {
+                        return x->GetCountWithAncestors() < y->GetCountWithAncestors();
+                    });
+                    for (CTxMemPool::txiter d : ordered) BtcPaymentNoteDependent(tx.GetHash(), d->GetSharedTx());
+                }
                 return true;
             }
         }
