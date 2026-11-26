@@ -193,6 +193,9 @@ private:
         size_t start{0};
         //! The best prefix from `start`: its length, fee value and vsize.
         std::tuple<size_t, CAmount, int64_t> Best() const;
+        //! Best(), kept: computed when the package is made and again only when
+        //! `start` moves, since block assembly asks for it at every package.
+        std::tuple<size_t, CAmount, int64_t> best{0, 0, 1};
     };
     std::vector<EarlyPackage> m_early;
     size_t m_early_added{0};

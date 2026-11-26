@@ -105,7 +105,7 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
                     o = BtcPayEarlyOffer(cs, tx, max_tx_fee);
                 }
                 if (o == BtcPayEarlyOutcome::FEE_TOO_HIGH) return TransactionError::MAX_FEE_EXCEEDED;
-                if (o == BtcPayEarlyOutcome::NOT_EARLY) return std::nullopt;
+                if (o == BtcPayEarlyOutcome::NOT_EARLY || o == BtcPayEarlyOutcome::NO_ROOM) return std::nullopt;
                 held_early = true;
                 return TransactionError::HELD_EARLY;
             };

@@ -493,10 +493,12 @@ enum class BtcPayEarlyOutcome {
     HELD,             //!< held, its Bitcoin block seen on this node's best chain: relay it
     HELD_UNVERIFIED,  //!< held, to be checked against Bitcoin first; relayed once it is
     FEE_TOO_HIGH,     //!< not held: its fee is above the caller's limit
+    NO_ROOM,          //!< not held: unchecked, and no room for its source; it may be held when offered again
 };
 /** Offer a transaction the mempool refused with btcpay-not-in-anchor-chain.
- *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit. */
-BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0)
+ *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit;
+ *  `source` is the connection it came from (its node id), -1 for this node. */
+BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0, int64_t source = -1)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 /** Offer a transaction the mempool refused for missing inputs, in case they are
  *  outputs of a held claim or of a transaction held to follow it.
@@ -527,6 +529,7 @@ struct BtcPayEarlyInfo {
     uint256 txid, wtxid, target_hash;
     uint32_t target_height{0};
     bool verified{false};
+    int64_t source{-1};   //!< the connection it came from (its node id), -1 for this node
     int64_t held_at{0};
     std::vector<uint256> deps;
     CAmount fee_value{0};
@@ -539,6 +542,7 @@ std::vector<BtcPayEarlyInfo> BtcPayEarlyEntries();
 struct BtcPayEarlyUse {
     size_t count{0}, unchecked_count{0}, max_count{0}, max_unchecked_count{0};
     int64_t bytes{0}, unchecked_bytes{0}, max_bytes{0}, max_unchecked_bytes{0};
+    int bitcoin_view{-1};   //!< the Bitcoin height this node last read its daemon's best chain to (-1: not read)
 };
 BtcPayEarlyUse BtcPayEarlyUsage();
 /** Set to wake the re-attach thread at once (a new tip, an unchecked claim). */

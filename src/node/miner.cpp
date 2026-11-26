@@ -370,6 +370,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
                 e.fees.push_back(value);
             }
             e.txs = std::move(c.txs);
+            e.best = e.Best();
             m_early.push_back(std::move(e));
         }
     }
@@ -1000,12 +1001,12 @@ void BlockAssembler::addEarlyAbove(CAmount fees, uint64_t size)
         // The early package whose best next transactions pay the most per vB.
         size_t pick = 0;
         for (size_t k = 1; k < m_early.size(); ++k) {
-            const auto [la, fa, va] = m_early[k].Best();
-            const auto [lb, fb, vb] = m_early[pick].Best();
+            const auto& [la, fa, va] = m_early[k].best;
+            const auto& [lb, fb, vb] = m_early[pick].best;
             if ((__int128)fa * vb > (__int128)fb * va) pick = k;
         }
         EarlyPackage& e = m_early[pick];
-        const auto [len, bf, bv] = e.Best();
+        const auto [len, bf, bv] = e.best;
         if (size > 0 && !((__int128)bf * (__int128)size > (__int128)fees * (__int128)bv)) return;
         bool placed = false;
         if (bf >= blockMinFeeRate.GetFee(bv)) {
@@ -1021,6 +1022,7 @@ void BlockAssembler::addEarlyAbove(CAmount fees, uint64_t size)
                 if (f < blockMinFeeRate.GetFee(v)) continue;
                 if (TryEarlyPackage(e, l)) {
                     e.start += l;
+                    e.best = e.Best();
                     placed = true;
                 }
             }

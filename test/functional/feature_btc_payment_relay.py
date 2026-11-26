@@ -75,7 +75,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             for name in only.split(",") if only else [
                     "reattached_claim_is_announced", "missed_claim_is_offered_again", "offered_after_a_lowered_tip",
                     "variants_follow_the_schedule",
-                    "offered_after_a_restart", "lagging_producer_offered_after_it_catches_up",
+                    "offered_after_a_restart", "lagging_producer_offered_after_it_catches_up", "lagging_producer_holds_it_early",
                     "bitcoin_returns_to_the_first_branch", "unmineable_package_never_offered",
                     "repooled_claims_do_not_jump_the_queue", "holders_offer_on_the_same_tips",
                     "map_follows_the_mempool", "unmineable_claims_displace_nothing", "sigops_package_not_offered",
@@ -367,37 +367,56 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
 
     def lagging_producer_offered_after_it_catches_up(self):
         """A producer that refused the claim while its tip lagged the anchor is offered it at the first tip after
-        it caught up."""
+        it caught up. The proof ends at an anchor Bitcoin has since buried six blocks deep, below what the lagging
+        node can check against its Bitcoin daemon, so it refuses the claim rather than holding it early."""
         n0, n2 = self.nodes[0], self.nodes[2]
         lock = self.fresh_lock()
         self.sync_blocks()
         self.disconnect_nodes(0, 2)
         ptx, pr, vout = self.paid(lock)  # node 0 records the payment's block; node 2 does not
+        self.btc_mine(6)                  # the payment's block falls below the top six Bitcoin heights
         claim = self.claim(lock, pr["record"], vout, out_spk=OP_TRUE_WSH)
         n0.sendrawtransaction(claim.serialize().hex())
-        held_early = False
         try:
             n2.sendrawtransaction(claim.serialize().hex())
             raise AssertionError("the lagging producer took the claim")
         except JSONRPCException as e:
-            # A node with the early set (section 6.4) holds it beside the mempool (-37) for the block that records
-            # its target; one without refuses it.
-            held_early = e.error["code"] == -37
-            assert held_early or "btcpay-not-in-anchor-chain" in e.error["message"], e.error["message"]
+            assert "btcpay-not-in-anchor-chain" in e.error["message"], e.error
+        assert_equal(n2.getbtcpaymentearly()["count"], 0)
         self.connect_nodes(2, 0)
         self.sync_blocks()
-        if held_early:
-            # Caught up, its tip's anchor reaches the target: the early set pools it itself.
-            assert self.wait_pooled(n2, [claim.hash]), "held early, not pooled once the producer caught up"
-        else:
-            time.sleep(3)
-            assert claim.hash not in n2.getrawmempool()
-            self.mine_on(2)
-            self.sync_blocks()
-            assert self.wait_pooled(n2, [claim.hash]), "not offered after the producer caught up"
+        time.sleep(3)
+        assert claim.hash not in n2.getrawmempool()
+        self.mine_on(2)
+        self.sync_blocks()
+        # The offer reaches node 2 after its relay delay (several seconds to an inbound peer).
+        assert self.wait_pooled(n2, [claim.hash], timeout=60), "not offered after the producer caught up"
         self.mine_on(2)
         self.sync_blocks()
         self.results.append((self.current, "refused while lagging; offered at the first tip after"))
+
+    def lagging_producer_holds_it_early(self):
+        """The same producer, with the proof's anchor still among the top Bitcoin heights it can check: it holds the
+        claim beside its mempool (6.4) and pools it itself once it catches up, without the offer."""
+        n0, n2 = self.nodes[0], self.nodes[2]
+        lock = self.fresh_lock()
+        self.sync_blocks()
+        self.disconnect_nodes(0, 2)
+        ptx, pr, vout = self.paid(lock)
+        claim = self.claim(lock, pr["record"], vout, out_spk=OP_TRUE_WSH)
+        n0.sendrawtransaction(claim.serialize().hex())
+        try:
+            n2.sendrawtransaction(claim.serialize().hex())
+            raise AssertionError("the lagging producer pooled the claim")
+        except JSONRPCException as e:
+            assert_equal(e.error["code"], -37)
+        assert claim.hash in [c["txid"] for c in n2.getbtcpaymentearly()["claims"]]
+        self.connect_nodes(2, 0)
+        self.sync_blocks()
+        assert self.wait_pooled(n2, [claim.hash], timeout=60), "held early, not pooled once the producer caught up"
+        self.mine_on(2)
+        self.sync_blocks()
+        self.results.append((self.current, "held early while lagging (-37); pooled by itself once caught up"))
 
     def bitcoin_returns_to_the_first_branch(self):
         """Bitcoin replaces the claim's payment block, then returns to it: the claim comes back each time with the

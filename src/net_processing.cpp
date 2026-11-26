@@ -3655,10 +3655,13 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
         else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS &&
                  state.GetRejectReason() == "btcpay-not-in-anchor-chain" &&
-                 BtcPayEarlyOffer(m_chainman.ActiveChainstate(), ptx) != BtcPayEarlyOutcome::NOT_EARLY)
+                 BtcPayEarlyOffer(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId()) !=
+                     BtcPayEarlyOutcome::NOT_EARLY)
         {
             // SEQUENTIA: a claim for the block that records its Bitcoin block,
-            // held in the early set and never put in the recent-rejects filter.
+            // held in the early set and never put in the recent-rejects filter;
+            // nor is one refused only for room among the unchecked entries
+            // (NO_ROOM), so that it is taken when offered again.
             m_txrequest.ForgetTxHash(tx.GetHash());
             m_txrequest.ForgetTxHash(tx.GetWitnessHash());
             if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());

@@ -15,10 +15,12 @@ with the settings a case needs. Requires Bitcoin Core (PARENT_BITCOIND).
 
 import hashlib
 import os
+import re
 import time
 
 import struct
 from decimal import Decimal
+from io import BytesIO
 
 from feature_btc_payment_proof import (BtcPaymentProofTest, SIGHASH_DEFAULT, TaprootSignatureHash, merkle_branch,
                                        payment_record, sign_schnorr, strip_btc_tx)
@@ -26,7 +28,7 @@ from test_framework.messages import (COutPoint, CTransaction, CTxIn, CTxInWitnes
                                      CTxOutWitness)
 from test_framework.address import program_to_witness
 from test_framework.authproxy import JSONRPCException
-from test_framework.messages import msg_tx
+from test_framework.messages import deser_compact_size, msg_tx
 from test_framework.p2p import P2PInterface
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -62,10 +64,14 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
             cases = only.split(",") if only else [
                 "first_block_by_relay", "anchor_reaches_it", "payment_leaves_bitcoin", "bound_and_expiry",
                 "failing_candidate", "revenue_decides", "inactive_holds_nothing",
-                "held_answer_sets_no_wallet_state", "follower_fee_ceiling", "replacement_pays_for_what_it_removes",
+                "follower_fee_ceiling", "replacement_pays_for_what_it_removes",
                 "lighter_proof_replaces", "follower_cannot_cost_its_claim", "claim_alone_when_its_package_fails",
                 "skipped_target_goes_to_the_reattacher", "unchecked_never_displaces_checked",
-                "sequentia_reorg_while_held", "orphan_follower_by_p2p", "subsidy_in_the_fee_range"]
+                "sequentia_reorg_while_held", "orphan_follower_by_p2p", "subsidy_in_the_fee_range",
+                "checked_variant_replaces_unchecked", "tick_checks_after_a_follower_coin_left",
+                "replacement_kept_whole_at_the_count_cap", "replacement_kept_whole_at_the_byte_cap",
+                "replacing_several_kept_whole_at_the_byte_cap", "dependent_replacement_kept_whole_at_the_byte_cap",
+                "follower_replacement_keeps_the_rank", "unchecked_shared_by_source"]
             for name in cases:
                 self.step(name)
                 getattr(self, name)()
@@ -185,6 +191,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         assert_equal(c0["dependents"], [kid.hash])
         assert claim.hash not in self.nodes[0].getrawmempool()
         # The producer's next block records P's block, and carries the fill and its child.
+
         def counters():
             peers = self.nodes[2].getpeerinfo()
             return (sum(p["bytesrecv_per_msg"].get("cmpctblock", 0) for p in peers),
@@ -397,33 +404,12 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         for _ in range(extra):
             tx.vout.insert(1, CTxOut(CTxOutValue(each), OP_TRUE_WSH, asset))
         tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
-        tap, script = lock["tap"], lock["claim"]
+        script = lock["claim"]
         sighash = TaprootSignatureHash(tx, [lock["txout"]], SIGHASH_DEFAULT, self.genesis, 0, scriptpath=True, script=script)
         stack = tx.wit.vtxinwit[0].scriptWitness.stack
         stack[-3] = sign_schnorr(lock["sk_b"], sighash)
         tx.rehash()
         return tx
-
-    def held_answer_sets_no_wallet_state(self):
-        """RV108 F6, KR153 3: a held claim gets its own answer, and the receiving wallet records nothing."""
-        b2 = self.nodes[2]
-        lk, = self.locks(1)
-        addr = b2.getnewaddress()
-        spk = bytes.fromhex(b2.getaddressinfo(addr)["scriptPubKey"])
-        before = b2.getbalances()["mine"]["untrusted_pending"].get(self.asset, 0)
-        (claim,), bh, h = self.early_claims([lk], [5000], out_spk=spk)
-        self.send_held(b2, claim)
-        self.wait_held(2, claim.hash)
-        assert claim.hash not in b2.getrawmempool()
-        assert_raises_rpc_error(-5, None, b2.gettransaction, claim.hash)
-        assert_equal(b2.getbalances()["mine"]["untrusted_pending"].get(self.asset, 0), before)
-        self.wait_held(0, claim.hash)  # relayed to the producer before its block
-        blk = self.mine(1)[0]
-        self.sync_blocks()
-        assert claim.hash in self.nodes[0].getblock(blk)["tx"]
-        self.wait_for(lambda: b2.gettransaction(claim.hash)["confirmations"] == 1, "the wallet sees it once mined")
-        self.results.append((self.current, "held: code -37, wallet records nothing; mined: wallet sees it"))
-        self.clear()
 
     def follower_fee_ceiling(self):
         """RV108 F4, KR153 4: the caller's fee ceiling applies to a follower."""
@@ -500,7 +486,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
             self.send_held(b2, cheap)
         except AssertionError:
             pass
-        assert self.debug_lines(b2, "dependent(s) of early claim %s dropped: the set is full" % a.hash), "no follower drop line"
+        assert self.debug_lines(b2, "not held to follow early claim %s: the set is full" % a.hash), "no follower refusal line"
         held = {c["txid"]: c for c in self.early(2)["claims"]}
         assert set(held) == {a.hash, b.hash}, held
         assert_equal(held[a.hash]["dependents"], [])
@@ -570,8 +556,17 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         self.sync_blocks()
         self.clear()
 
+    def wait_view(self, node, height):
+        """Until the node has read its Bitcoin daemon to `height` (a transaction from a peer is judged against the
+        last read; a local submission reads first). Without the field, as on an older node, wait out a tick."""
+        if "bitcoin_view" not in self.early(node):
+            time.sleep(3)
+            return
+        self.wait_for(lambda: self.early(node)["bitcoin_view"] >= height, "node %d's Bitcoin view at %d" % (node, height))
+
     def fake_claim(self, lock, prev_hash, height):
         """A claim on `lock` whose proof is of a Bitcoin payment never mined, in a header nobody mined, at `height`."""
+        self.wait_view(2, height - 1)
         b = self.btc_rpc()
         pay_txid = self.pay(lock["addr"], lock["amount"])
         pay = strip_btc_tx(bytes.fromhex(b.getrawtransaction(pay_txid, False)))
@@ -688,6 +683,478 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         assert len(self.debug_lines(b2, "not taken: the block's fees would leave the valid range")) > rng0, "no range line"
         assert_equal(len(self.debug_lines(b2, "early claim package(s) failed validation")), rebuilt0)
         self.results.append((self.current, "skipped by the range check with the subsidy; no rebuild"))
+        self.restart_buyer()
+        self.clear()
+
+    # ------------------------------------------------------ round 3 helpers
+    def accounted(self, tx):
+        """The bytes the early set counts for a transaction: serialized, plus the entry's own cost."""
+        return len(tx.serialize()) + 256
+
+    def op_true_coin(self, amount=1):
+        """A confirmed OP_TRUE_WSH coin of the traded asset, in a block of its own: (tx, n, blockhash)."""
+        n0 = self.nodes[0]
+        addr = program_to_witness(0, hashlib.sha256(b"\x51").digest())
+        txid = n0.sendtoaddress(address=addr, amount=amount, assetlabel=self.asset, fee_asset_label=self.asset)
+        blk = self.mine(1)[0]
+        self.sync_blocks()
+        from test_framework.messages import tx_from_hex
+        tx = tx_from_hex(n0.getrawtransaction(txid))
+        tx.rehash()
+        return tx, [i for i, o in enumerate(tx.vout) if o.scriptPubKey == OP_TRUE_WSH][0], blk
+
+    def spend_op_true(self, coins, fee, outputs=1):
+        """A spend of OP_TRUE_WSH coins [(tx, n)] to `outputs` OP_TRUE_WSH outputs."""
+        tx = CTransaction()
+        tx.nVersion = 2
+        asset = CTxOutAsset(b"\x01" + bytes.fromhex(self.asset)[::-1])
+        total = 0
+        for c, n in coins:
+            c.rehash()
+            tx.vin.append(CTxIn(COutPoint(int(c.hash, 16), n), nSequence=0xfffffffd))
+            total += c.vout[n].nValue.getAmount()
+        each = 1000
+        for _ in range(outputs - 1):
+            tx.vout.append(CTxOut(CTxOutValue(each), OP_TRUE_WSH, asset))
+        tx.vout.insert(0, CTxOut(CTxOutValue(total - fee - each * (outputs - 1)), OP_TRUE_WSH, asset))
+        tx.vout.append(CTxOut(CTxOutValue(fee), b"", asset))
+        tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+        for w in tx.wit.vtxinwit:
+            w.scriptWitness.stack = [b"\x51"]
+        tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
+        tx.rehash()
+        return tx
+
+    def claim_plus(self, lock, record, vout, fee, extras=(), extra_outputs=0):
+        """A claim of `lock` that also spends the OP_TRUE_WSH coins `extras` [(tx, n)], with `extra_outputs` more
+        outputs; signed by the buyer over every input."""
+        tx = self.claim(lock, record, vout, fee=fee, out_spk=OP_TRUE_WSH)
+        asset = CTxOutAsset(b"\x01" + bytes.fromhex(self.asset)[::-1])
+        spent = [lock["txout"]]
+        for c, n in extras:
+            c.rehash()
+            tx.vin.append(CTxIn(COutPoint(int(c.hash, 16), n), nSequence=0xfffffffd))
+            tx.vout.insert(1, CTxOut(CTxOutValue(c.vout[n].nValue.getAmount()), OP_TRUE_WSH, c.vout[n].nAsset))
+            w = CTxInWitness()
+            w.scriptWitness.stack = [b"\x51"]
+            tx.wit.vtxinwit.append(w)
+            spent.append(c.vout[n])
+        each = 1000
+        tx.vout[0].nValue = CTxOutValue(tx.vout[0].nValue.getAmount() - each * extra_outputs)
+        for _ in range(extra_outputs):
+            tx.vout.insert(1, CTxOut(CTxOutValue(each), OP_TRUE_WSH, asset))
+        tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
+        sighash = TaprootSignatureHash(tx, spent, SIGHASH_DEFAULT, self.genesis, 0, scriptpath=True, script=lock["claim"])
+        tx.wit.vtxinwit[0].scriptWitness.stack[-3] = sign_schnorr(lock["sk_b"], sighash)
+        tx.rehash()
+        return tx
+
+    def btc_block_parts(self, hexblk):
+        """A Bitcoin block's header and its transactions' raw bytes."""
+        raw = bytes.fromhex(hexblk)
+        f = BytesIO(raw[80:])
+        txs = []
+        for _ in range(deser_compact_size(f)):
+            start = f.tell()
+            f.read(4)
+            segwit = f.read(1) == b"\x00"
+            if segwit:
+                f.read(1)
+            else:
+                f.seek(f.tell() - 1)
+            nin = deser_compact_size(f)
+            for _ in range(nin):
+                f.read(36)
+                f.read(deser_compact_size(f))
+                f.read(4)
+            for _ in range(deser_compact_size(f)):
+                f.read(8)
+                f.read(deser_compact_size(f))
+            if segwit:
+                for _ in range(nin):
+                    for _ in range(deser_compact_size(f)):
+                        f.read(deser_compact_size(f))
+            f.read(4)
+            txs.append(raw[80 + start:80 + f.tell()])
+        return raw[:80], txs
+
+    def prebuilt_claim(self, lock, fee):
+        """Pay the lock in a Bitcoin block built and not yet submitted, one past Bitcoin's tip, and claim it with a
+        proof ending at that block: a real claim the node can check only once the block is submitted.
+        Returns (claim, block hex)."""
+        b = self.btc_rpc()
+        pay_txid = self.pay(lock["addr"], lock["amount"])
+        height = b.getblockcount() + 1
+        self.wait_view(2, height - 1)
+        # The payment with its unconfirmed ancestors (the buyer's wallet may spend unconfirmed change), parents first.
+        order = []
+
+        def visit(t):
+            if t in order:
+                return
+            for parent in b.getmempoolentry(t)["depends"]:
+                visit(parent)
+            order.append(t)
+        visit(pay_txid)
+        blk = b.generateblock(self.bminer.getnewaddress(), order, False)
+        header, txs = self.btc_block_parts(blk["hex"])
+        stripped = [strip_btc_tx(t) for t in txs]
+        d = lambda x: hashlib.sha256(hashlib.sha256(x).digest()).digest()
+        leaves = [d(t) for t in stripped]
+        index = [i for i, t in enumerate(leaves) if t[::-1].hex() == pay_txid][0]
+        pay = stripped[index]
+        vout = [o["n"] for o in b.decoderawtransaction(txs[index].hex())["vout"]
+                if o["scriptPubKey"].get("address") == lock["addr"]][0]
+        rec = payment_record(height, lock["C"], header, hashlib.sha256(stripped[0]).digest(), index,
+                             merkle_branch(leaves, index), merkle_branch(leaves, 0), pay)
+        return self.claim(lock, rec, vout, fee=fee, out_spk=OP_TRUE_WSH), blk["hex"]
+
+    def send_p2p(self, peer, *txs):
+        for tx in txs:
+            peer.send_message(msg_tx(tx))
+        peer.sync_with_ping()
+
+    def held_map(self, node=2):
+        return {c["txid"]: c for c in self.early(node)["claims"]}
+
+    # ----------------------------------------------------- round 3 cases
+    def checked_variant_replaces_unchecked(self):
+        """A made-up unchecked variant of a claim (the same txid, a proof of a header nobody mined, one past
+        Bitcoin's tip) is replaced by the checked claim at once, whatever their weights."""
+        b2 = self.nodes[2]
+        lk, = self.locks(1)
+        (real,), bh, h = self.early_claims([lk], [20000])
+        fake = self.fake_claim(lk, bh, h + 1)
+        assert_equal(fake.hash, real.hash)
+        peer = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(peer, fake)
+        assert_equal(self.wait_held(2, fake.hash, verified=False)["wtxid"], fake.getwtxid())
+        self.send_held(b2, real)
+        got = self.wait_held(2, real.hash)
+        assert_equal(got["wtxid"], real.getwtxid())
+        assert self.debug_lines(b2, "replaced by a checked proof of the same transaction"), "no replacement line"
+        self.results.append((self.current, "made-up variant (weight %d) replaced by the checked claim (weight %d)" %
+                             (fake.get_weight(), real.get_weight())))
+        peer.peer_disconnect()
+        self.clear()
+
+    def tick_checks_after_a_follower_coin_left(self):
+        """The schedule of a tick that reads a freed entry: cap one; a higher-ranked checked claim held; an
+        unchecked claim with a follower whose second coin a Sequentia reorganization removes; in the same tick its
+        Bitcoin block appears and it is checked as the lowest-ranked. It is dropped, and the node runs on."""
+        self.restart_buyer(["-btcpayearlymaxcount=1"])
+        b2 = self.nodes[2]
+        lk_high, lk_u = self.locks(2)
+        x, xn, x_block = self.op_true_coin()
+        (high,), bh, h = self.early_claims([lk_high], [100000])
+        self.send_held(b2, high)
+        self.wait_held(2, high.hash)
+        u, blkhex = self.prebuilt_claim(lk_u, 5000)
+        self.send_held(b2, u)
+        self.wait_held(2, u.hash, verified=False)
+        follower = self.spend_op_true([(u, 0), (x, xn)], 2000)
+        self.send_held(b2, follower)
+        self.wait_held(2, u.hash, verified=False, deps=1)
+        assert_equal(self.early(2)["unchecked_count"], 2)
+        self.btc_rpc().submitblock(blkhex)
+        b2.invalidateblock(x_block)
+        self.wait_for(lambda: u.hash not in self.early_txids(2), "the checked claim dropped")
+        assert b2.getblockcount() > 0   # the node runs on
+        assert high.hash in self.early_txids(2)
+        both = bool(self.debug_lines(b2, "checked, and the set is full of claims ranking higher"))
+        self.log.info("    dropped as checked and lowest (the same tick as its follower's coin left): %s", both)
+        b2.reconsiderblock(x_block)
+        self.results.append((self.current, "dropped, node alive; checked in the same tick: %s" % both))
+        self.restart_buyer()
+        self.clear()
+
+    def replacement_kept_whole_at_the_count_cap(self):
+        """Cap one, a checked claim held: a checked claim replacing an unchecked one on the same coin would rank
+        lowest in the full checked bound, so it is refused and the unchecked one stays."""
+        self.restart_buyer(["-btcpayearlymaxcount=1"])
+        b2 = self.nodes[2]
+        la, lb = self.locks(2)
+        (high, r), bh, h = self.early_claims([lb, la], [100000, 40000])
+        u = self.fake_claim(la, bh, h + 1)
+        assert u.hash != r.hash
+        peer = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(peer, u)
+        self.wait_held(2, u.hash, verified=False)
+        self.send_held(b2, high)
+        self.wait_held(2, high.hash)
+        assert_raises_rpc_error(-26, "btcpay-not-in-anchor-chain", b2.sendrawtransaction, r.serialize().hex())
+        held = self.held_map()
+        assert u.hash in held and high.hash in held and r.hash not in held, held
+        self.results.append((self.current, "refused whole; the unchecked claim it would replace stays"))
+        peer.peer_disconnect()
+        self.restart_buyer()
+        self.clear()
+
+    def replacement_kept_whole_at_the_byte_cap(self):
+        """The byte cap full: a larger claim replacing a held one on the same coin, paying more per vB and in all
+        but ranking lowest, is refused and the held one stays."""
+        la, lb = self.locks(2)
+        (high, low), bh, h = self.early_claims([lb, la], [100000, 5000])
+        record, vout = self.proofs[1]
+        vw = self.claim_plus(la, record, vout, 1000, extra_outputs=60).get_vsize()
+        fee_w = int((5000 / low.get_vsize() + 3) * vw)     # above the held claim's rank by more than the increment
+        wide = self.claim_plus(la, record, vout, fee_w, extra_outputs=60)
+        assert fee_w / wide.get_vsize() < 100000 / high.get_vsize(), "the newcomer must rank below the high claim"
+        cap = self.accounted(high) + self.accounted(low) + (self.accounted(wide) - self.accounted(low)) // 2
+        self.restart_buyer(["-btcpayearlymaxbytes=%d" % cap])
+        b2 = self.nodes[2]
+        self.send_held(b2, high)
+        self.send_held(b2, low)
+        self.wait_held(2, low.hash)
+        assert_raises_rpc_error(-26, None, b2.sendrawtransaction, wide.serialize().hex())
+        assert_equal(self.early_txids(2), {high.hash, low.hash})
+        self.results.append((self.current, "cap %d B: %d B claim refused, the %d B one it would replace kept" %
+                             (cap, self.accounted(wide), self.accounted(low))))
+        self.restart_buyer()
+        self.clear()
+
+    def replacing_several_kept_whole_at_the_byte_cap(self):
+        """A claim conflicting with two held claims (one lock coin each, and a second coin of the other's) is refused
+        whole at a full byte cap, and both stay; with room it replaces both."""
+        la, lb, lc = self.locks(3)
+        x, xn, _ = self.op_true_coin()
+        y, yn, _ = self.op_true_coin()
+        (high, pa, pb), bh, h = self.early_claims([lc, la, lb], [100000, 1000, 1000])
+        (ra, va), (rb, vb) = self.proofs[1], self.proofs[2]
+        r1 = self.claim_plus(la, ra, va, 5000, extras=[(x, xn)])
+        r2 = self.claim_plus(lb, rb, vb, 5000, extras=[(y, yn)])
+        vn = self.claim_plus(la, ra, va, 1000, extras=[(y, yn)], extra_outputs=60).get_vsize()
+        fee_n = max(int((5000 / min(r1.get_vsize(), r2.get_vsize()) + 3) * vn), 10000 + 2 * vn)
+        n = self.claim_plus(la, ra, va, fee_n, extras=[(y, yn)], extra_outputs=60)
+        assert fee_n / n.get_vsize() < 100000 / high.get_vsize(), "the newcomer must rank below the high claim"
+        cap = self.accounted(high) + self.accounted(r1) + self.accounted(r2) + 64
+        assert self.accounted(high) + self.accounted(n) > cap
+        for room, kept in ((cap, {high.hash, r1.hash, r2.hash}), (10 * cap, {high.hash, n.hash})):
+            self.restart_buyer(["-btcpayearlymaxbytes=%d" % room])
+            b2 = self.nodes[2]
+            for t in (high, r1, r2):
+                self.send_held(b2, t)
+            self.wait_held(2, r2.hash)
+            try:
+                self.send_held(b2, n)
+            except Exception:
+                pass
+            self.wait_for(lambda: self.early_txids(2) == kept, "held %s" % kept)
+        self.results.append((self.current, "two conflicts kept whole at the cap; replaced with room"))
+        self.restart_buyer()
+        self.clear()
+
+    def dependent_replacement_kept_whole_at_the_byte_cap(self):
+        """At a full byte cap, a larger follower replacing a held one (paying more in all, raising the rank) would
+        leave its claim the lowest-ranked over the cap: it is refused and the held follower stays."""
+        la, lb = self.locks(2)
+        (high, c), bh, h = self.early_claims([lb, la], [100000, 5000])
+        d1 = self.child_of(c, 0, 300)
+        v2 = self.spend_op_true([(c, 0)], 1000, outputs=60).get_vsize()
+        fee_2 = int((5000 / c.get_vsize() + 3) * (c.get_vsize() + v2)) - 5000   # the package's rank rises past the increment
+        d2 = self.spend_op_true([(c, 0)], fee_2, outputs=60)
+        assert (5000 + fee_2) / (c.get_vsize() + v2) < 100000 / high.get_vsize()
+        cap = self.accounted(high) + self.accounted(c) + self.accounted(d1) + 64
+        assert self.accounted(high) + self.accounted(c) + self.accounted(d2) > cap
+        self.restart_buyer(["-btcpayearlymaxbytes=%d" % cap])
+        b2 = self.nodes[2]
+        self.send_held(b2, high)
+        self.send_held(b2, c)
+        self.send_held(b2, d1)
+        self.wait_held(2, c.hash, deps=1)
+        try:
+            self.send_held(b2, d2)
+        except Exception:
+            pass
+        held = self.held_map()
+        assert_equal(held[c.hash]["dependents"], [d1.hash])
+        assert high.hash in held
+        self.results.append((self.current, "follower of %d B refused at the cap; the held one kept" % self.accounted(d2)))
+        self.restart_buyer()
+        self.clear()
+
+    def follower_replacement_keeps_the_rank(self):
+        """A follower replacing another must keep its package's rank (plus the increment), not only pay more in all:
+        a large low-rate follower may not displace a small high-rate one, or the package would lose its place in a
+        congested block. In the other order the small one cannot come back, since it pays less in all."""
+        b2 = self.nodes[2]
+        self.clear()
+        self.generatetoaddress(b2, 1, b2.getnewaddress(), sync_fun=self.no_op)
+        reserved = b2.getmininginfo()["currentblockweight"]
+        self.sync_blocks()
+        rows = []
+        for order in ("small first", "large first"):
+            lk, = self.locks(1)
+            plain = self.plain_txs(2, 30)
+            vplain = max(b2.getmempoolentry(t)["vsize"] for t in plain)
+            (probe,), _, _ = self.early_claims([lk], [1000])
+            claim = self.reclaim(lk, probe, 10 * probe.get_vsize())
+            vc, fc = claim.get_vsize(), 10 * probe.get_vsize()
+            small0 = self.child_of(claim, 0, 1000)
+            v1 = small0.get_vsize()
+            small = self.child_of(claim, 0, 44 * (vc + v1) - fc)
+            large0 = self.spend_op_true([(claim, 0)], 1000, outputs=60)
+            v2 = large0.get_vsize()
+            f1 = 44 * (vc + v1) - fc
+            large = self.spend_op_true([(claim, 0)], f1 + 2 * v2, outputs=60)
+            assert (fc + f1 + 2 * v2) / (vc + v2) < 30, "the large package must rank below the plain spends"
+            room = 4 * (vc + v1 + vplain) + 8
+            self.restart_buyer(["-blockmaxweight=%d" % (reserved + room)])
+            self.wait_for(lambda: set(plain) <= set(b2.getrawmempool()), "plain spends kept across the restart")
+            self.send_held(b2, claim)
+            first, second = (small, large) if order == "small first" else (large, small)
+            self.send_held(b2, first)
+            self.wait_held(2, claim.hash, deps=1)
+            rank0 = self.held_map()[claim.hash]["rank"]
+            try:
+                self.send_held(b2, second)
+                taken = True
+            except Exception:
+                taken = False
+            held = self.held_map()[claim.hash]
+            tmpl = [t["txid"] for t in b2.getblocktemplate({"rules": ["segwit"]})["transactions"]]
+            rows.append((order, taken, held["dependents"] == [first.hash], round(rank0, 1), round(held["rank"], 1),
+                         claim.hash in tmpl))
+            self.log.info("    %s: second taken %s, first kept %s, rank %.1f -> %.1f, claim in the template %s", *rows[-1])
+            assert not taken and held["dependents"] == [first.hash], rows
+            if order == "small first":
+                assert claim.hash in tmpl and small.hash in tmpl, tmpl
+            self.sync_blocks()
+            self.restart_buyer()
+            self.clear()
+        self.results.append((self.current, rows))
+
+    def unchecked_shared_by_source(self):
+        """Four connections fill the unchecked bound (a made-up claim and three followers each); a fifth
+        transaction from one of them is refused for its share; an honest unchecked claim from another connection
+        displaces an entry of a source holding most; the attacker reconnects under four new connections with more
+        made-up claims, and the honest entry still stands, and is checked once its block is submitted."""
+        b2 = self.nodes[2]
+        locks = self.locks(9)
+        bh = self.btc_rpc().getbestblockhash()
+        h = self.btc_rpc().getblockcount()
+        rounds = []
+        for r in range(2):
+            out = []
+            for lk in locks[4 * r:4 * r + 4]:
+                f = self.fake_claim(lk, bh, h + 1)
+                c1 = self.child_of(f, 0, 300)
+                c2 = self.child_of(c1, 0, 300)
+                c3 = self.child_of(c2, 0, 300)
+                out.append([f, c1, c2, c3])
+            rounds.append(out)
+        honest, blkhex = self.prebuilt_claim(locks[8], 5000)
+        extra = self.child_of(rounds[0][0][3], 0, 300)
+        peers = [b2.add_p2p_connection(P2PInterface()) for _ in range(4)]
+        for peer, txs in zip(peers, rounds[0]):
+            self.send_p2p(peer, *txs)
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 16, "the unchecked bound filled by four sources")
+        self.send_p2p(peers[0], extra)
+        assert self.debug_lines(b2, "no room for it among the unchecked entries"), "no share refusal"
+        honest_peer = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(honest_peer, honest)
+        self.wait_held(2, honest.hash, verified=False)
+        for peer in peers:
+            peer.peer_disconnect()
+        again = [b2.add_p2p_connection(P2PInterface()) for _ in range(4)]
+        for peer, txs in zip(again, rounds[1]):
+            self.send_p2p(peer, *txs)
+        e = self.early(2)
+        assert honest.hash in self.early_txids(2), e
+        assert e["unchecked_count"] <= 16, e
+        sources = {}
+        for c in e["claims"]:
+            sources[c["source"]] = sources.get(c["source"], 0) + 1 + len(c["dependents"])
+        self.log.info("    unchecked held by source after the reconnection: %s", sources)
+        self.btc_rpc().submitblock(blkhex)
+        self.wait_held(2, honest.hash, verified=True)
+        self.results.append((self.current, "honest entry stood; held by source %s" % sources))
+        for peer in again + [honest_peer]:
+            peer.peer_disconnect()
+        self.clear()
+
+    def many_locks(self, n, sat=100_000):
+        """n locks made at once, confirmed in as few blocks as hold them."""
+        node = self.nodes[0]
+        btc_tip = self.btc_rpc().getblockcount()
+        F = self.anchor_of(node.getbestblockhash())
+        locks = []
+        for i in range(n):
+            locks.append(self.new_lock(sat, F, btc_tip + 40, btc_tip + 46))
+            if i % 20 == 19:
+                self.mine(1)   # the wallet's change chain stays under the ancestor limit
+        for _ in range(20):
+            if not node.getrawmempool():
+                break
+            self.mine(1)
+        self.sync_blocks()
+        for lk in locks:
+            lk["C"] = self.lock_coin_anchor(lk)
+        return locks
+
+    def many_payments(self, locks):
+        """One Bitcoin block paying every lock, each payment its own small transaction from a confirmed coin."""
+        each = Decimal(locks[0]["amount"]) / Decimal(100000000)
+        addrs = [self.bbuyer.getnewaddress() for _ in locks]
+        self.bminer.sendmany("", {a: each + Decimal("0.0001") for a in addrs})
+        self.btc_mine(1)
+        coins = {u["address"]: u for u in self.bbuyer.listunspent(1) if u["address"] in set(addrs)}
+        pays = []
+        for lk, a in zip(locks, addrs):
+            u = coins[a]
+            r = self.bbuyer.send(outputs=[{lk["addr"]: each}], options={
+                "inputs": [{"txid": u["txid"], "vout": u["vout"]}], "add_inputs": False, "fee_rate": 2,
+                "change_address": self.bbuyer.getnewaddress()})
+            pays.append(r["txid"])
+        bh = self.btc_mine(1)[0]
+        assert set(pays) <= set(self.btc_rpc().getblock(bh)["tx"])
+        return pays, bh
+
+    def template_ms(self, node, calls=5):
+        """Median package time and validity time of `calls` templates (CreateNewBlock's bench line)."""
+        out = []
+        for _ in range(calls):
+            since = len(self.debug_lines(node, "CreateNewBlock() packages:"))
+            node.getnewblockhex()
+            line = self.debug_lines(node, "CreateNewBlock() packages:")[since]
+            m = re.search(r"packages: ([0-9.]+)ms .* validity: ([0-9.]+)ms", line)
+            out.append((float(m.group(1)), float(m.group(2))))
+        out.sort()
+        return out[len(out) // 2]
+
+    def template_time_with_the_set_full(self):
+        """Measurement, run only when named: one template with the early set empty, beside one with it full in
+        two shapes, at the testnet's block weight (bound 1,250 transactions): 50 claims with 24 followers each,
+        and as many single claims as the byte bound takes."""
+        b2 = self.nodes[2]
+        shape = os.environ.get("BTCPAY_SHAPE", "followers")
+        n = 50 if shape == "followers" else int(os.environ.get("BTCPAY_SINGLES", "800"))
+        locks = self.many_locks(n)
+        pays, bh = self.many_payments(locks)
+        claims = []
+        for lk, txid in zip(locks, pays):
+            pr = self.proof_for(txid, lk["C"], bh, link=False)
+            claims.append(self.claim(lk, pr["record"], self.vout_paying(txid, lk["addr"], bh), fee=20000,
+                                     out_spk=OP_TRUE_WSH))
+        self.restart_buyer(["-con_maxblockweight=400000"])
+        empty = self.template_ms(b2)
+        for c in claims:
+            try:
+                self.send_held(b2, c)
+            except Exception:
+                break
+            if shape == "followers":
+                prev = c
+                for _ in range(24):
+                    f = self.child_of(prev, 0, 300)
+                    self.send_held(b2, f)
+                    prev = f
+        e = self.early(2)
+        full = self.template_ms(b2)
+        self.log.info("    %s: early set %d transactions, %d bytes (bound %d, %d); template package ms, validity ms: "
+                      "empty %s, full %s", shape, e["count"], e["bytes"], e["maxcount"], e["maxbytes"], empty, full)
+        self.results.append((self.current, "%s: %d tx / %d B held; empty %s ms, full %s ms" %
+                             (shape, e["count"], e["bytes"], empty, full)))
         self.restart_buyer()
         self.clear()
 

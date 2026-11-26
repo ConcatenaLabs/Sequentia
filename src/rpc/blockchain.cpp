@@ -2112,12 +2112,14 @@ static RPCHelpMan getbtcpaymentearly()
             {RPCResult::Type::NUM, "unchecked_bytes", "their serialized bytes and entry costs"},
             {RPCResult::Type::NUM, "maxunchecked_count", "the limit on unchecked_count"},
             {RPCResult::Type::NUM, "maxunchecked_bytes", "the limit on unchecked_bytes"},
+            {RPCResult::Type::NUM, "bitcoin_view", "the Bitcoin height this node last read its daemon's best chain to, -1 before the first read"},
             {RPCResult::Type::ARR, "claims", "", {{RPCResult::Type::OBJ, "", "", {
                 {RPCResult::Type::STR_HEX, "txid", ""},
                 {RPCResult::Type::STR_HEX, "wtxid", ""},
                 {RPCResult::Type::NUM, "target_height", "the Bitcoin height its proofs end at"},
                 {RPCResult::Type::STR_HEX, "target_hash", "the Bitcoin block its proofs end at"},
                 {RPCResult::Type::BOOL, "verified", "whether that block was seen on this node's Bitcoin best chain"},
+                {RPCResult::Type::NUM, "source", "the connection it came from (its peer id), -1 for this node's own submissions"},
                 {RPCResult::Type::NUM_TIME, "held_at", ""},
                 {RPCResult::Type::NUM, "fee_value", "the fees of the claim and its dependents, in the reference unit"},
                 {RPCResult::Type::NUM, "vsize", "the virtual size of the claim and its dependents"},
@@ -2138,6 +2140,7 @@ static RPCHelpMan getbtcpaymentearly()
     ret.pushKV("unchecked_bytes", u.unchecked_bytes);
     ret.pushKV("maxunchecked_count", (uint64_t)u.max_unchecked_count);
     ret.pushKV("maxunchecked_bytes", u.max_unchecked_bytes);
+    ret.pushKV("bitcoin_view", u.bitcoin_view);
     UniValue claims(UniValue::VARR);
     for (const BtcPayEarlyInfo& i : BtcPayEarlyEntries()) {
         UniValue c(UniValue::VOBJ);
@@ -2146,6 +2149,7 @@ static RPCHelpMan getbtcpaymentearly()
         c.pushKV("target_height", (uint64_t)i.target_height);
         c.pushKV("target_hash", i.target_hash.GetHex());
         c.pushKV("verified", i.verified);
+        c.pushKV("source", i.source);
         c.pushKV("held_at", i.held_at);
         c.pushKV("fee_value", i.fee_value);
         c.pushKV("vsize", i.vsize);
