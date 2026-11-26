@@ -180,6 +180,23 @@ private:
     //! Build a coinbase-only block: the fallback when a full template fails
     //! TestBlockValidity (CreateNewBlock).
     bool m_coinbase_only{false};
+    //! SEQUENTIA: claims of the early set whose proofs end at this block's anchor
+    //! (doc/sequentia/bitcoin-payment-proof.md 6.4), each followed by the
+    //! transactions spending it, highest fee per vB first, placed among the
+    //! mempool's packages by that rate.
+    struct EarlyPackage {
+        std::vector<CTransactionRef> txs;
+        CAmount fee_value{0};
+        int64_t vsize{0};
+    };
+    std::vector<EarlyPackage> m_early;
+    size_t m_early_next{0};
+    size_t m_early_added{0};
+    //! Build the template without early claims: the first fallback when a
+    //! template that took some fails TestBlockValidity.
+    bool m_no_early{false};
+    //! Every coin the block's transactions spend so far.
+    std::set<COutPoint> m_block_spent;
 
     // Chain context for the block
     int nHeight;
@@ -234,6 +251,12 @@ private:
      *  its place to fee pressure and hand its target another block to escape in. */
     void addSupervisionSubmissions() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void addPackageTxs(int& nPackagesSelected, int& nDescendantsUpdated, std::chrono::seconds required_wait = std::chrono::seconds(0)) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool.cs);
+    /** SEQUENTIA: place the early packages whose fee per vB beats `fees` over
+     *  `size` (every remaining one above the block's minimum when `size` is 0). */
+    void addEarlyAbove(CAmount fees, uint64_t size) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** SEQUENTIA: check an early package for this block and add it; false, and
+     *  nothing added, when any of its transactions fails. */
+    bool TryEarlyPackage(const EarlyPackage& p) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // helper functions for addPackageTxs()
     /** Remove confirmed (inBlock) entries from given set */

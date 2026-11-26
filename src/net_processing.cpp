@@ -1929,6 +1929,10 @@ bool PeerManagerImpl::AlreadyHaveTx(const GenTxid& gtxid)
         if (m_recent_confirmed_transactions.contains(hash)) return true;
     }
 
+    // SEQUENTIA: a claim held in the early set, or a transaction held to follow
+    // one (doc/sequentia/bitcoin-payment-proof.md 6.4), is not fetched again.
+    if (BtcPayEarlyHave(hash)) return true;
+
     return m_recent_rejects.contains(hash) || m_mempool.exists(gtxid);
 }
 
@@ -2183,6 +2187,8 @@ CTransactionRef PeerManagerImpl::FindTxForGetData(const CNode& peer, const GenTx
             // ... or the relay pool.
             auto mi = mapRelay.find(gtxid.GetHash());
             if (mi != mapRelay.end()) return mi->second;
+            // ... or the early set (doc/sequentia/bitcoin-payment-proof.md 6.4).
+            if (CTransactionRef early = BtcPayEarlyGet(gtxid.GetHash())) return early;
         }
     }
 
@@ -2574,6 +2580,15 @@ void PeerManagerImpl::ProcessOrphanTx(std::set<uint256>& orphan_work_set)
             for (const CTransactionRef& removedTx : result.m_replaced_transactions.value()) {
                 AddToCompactExtraTransactions(removedTx);
             }
+            break;
+        } else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
+                   BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), porphanTx) != BtcPayEarlyOutcome::NOT_EARLY) {
+            // SEQUENTIA: its parent is a claim held in the early set (doc/sequentia/
+            // bitcoin-payment-proof.md 6.4): it is held to follow it.
+            LogPrint(BCLog::MEMPOOL, "   orphan tx %s held to follow an early claim\n", orphanHash.ToString());
+            if (BtcPayEarlyGet(orphanHash)) _RelayTransaction(orphanHash, porphanTx->GetWitnessHash());
+            m_orphanage.AddChildrenToWorkSet(*porphanTx, orphan_work_set);
+            m_orphanage.EraseTx(orphanHash);
             break;
         } else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS) {
             if (state.IsInvalid()) {
@@ -3627,6 +3642,28 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             }
 
             // Recursively process any orphan transactions that depended on this one
+            ProcessOrphanTx(peer->m_orphan_work_set);
+        }
+        else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
+                 BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), ptx) != BtcPayEarlyOutcome::NOT_EARLY)
+        {
+            // SEQUENTIA: it spends a claim held in the early set (doc/sequentia/
+            // bitcoin-payment-proof.md 6.4) and is held to follow it.
+            m_txrequest.ForgetTxHash(tx.GetHash());
+            m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
+        }
+        else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS &&
+                 state.GetRejectReason() == "btcpay-not-in-anchor-chain" &&
+                 BtcPayEarlyOffer(m_chainman.ActiveChainstate(), ptx) != BtcPayEarlyOutcome::NOT_EARLY)
+        {
+            // SEQUENTIA: a claim for the block that records its Bitcoin block,
+            // held in the early set and never put in the recent-rejects filter.
+            m_txrequest.ForgetTxHash(tx.GetHash());
+            m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
+            // Orphans waiting for it are offered to follow it.
+            m_orphanage.AddChildrenToWorkSet(tx, peer->m_orphan_work_set);
             ProcessOrphanTx(peer->m_orphan_work_set);
         }
         else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS)
@@ -5482,7 +5519,15 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                         // Not in the mempool anymore? don't bother sending it.
                         auto txinfo = m_mempool.info(ToGenTxid(inv));
                         if (!txinfo.tx) {
-                            continue;
+                            // SEQUENTIA: unless the early set holds it (doc/sequentia/
+                            // bitcoin-payment-proof.md 6.4), announced at its entry's rate.
+                            CAmount early_fee_value{0};
+                            int64_t early_vsize{0};
+                            CTransactionRef early = BtcPayEarlyGet(hash, &early_fee_value, &early_vsize);
+                            if (!early) continue;
+                            txinfo.tx = std::move(early);
+                            txinfo.fee_value = early_fee_value;
+                            txinfo.vsize = txinfo.discountvsize = (size_t)early_vsize;
                         }
                         auto txid = txinfo.tx->GetHash();
                         auto wtxid = txinfo.tx->GetWitnessHash();

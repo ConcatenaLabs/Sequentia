@@ -829,9 +829,14 @@ static bool IsStandardBtcPaymentSlot(const std::vector<std::vector<unsigned char
 //! The records of input `i` of `tx`, judged for the block `index` (in_block)
 //! or for the block after it (the mempool). Checks 5 to 8 of the specification;
 //! the opcodes check 1 to 4.
+//! `next_anchor`, given only for the block after `index` (not in_block), is the
+//! anchor that block is to record when it records a new one: a proof whose last
+//! link is exactly that anchor then passes check 5, as it will in that block
+//! (the early set, doc 6.4). Never given for a real mempool submission.
 static BtcPayVerdict CheckInputBtcPaymentRecords(const CTransaction& tx, size_t i, const CCoinsViewCache& view,
                                                  const CBlockIndex* index, bool in_block, uint32_t anchor_height,
-                                                 std::set<uint256>* proven_blocks, std::string& reason)
+                                                 std::set<uint256>* proven_blocks, std::string& reason,
+                                                 const std::pair<uint32_t, uint256>* next_anchor = nullptr)
 {
     if (tx.vin[i].m_is_pegin || tx.witness.vtxinwit.size() <= i) return BtcPayVerdict::OK;
     const auto& slot = tx.witness.vtxinwit[i].m_pegin_witness.stack;
@@ -871,8 +876,12 @@ static BtcPayVerdict CheckInputBtcPaymentRecords(const CTransaction& tx, size_t 
     // Check 5: the proven block is an ancestor of an anchor this branch
     // recorded, `links` headers below it, at the declared height. A pure
     // function of the chain: no Bitcoin daemon is asked.
-    if ((uint64_t)proof.height + proof.links > std::numeric_limits<uint32_t>::max() ||
-        !AnchorRecordedOnBranch(index, proof.height + proof.links, proof.link_end)) {
+    const uint64_t link_height = (uint64_t)proof.height + proof.links;
+    const bool recorded = link_height <= std::numeric_limits<uint32_t>::max() &&
+        (AnchorRecordedOnBranch(index, (uint32_t)link_height, proof.link_end) ||
+         (!in_block && next_anchor != nullptr && next_anchor->first > index->m_anchor_height &&
+          link_height == next_anchor->first && proof.link_end == next_anchor->second));
+    if (!recorded) {
         reason = in_block ? "bad-btcpay-not-in-anchor-chain" : "btcpay-not-in-anchor-chain";
         return BtcPayVerdict::INVALID;
     }
@@ -883,10 +892,12 @@ static BtcPayVerdict CheckInputBtcPaymentRecords(const CTransaction& tx, size_t 
 static BtcPayVerdict CheckTxBtcPaymentRecords(const CTransaction& tx, const CCoinsViewCache& view,
                                               const CBlockIndex* index, bool in_block,
                                               uint32_t anchor_height, const uint256& anchor_hash,
-                                              std::set<uint256>* proven_blocks, std::string& reason)
+                                              std::set<uint256>* proven_blocks, std::string& reason,
+                                              const std::pair<uint32_t, uint256>* next_anchor = nullptr)
 {
     for (size_t i = 0; i < tx.vin.size(); ++i) {
-        const BtcPayVerdict v = CheckInputBtcPaymentRecords(tx, i, view, index, in_block, anchor_height, proven_blocks, reason);
+        const BtcPayVerdict v = CheckInputBtcPaymentRecords(tx, i, view, index, in_block, anchor_height, proven_blocks, reason,
+                                                            next_anchor);
         if (v != BtcPayVerdict::OK) return v;
     }
     return BtcPayVerdict::OK;
@@ -1543,6 +1554,9 @@ public:
          * partially submitted.
          */
         const bool m_package_submission;
+        /** SEQUENTIA: judge a payment proof's last link as for a next block that
+         * records this anchor (the early set, doc 6.4). Test runs only. */
+        const std::pair<uint32_t, uint256>* m_btcpay_next_anchor{nullptr};
 
         /** Parameters for single transaction mempool validation. */
         static ATMPArgs SingleAccept(const CChainParams& chainparams, int64_t accept_time,
@@ -2021,8 +2035,10 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (btcpay_active && HasBtcPaymentRecords(tx)) {
         const CBlockIndex* tip = m_active_chainstate.m_chain.Tip();
         std::string reason;
+        assert(args.m_btcpay_next_anchor == nullptr || args.m_test_accept);
         const BtcPayVerdict v = CheckTxBtcPaymentRecords(tx, m_view, tip, /*in_block=*/false,
-                                                         tip->m_anchor_height, tip->m_anchor_hash, nullptr, reason);
+                                                         tip->m_anchor_height, tip->m_anchor_hash, nullptr, reason,
+                                                         args.m_btcpay_next_anchor);
         if (v != BtcPayVerdict::OK) {
             return state.Invalid(reason.rfind("bad-", 0) == 0 ? TxValidationResult::TX_CONSENSUS
                                                               : TxValidationResult::TX_PREMATURE_SPEND, reason);
@@ -2828,6 +2844,602 @@ PackageMempoolAcceptResult ProcessNewPackage(CChainState& active_chainstate, CTx
     BlockValidationState state_dummy;
     active_chainstate.FlushStateToDisk(state_dummy, FlushStateMode::PERIODIC);
     return result;
+}
+
+// SEQUENTIA: the early set (doc/sequentia/bitcoin-payment-proof.md 6.4). A claim
+// whose proof ends at a Bitcoin block above the tip's anchor is valid in a block
+// that records that Bitcoin block, and in no mempool: the mempool judges the next
+// block by the tip and cannot know which anchor its producer will choose. Such a
+// claim waits here, beside the mempool and never in it, with the transactions
+// spending its outputs. It is relayed, a producer whose block records its target
+// offers it to block assembly, where it competes by fee rate, and it leaves when
+// the tip's anchor reaches its target (it then goes through the mempool in the
+// ordinary way), when its Bitcoin block leaves this node's Bitcoin best chain,
+// when a coin it spends is spent or gone on the active chain, or on expiry. Only
+// a node that watches Bitcoin (the re-attach thread runs) holds anything.
+
+namespace {
+struct BtcPayEarly {
+    CTransactionRef tx;                     //!< the claim
+    std::pair<uint32_t, uint256> target;    //!< the anchor its proofs end at
+    int64_t held_at{0};
+    bool verified{false};                   //!< target seen on this node's Bitcoin best chain
+    std::vector<CTransactionRef> deps;      //!< spends of its outputs, parents first
+    CAmount fee_value{0};                   //!< claim and deps, valued as the mempool values fees
+    int64_t vsize{0};                       //!< claim and deps
+    int64_t bytes{0};                       //!< claim and deps, serialized, plus the entry costs
+    double Rate() const { return (double)fee_value / (double)std::max<int64_t>(1, vsize); }
+};
+} // namespace
+
+static Mutex g_btcpay_early_mutex;
+static std::map<uint256, BtcPayEarly> g_btcpay_early GUARDED_BY(g_btcpay_early_mutex);
+//! txid and wtxid of every claim and dependent held -> the claim's txid.
+static std::map<uint256, uint256> g_btcpay_early_by_hash GUARDED_BY(g_btcpay_early_mutex);
+//! Every coin a held claim spends -> the claim's txid: one claim per coin.
+static std::map<COutPoint, uint256> g_btcpay_early_spends GUARDED_BY(g_btcpay_early_mutex);
+static int64_t g_btcpay_early_bytes GUARDED_BY(g_btcpay_early_mutex) = 0;
+static size_t g_btcpay_early_count GUARDED_BY(g_btcpay_early_mutex) = 0;
+//! This node's Bitcoin best chain at the heights above the tip's anchor, as the
+//! re-attach thread last read it: height -> hash.
+static std::map<uint32_t, uint256> g_btcpay_btc_snapshot GUARDED_BY(g_btcpay_early_mutex);
+static int g_btcpay_btc_snapshot_count GUARDED_BY(g_btcpay_early_mutex) = -1;
+static uint256 g_btcpay_btc_snapshot_tip GUARDED_BY(g_btcpay_early_mutex);
+static uint32_t g_btcpay_btc_snapshot_floor GUARDED_BY(g_btcpay_early_mutex) = 0; //!< the tip's anchor when read
+std::atomic<bool> g_btcpay_attach_wake{false};
+static std::atomic<bool> g_btcpay_early_enabled{false};
+static std::atomic<size_t> g_btcpay_early_size{0};
+//! How many Bitcoin blocks, down from the daemon's tip, the snapshot covers.
+static constexpr int BTCPAY_EARLY_BTC_DEPTH = 6;
+//! How long an entry whose Bitcoin block the snapshot did not reach yet waits
+//! for the daemon to show it.
+static constexpr int64_t BTCPAY_EARLY_UNVERIFIED_SECONDS = 30;
+
+//! The Bitcoin daemon's best chain: its block count, and its block at a height.
+static bool BtcPayDaemonCall(const char* method, const UniValue& params, UniValue& result)
+{
+    try {
+        const UniValue reply = CallMainChainRPC(method, params);
+        if (!find_value(reply, "error").isNull()) return false;
+        result = find_value(reply, "result");
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+static bool GetMainchainBlockCount(int& count)
+{
+    UniValue r;
+    if (!BtcPayDaemonCall("getblockcount", UniValue(UniValue::VARR), r) || !r.isNum()) return false;
+    count = r.get_int();
+    return true;
+}
+static bool GetMainchainBlockHashAt(int height, uint256& hash)
+{
+    UniValue params(UniValue::VARR);
+    params.push_back(height);
+    UniValue r;
+    if (!BtcPayDaemonCall("getblockhash", params, r) || !r.isStr()) return false;
+    hash = uint256S(r.get_str());
+    return true;
+}
+
+//! The set's limits: twice what one block can carry, in claims of the smallest
+//! size (BTCPAY_MIN_CLAIM_VSIZE) and in bytes (a serialized byte weighs at least
+//! one weight unit), plus each entry's own cost.
+static std::pair<size_t, int64_t> BtcPayEarlyCaps()
+{
+    static const std::pair<size_t, int64_t> caps = [] {
+        const Consensus::Params& p = Params().GetConsensus();
+        const int64_t weight = p.nMaxBlockWeight ? p.nMaxBlockWeight : MAX_BLOCK_WEIGHT;
+        const size_t count = (size_t)std::max<int64_t>(1, gArgs.GetIntArg("-btcpayearlymaxcount",
+                                                       2 * (weight / WITNESS_SCALE_FACTOR) / BTCPAY_MIN_CLAIM_VSIZE));
+        return std::make_pair(count, 2 * weight + (int64_t)count * BTCPAY_PENDING_ENTRY_BYTES);
+    }();
+    return caps;
+}
+
+//! Ten block spacings: the anchor normally reaches a held claim's target within one.
+static int64_t BtcPayEarlyExpiry()
+{
+    const Consensus::Params& p = Params().GetConsensus();
+    const int64_t spacing = std::max<int64_t>(1, p.pos_block_spacing > 0 ? p.pos_block_spacing : p.nPowTargetSpacing);
+    return std::max<int64_t>(1, gArgs.GetIntArg("-btcpayearlyexpiry", 10 * spacing));
+}
+
+static void BtcPayEarlyRemove(const uint256& txid, const char* why) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
+{
+    auto it = g_btcpay_early.find(txid);
+    if (it == g_btcpay_early.end()) return;
+    const BtcPayEarly& e = it->second;
+    g_btcpay_early_by_hash.erase(e.tx->GetHash());
+    g_btcpay_early_by_hash.erase(e.tx->GetWitnessHash());
+    for (const CTxIn& in : e.tx->vin) {
+        auto s = g_btcpay_early_spends.find(in.prevout);
+        if (s != g_btcpay_early_spends.end() && s->second == txid) g_btcpay_early_spends.erase(s);
+    }
+    for (const CTransactionRef& d : e.deps) {
+        g_btcpay_early_by_hash.erase(d->GetHash());
+        g_btcpay_early_by_hash.erase(d->GetWitnessHash());
+    }
+    g_btcpay_early_bytes -= e.bytes;
+    g_btcpay_early_count -= 1 + e.deps.size();
+    if (why) LogPrint(BCLog::MEMPOOL, "BtcPayment: early claim %s (%u dependent(s)) leaves the early set: %s\n",
+                      txid.ToString(), (unsigned)e.deps.size(), why);
+    g_btcpay_early.erase(it);
+    g_btcpay_early_size = g_btcpay_early.size();
+}
+
+//! Over either limit, the entry with the lowest fee rate goes, unless it is
+//! `keep`: then `keep` goes instead (it ranks lowest), and false is returned.
+static bool BtcPayEarlyEnforceCaps(const uint256& keep) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
+{
+    const auto [max_count, max_bytes] = BtcPayEarlyCaps();
+    while (!g_btcpay_early.empty() && (g_btcpay_early_count > max_count || g_btcpay_early_bytes > max_bytes)) {
+        auto lowest = g_btcpay_early.end();
+        for (auto it = g_btcpay_early.begin(); it != g_btcpay_early.end(); ++it) {
+            if (lowest == g_btcpay_early.end() || it->second.Rate() < lowest->second.Rate() ||
+                (it->second.Rate() == lowest->second.Rate() && it->first == keep)) {
+                lowest = it;
+            }
+        }
+        const uint256 txid = lowest->first;
+        BtcPayEarlyRemove(txid, txid == keep ? "the set is full of claims paying more per vB" : "dropped for a claim paying more per vB");
+        if (txid == keep) return false;
+    }
+    return true;
+}
+
+//! The anchor the proofs of `tx` end at, when that anchor is above the tip's:
+//! every proof either ends at an anchor the tip's branch recorded, or at one and
+//! the same Bitcoin block above the tip's anchor. Nothing otherwise.
+static std::optional<std::pair<uint32_t, uint256>> BtcPayEarlyTarget(const CTransaction& tx, const CBlockIndex* tip)
+{
+    std::optional<std::pair<uint32_t, uint256>> target;
+    for (size_t i = 0; i < tx.vin.size() && i < tx.witness.vtxinwit.size(); ++i) {
+        if (tx.vin[i].m_is_pegin || tx.witness.vtxinwit[i].m_pegin_witness.stack.empty()) continue;
+        BtcPayment::Records records;
+        std::string reason;
+        if (!BtcPayment::ParseRecords(tx.witness.vtxinwit[i].m_pegin_witness.stack, records, reason)) return std::nullopt;
+        if (!records.proof) continue;
+        const uint64_t end = (uint64_t)records.proof->height + records.proof->links;
+        if (end > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+        if (AnchorRecordedOnBranch(tip, (uint32_t)end, records.proof->link_end)) continue;
+        if (end <= tip->m_anchor_height) return std::nullopt;
+        const std::pair<uint32_t, uint256> t{(uint32_t)end, records.proof->link_end};
+        if (target && *target != t) return std::nullopt;
+        target = t;
+    }
+    return target;
+}
+
+//! The mempool's checks on `txs` (parents first), judged for a next block that
+//! records `target`, adding nothing to the mempool.
+static bool BtcPayEarlyTest(CChainState& cs, const std::vector<CTransactionRef>& txs,
+                            const std::pair<uint32_t, uint256>& target, std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    AssertLockHeld(cs_main);
+    CTxMemPool& pool = *cs.GetMempool();
+    std::vector<COutPoint> coins_to_uncache;
+    bool ok;
+    if (txs.size() == 1) {
+        auto args = MemPoolAccept::ATMPArgs::SingleAccept(cs.m_params, GetTime(), /*bypass_limits=*/false, coins_to_uncache,
+                                                          /*test_accept=*/true);
+        args.m_btcpay_next_anchor = &target;
+        const MempoolAcceptResult r = MemPoolAccept(pool, cs).AcceptSingleTransaction(txs[0], args);
+        ok = r.m_result_type == MempoolAcceptResult::ResultType::VALID;
+        if (!ok) reason = r.m_state.ToString();
+    } else {
+        auto args = MemPoolAccept::ATMPArgs::PackageTestAccept(cs.m_params, GetTime(), coins_to_uncache);
+        args.m_btcpay_next_anchor = &target;
+        const PackageMempoolAcceptResult r = MemPoolAccept(pool, cs).AcceptMultipleTransactions(txs, args);
+        ok = r.m_state.IsValid();
+        if (ok) {
+            for (const CTransactionRef& t : txs) {
+                const auto it = r.m_tx_results.find(t->GetWitnessHash());
+                if (it == r.m_tx_results.end() || it->second.m_result_type != MempoolAcceptResult::ResultType::VALID) {
+                    ok = false;
+                    if (it != r.m_tx_results.end()) reason = it->second.m_state.ToString();
+                    break;
+                }
+            }
+        } else {
+            reason = r.m_state.ToString();
+            for (const auto& [wtxid, res] : r.m_tx_results) {
+                if (res.m_state.IsInvalid()) reason += "; " + res.m_state.ToString();
+            }
+        }
+    }
+    for (const COutPoint& o : coins_to_uncache) cs.CoinsTip().Uncache(o);
+    return ok;
+}
+
+BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& ptx, CAmount max_fee_value)
+{
+    AssertLockHeld(cs_main);
+    if (!g_btcpay_early_enabled || !cs.GetMempool()) return BtcPayEarlyOutcome::NOT_EARLY;
+    const CBlockIndex* tip = cs.m_chain.Tip();
+    if (!tip || !cs.m_params.GetConsensus().BtcPaymentActiveAt(tip->nHeight + 1)) return BtcPayEarlyOutcome::NOT_EARLY;
+    const std::optional<std::pair<uint32_t, uint256>> target = BtcPayEarlyTarget(*ptx, tip);
+    if (!target) return BtcPayEarlyOutcome::NOT_EARLY;
+    const uint256 txid = ptx->GetHash();
+    bool verified = false;
+    {
+        LOCK(g_btcpay_early_mutex);
+        const auto s = g_btcpay_btc_snapshot.find(target->first);
+        if (s != g_btcpay_btc_snapshot.end() && s->second != target->second) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its proof ends at %s, not this node's Bitcoin block at height %u\n",
+                     txid.ToString(), target->second.ToString(), target->first);
+            return BtcPayEarlyOutcome::NOT_EARLY;
+        }
+        verified = s != g_btcpay_btc_snapshot.end();
+        // Not in the snapshot: held, unchecked, only when it is the block just
+        // after the daemon's tip as last read (the daemon has moved since), and
+        // for BTCPAY_EARLY_UNVERIFIED_SECONDS at most. A target deeper than the
+        // snapshot cannot be the next block's anchor: producers anchor at
+        // Bitcoin's tip.
+        if (!verified && (g_btcpay_btc_snapshot_count < 0 || target->first != (uint32_t)g_btcpay_btc_snapshot_count + 1)) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its proof ends at height %u, which this node's Bitcoin view (to %d) cannot check\n",
+                     txid.ToString(), target->first, g_btcpay_btc_snapshot_count);
+            return BtcPayEarlyOutcome::NOT_EARLY;
+        }
+        if (auto held = g_btcpay_early.find(txid); held != g_btcpay_early.end()) {
+            if (held->second.tx->GetWitnessHash() == ptx->GetWitnessHash()) {
+                return held->second.verified ? BtcPayEarlyOutcome::HELD : BtcPayEarlyOutcome::HELD_UNVERIFIED;
+            }
+            // Another proof of the same transaction: only a lighter one by a
+            // quarter replaces it (6.2), so a chain of replacements ends.
+            if (GetTransactionWeight(*ptx) * BTCPAY_LIGHTER_DEN >
+                GetTransactionWeight(*held->second.tx) * (BTCPAY_LIGHTER_DEN - BTCPAY_LIGHTER_NUM)) {
+                return BtcPayEarlyOutcome::NOT_EARLY;
+            }
+        }
+    }
+    std::string reason;
+    if (!BtcPayEarlyTest(cs, {ptx}, *target, reason)) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: %s\n", txid.ToString(), reason);
+        return BtcPayEarlyOutcome::NOT_EARLY;
+    }
+    const CAmount fee_value = BtcPayFeeValue(*ptx);
+    if (max_fee_value > 0 && fee_value > max_fee_value) return BtcPayEarlyOutcome::FEE_TOO_HIGH;
+    const int64_t vsize = std::max<int64_t>(1, BtcPayTxVsize(*ptx));
+    const double rate = (double)fee_value / (double)vsize;
+    {
+        LOCK(g_btcpay_early_mutex);
+        // A held claim spending one of its coins: replaced only by a fee rate
+        // higher by the incremental relay rate, as the mempool replaces.
+        const double increment = (double)::incrementalRelayFee.GetFeePerK() / 1000.0;
+        std::set<uint256> conflicts;
+        for (const CTxIn& in : ptx->vin) {
+            const auto s = g_btcpay_early_spends.find(in.prevout);
+            if (s != g_btcpay_early_spends.end() && s->second != txid) conflicts.insert(s->second);
+        }
+        for (const uint256& c : conflicts) {
+            const auto it = g_btcpay_early.find(c);
+            if (it != g_btcpay_early.end() && rate < it->second.Rate() + increment) {
+                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: %s spends the same coin at %.3f per vB\n",
+                         txid.ToString(), c.ToString(), it->second.Rate());
+                return BtcPayEarlyOutcome::NOT_EARLY;
+            }
+        }
+        for (const uint256& c : conflicts) BtcPayEarlyRemove(c, "replaced by a claim on the same coin paying more");
+        BtcPayEarly e;
+        if (auto held = g_btcpay_early.find(txid); held != g_btcpay_early.end()) {
+            // The same transaction with a lighter proof: its dependents stay.
+            e = held->second;
+            BtcPayEarlyRemove(txid, "replaced by a lighter proof of the same transaction");
+            e.fee_value -= fee_value;
+            e.vsize -= std::max<int64_t>(1, BtcPayTxVsize(*e.tx));
+            e.bytes -= BtcPayTxBytes(e.tx) + BTCPAY_PENDING_ENTRY_BYTES;
+        }
+        e.tx = ptx;
+        e.target = *target;
+        e.held_at = GetTime();
+        e.verified = verified;
+        e.fee_value += fee_value;
+        e.vsize += vsize;
+        e.bytes += BtcPayTxBytes(ptx) + BTCPAY_PENDING_ENTRY_BYTES;
+        for (const CTxIn& in : ptx->vin) g_btcpay_early_spends[in.prevout] = txid;
+        g_btcpay_early_by_hash[txid] = txid;
+        g_btcpay_early_by_hash[ptx->GetWitnessHash()] = txid;
+        for (const CTransactionRef& d : e.deps) {
+            g_btcpay_early_by_hash[d->GetHash()] = txid;
+            g_btcpay_early_by_hash[d->GetWitnessHash()] = txid;
+        }
+        g_btcpay_early_bytes += e.bytes;
+        g_btcpay_early_count += 1 + e.deps.size();
+        g_btcpay_early.emplace(txid, std::move(e));
+        g_btcpay_early_size = g_btcpay_early.size();
+        if (!BtcPayEarlyEnforceCaps(txid)) return BtcPayEarlyOutcome::NOT_EARLY;
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s held early for Bitcoin block %s at height %u (%s, %.3f per vB; %u held)\n",
+                 txid.ToString(), target->second.ToString(), target->first, verified ? "on this node's Bitcoin best chain" :
+                 "to be checked against this node's Bitcoin daemon", rate, (unsigned)g_btcpay_early.size());
+    }
+    if (!verified) g_btcpay_attach_wake = true;
+    return verified ? BtcPayEarlyOutcome::HELD : BtcPayEarlyOutcome::HELD_UNVERIFIED;
+}
+
+BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& ptx)
+{
+    AssertLockHeld(cs_main);
+    if (!g_btcpay_early_enabled || !cs.GetMempool() || HasBtcPaymentRecords(*ptx)) return BtcPayEarlyOutcome::NOT_EARLY;
+    std::vector<CTransactionRef> package;
+    std::pair<uint32_t, uint256> target;
+    uint256 root;
+    bool verified;
+    {
+        LOCK(g_btcpay_early_mutex);
+        if (const auto held = g_btcpay_early_by_hash.find(ptx->GetHash()); held != g_btcpay_early_by_hash.end()) {
+            const auto e = g_btcpay_early.find(held->second);
+            if (e == g_btcpay_early.end()) return BtcPayEarlyOutcome::NOT_EARLY;
+            return e->second.verified ? BtcPayEarlyOutcome::HELD : BtcPayEarlyOutcome::HELD_UNVERIFIED;
+        }
+        std::optional<uint256> r;
+        for (const CTxIn& in : ptx->vin) {
+            const auto p = g_btcpay_early_by_hash.find(in.prevout.hash);
+            if (p == g_btcpay_early_by_hash.end()) continue;
+            if (r && *r != p->second) return BtcPayEarlyOutcome::NOT_EARLY; // spends two held claims
+            r = p->second;
+        }
+        if (!r) return BtcPayEarlyOutcome::NOT_EARLY;
+        root = *r;
+        const BtcPayEarly& e = g_btcpay_early.at(root);
+        const int64_t max_count = gArgs.GetIntArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT) - 1;
+        const int64_t max_vsize = gArgs.GetIntArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT) * 1000;
+        if ((int64_t)e.deps.size() >= max_count ||
+            e.vsize - BtcPayTxVsize(*e.tx) + BtcPayTxVsize(*ptx) > max_vsize) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: past the descendant limits\n",
+                     ptx->GetHash().ToString(), root.ToString());
+            return BtcPayEarlyOutcome::NOT_EARLY;
+        }
+        package.push_back(e.tx);
+        package.insert(package.end(), e.deps.begin(), e.deps.end());
+        target = e.target;
+        verified = e.verified;
+    }
+    package.push_back(ptx);
+    std::string reason;
+    if (!BtcPayEarlyTest(cs, package, target, reason)) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: %s\n", ptx->GetHash().ToString(),
+                 root.ToString(), reason);
+        return BtcPayEarlyOutcome::NOT_EARLY;
+    }
+    {
+        LOCK(g_btcpay_early_mutex);
+        auto it = g_btcpay_early.find(root);
+        if (it == g_btcpay_early.end()) return BtcPayEarlyOutcome::NOT_EARLY;
+        BtcPayEarly& e = it->second;
+        const int64_t bytes = BtcPayTxBytes(ptx) + BTCPAY_PENDING_ENTRY_BYTES;
+        e.deps.push_back(ptx);
+        e.fee_value += BtcPayFeeValue(*ptx);
+        e.vsize += std::max<int64_t>(1, BtcPayTxVsize(*ptx));
+        e.bytes += bytes;
+        g_btcpay_early_bytes += bytes;
+        g_btcpay_early_count += 1;
+        g_btcpay_early_by_hash[ptx->GetHash()] = root;
+        g_btcpay_early_by_hash[ptx->GetWitnessHash()] = root;
+        verified = e.verified;
+        if (!BtcPayEarlyEnforceCaps(root)) return BtcPayEarlyOutcome::NOT_EARLY;
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s held early to follow %s (%u dependent(s), %.3f per vB together)\n",
+                 ptx->GetHash().ToString(), root.ToString(), (unsigned)e.deps.size(), e.Rate());
+    }
+    return verified ? BtcPayEarlyOutcome::HELD : BtcPayEarlyOutcome::HELD_UNVERIFIED;
+}
+
+CTransactionRef BtcPayEarlyGet(const uint256& hash, CAmount* fee_value, int64_t* vsize)
+{
+    LOCK(g_btcpay_early_mutex);
+    const auto held = g_btcpay_early_by_hash.find(hash);
+    if (held == g_btcpay_early_by_hash.end()) return nullptr;
+    const auto e = g_btcpay_early.find(held->second);
+    if (e == g_btcpay_early.end() || !e->second.verified) return nullptr;
+    CTransactionRef found;
+    if (e->second.tx->GetHash() == hash || e->second.tx->GetWitnessHash() == hash) {
+        found = e->second.tx;
+    } else {
+        for (const CTransactionRef& d : e->second.deps) {
+            if (d->GetHash() == hash || d->GetWitnessHash() == hash) found = d;
+        }
+    }
+    if (!found) return nullptr;
+    // Announced by the rate of the whole entry: a child pays for its claim.
+    if (fee_value) *fee_value = (CAmount)(e->second.Rate() * (double)std::max<int64_t>(1, BtcPayTxVsize(*found)));
+    if (vsize) *vsize = BtcPayTxVsize(*found);
+    return found;
+}
+
+bool BtcPayEarlyHave(const uint256& hash)
+{
+    if (g_btcpay_early_size.load() == 0) return false;
+    LOCK(g_btcpay_early_mutex);
+    return g_btcpay_early_by_hash.count(hash) > 0;
+}
+
+std::vector<std::vector<CTransactionRef>> BtcPayEarlyCandidates(uint32_t anchor_height, const uint256& anchor_hash)
+{
+    std::vector<std::vector<CTransactionRef>> out;
+    if (g_btcpay_early_size.load() == 0) return out;
+    LOCK(g_btcpay_early_mutex);
+    for (const auto& [txid, e] : g_btcpay_early) {
+        if (e.target.first != anchor_height || e.target.second != anchor_hash) continue;
+        std::vector<CTransactionRef> pkg{e.tx};
+        pkg.insert(pkg.end(), e.deps.begin(), e.deps.end());
+        out.push_back(std::move(pkg));
+    }
+    return out;
+}
+
+std::vector<BtcPayEarlyInfo> BtcPayEarlyEntries()
+{
+    std::vector<BtcPayEarlyInfo> out;
+    LOCK(g_btcpay_early_mutex);
+    for (const auto& [txid, e] : g_btcpay_early) {
+        BtcPayEarlyInfo i;
+        i.txid = txid;
+        i.wtxid = e.tx->GetWitnessHash();
+        i.target_height = e.target.first;
+        i.target_hash = e.target.second;
+        i.verified = e.verified;
+        i.held_at = e.held_at;
+        for (const CTransactionRef& d : e.deps) i.deps.push_back(d->GetHash());
+        i.fee_value = e.fee_value;
+        i.vsize = e.vsize;
+        out.push_back(std::move(i));
+    }
+    return out;
+}
+
+std::pair<size_t, int64_t> BtcPayEarlyUsage()
+{
+    LOCK(g_btcpay_early_mutex);
+    return {g_btcpay_early_count, g_btcpay_early_bytes};
+}
+
+std::pair<size_t, int64_t> BtcPayEarlyLimits() { return BtcPayEarlyCaps(); }
+
+//! One pass over the early set, on the re-attach thread: the Bitcoin snapshot
+//! read again, then each entry verified, dropped, or (once the tip's anchor
+//! reaches its target) put through the mempool.
+static void BtcPayEarlyTick(ChainstateManager& chainman)
+{
+    g_btcpay_early_enabled = true;
+    CChainState& cs = chainman.ActiveChainstate();
+    if (!cs.GetMempool()) return;
+    uint32_t tip_anchor;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip = cs.m_chain.Tip();
+        if (!tip || !cs.m_params.GetConsensus().BtcPaymentActiveAt(tip->nHeight + 1)) {
+            // Nothing waits while the rule does not bind the next block.
+            LOCK(g_btcpay_early_mutex);
+            while (!g_btcpay_early.empty()) BtcPayEarlyRemove(g_btcpay_early.begin()->first, "the rule is not active");
+            g_btcpay_btc_snapshot.clear();
+            g_btcpay_btc_snapshot_count = -1;
+            return;
+        }
+        tip_anchor = tip->m_anchor_height;
+    }
+    // The Bitcoin snapshot: the daemon's best chain above the tip's anchor, read
+    // again when its tip moved. Never under the chain lock.
+    int count = -1;
+    uint256 top;
+    if (GetMainchainBlockCount(count) && count >= 0 && GetMainchainBlockHashAt(count, top)) {
+        bool reread;
+        {
+            LOCK(g_btcpay_early_mutex);
+            reread = count != g_btcpay_btc_snapshot_count || top != g_btcpay_btc_snapshot_tip ||
+                     tip_anchor != g_btcpay_btc_snapshot_floor;
+        }
+        if (reread) {
+            std::map<uint32_t, uint256> snap;
+            bool complete = true;
+            const int from = std::max<int>((int)tip_anchor + 1, count - BTCPAY_EARLY_BTC_DEPTH + 1);
+            for (int h = from; h <= count; ++h) {
+                uint256 hash;
+                if (h == count) {
+                    hash = top;
+                } else if (!GetMainchainBlockHashAt(h, hash)) {
+                    complete = false;
+                    break;
+                }
+                snap.emplace((uint32_t)h, hash);
+            }
+            if (complete) {
+                LOCK(g_btcpay_early_mutex);
+                g_btcpay_btc_snapshot = std::move(snap);
+                g_btcpay_btc_snapshot_count = count;
+                g_btcpay_btc_snapshot_tip = top;
+                g_btcpay_btc_snapshot_floor = tip_anchor;
+            }
+        }
+    }
+    if (g_btcpay_early_size.load() == 0) return;
+    struct Item {
+        uint256 txid;
+        std::pair<uint32_t, uint256> target;
+        int64_t held_at;
+        bool verified;
+        CTransactionRef tx;
+        std::vector<CTransactionRef> deps;
+    };
+    std::vector<Item> items;
+    {
+        LOCK(g_btcpay_early_mutex);
+        for (const auto& [txid, e] : g_btcpay_early) items.push_back({txid, e.target, e.held_at, e.verified, e.tx, e.deps});
+    }
+    const int64_t now = GetTime();
+    std::vector<CTransactionRef> relay;
+    for (const Item& it : items) {
+        std::vector<CTransactionRef> accepted;
+        const char* drop = nullptr;
+        bool newly_verified = false;
+        {
+            LOCK(cs_main);
+            const CBlockIndex* tip = cs.m_chain.Tip();
+            CCoinsViewCache& coins = cs.CoinsTip();
+            bool gone = false;
+            for (const CTxIn& in : it.tx->vin) {
+                if (!in.m_is_pegin && !coins.HaveCoin(in.prevout)) gone = true;
+            }
+            if (gone) {
+                drop = "a coin it spends is spent or missing on the active chain";
+            } else if (it.target.first <= tip->m_anchor_height) {
+                // The tip's anchor reached its target: through the mempool in the
+                // ordinary way, then its dependents, parents first.
+                const MempoolAcceptResult r = AcceptToMemoryPool(cs, it.tx, GetTime(), /*bypass_limits=*/false, /*test_accept=*/false);
+                if (r.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+                    accepted.push_back(it.tx);
+                    for (const CTransactionRef& d : it.deps) {
+                        const MempoolAcceptResult rd = AcceptToMemoryPool(cs, d, GetTime(), false, false);
+                        if (rd.m_result_type == MempoolAcceptResult::ResultType::VALID) accepted.push_back(d);
+                    }
+                    LogPrintf("BtcPayment: early claim %s entered the mempool with %u of %u dependent(s): the tip's anchor reached its target\n",
+                              it.txid.ToString(), (unsigned)accepted.size() - 1, (unsigned)it.deps.size());
+                    drop = "it is in the mempool";
+                } else {
+                    LogPrint(BCLog::MEMPOOL, "BtcPayment: early claim %s refused by the mempool once the tip's anchor reached height %u: %s\n",
+                             it.txid.ToString(), it.target.first, r.m_state.ToString());
+                    drop = "the mempool refused it once the tip's anchor reached its target";
+                }
+            } else if (now - it.held_at > BtcPayEarlyExpiry()) {
+                drop = "expired";
+            }
+        }
+        LOCK(g_btcpay_early_mutex);
+        auto e = g_btcpay_early.find(it.txid);
+        if (e == g_btcpay_early.end() || e->second.tx != it.tx) continue;
+        if (!drop) {
+            const auto s = g_btcpay_btc_snapshot.find(it.target.first);
+            if (s != g_btcpay_btc_snapshot.end() && s->second != it.target.second) {
+                drop = "its Bitcoin block left this node's Bitcoin best chain";
+            } else if (s == g_btcpay_btc_snapshot.end() && !e->second.verified &&
+                       now - it.held_at > BTCPAY_EARLY_UNVERIFIED_SECONDS) {
+                drop = "its Bitcoin block was not found on this node's Bitcoin best chain in time";
+            } else if (s != g_btcpay_btc_snapshot.end() && !e->second.verified) {
+                e->second.verified = true;
+                newly_verified = true;
+                LogPrint(BCLog::MEMPOOL, "BtcPayment: early claim %s checked against this node's Bitcoin best chain\n", it.txid.ToString());
+            }
+        }
+        if (drop) BtcPayEarlyRemove(it.txid, drop);
+        relay.insert(relay.end(), accepted.begin(), accepted.end());
+        if (newly_verified) {
+            relay.push_back(e->second.tx);
+            relay.insert(relay.end(), e->second.deps.begin(), e->second.deps.end());
+        }
+    }
+    BtcPayRelay(relay);
+}
+
+bool BtcPayTxValidForNewBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* prev,
+                              uint32_t anchor_height, const uint256& anchor_hash, std::string& reason)
+{
+    const std::pair<uint32_t, uint256> next{anchor_height, anchor_hash};
+    // The block after `prev`, judged as the mempool judges it, with the block's
+    // own anchor for the last link when the block records a new one.
+    const std::pair<uint32_t, uint256>* next_anchor = prev->m_anchor_hash != anchor_hash ? &next : nullptr;
+    return CheckTxBtcPaymentRecords(tx, view, prev, /*in_block=*/false, prev->m_anchor_height, prev->m_anchor_hash,
+                                    nullptr, reason, next_anchor) == BtcPayVerdict::OK;
 }
 
 CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
@@ -5858,6 +6470,8 @@ PosFinalityInfo PosGetFinalityInfo(ChainstateManager& chainman)
 
 void CChainState::UpdateTip(const CBlockIndex* pindexNew)
 {
+    // SEQUENTIA: the early set is judged again at every new tip (doc 6.4).
+    if (g_btcpay_early_size.load() > 0) g_btcpay_attach_wake = true;
     AssertLockHeld(::cs_main);
     const auto& coins_tip = this->CoinsTip();
 
@@ -10412,6 +11026,7 @@ bool SearchBelowWindow(BtcPayAttacher& a, CChainState& cs, const uint256& txid, 
 
 void BtcPaymentReattachTick(ChainstateManager& chainman)
 {
+    BtcPayEarlyTick(chainman);
     CChainState& cs = chainman.ActiveChainstate();
     if (!cs.GetMempool()) return;
     CTxMemPool& pool = *cs.GetMempool();

@@ -2214,12 +2214,9 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             time.sleep(5)
             assert_equal(c.getbestblockhash(), held_at)
             assert not [t for t in c.getchaintips() if t["status"] == "invalid"], c.getchaintips()
-            try:
-                c.sendrawtransaction(claim.serialize().hex())
-                raise AssertionError("the lagging node pooled a claim it cannot place")
-            except JSONRPCException as e:
-                why = e.error["message"]
+            why = c.testmempoolaccept([claim.serialize().hex()])[0]["reject-reason"]
             assert "btcpay-not-in-anchor-chain" in why, why
+            assert claim.hash not in c.getrawmempool()
             self.log.info("    (a) daemon behind: the claim's block is left aside (tip unchanged, nothing marked "
                           "invalid); the claim is refused by its mempool: %s", why)
             asked = len(self.debug_lines(c, REFETCH))
@@ -2527,17 +2524,20 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         pr = self.proof_for(ptx, lock["C"], bh)
         assert self.anchor_of(node.getbestblockhash()) < pr["height"]
         c = self.claim(lock, pr["record"], vout)
-        try:
-            node.sendrawtransaction(c.serialize().hex())
-            raise AssertionError("accepted before its payment was recorded as an anchor")
-        except JSONRPCException as e:
-            assert "btcpay-not-in-anchor-chain" in e.error["message"], e.error["message"]
-            self.results.append((self.current + " (mempool)", e.error["message"]))
+        why = node.testmempoolaccept([c.serialize().hex()])[0]["reject-reason"]
+        assert "btcpay-not-in-anchor-chain" in why, why
+        self.results.append((self.current + " (mempool)", why))
+        # The node holds it beside the mempool (section 6.4), never in it.
+        assert_equal(node.sendrawtransaction(c.serialize().hex()), c.hash)
+        assert c.hash not in node.getrawmempool()
+        self.wait_for(lambda: c.hash in {e["txid"] for e in node.getbtcpaymentearly()["claims"]}, "held early")
         b = self.btc_rpc()
         b.invalidateblock(bh)
         self.double_spend(ptx)
         self.btc_mine(2)
-        time.sleep(0.5)  # before the watcher's next tick
+        # Its payment's block left Bitcoin's chain: dropped, and never pooled.
+        self.wait_for(lambda: not node.getbtcpaymentearly()["claims"], "dropped from the early set")
+        assert c.hash not in node.getrawmempool()
         self.force([c], "bad-btcpay-not-in-anchor-chain")
         # And with one link to the new branch's block at that height: not its ancestor.
         newb = b.getblockhash(pr["height"] + 1)
@@ -2940,7 +2940,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         # Before the jump neither leaf can be pooled.
         unlinked = self.claim(lock, self.proof_for(ptx, lock["C"], a1, link=False)["record"], vout)
         refund = self.refund(lock)
-        assert_raises_rpc_error(-26, "btcpay-not-in-anchor-chain", node.sendrawtransaction, unlinked.serialize().hex())
+        assert_equal(node.testmempoolaccept([unlinked.serialize().hex()])[0]["reject-reason"], "btcpay-not-in-anchor-chain")
         assert_raises_rpc_error(-26, "anchorlock-not-reached", node.sendrawtransaction, refund.serialize().hex())
         # The seller produces the jump block with its refund: refused for the floor.
         self.force([refund], "bad-anchorlock-not-reached")

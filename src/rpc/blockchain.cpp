@@ -2097,6 +2097,61 @@ UniValue MempoolInfoToJSON(const CTxMemPool& pool)
     return ret;
 }
 
+// SEQUENTIA: the early set of bitcoin-payment claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+static RPCHelpMan getbtcpaymentearly()
+{
+    return RPCHelpMan{"getbtcpaymentearly",
+        "\nReturns the claims held beside the mempool for the block that records their Bitcoin block, with the transactions held to follow them.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::NUM, "count", "claims and dependents held"},
+            {RPCResult::Type::NUM, "bytes", "their serialized bytes and entry costs"},
+            {RPCResult::Type::NUM, "maxcount", "the limit on count"},
+            {RPCResult::Type::NUM, "maxbytes", "the limit on bytes"},
+            {RPCResult::Type::ARR, "claims", "", {{RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "txid", ""},
+                {RPCResult::Type::STR_HEX, "wtxid", ""},
+                {RPCResult::Type::NUM, "target_height", "the Bitcoin height its proofs end at"},
+                {RPCResult::Type::STR_HEX, "target_hash", "the Bitcoin block its proofs end at"},
+                {RPCResult::Type::BOOL, "verified", "whether that block was seen on this node's Bitcoin best chain"},
+                {RPCResult::Type::NUM_TIME, "held_at", ""},
+                {RPCResult::Type::NUM, "fee_value", "the fees of the claim and its dependents, in the reference unit"},
+                {RPCResult::Type::NUM, "vsize", "the virtual size of the claim and its dependents"},
+                {RPCResult::Type::ARR, "dependents", "", {{RPCResult::Type::STR_HEX, "", "txid"}}},
+            }}}},
+        }},
+        RPCExamples{HelpExampleCli("getbtcpaymentearly", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    const auto [count, bytes] = BtcPayEarlyUsage();
+    const auto [max_count, max_bytes] = BtcPayEarlyLimits();
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("count", (uint64_t)count);
+    ret.pushKV("bytes", bytes);
+    ret.pushKV("maxcount", (uint64_t)max_count);
+    ret.pushKV("maxbytes", max_bytes);
+    UniValue claims(UniValue::VARR);
+    for (const BtcPayEarlyInfo& i : BtcPayEarlyEntries()) {
+        UniValue c(UniValue::VOBJ);
+        c.pushKV("txid", i.txid.GetHex());
+        c.pushKV("wtxid", i.wtxid.GetHex());
+        c.pushKV("target_height", (uint64_t)i.target_height);
+        c.pushKV("target_hash", i.target_hash.GetHex());
+        c.pushKV("verified", i.verified);
+        c.pushKV("held_at", i.held_at);
+        c.pushKV("fee_value", i.fee_value);
+        c.pushKV("vsize", i.vsize);
+        UniValue deps(UniValue::VARR);
+        for (const uint256& d : i.deps) deps.push_back(d.GetHex());
+        c.pushKV("dependents", deps);
+        claims.push_back(c);
+    }
+    ret.pushKV("claims", claims);
+    return ret;
+},
+    };
+}
+
 static RPCHelpMan getmempoolinfo()
 {
     return RPCHelpMan{"getmempoolinfo",
@@ -4762,6 +4817,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         &getmempooldescendants,              },
     { "blockchain",         &getmempoolentry,                    },
     { "blockchain",         &getmempoolinfo,                     },
+    { "blockchain",         &getbtcpaymentearly,                 },
     { "blockchain",         &getmempoolcongestion,               },
     { "blockchain",         &getrawmempool,                      },
     { "blockchain",         &gettxout,                           },

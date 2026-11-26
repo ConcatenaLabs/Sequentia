@@ -32,6 +32,8 @@
 #include <validation.h>
 
 #include <dynafed.h>
+#include <exchangerates.h>
+#include <confidential_validation.h>
 
 #include <algorithm>
 #include <utility>
@@ -148,6 +150,10 @@ void BlockAssembler::resetBlock()
     feeMap = CAmountMap();
     m_pos_records = std::make_shared<PosRecordState>();
     m_submission_spent.clear();
+    m_block_spent.clear();
+    m_early.clear();
+    m_early_next = 0;
+    m_early_added = 0;
 }
 
 //! The state package selection reads, and the weight reserved for what is not
@@ -340,11 +346,40 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // They are few, tiny, and only ever supervision records.
     int nPackagesSelected = 0;
     int nDescendantsUpdated = 0;
+    // SEQUENTIA: claims of the early set whose proofs end at exactly this
+    // block's anchor, when this block is the first to record it
+    // (doc/sequentia/bitcoin-payment-proof.md 6.4). They compete for the block's
+    // space by fee per vB, in value terms, like any mempool package.
+    // Only for a template built from this node's own mempool: generateblock
+    // builds one from an empty mempool and adds exactly the transactions given.
+    if (!m_coinbase_only && !m_no_early && m_btcpay_active && g_con_bitcoin_anchor &&
+        &m_mempool == m_chainstate.GetMempool() && m_anchor_hash != pindexPrev->m_anchor_hash) {
+        for (std::vector<CTransactionRef>& txs : BtcPayEarlyCandidates(m_anchor_height, m_anchor_hash)) {
+            EarlyPackage e;
+            for (const CTransactionRef& tx : txs) {
+                e.vsize += GetVirtualTransactionSize(*tx);
+                const CAmountMap fees = GetFeeMap(*tx);
+                if (!g_con_any_asset_fees) {
+                    const auto it = fees.find(::policyAsset);
+                    if (it != fees.end()) e.fee_value += std::max<CAmount>(0, it->second);
+                } else if (fees.size() == 1 && fees.begin()->second > 0) {
+                    e.fee_value += std::clamp<CAmount>(ExchangeRateMap::GetInstance().ConvertAmountToValue(
+                        fees.begin()->second, fees.begin()->first).GetValue(), 0, MAX_MONEY);
+                }
+            }
+            e.txs = std::move(txs);
+            m_early.push_back(std::move(e));
+        }
+        std::sort(m_early.begin(), m_early.end(), [](const EarlyPackage& a, const EarlyPackage& b) {
+            return (__int128)a.fee_value * b.vsize > (__int128)b.fee_value * a.vsize;
+        });
+    }
     if (!m_coinbase_only) {
         if (SupervisionActive(nHeight)) {
             addSupervisionSubmissions();
         }
         addPackageTxs(nPackagesSelected, nDescendantsUpdated, min_tx_age);
+        addEarlyAbove(0, 0);
     }
 
     int64_t nTime1 = GetTimeMicros();
@@ -455,6 +490,24 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         // On a PoS chain, produce a block without transactions instead, which
         // keeps the chain moving and the failure loud. (A PoW miner calling
         // this gets the error, as upstream, and decides for itself.)
+        // SEQUENTIA: first without the early claims it took, whatever the chain:
+        // a claim checked outside the mempool never costs the block the
+        // mempool's transactions.
+        if (m_early_added > 0 && !m_no_early) {
+            LogPrintf("CreateNewBlock: the template with %u early claim package(s) failed validation (%s); building it again without them\n",
+                      (unsigned)m_early_added, state.ToString());
+            m_no_early = true;
+            std::unique_ptr<CBlockTemplate> again;
+            try {
+                again = CreateNewBlock(scriptPubKeyIn, min_tx_age, proposed_entry, commit_scripts,
+                                       pos_proposer, pos_vrf_proof, pos_vrf_committee);
+            } catch (...) {
+                m_no_early = false;
+                throw;
+            }
+            m_no_early = false;
+            return again;
+        }
         if (g_con_pos && !m_coinbase_only && nBlockTx > 0) {
             LogPrintf("CreateNewBlock: the template with %u transactions failed validation (%s); producing a block without transactions instead\n", nBlockTx, state.ToString());
             m_coinbase_only = true;
@@ -620,6 +673,9 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     nBlockSigOpsCost += iter->GetSigOpCost();
     feeMap[iter->GetFeeAsset()] += iter->GetFee();
     inBlock.insert(iter);
+    for (const CTxIn& in : iter->GetTx().vin) {
+        if (!in.m_is_pegin) m_block_spent.insert(in.prevout);
+    }
 
     bool fPrintPriority = gArgs.GetBoolArg("-printpriority", DEFAULT_PRINTPRIORITY);
     if (fPrintPriority) {
@@ -843,6 +899,9 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
             discountSize = modit->discountSizeWithAncestors;
         }
 
+        // SEQUENTIA: early claims paying more per vB than this package go first.
+        addEarlyAbove(packageFees.GetValue(), packageSize);
+
         if (packageFees.GetValue() < blockMinFeeRate.GetFee(packageSize)) {
             if (Params().GetAcceptDiscountCT()) {
                 if (packageFees.GetValue() < blockMinFeeRate.GetFee(discountSize)) {
@@ -920,6 +979,108 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
         // Update transactions that depend on each of these
         nDescendantsUpdated += UpdatePackagesForAdded(ancestors, mapModifiedTx);
     }
+}
+
+void BlockAssembler::addEarlyAbove(CAmount fees, uint64_t size)
+{
+    while (m_early_next < m_early.size()) {
+        const EarlyPackage& e = m_early[m_early_next];
+        if (size > 0 && !((__int128)e.fee_value * (__int128)size > (__int128)fees * (__int128)e.vsize)) return;
+        ++m_early_next;
+        if (e.fee_value < blockMinFeeRate.GetFee(e.vsize)) continue;
+        TryEarlyPackage(e);
+    }
+}
+
+bool BlockAssembler::TryEarlyPackage(const EarlyPackage& p)
+{
+    AssertLockHeld(cs_main);
+    const bool nocheck = gArgs.GetBoolArg("-btcpayearlynocheck", false);
+    const Consensus::Params& consensus = chainparams.GetConsensus();
+    CBlockIndex* tip = m_chainstate.m_chain.Tip();
+    const uint256 txid = p.txs.front()->GetHash();
+    const auto skip = [&](const std::string& why) {
+        LogPrint(BCLog::MEMPOOL, "CreateNewBlock: early claim %s not taken: %s\n", txid.ToString(), why);
+        return false;
+    };
+    // Measured as TestPackage measures a mempool package.
+    if (nBlockWeight + WITNESS_SCALE_FACTOR * (uint64_t)p.vsize >= nBlockMaxWeight) return skip("no room left in the block");
+    CCoinsViewCache view(&m_chainstate.CoinsTip());
+    PosRecordState records = *m_pos_records;
+    const auto fedpegscripts = GetValidFedpegScripts(tip, consensus, true);
+    std::vector<CAmountMap> fee_maps;
+    std::vector<int64_t> sigops;
+    CAmountMap package_fees;
+    int64_t package_sigops = 0;
+    for (const CTransactionRef& tx : p.txs) {
+        for (const CTxIn& in : tx->vin) {
+            if (in.m_is_pegin) return skip("a peg-in input");
+            if (!view.HaveCoin(in.prevout)) return skip("a coin it spends is missing or spent");
+            if (!nocheck && (m_block_spent.count(in.prevout) || m_submission_spent.count(in.prevout))) {
+                return skip("the block already spends " + in.prevout.ToString());
+            }
+        }
+        CAmountMap fee_map = GetFeeMap(*tx);
+        if (!nocheck) {
+            TxValidationState state;
+            std::set<std::pair<uint256, COutPoint>> pegins_spent;
+            fee_map.clear();
+            if (!Consensus::CheckTxInputs(*tx, state, view, nHeight, fee_map, pegins_spent, nullptr, false, true, fedpegscripts)) {
+                return skip(state.ToString());
+            }
+            if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return skip("non-final");
+            if (!CheckSequenceLocks(tip, view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return skip("non-BIP68-final");
+            if (!CheckTemplateTxScripts(*tx, view, tip, consensus, state)) return skip(state.ToString());
+            std::string reason;
+            if (!BtcPayTxValidForNewBlock(*tx, view, tip, m_anchor_height, m_anchor_hash, reason)) return skip(reason);
+            if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&
+                SupervisionInvalidates(*tx, view, SupervisionRegistry::GetInstance())) {
+                return skip("caught by supervision");
+            }
+            if (g_con_pos && consensus.PosUnbondingActiveAt(nHeight) &&
+                PosUnbondingFailsNextBlock(*tx, view, tip, consensus, reason)) {
+                return skip(reason);
+            }
+            if (g_con_pos) {
+                std::vector<Coin> spent;
+                for (const CTxIn& in : tx->vin) spent.push_back(view.AccessCoin(in.prevout));
+                std::string debug;
+                if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, records, reason, debug)) return skip(reason + " " + debug);
+            }
+        }
+        const int64_t cost = GetTransactionSigOpCost(*tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+        sigops.push_back(cost);
+        package_sigops += cost;
+        package_fees += fee_map;
+        fee_maps.push_back(fee_map);
+        for (const CTxIn& in : tx->vin) view.SpendCoin(in.prevout);
+        AddCoins(view, *tx, nHeight);
+    }
+    if (nBlockSigOpsCost + package_sigops >= MAX_BLOCK_SIGOPS_COST) return skip("too many signature operations");
+    CAmountMap reward = feeMap + package_fees;
+    if (!MoneyRange(reward)) return skip("the block's fees would leave the valid range");
+    for (size_t i = 0; i < p.txs.size(); ++i) {
+        const CTransactionRef& tx = p.txs[i];
+        CAmount fee = 0;
+        for (const auto& [asset, amount] : fee_maps[i]) fee += amount;
+        pblocktemplate->block.vtx.emplace_back(tx);
+        pblocktemplate->vTxFees.push_back(fee);
+        pblocktemplate->vTxSigOpsCost.push_back(sigops[i]);
+        nBlockWeight += GetTransactionWeight(*tx);
+        ++nBlockTx;
+        nBlockSigOpsCost += sigops[i];
+        feeMap += fee_maps[i];
+        for (const CTxIn& in : tx->vin) {
+            m_submission_spent.insert(in.prevout);
+            m_block_spent.insert(in.prevout);
+        }
+    }
+    *m_pos_records = std::move(records);
+    ++m_early_added;
+    LogPrintf("CreateNewBlock: early claim %s taken with %u dependent(s) at %.3f per vB, for anchor %u %s\n", txid.ToString(),
+              (unsigned)p.txs.size() - 1, (double)p.fee_value / (double)std::max<int64_t>(1, p.vsize), m_anchor_height,
+              m_anchor_hash.ToString());
+    return true;
 }
 
 void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned int& nExtraNonce)

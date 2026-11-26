@@ -235,6 +235,7 @@ BASE_SCRIPTS = [
     'feature_btc_payment_activation.py',
     'feature_btc_payment_proof_pos.py',
     'feature_btc_payment_relay.py',
+    'feature_btc_payment_first_block.py',
     'feature_anchor_rpc_cost.py',
     'feature_proof_of_stake.py',
     'feature_pos_committee.py',

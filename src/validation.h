@@ -484,6 +484,51 @@ void SetBtcPayRelay(std::function<void(const std::vector<CTransactionRef>&)> rel
 /** SEQUENTIA: whether an input of `tx` carries a proof of a bitcoin payment. */
 bool BtcPayCarriesProof(const CTransaction& tx);
 
+/** SEQUENTIA: the early set (doc/sequentia/bitcoin-payment-proof.md 6.4):
+ *  claims whose proofs end at a Bitcoin block above the tip's anchor, held
+ *  beside the mempool (never in it) with the transactions spending them, for a
+ *  block that records that Bitcoin block. */
+enum class BtcPayEarlyOutcome {
+    NOT_EARLY,        //!< not held: the caller treats the refusal as it would
+    HELD,             //!< held, its Bitcoin block seen on this node's best chain: relay it
+    HELD_UNVERIFIED,  //!< held, to be checked against Bitcoin first; relayed once it is
+    FEE_TOO_HIGH,     //!< not held: its fee is above the caller's limit
+};
+/** Offer a transaction the mempool refused with btcpay-not-in-anchor-chain.
+ *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit. */
+BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Offer a transaction the mempool refused for missing inputs, in case they are
+ *  outputs of a held claim or of a transaction held to follow it. */
+BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** A held transaction checked against Bitcoin, by txid or wtxid, for relay,
+ *  with the fee value it is announced at (its entry's rate) and its vsize. */
+CTransactionRef BtcPayEarlyGet(const uint256& hash, CAmount* fee_value = nullptr, int64_t* vsize = nullptr);
+/** Whether a claim or dependent with this txid or wtxid is held. */
+bool BtcPayEarlyHave(const uint256& hash);
+/** Claims (each followed by its dependents) whose proofs end at this anchor. */
+std::vector<std::vector<CTransactionRef>> BtcPayEarlyCandidates(uint32_t anchor_height, const uint256& anchor_hash);
+struct BtcPayEarlyInfo {
+    uint256 txid, wtxid, target_hash;
+    uint32_t target_height{0};
+    bool verified{false};
+    int64_t held_at{0};
+    std::vector<uint256> deps;
+    CAmount fee_value{0};
+    int64_t vsize{0};
+};
+std::vector<BtcPayEarlyInfo> BtcPayEarlyEntries();
+/** Held transactions (claims and dependents) and bytes; the limits on both. */
+std::pair<size_t, int64_t> BtcPayEarlyUsage();
+std::pair<size_t, int64_t> BtcPayEarlyLimits();
+/** Set to wake the re-attach thread at once (a new tip, an unchecked claim). */
+extern std::atomic<bool> g_btcpay_attach_wake;
+/** The records of `tx` judged for a block on `prev` that records the anchor
+ *  (anchor_height, anchor_hash): checks 5 to 8 of the specification, coins
+ *  from `view`. For block assembly of early claims. */
+bool BtcPayTxValidForNewBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* prev,
+                              uint32_t anchor_height, const uint256& anchor_hash, std::string& reason);
+
 MempoolAcceptResult AcceptToMemoryPool(CChainState& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);

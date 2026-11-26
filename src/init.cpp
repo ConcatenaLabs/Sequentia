@@ -470,6 +470,9 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-dbcache=<n>", strprintf("Maximum database cache size <n> MiB (%d to %d, default: %d). In addition, unused mempool memory is shared for this cache (see -maxmempool).", nMinDbCache, nMaxDbCache, nDefaultDbCache), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-includeconf=<file>", "Specify additional configuration file, relative to the -datadir path (only useable from configuration file, not command line)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-loadblock=<file>", "Imports blocks from external file on startup", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-btcpayearlymaxcount=<n>", "Hold at most <n> transactions in the early set of bitcoin-payment claims (default: twice the smallest claims a block can carry)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlyexpiry=<n>", "Drop a claim from the early set <n> seconds after it was held (default: ten block spacings)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlynocheck", "Block assembly takes early claims without checking them first (tests the template's own recovery)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-btcpaymaxwaiting=<n>", "Hold at most <n> bitcoin-payment claims for re-attachment (default: what the blocks disconnected by a 10-block Bitcoin reorganization can carry)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-maxmempool=<n>", strprintf("Keep the transaction memory pool below <n> megabytes (default: %u)", DEFAULT_MAX_MEMPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-maxorphantx=<n>", strprintf("Keep at most <n> unconnectable transactions in memory (default: %u)", DEFAULT_MAX_ORPHAN_TRANSACTIONS), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -1654,7 +1657,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                                      chainman, *node.mempool, ignores_incoming_txs);
     RegisterValidationInterface(node.peerman.get());
     // SEQUENTIA: what the bitcoin-payment re-attach thread puts back in the
-    // mempool is announced to every peer (doc/sequentia/bitcoin-payment-proof.md 6.3).
+    // mempool, and what the early set checks or moves into it, is announced to
+    // every peer (doc/sequentia/bitcoin-payment-proof.md 6.3, 6.4).
     SetBtcPayRelay([peerman = node.peerman.get()](const std::vector<CTransactionRef>& txs) {
         for (const CTransactionRef& tx : txs) peerman->RelayTransaction(tx->GetHash(), tx->GetWitnessHash(), /*reannounce=*/true);
     });
@@ -2559,7 +2563,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                     } catch (...) {
                         LogPrintf("WARNING: bitcoin-payment re-attachment tick failed, retrying next interval\n");
                     }
-                    for (int64_t i = 0; i < anchor_poll * 10 && !ShutdownRequested(); ++i) {
+                    // A new tip, or a claim held early whose Bitcoin block the
+                    // last read of the daemon did not reach, wakes it at once.
+                    for (int64_t i = 0; i < anchor_poll * 10 && !ShutdownRequested() && !g_btcpay_attach_wake.exchange(false); ++i) {
                         UninterruptibleSleep(std::chrono::milliseconds{100});
                     }
                 }
