@@ -1257,6 +1257,37 @@ void PosBitfieldSet(std::vector<unsigned char>& bitfield, size_t i);
 /** Count set bits in a signer bitfield. */
 int PosBitfieldPopcount(const std::vector<unsigned char>& bitfield);
 
+// --- Round-bound certificates (from the round-certificate height) ---
+//
+// A certificate is a quorum of PRECOMMITS OF ONE ROUND: a member prevotes a
+// block in a numbered round, precommits it only on a quorum of prevotes of that
+// round (a polka), and a block is certified by a quorum of one round's
+// precommits. Message delay alone then cannot certify two blocks at one height
+// and parent: that takes seats that sign twice in one round, or that leave a
+// block they precommitted with no polka of that round or a later one to justify
+// it (the lock, PosRoundLockAllows in pos_signing_record.h). Below the
+// activation height the bitfield certificate over the bare block hash
+// (PosBlsBitfieldCert) stays the rule, for ever: a block is judged by the rule
+// of its own height (PosRoundCertsActiveAt).
+//
+// What each committee message signs is SHA256 of a tag and its fields, in this
+// order, every integer little-endian at a fixed width and every hash in the
+// node's internal byte order (uint256 as stored); `genesis` is the chain's
+// genesis block hash, which binds every vote to one chain:
+//   prevote    "SEQ/PREVOTE/1"   || genesis || height(u32) || parent || round(u32) || block
+//   precommit  "SEQ/PRECOMMIT/1" || genesis || height(u32) || parent || round(u32) || block
+//   nominate   "SEQ/NOMINATE/1"  || genesis || height(u32) || parent || round(u32) || block || vr(i32, -1 = none)
+//   valve      "SEQ/VALVE/1"     || genesis || block
+// A vote also carries its signer's member index (its place in the committee's
+// member list, as in the certificate's bitfield); the index is not signed, and
+// one key signs once for all the seats it holds. Each vote kind is signed under
+// its own BLS domain as well (bls.h BlsDomain).
+uint256 PosPrevoteDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block);
+uint256 PosPrecommitDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block);
+uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round,
+                          const uint256& block, int32_t vr);
+uint256 PosValveDigest(const uint256& genesis, const uint256& block);
+
 // --- On-chain stake registration (locked staking outputs) ---
 
 class CTxOut;

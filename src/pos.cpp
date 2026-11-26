@@ -23,6 +23,7 @@
 #include <util/strencodings.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 // g_con_pos is defined in primitives/block.cpp (the consensus library) so the
@@ -939,6 +940,59 @@ std::optional<PosBlsBitfieldCert> ParsePosBlsBitfieldSolution(const CScript& sol
         if (pc != solution.end()) return std::nullopt; // trailing data
     }
     return cert;
+}
+
+// --- Round-bound certificates ---
+
+namespace {
+//! SHA256 of `tag` followed by the fields, written as pos.h lays them out.
+class RoundDigest
+{
+    CSHA256 m_h;
+
+public:
+    explicit RoundDigest(const char* tag) { m_h.Write((const unsigned char*)tag, strlen(tag)); }
+    RoundDigest& Hash(const uint256& h)
+    {
+        m_h.Write(h.begin(), 32);
+        return *this;
+    }
+    RoundDigest& U32(uint32_t v)
+    {
+        unsigned char b[4];
+        WriteLE32(b, v);
+        m_h.Write(b, 4);
+        return *this;
+    }
+    uint256 Final()
+    {
+        uint256 out;
+        m_h.Finalize(out.begin());
+        return out;
+    }
+};
+} // namespace
+
+uint256 PosPrevoteDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block)
+{
+    return RoundDigest("SEQ/PREVOTE/1").Hash(genesis).U32(height).Hash(parent).U32(round).Hash(block).Final();
+}
+
+uint256 PosPrecommitDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block)
+{
+    return RoundDigest("SEQ/PRECOMMIT/1").Hash(genesis).U32(height).Hash(parent).U32(round).Hash(block).Final();
+}
+
+uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round,
+                          const uint256& block, int32_t vr)
+{
+    // vr as the two's-complement bits of an int32, little-endian: -1 is ff ff ff ff.
+    return RoundDigest("SEQ/NOMINATE/1").Hash(genesis).U32(height).Hash(parent).U32(round).Hash(block).U32((uint32_t)vr).Final();
+}
+
+uint256 PosValveDigest(const uint256& genesis, const uint256& block)
+{
+    return RoundDigest("SEQ/VALVE/1").Hash(genesis).Hash(block).Final();
 }
 
 // PosVerifyBitfieldCertificate is defined in validation.cpp (the node library,
