@@ -3031,7 +3031,8 @@ int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& 
 }
 
 int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
-                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form)
+                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form,
+                              PosRoundCommitteeRecord* committee_out)
 {
     std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
     if (!cert) { reason = "bad-posround-malformed"; return -1; }
@@ -3052,6 +3053,126 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
     // parent-chain time half (CheckEscapingStallMtpGap) for the escape form.
     ctx.valve_eligible = g_con_bitcoin_anchor &&
         PosEscapingStallAllowed(pindexPrev->m_anchor_height, header.m_anchor_height);
+    if (committee_out) {
+        committee_out->height = height;
+        committee_out->parent = ctx.parent;
+        committee_out->quorum = ctx.quorum;
+        committee_out->bls = rc.bls;
+        committee_out->seats = rc.seats;
+    }
+    return PosCheckRoundCertificate(*cert, rc, ctx, reason);
+}
+
+// --- The committee an escape-form block was connected with ---------------------
+//
+// A quorum certificate adopted for a block that connected with the escape form is
+// checked against the committee of that block's PARENT state, which is the only
+// state its precommits were made under; the registry the node holds by then is
+// its tip's, which differs as soon as a block on the way changed the stake. So
+// the committee is recorded when such a block is checked (CheckPosStakeRules,
+// where the registry is the parent's), keyed by the block's hash, and persisted
+// in posroundcommittees.dat so a restart keeps it. Only escape-form blocks at
+// round-certificate heights are recorded; an entry leaves when its block adopts
+// a quorum certificate (nothing replaces that), or when its height falls more
+// than POS_ROUND_COMMITTEE_KEEP below a newer entry's.
+namespace {
+constexpr int POS_ROUND_COMMITTEE_KEEP = 1440;
+Mutex g_round_committees_mutex;
+std::optional<std::map<uint256, PosRoundCommitteeRecord>> g_round_committees GUARDED_BY(g_round_committees_mutex);
+
+fs::path RoundCommitteesPath() { return gArgs.GetDataDirNet() / "posroundcommittees.dat"; }
+
+void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
+{
+    if (g_round_committees) return;
+    g_round_committees.emplace();
+    FILE* f = fsbridge::fopen(RoundCommitteesPath(), "rb");
+    if (!f) return;
+    CAutoFile file(f, SER_DISK, CLIENT_VERSION);
+    try {
+        file >> *g_round_committees;
+    } catch (const std::exception& e) {
+        LogPrintf("PoS: %s is unreadable (%s); adoptions of quorum certificates for escape blocks connected before now are ignored\n",
+                  fs::PathToString(RoundCommitteesPath()), e.what());
+        g_round_committees->clear();
+    }
+}
+
+void SaveRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
+{
+    const fs::path path = RoundCommitteesPath();
+    const fs::path tmp = path + ".new";
+    FILE* f = fsbridge::fopen(tmp, "wb");
+    if (!f) {
+        LogPrintf("PoS: cannot write %s\n", fs::PathToString(tmp));
+        return;
+    }
+    CAutoFile file(f, SER_DISK, CLIENT_VERSION);
+    try {
+        file << *g_round_committees;
+    } catch (const std::exception& e) {
+        LogPrintf("PoS: cannot write %s (%s)\n", fs::PathToString(tmp), e.what());
+        return;
+    }
+    if (!FileCommit(file.Get())) {
+        LogPrintf("PoS: cannot sync %s\n", fs::PathToString(tmp));
+        return;
+    }
+    file.fclose();
+    if (!RenameOver(tmp, path)) LogPrintf("PoS: cannot rename %s\n", fs::PathToString(tmp));
+}
+} // namespace
+
+void PosRecordRoundCommittee(const uint256& block, const PosRoundCommitteeRecord& record)
+{
+    LOCK(g_round_committees_mutex);
+    LoadRoundCommittees();
+    auto& m = *g_round_committees;
+    if (auto it = m.find(block); it != m.end() && it->second.height == record.height && it->second.parent == record.parent) return;
+    m[block] = record;
+    for (auto it = m.begin(); it != m.end();) {
+        it = it->second.height + POS_ROUND_COMMITTEE_KEEP < record.height ? m.erase(it) : std::next(it);
+    }
+    SaveRoundCommittees();
+}
+
+std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& block)
+{
+    LOCK(g_round_committees_mutex);
+    LoadRoundCommittees();
+    const auto it = g_round_committees->find(block);
+    if (it == g_round_committees->end()) return std::nullopt;
+    return it->second;
+}
+
+void PosForgetRoundCommittee(const uint256& block)
+{
+    LOCK(g_round_committees_mutex);
+    LoadRoundCommittees();
+    if (g_round_committees->erase(block)) SaveRoundCommittees();
+}
+
+void PosRoundCommitteesResetForTesting()
+{
+    LOCK(g_round_committees_mutex);
+    g_round_committees.reset();
+}
+
+int PosVerifyAdoptedRoundCertificate(const CBlockHeader& header, const PosRoundCommitteeRecord& record, std::string& reason)
+{
+    std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
+    if (!cert) { reason = "bad-posround-malformed"; return -1; }
+    if (cert->form != PosRoundCertForm::QUORUM) { reason = "bad-posround-not-quorum"; return -1; }
+    PosRoundCommittee rc;
+    rc.bls = record.bls;
+    rc.seats = record.seats;
+    PosRoundCertContext ctx;
+    ctx.genesis = Params().GetConsensus().hashGenesisBlock;
+    ctx.height = (uint32_t)record.height;
+    ctx.parent = record.parent;
+    ctx.block = header.GetHash();
+    ctx.quorum = record.quorum;
+    ctx.valve_eligible = false; // a quorum form needs none
     return PosCheckRoundCertificate(*cert, rc, ctx, reason);
 }
 
@@ -3538,7 +3659,8 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
             // bitfield certificate below stays the rule beneath that height.
             std::string reason;
             PosRoundCertForm form{PosRoundCertForm::QUORUM};
-            if (PosVerifyRoundCertificate(block, pindexPrev, registry, reason, &form) < 0) {
+            PosRoundCommitteeRecord committee;
+            if (PosVerifyRoundCertificate(block, pindexPrev, registry, reason, &form, &committee) < 0) {
                 return state.Invalid(BlockValidationResult::BLOCK_MUTATED, reason, "invalid round-bound BLS certificate");
             }
             // The escape form is valve-eligible only with the parent-chain
@@ -3552,6 +3674,9 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                 case EscapeStallTimeVerdict::UNKNOWN:
                     return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-escape-stall-unverifiable", "cannot verify the escaping-stall parent-chain time gap");
                 }
+                // The committee it was checked against, the parent's: a quorum
+                // certificate adopted for it later is checked against this.
+                PosRecordRoundCommittee(block.GetHash(), committee);
             }
         } else if (!fJustCheck && !block.proof.solution.empty()) {
             std::string reason;

@@ -642,6 +642,76 @@ BOOST_AUTO_TEST_CASE(round_leader_signatures_are_canonical)
     }
 }
 
+// An adopted quorum certificate is judged by the committee its block was
+// connected with (its parent's stake state), recorded and kept across a
+// restart; a certificate whose signers reach the quorum only under a later
+// stake state is refused.
+BOOST_AUTO_TEST_CASE(round_adoption_judged_by_recorded_committee)
+{
+    PosRoundCommitteesResetForTesting();
+    Committee c;
+    CBlockHeader header;
+    header.hashPrevBlock = Bytes(0x41);
+    header.nTime = 1234;
+    c.ctx.genesis = Params().GetConsensus().hashGenesisBlock;
+    c.ctx.block = header.GetHash();
+    // The committee E was connected with: seats 3, 1, 2, 1 (Q = 5).
+    PosRoundCommitteeRecord at_parent;
+    at_parent.height = (int)c.ctx.height;
+    at_parent.parent = c.ctx.parent;
+    at_parent.quorum = c.ctx.quorum;
+    at_parent.bls = c.rc.bls;
+    at_parent.seats = c.rc.seats;
+    // A later stake state gives member 3 a second seat: members 0 and 3 then hold 5.
+    PosRoundCommitteeRecord later = at_parent;
+    later.seats = {3, 1, 2, 2};
+    later.quorum = PosPublicQuorum(8);
+    std::string reason;
+    // Honest: Q under the parent's state. Accepted by the record.
+    header.proof.solution = BuildPosRoundCertSolution(c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2}), 4);
+    BOOST_CHECK_EQUAL(PosVerifyAdoptedRoundCertificate(header, at_parent, reason), 5);
+    // Q only under the later state: refused by the record, as the parent's state judges it.
+    Committee y = c;
+    y.rc.seats = later.seats;
+    PosRoundCert late = y.Cert(PosRoundCertForm::QUORUM, 2, {0, 3});
+    header.proof.solution = BuildPosRoundCertSolution(late, 4);
+    BOOST_CHECK_EQUAL(PosVerifyAdoptedRoundCertificate(header, later, reason), 5);
+    BOOST_CHECK_EQUAL(PosVerifyAdoptedRoundCertificate(header, at_parent, reason), -1);
+    BOOST_CHECK_EQUAL(reason, "bad-posround-seats-mismatch");
+    late.seats = 4;
+    header.proof.solution = BuildPosRoundCertSolution(late, 4);
+    BOOST_CHECK_EQUAL(PosVerifyAdoptedRoundCertificate(header, at_parent, reason), -1);
+    BOOST_CHECK_EQUAL(reason, "bad-posround-quorum");
+    // An escape form is never adopted this way.
+    header.proof.solution = BuildPosRoundCertSolution(c.Cert(PosRoundCertForm::ESCAPE, 0, {0, 2}), 4);
+    BOOST_CHECK_EQUAL(PosVerifyAdoptedRoundCertificate(header, at_parent, reason), -1);
+
+    // The record: kept across a restart (memory dropped, the file read again),
+    // forgotten on adoption, and pruned once far below a newer entry.
+    const uint256 e = c.ctx.block;
+    BOOST_CHECK(!PosRoundCommitteeOf(e));
+    PosRecordRoundCommittee(e, at_parent);
+    PosRoundCommitteesResetForTesting();
+    const std::optional<PosRoundCommitteeRecord> back = PosRoundCommitteeOf(e);
+    BOOST_REQUIRE(back);
+    BOOST_CHECK(back->bls == at_parent.bls && back->seats == at_parent.seats && back->quorum == at_parent.quorum &&
+                back->parent == at_parent.parent && back->height == at_parent.height);
+    PosForgetRoundCommittee(e);
+    PosRoundCommitteesResetForTesting();
+    BOOST_CHECK(!PosRoundCommitteeOf(e));
+    PosRecordRoundCommittee(e, at_parent);
+    PosRoundCommitteeRecord far = at_parent;
+    far.height = at_parent.height + 1441;
+    PosRecordRoundCommittee(Bytes(0x55), far);
+    BOOST_CHECK(!PosRoundCommitteeOf(e));
+    BOOST_CHECK(PosRoundCommitteeOf(Bytes(0x55)));
+    PosRecordRoundCommittee(Bytes(0x56), far);
+    BOOST_CHECK(PosRoundCommitteeOf(Bytes(0x55)));
+    PosForgetRoundCommittee(Bytes(0x55));
+    PosForgetRoundCommittee(Bytes(0x56));
+    PosRoundCommitteesResetForTesting();
+}
+
 // The registry-bound verifier derives the committee, its seats and its quorum
 // from the parent's stake state, as ConnectBlock and the certificate message do.
 BOOST_AUTO_TEST_CASE(round_certificate_verified_against_registry)

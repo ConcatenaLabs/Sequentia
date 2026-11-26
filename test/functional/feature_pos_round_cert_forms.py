@@ -242,6 +242,7 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
             for node in (held, strict):
                 assert_equal(node.submitblock(raw), None)
         assert_equal(held.getblockcount(), N - 1)
+        self.wait_until(lambda: sum(wallet.getbalance().values()) > 0, timeout=30)
 
         self.log.info("At N: a quorum form connects and is certified; an escape form is refused")
         b, b_raw = self.produce()
@@ -277,7 +278,12 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         self.log.info("At N + 1, three parent blocks on: an escape form signed by every seat")
         b_anchor = held.getblockheader(b)["anchorheight"]
         self.advance_parent(3)
+        # E carries a stake registration, so the stake state E leaves is not the
+        # one its committee signed under: an adoption must be judged by E's parent's.
+        staker = wallet.getaddressinfo(wallet.getnewaddress())["pubkey"]
+        stake_txid = wallet.registerstake(staker, Decimal("0.1"))["txid"]
         e, e_raw = self.produce()
+        assert stake_txid in [tx for tx in producer.getblock(e)["tx"]], "the registration is not in E"
         esc_e = self.sign(e_raw, "escape", 0, keys)
         q_e = self.sign(e_raw, "quorum", 1, signers)
         producer.reconsiderblock(e)
@@ -366,6 +372,10 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         assert_equal(self.header(held, e), (False, True, COMMITTEE))
         assert_equal(held.getblock(e, 0), esc_e["hex"])
         assert_equal(self.header(held, b), (True, True, 8))
+        # A restart between the escape connect and the adoption: the committee E
+        # was connected with is kept on disk, and the adoption is judged by it.
+        self.restart_node(2, extra_args=self.anchored_args(2, True))
+        assert_equal(self.header(held, e), (False, True, COMMITTEE))
         peer = held.add_p2p_connection(CertPeer())
         peer.send_message(msg_poscert(bytes.fromhex(q_e["header"])))
         self.wait_until(lambda: self.header(held, e) == (True, True, 8), timeout=30)

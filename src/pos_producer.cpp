@@ -2637,7 +2637,23 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
         // an escape certificate is uncertified, like a below-quorum one.
         std::string reason;
         PosRoundCertForm form{PosRoundCertForm::QUORUM};
-        const int seats = PosVerifyRoundCertificate(header, parent, reg, reason, &form);
+        int seats;
+        if (already_have) {
+            // A block this node holds: the certificate is checked against the
+            // committee of that block's parent state, recorded when the block
+            // was checked with its escape form, and against nothing else (the
+            // registry is the tip's by now). No record: nothing to judge it by.
+            const std::optional<PosRoundCommitteeRecord> record = PosRoundCommitteeOf(hash);
+            if (!record) return PosGossipAction::Ignore;
+            seats = PosVerifyAdoptedRoundCertificate(header, *record, reason);
+            if (seats < 0) return reason == "bad-posround-malformed" ? PosGossipAction::Invalid : PosGossipAction::Ignore;
+            height_out = height;
+            return PosGossipAction::Relay;
+        }
+        // A block not here yet: the registry is its parent's state only when
+        // that parent is the active tip.
+        if (!parent_is_tip) return PosGossipAction::Ignore;
+        seats = PosVerifyRoundCertificate(header, parent, reg, reason, &form);
         if (seats < 0) {
             if (reason == "bad-posround-malformed") return PosGossipAction::Invalid;
             if (parent_is_tip) {

@@ -1259,8 +1259,10 @@ int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* 
  *  form). Sets `form` when the certificate decodes. Returns the seat total, or
  *  -1 with `reason` set (bad-posround-malformed when it does not decode). */
 enum class PosRoundCertForm : uint8_t;
+struct PosRoundCommitteeRecord;
 int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
-                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form = nullptr);
+                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form = nullptr,
+                              PosRoundCommitteeRecord* committee_out = nullptr);
 
 /** Test bit i (LSB-first) of a signer bitfield. */
 bool PosBitfieldTest(const std::vector<unsigned char>& bitfield, size_t i);
@@ -1379,6 +1381,30 @@ struct PosRoundCertContext {
     int quorum{0};            //!< Q of the parent's stake state, in seats
     bool valve_eligible{false}; //!< the block may escape a stall (the caller has checked both Bitcoin conditions)
 };
+
+/** The committee a block was checked against at its parent's state: what an
+ *  adoption of a quorum certificate for that block is checked against later
+ *  (validation.cpp PosRecordRoundCommittee). */
+struct PosRoundCommitteeRecord {
+    int height{0};
+    uint256 parent;
+    int quorum{0};
+    std::vector<std::vector<unsigned char>> bls;
+    std::vector<int> seats;
+    SERIALIZE_METHODS(PosRoundCommitteeRecord, obj) { READWRITE(obj.height, obj.parent, obj.quorum, obj.bls, obj.seats); }
+};
+
+/** Record, look up and forget the committee an escape-form block at a
+ *  round-certificate height was connected with (persisted beside the block
+ *  index in posroundcommittees.dat). Defined in validation.cpp. */
+void PosRecordRoundCommittee(const uint256& block, const PosRoundCommitteeRecord& record);
+std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& block);
+void PosForgetRoundCommittee(const uint256& block);
+void PosRoundCommitteesResetForTesting();
+/** A quorum certificate offered for a block held with the escape form, checked
+ *  against the committee that block was connected with. Returns the seat
+ *  total, or -1 with `reason` set. Defined in validation.cpp. */
+int PosVerifyAdoptedRoundCertificate(const CBlockHeader& header, const PosRoundCommitteeRecord& record, std::string& reason);
 
 /** The certificate rule from the round-certificate height, for a decoded
  *  certificate against its committee. One encoding only: the leader signature
