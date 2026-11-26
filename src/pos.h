@@ -1369,7 +1369,9 @@ struct PosRoundCertContext {
 };
 
 /** The certificate rule from the round-certificate height, for a decoded
- *  certificate against its committee. The bitfield names members (no bit
+ *  certificate against its committee. One encoding only: the leader signature
+ *  is strict DER with a low S, and the bitfield is exactly ceil(members / 8)
+ *  bytes. The bitfield names members (no bit
  *  beyond the committee, no member without a registered key, no BLS key named
  *  twice); the stated seat total equals the seats they hold. The quorum form:
  *  that total is at least the quorum, and the aggregate verifies over the

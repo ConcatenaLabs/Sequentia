@@ -2975,6 +2975,16 @@ int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& 
                              const PosRoundCertContext& ctx, std::string& reason)
 {
     if (committee.bls.size() != committee.seats.size()) { reason = "bad-posround-committee"; return -1; }
+    // One encoding per certificate. The block hash leaves the certificate out,
+    // so every second encoding of a valid one would be another content id that
+    // costs each node a pairing and a relay. Checked before any pairing.
+    // The leader signature: strict DER with a low S (the legacy form takes any
+    // that CPubKey::Verify accepts, and keeps doing so).
+    if (!CheckSignatureEncoding(cert.leader_sig, SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S | SCRIPT_NO_SIGHASH_BYTE, nullptr)) {
+        reason = "bad-posround-leader-sig-noncanonical"; return -1;
+    }
+    // The bitfield: exactly one bit per member, rounded up to whole bytes.
+    if (cert.bitfield.size() != (committee.bls.size() + 7) / 8) { reason = "bad-posround-bitfield-length"; return -1; }
     std::vector<std::vector<unsigned char>> keys;
     std::set<std::vector<unsigned char>> named;
     int seats = 0;

@@ -17,6 +17,11 @@ are forced onto it over P2P, and each refusal is read from its log:
   * restarted with nothing scheduled, the same node refuses the round-bound
     copy and accepts the bitfield block at N, as it does today.
 
+The round-bound forms have one encoding each: at N a copy whose leader
+signature has a high S, or whose bitfield carries a trailing zero byte, is
+refused for that, before its aggregate is looked at. Below N the bitfield
+certificate keeps today's looseness: the same two variants are accepted.
+
 No engine produces the round-bound forms yet, so the aggregate here is the
 bitfield certificate's own: the point is which validator runs, and why each
 copy is refused.
@@ -37,7 +42,8 @@ from test_framework.script import CScript
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
-N = 4
+N = 5
+SECP256K1_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141
 
 
 def make_staker():
@@ -84,7 +90,36 @@ def block_from_hex(raw):
     return block
 
 
-def round_form_copy(block, round_number=0):
+def high_s(der):
+    """The same ECDSA signature with S replaced by n - S (valid, not low-S)."""
+    assert der[0] == 0x30
+    rlen = der[3]
+    r = der[4:4 + rlen]
+    slen = der[5 + rlen]
+    s = int.from_bytes(der[6 + rlen:6 + rlen + slen], "big")
+    hi = (SECP256K1_ORDER - s).to_bytes(32, "big").lstrip(b"\x00")
+    if hi[0] & 0x80:
+        hi = b"\x00" + hi
+    return bytes([0x30, 4 + len(r) + len(hi), 0x02, len(r)]) + r + bytes([0x02, len(hi)]) + hi
+
+
+def legacy_variant(block, highs=False, pad=False):
+    """The bitfield certificate with a high-S leader signature and/or a trailing
+    zero byte in its bitfield: the block hash is unchanged."""
+    leader_sig, agg, bitfield, seats = script_pushes(block.proof.solution)
+    if highs:
+        leader_sig = high_s(leader_sig)
+    if pad:
+        bitfield = bitfield + b"\x00"
+    hash_before = block.hash
+    # The legacy encoding: the bitfield is always a data push (never OP_1..OP_16).
+    block.proof.solution = bytes(CScript([leader_sig, agg, bitfield])) + push_minimal(seats)
+    block.rehash()
+    assert_equal(block.hash, hash_before)
+    return block
+
+
+def round_form_copy(block, round_number=0, highs=False, pad=False):
     """The block with its bitfield certificate <leader_sig> <agg> <bitfield> <seats>
     rewritten as the quorum form <leader_sig> <round> <agg> <bitfield> <seats>.
     The block hash does not commit to the solution, so the leader signature
@@ -92,6 +127,10 @@ def round_form_copy(block, round_number=0):
     precommit digest."""
     leader_sig, agg, bitfield, seats = script_pushes(block.proof.solution)
     assert_equal(len(agg), 96)
+    if highs:
+        leader_sig = high_s(leader_sig)
+    if pad:
+        bitfield = bitfield + b"\x00"
     hash_before = block.hash
     block.proof.solution = (push_minimal(leader_sig) + push_minimal(struct.pack("<I", round_number)) +
                             push_minimal(agg) + push_minimal(bitfield) + push_minimal(seats))
@@ -157,6 +196,8 @@ class PosRoundCertBoundaryTest(BitcoinTestFramework):
         peer = node.add_p2p_connection(P2PInterface())
         peer.send_message(msg_block(block))
         self.wait_until(lambda: node.getbestblockhash() == block.hash)
+        # The copy sent is the copy held, certificate and all.
+        assert_equal(node.getblock(block.hash, 0), block.serialize().hex())
         node.disconnect_p2ps()
 
     def run_test(self):
@@ -165,17 +206,25 @@ class PosRoundCertBoundaryTest(BitcoinTestFramework):
         assert_equal(producer.getblockcount(), N)
         blocks = [self.block(producer, h) for h in hashes]
 
-        self.log.info("Below N: the bitfield certificate is the rule")
-        for b in blocks[:N - 2]:
+        self.log.info("Below N: the bitfield certificate is the rule, with today's looseness")
+        for b in blocks[:N - 3]:
             self.accept(scheduled, b)
+        # Height N - 2 with a padded bitfield, height N - 1 with a high-S leader
+        # signature: both accepted, as today.
+        self.accept(scheduled, legacy_variant(self.block(producer, blocks[N - 3].hash), pad=True))
         below = blocks[N - 2]  # height N - 1
         self.refuse(scheduled, round_form_copy(self.block(producer, below.hash)), "block-proof-invalid")
-        self.accept(scheduled, below)
+        self.accept(scheduled, legacy_variant(self.block(producer, below.hash), highs=True))
         assert_equal(scheduled.getblockcount(), N - 1)
 
         self.log.info("At N: only a round-bound form, judged by the round-bound validator")
         at = blocks[N - 1]
         self.refuse(scheduled, at, "block-proof-invalid")
+        # One encoding: each variant is refused for itself, before the aggregate.
+        self.refuse(scheduled, round_form_copy(self.block(producer, at.hash), round_number=7, highs=True),
+                    "bad-posround-leader-sig-noncanonical")
+        self.refuse(scheduled, round_form_copy(self.block(producer, at.hash), round_number=7, pad=True),
+                    "bad-posround-bitfield-length")
         copy = round_form_copy(self.block(producer, at.hash), round_number=7)
         self.refuse(scheduled, copy, "bad-posround-agg-invalid")
         assert_equal(scheduled.getblockcount(), N - 1)

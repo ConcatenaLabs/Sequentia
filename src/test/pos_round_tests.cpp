@@ -28,6 +28,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -63,6 +64,47 @@ uint256 Sha(const std::vector<unsigned char>& b)
 }
 
 std::vector<unsigned char> Seed(unsigned char b) { return std::vector<unsigned char>(BLS_SK_SIZE, b); }
+
+//! A DER signature by a fixed leader key over `hash` (CKey::Sign gives low S).
+std::vector<unsigned char> LeaderSig(const uint256& hash)
+{
+    const std::vector<unsigned char> secret(32, 0x11);
+    CKey k;
+    k.Set(secret.begin(), secret.end(), true);
+    std::vector<unsigned char> sig;
+    assert(k.Sign(hash, sig));
+    return sig;
+}
+
+//! The same signature with S replaced by n - S: as valid for CPubKey::Verify,
+//! which normalises S, but not low-S.
+std::vector<unsigned char> HighS(const std::vector<unsigned char>& der)
+{
+    // 30 len 02 rlen r 02 slen s
+    const size_t rlen = der[3];
+    std::vector<unsigned char> r(der.begin() + 4, der.begin() + 4 + rlen);
+    const size_t slen = der[5 + rlen];
+    std::vector<unsigned char> s(der.begin() + 6 + rlen, der.begin() + 6 + rlen + slen);
+    while (!s.empty() && s[0] == 0) s.erase(s.begin());
+    std::vector<unsigned char> s32(32 - s.size(), 0);
+    s32.insert(s32.end(), s.begin(), s.end());
+    const std::vector<unsigned char> n = ParseHex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    std::vector<unsigned char> hi(32);
+    int borrow = 0;
+    for (int i = 31; i >= 0; --i) {
+        int d = (int)n[i] - (int)s32[i] - borrow;
+        borrow = d < 0;
+        hi[i] = (unsigned char)(d + (borrow ? 256 : 0));
+    }
+    while (hi.size() > 1 && hi[0] == 0 && !(hi[1] & 0x80)) hi.erase(hi.begin());
+    if (hi[0] & 0x80) hi.insert(hi.begin(), 0);
+    std::vector<unsigned char> out{0x30, (unsigned char)(4 + r.size() + hi.size()), 0x02, (unsigned char)r.size()};
+    out.insert(out.end(), r.begin(), r.end());
+    out.push_back(0x02);
+    out.push_back((unsigned char)hi.size());
+    out.insert(out.end(), hi.begin(), hi.end());
+    return out;
+}
 
 //! A committee of four members holding 3, 1, 2 and 1 seats (7 seats, Q = 5),
 //! with real BLS keys, and the block a certificate is checked for.
@@ -101,7 +143,7 @@ struct Committee {
     {
         PosRoundCert c;
         c.form = form;
-        c.leader_sig = std::vector<unsigned char>(71, 0x30);
+        c.leader_sig = LeaderSig(ctx.block);
         c.round = round;
         c.agg_sig = form == PosRoundCertForm::QUORUM ? Agg(who, Precommit(round), BlsDomain::PRECOMMIT)
                                                      : Agg(who, Valve(), BlsDomain::VALVE);
@@ -399,15 +441,63 @@ BOOST_AUTO_TEST_CASE(round_certificate_validity)
         x.seats = 4;
         BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-seats-mismatch");
     }
-    // A phantom bit (member 5 of a four-member committee), in the last byte or
-    // a later one.
+    // A phantom bit (member 5 of a four-member committee), in the last byte;
+    // a bit in a later byte makes the bitfield too long, which is refused first.
     {
         PosRoundCert x = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
         PosBitfieldSet(x.bitfield, 5);
         BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-bitfield-range");
         PosRoundCert y = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
         PosBitfieldSet(y.bitfield, 12);
-        BOOST_CHECK_EQUAL(c.Check(y), "bad-posround-bitfield-range");
+        BOOST_CHECK_EQUAL(c.Check(y), "bad-posround-bitfield-length");
+    }
+    // One encoding only. The bitfield is exactly ceil(members / 8) bytes: a
+    // trailing zero byte (the same signers) and a missing byte are refused, in
+    // both forms; at nine members two bytes are required.
+    for (const PosRoundCertForm f : {PosRoundCertForm::QUORUM, PosRoundCertForm::ESCAPE}) {
+        PosRoundCert x = c.Cert(f, 2, {0, 2});
+        BOOST_CHECK_EQUAL(x.bitfield.size(), 1U);
+        x.bitfield.push_back(0);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-bitfield-length");
+        x.bitfield = {};
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-bitfield-length");
+    }
+    {
+        Committee nine;
+        for (int i = 4; i < 9; ++i) {
+            nine.sks.push_back(Seed((unsigned char)(10 + i)));
+            nine.rc.bls.push_back(*BlsDerivePubKey(nine.sks.back()));
+            nine.rc.seats.push_back(1);
+        }
+        nine.ctx.quorum = PosPublicQuorum(12);
+        PosRoundCert x = nine.Cert(PosRoundCertForm::QUORUM, 2, {0, 1, 2, 3});
+        BOOST_REQUIRE_EQUAL(x.bitfield.size(), 1U);
+        BOOST_CHECK_EQUAL(nine.Check(x), "bad-posround-bitfield-length");
+        x.bitfield.push_back(0);
+        BOOST_CHECK_EQUAL(nine.Check(x), "ok:7");
+        x.bitfield.push_back(0);
+        BOOST_CHECK_EQUAL(nine.Check(x), "bad-posround-bitfield-length");
+    }
+    // The leader signature is strict DER with a low S: its high-S twin (which
+    // CPubKey::Verify accepts), a non-DER string, and a DER signature with a
+    // trailing byte are refused, in both forms, before any pairing.
+    for (const PosRoundCertForm f : {PosRoundCertForm::QUORUM, PosRoundCertForm::ESCAPE}) {
+        PosRoundCert x = c.Cert(f, 2, {0, 2});
+        const std::vector<unsigned char> low = x.leader_sig;
+        BOOST_CHECK(CPubKey::CheckLowS(low));
+        x.leader_sig = HighS(low);
+        BOOST_CHECK(!CPubKey::CheckLowS(x.leader_sig));
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-leader-sig-noncanonical");
+        x.leader_sig = std::vector<unsigned char>(71, 0x30);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-leader-sig-noncanonical");
+        x.leader_sig = low;
+        x.leader_sig.push_back(0x01);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-leader-sig-noncanonical");
+        // A garbage aggregate behind a non-canonical signature fails on the
+        // signature: no pairing is spent on it.
+        x.leader_sig = HighS(low);
+        x.agg_sig = std::vector<unsigned char>(96, 0);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-leader-sig-noncanonical");
     }
     // A duplicate bit: two members naming one BLS key would count its seats
     // twice for one signature.
@@ -537,9 +627,9 @@ BOOST_AUTO_TEST_CASE(round_certificate_verified_against_registry)
     const auto build = [&](PosRoundCertForm form, uint32_t round, int want_seats) {
         PosRoundCert cert;
         cert.form = form;
-        cert.leader_sig = std::vector<unsigned char>(70, 0x30);
+        cert.leader_sig = LeaderSig(hash);
         cert.round = round;
-        cert.bitfield = {0};
+        cert.bitfield.assign((committee.members.size() + 7) / 8, 0);
         std::vector<std::vector<unsigned char>> sigs;
         const uint256 digest = form == PosRoundCertForm::QUORUM ? PosPrecommitDigest(genesis, 50, parent_hash, round, hash)
                                                                 : PosValveDigest(genesis, hash);
@@ -573,6 +663,21 @@ BOOST_AUTO_TEST_CASE(round_certificate_verified_against_registry)
     header.proof.solution = BuildPosRoundCertSolution(build(PosRoundCertForm::QUORUM, 4, 1));
     BOOST_CHECK_EQUAL(PosVerifyRoundCertificate(header, &parent, reg, reason), -1);
     BOOST_CHECK_EQUAL(reason, "bad-posround-quorum");
+    // The bitfield certificate, at a height below the round forms, keeps its
+    // looseness: a trailing zero byte in its bitfield verifies as today.
+    {
+        CBlockHeader legacy = header;
+        std::vector<std::vector<unsigned char>> shares;
+        std::vector<unsigned char> bf((committee.members.size() + 7) / 8 + 1, 0);
+        int legacy_seats = 0;
+        for (size_t i = 0; i < committee.members.size() && legacy_seats < quorum; ++i) {
+            shares.push_back(*BlsSign(sk_of.at(reg.GetBls(committee.members[i])), Span<const unsigned char>(hash.begin(), 32)));
+            PosBitfieldSet(bf, i);
+            legacy_seats += committee.seats[i];
+        }
+        legacy.proof.solution = BuildPosBlsBitfieldSolution(HighS(LeaderSig(hash)), *BlsAggregate(shares), bf, legacy_seats);
+        BOOST_CHECK_EQUAL(PosVerifyBitfieldCertificate(legacy, &parent, reg, reason), legacy_seats);
+    }
     // A bitfield certificate is not a round form.
     header.proof.solution = BuildPosBlsBitfieldSolution(std::vector<unsigned char>(70, 0x30), std::vector<unsigned char>(96, 0), {1}, 1);
     BOOST_CHECK_EQUAL(PosVerifyRoundCertificate(header, &parent, reg, reason), -1);
@@ -695,6 +800,32 @@ BOOST_AUTO_TEST_CASE(round_certificate_activation_boundary)
         BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N, 0), N), 0);
         BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N, 1), N), 5);
         BOOST_CHECK_EQUAL(PosCertificateMembers(header_at(N, 2), N), 5);
+    }
+    // The legacy form keeps today's looseness: a high-S leader signature passes
+    // its header check below the height and when nothing is scheduled. (The
+    // round forms' high-S twin passes CheckProof too, as the leader's key did
+    // sign; it is refused with its own reason by the certificate rule, before
+    // any pairing: round_certificate_validity.)
+    {
+        g_pos_round_certs_height = N;
+        CBlockHeader h = header_at(N - 1, 0);
+        std::vector<std::vector<unsigned char>> pushes;
+        CScript::const_iterator pc = h.proof.solution.begin();
+        opcodetype op;
+        std::vector<unsigned char> data;
+        while (h.proof.solution.GetOp(pc, op, data)) pushes.push_back(data);
+        BOOST_REQUIRE_EQUAL(pushes.size(), 4U);
+        h.proof.solution = BuildPosBlsBitfieldSolution(HighS(pushes[0]), pushes[1], {0x05, 0x00}, 5);
+        BOOST_CHECK(CheckProof(h, params));
+        g_pos_round_certs_height = POS_ROUND_CERTS_NEVER;
+        BOOST_CHECK(CheckProof(h, params));
+        g_pos_round_certs_height = N;
+        CBlockHeader r = header_at(N, 1);
+        auto rc = ParsePosRoundCertSolution(r.proof.solution);
+        BOOST_REQUIRE(rc);
+        rc->leader_sig = HighS(rc->leader_sig);
+        r.proof.solution = BuildPosRoundCertSolution(*rc);
+        BOOST_CHECK(CheckProof(r, params));
     }
     // A leader signature over another block fails the round form too.
     {
