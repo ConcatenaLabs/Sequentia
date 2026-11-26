@@ -319,6 +319,67 @@ struct PosIndexState {
 using PosIndexJudge = std::function<PosIndexState(const uint256& hash, const uint256& parent)>;
 void PosSigningSetIndexJudge(PosIndexJudge judge);
 
+/** How two Bitcoin anchors stand to each other: comparable when one is an
+ *  ancestor of the other in Bitcoin's block tree (equal included), else
+ *  incomparable; unknown while the parent chain gives no answer. */
+enum class PosAnchorRelation { COMPARABLE, INCOMPARABLE, UNKNOWN };
+using PosAnchorRelate = std::function<PosAnchorRelation(uint32_t a_height, const uint256& a, uint32_t b_height, const uint256& b)>;
+
+/** R1's two tests, read through `reader` (the signing check's ancestor reader):
+ *  the higher anchor's chain holds the lower one at its height, or not. Equal
+ *  heights: comparable only when equal. UNKNOWN when the reader has no answer. */
+PosAnchorRelation PosAnchorsRelate(const PosAnchorAncestorReader& reader, uint32_t a_height, const uint256& a,
+                                   uint32_t b_height, const uint256& b);
+
+/** A block at one (height, parent) with its anchor and a round: a precommit
+ *  this member recorded, or a polka (prevotes of Q seats in one round for one
+ *  block) it holds. */
+struct PosRoundBlock {
+    uint256 block;
+    uint32_t anchor_height{0};
+    uint256 anchor_hash;
+    uint32_t round{0};
+};
+
+/** What the lock needs to know of one member at one (height, parent). */
+struct PosLockState {
+    std::vector<PosRoundBlock> precommits; //!< every precommit it recorded here (any number per block)
+    std::vector<PosRoundBlock> polkas;     //!< every polka it holds here
+    //! The blocks it signed at this height (precommitted or escape-signed),
+    //! with what its daemon says of their anchors now.
+    std::vector<std::pair<uint256, PosAnchorStanding>> signed_at_height;
+};
+
+enum class PosLockVerdict {
+    ALLOWED,
+    LOCKED,           //!< a block it precommitted binds it (`binding`, at `binding_round`)
+    UNDECIDED_ANCHOR, //!< a block it signed at this height has an anchor its daemon cannot judge (`binding`)
+    NO_POLKA,         //!< (precommit only) it holds no polka of this round for the block
+};
+struct PosLockAnswer {
+    PosLockVerdict verdict{PosLockVerdict::ALLOWED};
+    uint256 binding;
+    uint32_t binding_round{0};
+};
+
+/** The lock, as a pure predicate: whether a member in state `st` may prevote
+ *  `v` (its block and anchor) in round `r`. For every block u != v it
+ *  precommitted, with ru its last precommit round for u, one of:
+ *   (i)  u's and v's anchors are incomparable; or
+ *   (ii) it holds a polka of a round in [ru, r) for a block w != u comparable
+ *        with u;
+ *  and no block it signed at this height has an anchor its daemon cannot
+ *  judge. Nothing else releases it. An anchor relation the parent chain cannot
+ *  answer satisfies neither (i) nor (ii). A member whose record lost an entry
+ *  holds the stricter unknown lock instead; that, and the round engine that
+ *  calls this, are not built yet. */
+PosLockAnswer PosRoundLockAllows(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate);
+
+/** Whether a member may precommit `v` in round `r`: it holds a polka of round r
+ *  for v (never an older one), and the lock allows v in round r as for a prevote
+ *  (the lock is checked for the precommit as well). */
+PosLockAnswer PosRoundMayPrecommit(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate);
+
 /** The answer of the signing check. */
 struct PosSignCheck {
     bool ok{true};

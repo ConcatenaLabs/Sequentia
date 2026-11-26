@@ -952,5 +952,172 @@ BOOST_AUTO_TEST_CASE(round_record_damage_reports_header_or_not)
     PosSigningRecordResetForTesting();
 }
 
+namespace {
+// The model's blocks (FZ4_evidence/model_t1.cpp, sets b3 and b4): X and Y on
+// anchor a, Z on a' (a rival Bitcoin branch: incomparable with a), F on f (the
+// fork block below both: comparable with every anchor).
+const uint256 X = Bytes(0x10), Y = Bytes(0x20), Z = Bytes(0x30), F = Bytes(0x40);
+const uint256 A = Bytes(0xa0), A2 = Bytes(0xa2), FA = Bytes(0xaf);
+PosRoundBlock On(const uint256& block, uint32_t round)
+{
+    PosRoundBlock b;
+    b.block = block;
+    b.round = round;
+    b.anchor_height = block == F ? 100 : 101;
+    b.anchor_hash = block == F ? FA : block == Z ? A2 : A;
+    return b;
+}
+//! The tree: f at 100; a and a' its two children at 101.
+PosAnchorRelation ModelRelate(uint32_t ah, const uint256& a, uint32_t bh, const uint256& b)
+{
+    if (ah == bh) return a == b ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::INCOMPARABLE;
+    return PosAnchorRelation::COMPARABLE; // f is an ancestor of a and of a'
+}
+PosLockState Member(std::vector<PosRoundBlock> precommits, std::vector<PosRoundBlock> polkas)
+{
+    PosLockState st;
+    st.precommits = std::move(precommits);
+    st.polkas = std::move(polkas);
+    return st;
+}
+bool Allowed(const PosLockState& st, const PosRoundBlock& v, uint32_t r)
+{
+    return PosRoundLockAllows(st, v, r, ModelRelate).verdict == PosLockVerdict::ALLOWED;
+}
+bool MayPrecommit(const PosLockState& st, const PosRoundBlock& v, uint32_t r)
+{
+    return PosRoundMayPrecommit(st, v, r, ModelRelate).verdict == PosLockVerdict::ALLOWED;
+}
+} // namespace
+
+// The lock on the model's controls (run here from model_t1.cpp at K = 4, d = 0,
+// three rounds; each control's first counterexample trace). For each, the step
+// at which an honest member's vote is the violation is refused, and the
+// trace's legal steps before it are allowed.
+BOOST_AUTO_TEST_CASE(round_lock_refuses_the_model_violations)
+{
+    // Common prefix of every trace: in round 0 three members prevote X (a polka
+    // X@0) and precommit it (X certified in round 0).
+    const PosLockState fresh = Member({}, {});
+    BOOST_CHECK(Allowed(fresh, On(X, 0), 0));
+    BOOST_CHECK(MayPrecommit(Member({}, {On(X, 0)}), On(X, 0), 0));
+    const PosLockState locked_x = Member({On(X, 0)}, {On(X, 0)});
+
+    // "No lock" and "different anchor" (b3, 12 steps): in round 1 members
+    // locked on X@0 prevote F, which is comparable with X though its anchor
+    // differs. Nothing justifies it: the only polka is X's own.
+    {
+        const PosLockAnswer a = PosRoundLockAllows(locked_x, On(F, 1), 1, ModelRelate);
+        BOOST_CHECK(a.verdict == PosLockVerdict::LOCKED);
+        BOOST_CHECK(a.binding == X);
+        BOOST_CHECK_EQUAL(a.binding_round, 0u);
+        // Legal steps of the same trace: the unlocked member prevotes F in round
+        // 1, and on F's polka of round 1 precommits it; X again is always free.
+        BOOST_CHECK(Allowed(Member({}, {On(X, 0)}), On(F, 1), 1));
+        BOOST_CHECK(MayPrecommit(Member({}, {On(X, 0), On(F, 1)}), On(F, 1), 1));
+        BOOST_CHECK(Allowed(locked_x, On(X, 1), 1));
+        // The precommit of F by a locked member is refused too (R5).
+        BOOST_CHECK(PosRoundMayPrecommit(Member({On(X, 0)}, {On(X, 0), On(F, 1)}), On(F, 1), 1, ModelRelate).verdict ==
+                    PosLockVerdict::LOCKED);
+    }
+
+    // "Unlock by any polka" (b3, 15 steps): in round 1 a polka for Z (anchor a',
+    // incomparable with X) forms, and in round 2 members locked on X@0 prevote F
+    // on its strength. Z does not justify leaving X: it is not comparable with X.
+    {
+        const PosLockState st = Member({On(X, 0)}, {On(X, 0), On(Z, 1)});
+        BOOST_CHECK(Allowed(locked_x, On(Z, 1), 1));  // legal: Z is incomparable with X, (i)
+        const PosLockAnswer a = PosRoundLockAllows(st, On(F, 2), 2, ModelRelate);
+        BOOST_CHECK(a.verdict == PosLockVerdict::LOCKED);
+        BOOST_CHECK(a.binding == X);
+        BOOST_CHECK(Allowed(st, On(Z, 2), 2)); // Z itself is still free for it
+    }
+
+    // "Last lock only" (b4, 17 steps): members locked on X@0 prevote Z in round 1
+    // (legal, (i)), two precommit Z on its polka; in round 2 a member holding
+    // X@0 and Z@1 prevotes Y (anchor a, comparable with X). Its last lock, Z, is
+    // incomparable with Y, but its lock on X has no justification.
+    {
+        BOOST_CHECK(Allowed(locked_x, On(Z, 1), 1));
+        BOOST_CHECK(MayPrecommit(Member({On(X, 0)}, {On(X, 0), On(Z, 1)}), On(Z, 1), 1));
+        const PosLockState st = Member({On(X, 0), On(Z, 1)}, {On(X, 0), On(Z, 1)});
+        const PosLockAnswer a = PosRoundLockAllows(st, On(Y, 2), 2, ModelRelate);
+        BOOST_CHECK(a.verdict == PosLockVerdict::LOCKED);
+        BOOST_CHECK(a.binding == X);
+        // The unlocked member's prevote of Y in round 2 is legal.
+        BOOST_CHECK(Allowed(Member({}, {On(X, 0), On(Z, 1)}), On(Y, 2), 2));
+        // So is the prevote of Y by a member locked on Z alone: (i).
+        BOOST_CHECK(Allowed(Member({On(Z, 1)}, {On(X, 0), On(Z, 1)}), On(Y, 2), 2));
+    }
+
+    // "Older polka" (b3, 12 steps): a member precommits X in round 1 on the
+    // polka of round 0. A precommit needs a polka of its own round.
+    {
+        const PosLockState st = Member({}, {On(X, 0)});
+        const PosLockAnswer a = PosRoundMayPrecommit(st, On(X, 1), 1, ModelRelate);
+        BOOST_CHECK(a.verdict == PosLockVerdict::NO_POLKA);
+        BOOST_CHECK(MayPrecommit(st, On(X, 0), 0)); // the same polka in its own round
+        // And the trace's round-2 precommits of F on F's round-1 polka.
+        BOOST_CHECK(PosRoundMayPrecommit(Member({On(X, 1)}, {On(X, 0), On(F, 1)}), On(F, 2), 2, ModelRelate).verdict ==
+                    PosLockVerdict::NO_POLKA);
+    }
+}
+
+// The rest of the rule: the round range of (ii), its non-strict lower end,
+// several locks, the last precommit round per block, unknown relations, and the
+// undecided-anchor hold.
+BOOST_AUTO_TEST_CASE(round_lock_rule_edges)
+{
+    const PosLockState locked_x = Member({On(X, 1)}, {On(X, 1)});
+    // (ii): a polka for a block comparable with X, other than X, of a round in [1, r).
+    BOOST_CHECK(Allowed(Member({On(X, 1)}, {On(X, 1), On(Y, 2)}), On(F, 3), 3));
+    BOOST_CHECK(Allowed(Member({On(X, 1)}, {On(X, 1), On(F, 2)}), On(F, 3), 3));
+    // Non-strict: a polka of the lock's own round for another comparable block.
+    BOOST_CHECK(Allowed(Member({On(X, 1)}, {On(X, 1), On(Y, 1)}), On(Y, 2), 2));
+    // Not older than the lock, not of the current round or later.
+    BOOST_CHECK(!Allowed(Member({On(X, 1)}, {On(Y, 0), On(X, 1)}), On(Y, 2), 2));
+    BOOST_CHECK(!Allowed(Member({On(X, 1)}, {On(X, 1), On(Y, 2)}), On(Y, 2), 2));
+    BOOST_CHECK(!Allowed(Member({On(X, 1)}, {On(X, 1), On(Y, 3)}), On(Y, 2), 2));
+    // Not by a polka for X itself, nor for an incomparable block.
+    BOOST_CHECK(!Allowed(Member({On(X, 1)}, {On(X, 1), On(X, 2)}), On(Y, 3), 3));
+    BOOST_CHECK(!Allowed(Member({On(X, 1)}, {On(X, 1), On(Z, 2)}), On(Y, 3), 3));
+    // ru is the LAST precommit round for a block: X precommitted in rounds 1 and
+    // 3; a polka of round 2 does not free it.
+    BOOST_CHECK(!Allowed(Member({On(X, 1), On(X, 3)}, {On(Y, 2)}), On(Y, 4), 4));
+    BOOST_CHECK(Allowed(Member({On(X, 1), On(X, 3)}, {On(Y, 3)}), On(Y, 4), 4));
+    // Every lock is checked: X freed, Y not.
+    BOOST_CHECK(!Allowed(Member({On(X, 1), On(Y, 2)}, {On(Y, 2)}), On(F, 3), 3));
+    // An anchor relation the parent chain cannot answer frees nothing.
+    const PosAnchorRelate unknown = [](uint32_t, const uint256&, uint32_t, const uint256&) { return PosAnchorRelation::UNKNOWN; };
+    BOOST_CHECK(PosRoundLockAllows(Member({On(X, 1)}, {On(X, 1)}), On(Z, 2), 2, unknown).verdict == PosLockVerdict::LOCKED);
+    BOOST_CHECK(PosRoundLockAllows(Member({On(X, 1)}, {On(Y, 1)}), On(Y, 2), 2, unknown).verdict == PosLockVerdict::LOCKED);
+    BOOST_CHECK(PosRoundLockAllows(Member({}, {}), On(Z, 2), 2, unknown).verdict == PosLockVerdict::ALLOWED);
+    // The undecided-anchor hold: a block signed at this height whose anchor the
+    // daemon cannot judge holds every vote, the same block included.
+    PosLockState held = locked_x;
+    held.signed_at_height = {{X, PosAnchorStanding::STANDS}, {Z, PosAnchorStanding::UNDECIDED}};
+    const PosLockAnswer h = PosRoundLockAllows(held, On(X, 2), 2, ModelRelate);
+    BOOST_CHECK(h.verdict == PosLockVerdict::UNDECIDED_ANCHOR);
+    BOOST_CHECK(h.binding == Z);
+    held.signed_at_height = {{X, PosAnchorStanding::STANDS}, {Z, PosAnchorStanding::GONE}};
+    BOOST_CHECK(Allowed(held, On(X, 2), 2));
+    // A round at the top of the range.
+    BOOST_CHECK(Allowed(Member({On(X, 0xfffffffdu)}, {On(Y, 0xfffffffeu)}), On(Y, 0xffffffffu), 0xffffffffu));
+
+    // R1's two tests through an ancestor reader: a' and a above f; b at 102 above a.
+    const PosAnchorAncestorReader reader = [](uint32_t h, const uint256& hash, uint32_t at) -> std::optional<uint256> {
+        if (at == h) return hash;
+        if (hash == Bytes(0xb0) && h == 102 && at == 101) return A;
+        if ((hash == A || hash == A2 || hash == Bytes(0xb0)) && at == 100) return FA;
+        return std::nullopt;
+    };
+    BOOST_CHECK(PosAnchorsRelate(reader, 101, A, 101, A) == PosAnchorRelation::COMPARABLE);
+    BOOST_CHECK(PosAnchorsRelate(reader, 101, A, 101, A2) == PosAnchorRelation::INCOMPARABLE);
+    BOOST_CHECK(PosAnchorsRelate(reader, 102, Bytes(0xb0), 101, A) == PosAnchorRelation::COMPARABLE);
+    BOOST_CHECK(PosAnchorsRelate(reader, 101, A2, 102, Bytes(0xb0)) == PosAnchorRelation::INCOMPARABLE);
+    BOOST_CHECK(PosAnchorsRelate(reader, 100, FA, 101, A2) == PosAnchorRelation::COMPARABLE);
+    BOOST_CHECK(PosAnchorsRelate(reader, 99, Bytes(0x99), 101, A) == PosAnchorRelation::UNKNOWN);
+    BOOST_CHECK(PosAnchorsRelate(nullptr, 100, FA, 101, A) == PosAnchorRelation::UNKNOWN);
+}
 
 BOOST_AUTO_TEST_SUITE_END()

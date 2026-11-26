@@ -919,6 +919,71 @@ std::vector<PosSigningDamage> PosSigningRecordDamage()
     return g_damage;
 }
 
+PosAnchorRelation PosAnchorsRelate(const PosAnchorAncestorReader& reader, uint32_t a_height, const uint256& a,
+                                   uint32_t b_height, const uint256& b)
+{
+    if (a_height == b_height) return a == b ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::INCOMPARABLE;
+    if (!reader) return PosAnchorRelation::UNKNOWN;
+    const bool a_higher = a_height > b_height;
+    const std::optional<uint256> at = a_higher ? reader(a_height, a, b_height) : reader(b_height, b, a_height);
+    if (!at) return PosAnchorRelation::UNKNOWN;
+    return *at == (a_higher ? b : a) ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::INCOMPARABLE;
+}
+
+PosLockAnswer PosRoundLockAllows(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate)
+{
+    PosLockAnswer out;
+    for (const auto& [block, standing] : st.signed_at_height) {
+        if (standing == PosAnchorStanding::UNDECIDED) {
+            out.verdict = PosLockVerdict::UNDECIDED_ANCHOR;
+            out.binding = block;
+            return out;
+        }
+    }
+    const auto rel = [&](const PosRoundBlock& x, const PosRoundBlock& y) {
+        return relate(x.anchor_height, x.anchor_hash, y.anchor_height, y.anchor_hash);
+    };
+    // ru: the last round each block was precommitted in.
+    std::map<uint256, const PosRoundBlock*> last;
+    for (const PosRoundBlock& p : st.precommits) {
+        auto [it, fresh] = last.emplace(p.block, &p);
+        if (!fresh && p.round > it->second->round) it->second = &p;
+    }
+    for (const auto& [block, u] : last) {
+        if (block == v.block) continue;
+        if (rel(*u, v) == PosAnchorRelation::INCOMPARABLE) continue; // (i)
+        bool justified = false;                                      // (ii)
+        for (const PosRoundBlock& w : st.polkas) {
+            if (w.round < u->round || w.round >= r || w.block == u->block) continue;
+            if (rel(w, *u) == PosAnchorRelation::COMPARABLE) {
+                justified = true;
+                break;
+            }
+        }
+        if (!justified) {
+            out.verdict = PosLockVerdict::LOCKED;
+            out.binding = u->block;
+            out.binding_round = u->round;
+            return out;
+        }
+    }
+    return out;
+}
+
+PosLockAnswer PosRoundMayPrecommit(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate)
+{
+    bool polka = false;
+    for (const PosRoundBlock& w : st.polkas) polka |= w.block == v.block && w.round == r;
+    if (!polka) {
+        PosLockAnswer out;
+        out.verdict = PosLockVerdict::NO_POLKA;
+        out.binding = v.block;
+        out.binding_round = r;
+        return out;
+    }
+    return PosRoundLockAllows(st, v, r, relate);
+}
+
 PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int height, std::vector<CPubKey> signers)
 {
     PosSigningEntry e;
