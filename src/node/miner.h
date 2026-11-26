@@ -206,6 +206,12 @@ public:
      *  that staker's slot. */
     std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, std::chrono::seconds min_tx_age = std::chrono::seconds(0), DynaFedParamEntry* = nullptr, const std::vector<CScript>* commit_scripts = nullptr, const CPubKey* pos_proposer = nullptr, const std::vector<unsigned char>* pos_vrf_proof = nullptr, const std::vector<CPubKey>* pos_vrf_committee = nullptr);
 
+    /** SEQUENTIA: the transactions this assembler would select for a block on
+     *  the active tip, in template order, as CreateNewBlock selects them, at the
+     *  tip's own anchor: no Bitcoin daemon, coinbase, signing or block validity
+     *  test. For the per-tip offer of bitcoin-payment claims (net_processing). */
+    std::vector<CTransactionRef> SelectForOffer();
+
     inline static std::optional<int64_t> m_last_block_num_txs{};
     inline static std::optional<int64_t> m_last_block_weight{};
 
@@ -213,6 +219,9 @@ private:
     // utility functions
     /** Clear the block's state and prepare for assembling a new block */
     void resetBlock();
+    /** SEQUENTIA: the selection's state and the reserved weight; see miner.cpp. */
+    bool PrepareSelection(const CBlockIndex* pindexPrev, CBlock& block, DynaFedParamEntry* proposed_entry)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Add a tx to the block */
     void AddToBlock(CTxMemPool::txiter iter);
 

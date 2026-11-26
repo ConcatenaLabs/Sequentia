@@ -22,6 +22,7 @@ from decimal import Decimal
 import re
 
 from feature_btc_payment_proof import BtcPaymentProofTest, SIGHASH_DEFAULT, TaprootSignatureHash, sign_schnorr, scriptnum
+from test_framework.script import CScript, OP_CHECKMULTISIG
 from test_framework.address import program_to_witness
 from test_framework.messages import tx_from_hex
 from test_framework.authproxy import JSONRPCException
@@ -73,11 +74,12 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             only = os.environ.get("BTCPAY_CASES")
             for name in only.split(",") if only else [
                     "reattached_claim_is_announced", "missed_claim_is_offered_again", "offered_after_a_lowered_tip",
-                    "variants_follow_the_schedule", "more_claims_than_one_tip_offers", "byte_bound_per_tip",
+                    "variants_follow_the_schedule",
                     "offered_after_a_restart", "lagging_producer_offered_after_it_catches_up",
                     "bitcoin_returns_to_the_first_branch", "unmineable_package_never_offered",
                     "repooled_claims_do_not_jump_the_queue", "holders_offer_on_the_same_tips",
-                    "map_follows_the_mempool", "tracked_set_keeps_the_best"]:
+                    "map_follows_the_mempool", "unmineable_claims_displace_nothing", "sigops_package_not_offered",
+                    "offered_once_the_template_holds_it"]:
                 self.step(name)
                 getattr(self, name)()
         finally:
@@ -180,14 +182,20 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         return int(txid[-2:], 16) % 8
 
     def offer_lines(self, node, since=0):
-        """Node's per-tip offer log lines after `since` of them: (tip, offered, pooled, waiting, never)."""
+        """Node's per-tip offer lines after `since` of them: (tip, offered, transactions, due, tracked, selected)."""
         out = []
         for line in self.debug_lines(node, "offered again to peers")[since:]:
-            m = re.search(r"tip (\d+): (\d+) claim\(s\) offered.*?; \d+ due, (\d+) pooled; (\d+) waiting for room, "
-                          r"(\d+) larger than a block", line)
+            m = re.search(r"tip (\d+): (\d+) claim\(s\) offered again to peers \((\d+) transaction\(s\)\); (\d+) due, "
+                          r"(\d+) tracked; the selection holds (\d+)", line)
             if m:
                 out.append(tuple(int(x) for x in m.groups()))
         return out
+
+    def offered_at(self, node, height, txid):
+        return bool(self.debug_lines(node, "tip %d: claim %s offered again" % (height, txid)))
+
+    def announced_at(self, node, height, txid):
+        return bool(self.debug_lines(node, "tip %d: %s announced" % (height, txid)))
 
     def empty_block_on(self, i):
         node = self.nodes[i]
@@ -328,35 +336,6 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         watcher.announced.clear()
         return got
 
-    def more_claims_than_one_tip_offers(self):
-        """250 claims left out, more than one template holds: at the first tip the best-ranked that fit are offered
-        and the rest wait, still due; every claim is offered within the first three tips. Counted from the node's
-        own log and from what a peer is sent."""
-        n0 = self.nodes[0]
-        self.disconnect_nodes(0, 2)
-        claims = self.many_claims(250)
-        for c in claims:
-            n0.sendrawtransaction(c.serialize().hex())
-        wanted = {c.getwtxid() for c in claims}
-        watcher = n0.add_p2p_connection(InvWatcher())
-        since = len(self.offer_lines(n0))
-        self.empty_block_on(0)
-        self.wait_for(lambda: len(self.offer_lines(n0, since)) >= 1, "the tip's offer line")
-        tip, offered, pooled, waiting, never = self.offer_lines(n0, since)[0]
-        self.log.info("    tip %d: %d offered, %d waiting for room, of %d pooled", tip, offered, waiting, pooled)
-        assert_equal((pooled, offered + waiting, never), (250, 250, 0))
-        for _ in range(2):
-            self.empty_block_on(0)
-        self.wait_for(lambda: wanted <= set(watcher.announced), "every claim announced to the peer within 3 tips",
-                      timeout=240)
-        self.log.info("    per tip: %s", self.offer_lines(n0, since))
-        watcher.peer_disconnect()
-        self.connect_nodes(0, 2)
-        for _ in range(4):
-            self.mine(1)
-            self.sync_blocks()
-        self.results.append((self.current, "250 claims over one template: every one offered within 3 tips"))
-
     def big_child(self, parent, vout, outputs, fee):
         tx = self.child_of(parent, vout, fee)
         asset = tx.vout[0].nAsset
@@ -367,53 +346,6 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
         tx.rehash()
         return tx
-
-    def byte_bound_per_tip(self):
-        """KR155 4, RV110 6: two claims whose packages each take most of a block: the first goes, the second does not
-        fit in what is left and waits for the next tip."""
-        n0 = self.nodes[0]
-        self.disconnect_nodes(0, 2)
-        locks = [self.fresh_lock() for _ in range(2)]
-        pays = [self.pay(lk["addr"], lk["amount"]) for lk in locks]
-        bh = self.btc_mine(1)[0]
-        self.mine_anchored(self.btc_rpc().getblockheader(bh)["height"])
-        packages = []
-        for lk, txid, fee, child_fee in zip(locks, pays, (9000, 5000), (300000, 200000)):
-            claim = self.claim(lk, self.proof_for(txid, lk["C"], bh)["record"], self.vout_paying(txid, lk["addr"], bh),
-                               fee=fee, out_spk=OP_TRUE_WSH)
-            child = self.big_child(claim, 0, 1050, child_fee)
-            n0.sendrawtransaction(claim.serialize().hex())
-            n0.sendrawtransaction(child.serialize().hex())
-            packages.append((claim.getwtxid(), child.getwtxid()))
-            self.log.info("    package of %d vB", claim.get_vsize() + child.get_vsize())
-        txids = [[self.txid_of(n0, w) for w in pkg] for pkg in packages]
-        phases = [self.phase(txids[i][0]) for i in (0, 1)]
-        rows = []
-        for k in range(1, 11):
-            self.empty_block_on(0)
-            h = n0.getblockcount()
-            due = [k <= 2 or (h + p) % 8 == 0 for p in phases]
-            self.wait_for(lambda: self.debug_lines(n0, "BtcPayment: tip %d: " % h), "the tip's offer")
-            time.sleep(0.5)
-            said = lambda t: bool(self.debug_lines(n0, "tip %d: %s announced" % (h, t)))
-            rows.append((k, due, said(txids[0][1]), said(txids[1][1])))
-            if rows[-1][3]:
-                break
-        self.log.info("    tip, (claim 1 due, claim 2 due), child 1 offered, child 2 offered: %s", rows)
-        # Each child goes only with its claim due. Where both are due, the better child takes the room and the other
-        # waits; the other goes at the first tip its claim is due without the better one.
-        for k, due, c1, c2 in rows:
-            assert c1 == due[0], rows
-            if due[0] and due[1]:
-                assert not c2, rows
-            elif due[1]:
-                assert c2, rows
-        assert rows[-1][3] or phases[0] == phases[1], rows
-        self.connect_nodes(0, 2)
-        for _ in range(3):
-            self.mine(1)
-            self.sync_blocks()
-        self.results.append((self.current, "one template per tip: %s" % rows))
 
     def offered_after_a_restart(self):
         """A claim loaded from mempool.dat at a restart is offered at the first tip that leaves it out."""
@@ -521,7 +453,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             out |= set(node.getblock(node.getblockhash(x))["tx"])
         return out
 
-    def big_parent(self, target_weight=(392_500, 399_000)):
+    def big_parent(self, target_weight=(392_500, 399_000), fee=400_000):
         """An unconfirmed transaction of many OP_TRUE_WSH outputs whose weight lies in `target_weight`: standard
         (under 400,000) yet above what the block template holds. It spends an OP_TRUE_WSH coin, not a wallet's, so
         a restart without the mempool forgets it."""
@@ -532,7 +464,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         xt = tx_from_hex(n0.getrawtransaction(x_txid))
         xn = [i for i, o in enumerate(xt.vout) if o.scriptPubKey == OP_TRUE_WSH][0]
         value, asset = xt.vout[xn].nValue.getAmount(), xt.vout[xn].nAsset
-        n, fee, each = 1240, 400_000, 1000
+        n, each = 1240, 1000
         for _ in range(20):
             tx = CTransaction()
             tx.nVersion = 2
@@ -552,19 +484,24 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
 
     def claim_with_extra_input(self, lock, record, vout, extra_tx, extra_n, fee):
         """A claim of `lock` that also spends output `extra_n` (an OP_TRUE_WSH) of `extra_tx`."""
+        return self.claim_with_extra_inputs(lock, record, vout, [(extra_tx, extra_n)], fee)
+
+    def claim_with_extra_inputs(self, lock, record, vout, extras, fee):
+        """A claim of `lock` that also spends each (tx, n) in `extras`, all OP_TRUE_WSH outputs; their value goes to
+        outputs of their own asset."""
         tx = self.claim(lock, record, vout, fee=fee, out_spk=OP_TRUE_WSH)
-        extra_tx.rehash()
-        tx.vin.append(CTxIn(COutPoint(int(extra_tx.hash, 16), extra_n), nSequence=0xfffffffd))
-        # The extra coin's value goes to an output of its own asset.
-        extra_value = extra_tx.vout[extra_n].nValue.getAmount()
-        tx.vout.insert(1, CTxOut(CTxOutValue(extra_value), OP_TRUE_WSH, extra_tx.vout[extra_n].nAsset))
+        spent = [lock["txout"]]
+        for extra_tx, extra_n in extras:
+            extra_tx.rehash()
+            tx.vin.append(CTxIn(COutPoint(int(extra_tx.hash, 16), extra_n), nSequence=0xfffffffd))
+            tx.vout.insert(1, CTxOut(CTxOutValue(extra_tx.vout[extra_n].nValue.getAmount()), OP_TRUE_WSH,
+                                     extra_tx.vout[extra_n].nAsset))
+            w = CTxInWitness()
+            w.scriptWitness.stack = [b"\x51"]
+            tx.wit.vtxinwit.append(w)
+            spent.append(extra_tx.vout[extra_n])
         tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
-        w = CTxInWitness()
-        w.scriptWitness.stack = [b"\x51"]
-        tx.wit.vtxinwit.append(w)
-        tap, script = lock["tap"], lock["claim"]
-        sighash = TaprootSignatureHash(tx, [lock["txout"], extra_tx.vout[extra_n]], SIGHASH_DEFAULT, self.genesis, 0,
-                                       scriptpath=True, script=script)
+        sighash = TaprootSignatureHash(tx, spent, SIGHASH_DEFAULT, self.genesis, 0, scriptpath=True, script=lock["claim"])
         tx.wit.vtxinwit[0].scriptWitness.stack[-3] = sign_schnorr(lock["sk_b"], sighash)
         tx.rehash()
         return tx
@@ -601,8 +538,6 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             seen |= self.watch_tip(watcher, wanted, quiet=8)
         assert heavy.getwtxid() not in seen and parent.getwtxid() not in seen, seen
         assert cb.getwtxid() in seen
-        lines = self.offer_lines(n0, since)
-        assert all(x[4] >= 1 for x in lines), lines
         watcher.peer_disconnect()
         self.connect_nodes(0, 2)
         self.results.append((self.current, "parent of %d weight: its claim never offered; the other claim offered" % w))
@@ -652,13 +587,12 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             self.empty_block_on(0)
             h = n0.getblockcount()
             self.wait_for(lambda: len(self.offer_lines(n0, since)) >= 1, "the tip's offer line")
-            tip, offered, pooled, waiting, never = self.offer_lines(n0, since)[0]
             due = k <= 2 or (h + phase) % 8 == 0
-            said = "tip %d: claim %s offered again" % (h, honest.hash)
-            got.append((k, due, bool(self.debug_lines(n0, said)), never))
-        self.log.info("    tip, honest due, honest offered, packages larger than a block: %s", got)
-        assert all(offered == due for k, due, offered, never in got), got
-        assert all(never >= 1 for k, due, offered, never in got), got
+            children = any(self.announced_at(n0, h, ch.hash) for c, ch in attackers)
+            got.append((k, due, self.offered_at(n0, h, honest.hash), children))
+        self.log.info("    tip, honest due, honest offered, a heavy child announced: %s", got)
+        assert all(offered == due for k, due, offered, children in got), got
+        assert not any(children for k, due, offered, children in got), got
         self.connect_nodes(0, 2)
         self.results.append((self.current, "honest claim offered at every tip it was due: %s" % got))
         self.clear_unmineable(None)
@@ -744,56 +678,216 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         since = len(self.offer_lines(n0))
         self.empty_block_on(0)
         self.wait_for(lambda: len(self.offer_lines(n0, since)) >= 1, "offer line")
-        assert_equal(self.offer_lines(n0, since)[0][2], 1)
+        assert_equal(self.offer_lines(n0, since)[0][4], 1)
         n0.sendrawtransaction(light.serialize().hex())  # a lighter proof of the same txid replaces it
         assert_equal(n0.getmempoolentry(light.hash)["wtxid"], light.getwtxid())
         since = len(self.offer_lines(n0))
         self.empty_block_on(0)
         self.wait_for(lambda: len(self.offer_lines(n0, since)) >= 1, "offer line")
-        assert_equal(self.offer_lines(n0, since)[0][2], 1)
+        assert_equal(self.offer_lines(n0, since)[0][4], 1)
         blk = self.mine(1)[0]
         assert light.hash in n0.getblock(blk)["tx"]
         since = len(self.offer_lines(n0))
         self.empty_block_on(0)
         time.sleep(2)
-        assert all(x[2] == 0 for x in self.offer_lines(n0, since)), self.offer_lines(n0, since)
+        assert all(x[4] == 0 for x in self.offer_lines(n0, since)), self.offer_lines(n0, since)
         self.connect_nodes(0, 2)
         self.sync_blocks()
         self.results.append((self.current, "one entry through a replacement; none once mined"))
 
-    def tracked_set_keeps_the_best(self):
-        """A3b: at most -btcpayreoffertracked claims are tracked for the offer; a newcomer ranking above the lowest
-        takes its place, one ranking below every tracked claim is not tracked."""
+
+    def op_true_coins(self, n, amount=1):
+        """n confirmed OP_TRUE_WSH coins of the traded asset: (tx, output index) each."""
         n0 = self.nodes[0]
-        self.restart_node(0, self.seq_args(["-btcpayreoffertracked=3"]))
-        n0.loadwallet("w")
-        n0.setfeeexchangerates(self.nodes[2].getfeeexchangerates())
-        self.connect_nodes(0, 1)
-        locks = [self.fresh_lock() for _ in range(5)]
-        paid = self.paid_claims(locks, [6000, 9000, 12000, 3000, 15000])
-        claims = [c for c, rec, v in paid]
-        for c in claims:
-            n0.sendrawtransaction(c.serialize().hex())
-        assert self.debug_lines(n0, "claim %s not tracked for the per-tip offer" % claims[3].hash), "3000 was tracked"
-        assert self.debug_lines(n0, "claim %s (" % claims[0].hash), "6000 was not dropped"
-        since = len(self.offer_lines(n0))
-        self.empty_block_on(0)
-        h = n0.getblockcount()
-        self.wait_for(lambda: len(self.offer_lines(n0, since)) >= 1, "the tip's offer line")
-        time.sleep(0.5)
-        offered = [i for i, c in enumerate(claims) if self.debug_lines(n0, "tip %d: claim %s offered again" % (h, c.hash))]
-        self.log.info("    tracked and offered: fees %s", [[6000, 9000, 12000, 3000, 15000][i] for i in offered])
-        assert_equal(offered, [1, 2, 4])
-        self.restart_node(0, self.seq_args())
+        addr = program_to_witness(0, hashlib.sha256(b"\x51").digest())
+        txids = [n0.sendtoaddress(address=addr, amount=amount, assetlabel=self.asset, fee_asset_label=self.asset)
+                 for _ in range(n)]
+        self.mine(1)
+        out = []
+        for t in txids:
+            tx = tx_from_hex(n0.getrawtransaction(t))
+            tx.rehash()
+            out.append((tx, [i for i, o in enumerate(tx.vout) if o.scriptPubKey == OP_TRUE_WSH][0]))
+        return out
+
+    def unmineable_claims_displace_nothing(self):
+        """A4, RV110's probe "tracked": a parent too heavy for any template with three claims on it, naming a fee
+        it never pays, displaces nothing: the honest claim is offered at every tip it is due. (On 0b1e6023ef's
+        binary, run with BTCPAY_EXTRA_ARGS=-btcpayreoffertracked=3, the honest claim was pushed out of the tracked set.)"""
+        n0 = self.nodes[0]
+        extra = [a for a in os.environ.get("BTCPAY_EXTRA_ARGS", "").split(",") if a]
+        self.restart_node(0, self.seq_args(extra))
         n0.loadwallet("w")
         n0.setfeeexchangerates(self.nodes[2].getfeeexchangerates())
         self.connect_nodes(0, 1)
         self.connect_nodes(2, 0)
-        self.connect_nodes(3, 2) if len(self.nodes) > 3 else None
+        locks = [self.fresh_lock() for _ in range(4)]
+        paid = self.paid_claims(locks, [6000, 9000, 9000, 9000])
+        honest = paid[0][0]
+        parent, parent_txid, w = self.big_parent(fee=5_000_000)  # mines a block for its own funding coin
+        n0.sendrawtransaction(honest.serialize().hex())
+        heavy = [self.claim_with_extra_input(locks[i], paid[i][1], paid[i][2], parent, i - 1, 9000) for i in (1, 2, 3)]
+        for c in heavy:
+            n0.sendrawtransaction(c.serialize().hex())
+        phase = self.phase(honest.hash)
+        got = []
+        for k in range(1, 5):
+            self.empty_block_on(0)
+            h = n0.getblockcount()
+            self.wait_for(lambda: self.debug_lines(n0, "BtcPayment: tip %d: " % h), "the tip's offer")
+            due = k <= 2 or (h + phase) % 8 == 0
+            got.append((k, due, self.offered_at(n0, h, honest.hash),
+                        any(self.offered_at(n0, h, c.hash) for c in heavy)))
+        self.log.info("    tip, honest due, honest offered, a heavy claim offered: %s", got)
+        assert all(offered == due for k, due, offered, x in got), got
+        assert not any(x for k, due, offered, x in got), got
+        self.results.append((self.current, "parent of %d weight and 3 claims on it: honest offered at %s" %
+                             (w, [k for k, d, o, x in got if o])))
+        self.clear_unmineable(parent_txid)
+
+    def bare_multisig_parent(self, coin, outputs):
+        """A transaction spending an OP_TRUE_WSH coin into `outputs` 1-of-1 bare multisig outputs (80 signature-
+        operation cost each, counted from the output script) and one OP_TRUE_WSH output."""
+        tx_in, n = coin
+        value, asset = tx_in.vout[n].nValue.getAmount(), tx_in.vout[n].nAsset
+        key = bytes.fromhex("02" + "11" * 32)
+        msig = CScript([1, key, 1, OP_CHECKMULTISIG])
+        tx = CTransaction()
+        tx.nVersion = 2
+        tx.vin = [CTxIn(COutPoint(int(tx_in.hash, 16), n), nSequence=0xfffffffd)]
+        fee, each = 100_000, 1000
+        tx.vout = [CTxOut(CTxOutValue(each), msig, asset) for _ in range(outputs)]
+        tx.vout.append(CTxOut(CTxOutValue(value - each * outputs - fee), OP_TRUE_WSH, asset))
+        tx.vout.append(CTxOut(CTxOutValue(fee), b"", asset))
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [b"\x51"]
+        tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
+        tx.rehash()
+        return tx
+
+    def sigops_package_not_offered(self):
+        """A4: a claim whose ancestor package fits a template by weight but needs more signature operations than
+        a block allows is not offered (the template cannot hold it); a claim beside it is."""
+        n0 = self.nodes[0]
+        # At the default -bytespersigop=20 every unit of signature-operation cost counts as 5 vB, so such a
+        # package is too large by size before it is by signature operations. Without that sizing it fits by
+        # weight and only the template's own signature-operation limit keeps it out.
+        self.restart_node(0, self.seq_args(["-bytespersigop=0"]))
+        n0.loadwallet("w")
+        n0.setfeeexchangerates(self.nodes[2].getfeeexchangerates())
+        self.connect_nodes(0, 1)
+        self.connect_nodes(2, 0)
+        coins = self.op_true_coins(5)
+        locks = [self.fresh_lock() for _ in range(2)]
+        paid = self.paid_claims(locks, [9000, 5000])
+        parents = [self.bare_multisig_parent(c, 199) for c in coins]
+        for p in parents:
+            n0.sendrawtransaction(p.serialize().hex())
+        heavy = self.claim_with_extra_inputs(locks[0], paid[0][1], paid[0][2],
+                                             [(p, len(p.vout) - 2) for p in parents], 9000)
+        n0.sendrawtransaction(heavy.serialize().hex())
+        plain = paid[1][0]
+        n0.sendrawtransaction(plain.serialize().hex())
+        self.log.info("    package weight %d", sum(p.get_weight() for p in parents) + heavy.get_weight())
+        got = []
+        for k in range(1, 3):
+            self.empty_block_on(0)
+            h = n0.getblockcount()
+            self.wait_for(lambda: self.debug_lines(n0, "BtcPayment: tip %d: " % h), "the tip's offer")
+            got.append((k, self.offered_at(n0, h, heavy.hash), self.offered_at(n0, h, plain.hash)))
+        self.log.info("    tip, heavy-sigops claim offered, the other claim offered: %s", got)
+        assert all(not x and y for k, x, y in got), got
+        self.results.append((self.current, "5 parents of 15,920 signature-operation cost: claim never offered"))
+        self.clear_unmineable(None)
+
+    def offered_once_the_template_holds_it(self):
+        """A4: a due claim the template leaves out (its fee lowered on this node) is not offered, and is offered at
+        the first tip after the template holds it again, without waiting for the shared tips."""
+        n0 = self.nodes[0]
+        self.disconnect_nodes(0, 2)
+        lock = self.fresh_lock()
+        (claim, rec, v), = self.paid_claims([lock], [5000])
+        n0.sendrawtransaction(claim.serialize().hex())
+        n0.prioritisetransaction(txid=claim.hash, fee_delta=-10_000_000)
+        rows = []
+        for k in range(1, 4):
+            if k == 3:
+                n0.prioritisetransaction(txid=claim.hash, fee_delta=10_000_000)
+            self.empty_block_on(0)
+            h = n0.getblockcount()
+            self.wait_for(lambda: self.debug_lines(n0, "BtcPayment: tip %d: " % h), "the tip's offer")
+            rows.append((k, self.offered_at(n0, h, claim.hash)))
+        self.log.info("    tip, offered: %s (left out of the template at tips 1 and 2)", rows)
+        assert_equal(rows, [(1, False), (2, False), (3, True)])
+        self.connect_nodes(0, 2)
         for _ in range(2):
             self.mine(1)
             self.sync_blocks()
-        self.results.append((self.current, "max 3: kept the claims paying 9000, 12000, 15000"))
+        self.results.append((self.current, "absent from the template at tips 1-2, offered at tip 3"))
+
+    def selection_time_with_a_deep_mempool(self):
+        """A4 measurement, run only when BTCPAY_CASES names it (filling the pool takes about half an hour): the
+        selection a due claim triggers with the mempool several blocks deep, at the two tips where the claim is
+        always due. Reads the node's own timing; asserts that the claim is offered at both."""
+        n0 = self.nodes[0]
+        self.disconnect_nodes(0, 2)
+        lock = self.fresh_lock()
+        (claim, rec, v), = self.paid_claims([lock], [5000])  # mines blocks: made before the pool is filled
+        fans = []
+        for _ in range(int(os.environ.get("BTCPAY_FANS", "3"))):
+            (coin_tx, cn), = self.op_true_coins(1, amount=20)
+            value, asset = coin_tx.vout[cn].nValue.getAmount(), coin_tx.vout[cn].nAsset
+            outs, each, fee = 1100, 1_000_000, 400_000
+            fan = CTransaction()
+            fan.nVersion = 2
+            fan.vin = [CTxIn(COutPoint(int(coin_tx.hash, 16), cn), nSequence=0xfffffffd)]
+            fan.vout = [CTxOut(CTxOutValue(each), OP_TRUE_WSH, asset) for _ in range(outs)]
+            fan.vout.append(CTxOut(CTxOutValue(value - each * outs - fee), OP_TRUE_WSH, asset))
+            fan.vout.append(CTxOut(CTxOutValue(fee), b"", asset))
+            fan.wit.vtxinwit = [CTxInWitness()]
+            fan.wit.vtxinwit[0].scriptWitness.stack = [b"\x51"]
+            fan.wit.vtxoutwit = [CTxOutWitness() for _ in fan.vout]
+            fan.rehash()
+            n0.sendrawtransaction(fan.serialize().hex())
+            fans.append(fan)
+        while n0.getmempoolinfo()["size"]:  # about one fan per block
+            self.mine(1)
+        rng_fee = [300, 500, 800, 1300, 2100, 3400]
+        k = 0
+        for fan in fans:
+            for i in range(1100):
+                fee = rng_fee[k % len(rng_fee)]
+                k += 1
+                sp = CTransaction()
+                sp.nVersion = 2
+                sp.vin = [CTxIn(COutPoint(int(fan.hash, 16), i), nSequence=0xfffffffd)]
+                sp.vout = [CTxOut(CTxOutValue(1_000_000 - fee), OP_TRUE_WSH, fan.vout[i].nAsset),
+                           CTxOut(CTxOutValue(fee), b"", fan.vout[i].nAsset)]
+                sp.wit.vtxinwit = [CTxInWitness()]
+                sp.wit.vtxinwit[0].scriptWitness.stack = [b"\x51"]
+                sp.wit.vtxoutwit = [CTxOutWitness() for _ in sp.vout]
+                n0.sendrawtransaction(sp.serialize().hex())
+                if k % 200 == 0:
+                    self.log.info("    %d spends pooled", k)
+        n0.sendrawtransaction(claim.serialize().hex())
+        info = n0.getmempoolinfo()
+        rows = []
+        for _ in range(2):
+            since = len(self.offer_lines(n0))
+            self.empty_block_on(0)
+            h = n0.getblockcount()
+            self.wait_for(lambda: self.debug_lines(n0, "BtcPayment: tip %d: " % h), "the tip's offer")
+            line = [l for l in self.debug_lines(n0, "BtcPayment: tip %d: " % h) if "made in" in l]
+            if line:
+                m = re.search(r"holds (\d+) transaction\(s\), made in (\d+) us; (\d+) us in all", line[-1])
+                rows.append(tuple(int(x) for x in m.groups()))
+        self.log.info("    mempool %d transactions, %d bytes, %d in memory; per tip (selected, selection us, all us): %s",
+                      info["size"], info["bytes"], info["usage"], rows)
+        assert_equal(len(rows), 2)
+        assert all(self.offered_at(n0, h, claim.hash) for h in (n0.getblockcount() - 1, n0.getblockcount()))
+        self.results.append((self.current, "mempool %d tx / %d bytes: %s" % (info["size"], info["bytes"], rows)))
+        self.connect_nodes(0, 2)
+        self.clear_unmineable(None)
 
 
 if __name__ == '__main__':

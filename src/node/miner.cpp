@@ -150,6 +150,80 @@ void BlockAssembler::resetBlock()
     m_submission_spent.clear();
 }
 
+//! The state package selection reads, and the weight reserved for what is not
+//! a mempool transaction: set alike for a block template (CreateNewBlock) and
+//! for the selection alone (SelectForOffer). Returns whether dynamic federation
+//! parameters were reserved; otherwise, on a signed-blocks chain, the proof is
+//! reset and its upper bound reserved, and the caller sets the challenge.
+bool BlockAssembler::PrepareSelection(const CBlockIndex* pindexPrev, CBlock& block, DynaFedParamEntry* proposed_entry)
+{
+    CBlock* const pblock = &block;
+    m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
+    // SEQUENTIA: read when transactions are chosen (TestPackageTransactions).
+    m_btcpay_active = chainparams.GetConsensus().BtcPaymentActiveAt(nHeight);
+    m_floor_anchor_height = nHeight >= BtcPayment::FLOOR_DEPTH
+        ? (int64_t)pindexPrev->GetAncestor(nHeight - BtcPayment::FLOOR_DEPTH)->m_anchor_height : -1;
+
+    // Decide whether to include witness transactions
+    // This is only needed in case the witness softfork activation is reverted
+    // (which would require a very deep reorganization).
+    // Note that the mempool would accept transactions with witness data before
+    // the deployment is active, but we would only ever mine blocks after activation
+    // unless there is a massive block reorganization with the witness softfork
+    // not activated.
+    // TODO: replace this with a call to main to assess validity of a mempool
+    // transaction (which in most cases can be a no-op).
+    fIncludeWitness = DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_SEGWIT);
+
+    if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_DYNA_FED)) {
+        const DynaFedParamEntry current_params = ComputeNextBlockCurrentParameters(m_chainstate.m_chain.Tip(), chainparams.GetConsensus());
+        const DynaFedParams block_params(current_params, proposed_entry ? *proposed_entry : DynaFedParamEntry());
+        pblock->m_dynafed_params = block_params;
+        nBlockWeight += ::GetSerializeSize(block_params, PROTOCOL_VERSION)*WITNESS_SCALE_FACTOR;
+        nBlockWeight += current_params.m_signblock_witness_limit; // Note witness discount
+        assert(pblock->proof.IsNull());
+        return true;
+    } else if (g_signed_blocks) {
+        // Old style signed blocks
+        // Pad block weight by block proof fields (including upper-bound of signature)
+        nBlockWeight += chainparams.GetConsensus().signblockscript.size() * WITNESS_SCALE_FACTOR;
+        // SEQUENTIA: under PoS the solution (block signature / committee
+        // certificate) is witness-discounted (CProof::Serialize), so reserve it at
+        // x1, not the x4 of base data — otherwise a large certificate's reservation
+        // would needlessly crowd out transactions. Other signed chains keep x4.
+        nBlockWeight += chainparams.GetConsensus().max_block_signature_size * (g_con_pos ? 1 : WITNESS_SCALE_FACTOR);
+        ResetProof(*pblock);
+    }
+    return false;
+}
+
+std::vector<CTransactionRef> BlockAssembler::SelectForOffer()
+{
+    resetBlock();
+    pblocktemplate.reset(new CBlockTemplate());
+    CBlock* const pblock = &pblocktemplate->block;
+    // The coinbase's place, as CreateNewBlock reserves it.
+    pblock->vtx.emplace_back();
+    pblocktemplate->vTxFees.push_back(-1);
+    pblocktemplate->vTxSigOpsCost.push_back(-1);
+    LOCK2(cs_main, m_mempool.cs);
+    CBlockIndex* pindexPrev = m_chainstate.m_chain.Tip();
+    assert(pindexPrev != nullptr);
+    nHeight = pindexPrev->nHeight + 1;
+    PrepareSelection(pindexPrev, *pblock, nullptr);
+    // The tip's own anchor: what the mempool holds is valid at it, and the next
+    // block's anchor is never lower. No Bitcoin daemon is asked.
+    m_anchor_height = pindexPrev->m_anchor_height;
+    m_anchor_hash = pindexPrev->m_anchor_hash;
+    int nPackagesSelected = 0;
+    int nDescendantsUpdated = 0;
+    if (SupervisionActive(nHeight)) {
+        addSupervisionSubmissions();
+    }
+    addPackageTxs(nPackagesSelected, nDescendantsUpdated);
+    return std::vector<CTransactionRef>(pblock->vtx.begin() + 1, pblock->vtx.end());
+}
+
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, std::chrono::seconds min_tx_age, DynaFedParamEntry* proposed_entry, const std::vector<CScript>* commit_scripts, const CPubKey* pos_proposer, const std::vector<unsigned char>* pos_vrf_proof, const std::vector<CPubKey>* pos_vrf_committee)
 {
     assert(min_tx_age >= std::chrono::seconds(0));
@@ -189,37 +263,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // network by a second can stay inside the rule. See PosEarliestBlockTime.
     pblock->nTime = std::max(GetAdjustedTime(),
                              PosEarliestBlockTime(chainparams.GetConsensus(), pindexPrev));
-    m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
-
-    // Decide whether to include witness transactions
-    // This is only needed in case the witness softfork activation is reverted
-    // (which would require a very deep reorganization).
-    // Note that the mempool would accept transactions with witness data before
-    // the deployment is active, but we would only ever mine blocks after activation
-    // unless there is a massive block reorganization with the witness softfork
-    // not activated.
-    // TODO: replace this with a call to main to assess validity of a mempool
-    // transaction (which in most cases can be a no-op).
-    fIncludeWitness = DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_SEGWIT);
-
-    if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_DYNA_FED)) {
-        const DynaFedParamEntry current_params = ComputeNextBlockCurrentParameters(m_chainstate.m_chain.Tip(), chainparams.GetConsensus());
-        const DynaFedParams block_params(current_params, proposed_entry ? *proposed_entry : DynaFedParamEntry());
-        pblock->m_dynafed_params = block_params;
-        nBlockWeight += ::GetSerializeSize(block_params, PROTOCOL_VERSION)*WITNESS_SCALE_FACTOR;
-        nBlockWeight += current_params.m_signblock_witness_limit; // Note witness discount
-        assert(pblock->proof.IsNull());
-
-    } else if (g_signed_blocks) {
-        // Old style signed blocks
-        // Pad block weight by block proof fields (including upper-bound of signature)
-        nBlockWeight += chainparams.GetConsensus().signblockscript.size() * WITNESS_SCALE_FACTOR;
-        // SEQUENTIA: under PoS the solution (block signature / committee
-        // certificate) is witness-discounted (CProof::Serialize), so reserve it at
-        // x1, not the x4 of base data — otherwise a large certificate's reservation
-        // would needlessly crowd out transactions. Other signed chains keep x4.
-        nBlockWeight += chainparams.GetConsensus().max_block_signature_size * (g_con_pos ? 1 : WITNESS_SCALE_FACTOR);
-        ResetProof(*pblock);
+    const bool dynafed = PrepareSelection(pindexPrev, *pblock, proposed_entry);
+    if (!dynafed && g_signed_blocks) {
         if (g_con_pos && pos_proposer != nullptr) {
             // SEQUENTIA PoS: the challenge requires the elected leader's key
             // and, with committee certification enabled, a majority of the
@@ -267,9 +312,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // claim is taken only when this block's anchor meets it, and an anchor floor
     // only when the anchor of the block FLOOR_DEPTH below this one meets it
     // (doc/sequentia/bitcoin-payment-proof.md 4.4, 6.1). Nothing above reads it.
-    m_btcpay_active = chainparams.GetConsensus().BtcPaymentActiveAt(nHeight);
-    m_floor_anchor_height = nHeight >= BtcPayment::FLOOR_DEPTH
-        ? (int64_t)pindexPrev->GetAncestor(nHeight - BtcPayment::FLOOR_DEPTH)->m_anchor_height : -1;
+    // (m_btcpay_active and m_floor_anchor_height are set by PrepareSelection.)
     // SEQUENTIA: anchor the new block to the parent chain (Bitcoin) tip,
     // respecting -anchorminconf and never decreasing the anchor height.
     if (g_con_bitcoin_anchor) {
