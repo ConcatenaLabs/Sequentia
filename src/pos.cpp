@@ -10,6 +10,7 @@
 #include <logging.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
+#include <script/interpreter.h>
 #include <script/standard.h>
 #include <undo.h>
 #include <vrf.h>
@@ -993,6 +994,103 @@ uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256
 uint256 PosValveDigest(const uint256& genesis, const uint256& block)
 {
     return RoundDigest("SEQ/VALVE/1").Hash(genesis).Hash(block).Final();
+}
+
+namespace {
+//! Push `data` the shortest way (CheckMinimalPush): a single byte from 1 to 16
+//! as OP_1..OP_16 and 0x81 as OP_1NEGATE, anything else as a data push.
+void PushMinimal(CScript& s, const std::vector<unsigned char>& data)
+{
+    if (data.size() == 1 && data[0] >= 1 && data[0] <= 16) {
+        s << (opcodetype)(OP_1 + data[0] - 1);
+    } else if (data.size() == 1 && data[0] == 0x81) {
+        s << OP_1NEGATE;
+    } else {
+        s << data;
+    }
+}
+
+//! The bytes a minimal push pushes (the inverse of PushMinimal).
+std::vector<unsigned char> PushedBytes(opcodetype op, const std::vector<unsigned char>& data)
+{
+    if (op >= OP_1 && op <= OP_16) return {(unsigned char)(op - OP_1 + 1)};
+    if (op == OP_1NEGATE) return {0x81};
+    return data;
+}
+} // namespace
+
+CScript BuildPosRoundCertSolution(const PosRoundCert& cert)
+{
+    CScript s;
+    PushMinimal(s, cert.leader_sig);
+    if (cert.form == PosRoundCertForm::ESCAPE) {
+        s << std::vector<unsigned char>{POS_ESCAPE_CERT_MARKER};
+    } else {
+        std::vector<unsigned char> round(4);
+        WriteLE32(round.data(), cert.round);
+        s << round;
+    }
+    s << cert.agg_sig;
+    PushMinimal(s, cert.bitfield);
+    s << (int64_t)cert.seats;
+    return s;
+}
+
+std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution)
+{
+    std::vector<std::pair<opcodetype, std::vector<unsigned char>>> pushes;
+    CScript::const_iterator pc = solution.begin();
+    while (pc != solution.end()) {
+        opcodetype opcode;
+        std::vector<unsigned char> data;
+        if (!solution.GetOp(pc, opcode, data)) return std::nullopt;
+        // Pushes only (OP_0, data pushes, OP_1NEGATE, OP_1..OP_16), each the
+        // shortest encoding of what it pushes.
+        if (opcode > OP_16 || opcode == OP_RESERVED) return std::nullopt;
+        if (opcode <= OP_PUSHDATA4 && !CheckMinimalPush(data, opcode)) return std::nullopt;
+        if (pushes.size() == 5) return std::nullopt; // a sixth push, or anything trailing
+        pushes.emplace_back(opcode, std::move(data));
+    }
+    if (pushes.size() != 5) return std::nullopt;
+    PosRoundCert cert;
+    // Minimal pushes put a single byte from 1 to 16 as OP_1..OP_16 and 0x81 as
+    // OP_1NEGATE, so a one-byte bitfield comes as an opcode: read every field as
+    // the bytes its push pushes. (The round is four bytes and the marker 0x56,
+    // so both are always data pushes.)
+    for (auto& [op, data] : pushes) data = PushedBytes(op, data);
+    if (pushes[0].second.empty()) return std::nullopt;
+    cert.leader_sig = pushes[0].second;
+    const auto& mark = pushes[1];
+    if (mark.first == 4 && mark.second.size() == 4) {
+        cert.form = PosRoundCertForm::QUORUM;
+        cert.round = ReadLE32(mark.second.data());
+    } else if (mark.first == 1 && mark.second.size() == 1 && mark.second[0] == POS_ESCAPE_CERT_MARKER) {
+        cert.form = PosRoundCertForm::ESCAPE;
+    } else {
+        return std::nullopt;
+    }
+    if (pushes[2].second.size() != BLS_SIG_SIZE) return std::nullopt;
+    cert.agg_sig = pushes[2].second;
+    if (pushes[3].second.empty()) return std::nullopt;
+    if (pushes[3].second.size() > (size_t)(MAX_POS_PUBLIC_COMMITTEE_SIZE + 7) / 8) return std::nullopt;
+    cert.bitfield = pushes[3].second;
+    // The seat total: OP_1..OP_16, or a minimal script number of at most four bytes.
+    const auto& [op, num] = pushes[4];
+    int64_t seats;
+    if (op >= OP_1 && op <= OP_16) {
+        seats = (int)op - (int)(OP_1 - 1);
+    } else if (op <= OP_PUSHDATA4 && op != OP_0 && num.size() <= 4) {
+        try {
+            seats = CScriptNum(num, /*fRequireMinimal=*/true, 4).getint();
+        } catch (const scriptnum_error&) {
+            return std::nullopt;
+        }
+    } else {
+        return std::nullopt; // OP_0 (no seats), OP_1NEGATE, or a longer number
+    }
+    if (seats < 1 || seats > MAX_POS_PUBLIC_COMMITTEE_SIZE) return std::nullopt;
+    cert.seats = (int)seats;
+    return cert;
 }
 
 // PosVerifyBitfieldCertificate is defined in validation.cpp (the node library,

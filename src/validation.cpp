@@ -2936,6 +2936,47 @@ int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* 
     return signed_seats;
 }
 
+// Declared in pos.h; defined here beside PosVerifyBitfieldCertificate, for the
+// same reason (blst stays out of pos.o).
+int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& committee,
+                             const PosRoundCertContext& ctx, std::string& reason)
+{
+    if (committee.bls.size() != committee.seats.size()) { reason = "bad-posround-committee"; return -1; }
+    std::vector<std::vector<unsigned char>> keys;
+    std::set<std::vector<unsigned char>> named;
+    int seats = 0;
+    for (size_t i = 0; i < committee.bls.size(); ++i) {
+        if (!PosBitfieldTest(cert.bitfield, i)) continue;
+        const std::vector<unsigned char>& bls = committee.bls[i];
+        if (bls.size() != BLS_PK_SIZE) { reason = "bad-posround-member-unregistered"; return -1; }
+        // One key, one signature, however many seats it holds: a key named by
+        // two bits would count its seats twice for one signature.
+        if (!named.insert(bls).second) { reason = "bad-posround-bitfield-duplicate"; return -1; }
+        keys.push_back(bls);
+        seats += committee.seats[i];
+    }
+    // A set bit beyond the committee is a phantom signer.
+    if (PosBitfieldPopcount(cert.bitfield) != (int)keys.size()) { reason = "bad-posround-bitfield-range"; return -1; }
+    if (keys.empty()) { reason = "bad-posround-bitfield-empty"; return -1; }
+    // The seat total a header carries is what fork choice reads before the
+    // block connects; it must be the true one.
+    if (cert.seats != seats) { reason = "bad-posround-seats-mismatch"; return -1; }
+    if (cert.form == PosRoundCertForm::QUORUM) {
+        if (seats < ctx.quorum) { reason = "bad-posround-quorum"; return -1; }
+        const uint256 digest = PosPrecommitDigest(ctx.genesis, ctx.height, ctx.parent, cert.round, ctx.block);
+        if (!BlsFastAggregateVerifyIn(BlsDomain::PRECOMMIT, keys, Span<const unsigned char>(digest.begin(), 32), cert.agg_sig)) {
+            reason = "bad-posround-agg-invalid"; return -1;
+        }
+    } else {
+        if (!ctx.valve_eligible) { reason = "bad-posround-escape-not-eligible"; return -1; }
+        const uint256 digest = PosValveDigest(ctx.genesis, ctx.block);
+        if (!BlsFastAggregateVerifyIn(BlsDomain::VALVE, keys, Span<const unsigned char>(digest.begin(), 32), cert.agg_sig)) {
+            reason = "bad-posround-agg-invalid"; return -1;
+        }
+    }
+    return seats;
+}
+
 bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, int height,
                        const Consensus::Params& params, PosRecordState& st, std::string& reason,
                        std::string& debug)

@@ -9,6 +9,7 @@
 #include <bls.h>
 #include <crypto/sha256.h>
 #include <pos.h>
+#include <script/script.h>
 #include <util/strencodings.h>
 
 #include <test/util/setup_common.h>
@@ -49,6 +50,75 @@ uint256 Sha(const std::vector<unsigned char>& b)
 }
 
 std::vector<unsigned char> Seed(unsigned char b) { return std::vector<unsigned char>(BLS_SK_SIZE, b); }
+
+//! A committee of four members holding 3, 1, 2 and 1 seats (7 seats, Q = 5),
+//! with real BLS keys, and the block a certificate is checked for.
+struct Committee {
+    std::vector<std::vector<unsigned char>> sks;
+    PosRoundCommittee rc;
+    PosRoundCertContext ctx;
+    Committee()
+    {
+        const int seats[] = {3, 1, 2, 1};
+        for (int i = 0; i < 4; ++i) {
+            sks.push_back(Seed((unsigned char)(10 + i)));
+            rc.bls.push_back(*BlsDerivePubKey(sks.back()));
+            rc.seats.push_back(seats[i]);
+        }
+        ctx.genesis = Bytes(0x01);
+        ctx.height = 50;
+        ctx.parent = Bytes(0x41);
+        ctx.block = Bytes(0x81);
+        ctx.quorum = PosPublicQuorum(7);
+        ctx.valve_eligible = true;
+    }
+    uint256 Precommit(uint32_t round) const { return PosPrecommitDigest(ctx.genesis, ctx.height, ctx.parent, round, ctx.block); }
+    uint256 Prevote(uint32_t round) const { return PosPrevoteDigest(ctx.genesis, ctx.height, ctx.parent, round, ctx.block); }
+    uint256 Valve() const { return PosValveDigest(ctx.genesis, ctx.block); }
+    //! The aggregate of `who`'s signatures over `digest` in `domain`; nullopt
+    //! domain: legacy shares.
+    std::vector<unsigned char> Agg(const std::vector<int>& who, const uint256& digest, std::optional<BlsDomain> domain) const
+    {
+        std::vector<std::vector<unsigned char>> sigs;
+        const Span<const unsigned char> msg(digest.begin(), 32);
+        for (int i : who) sigs.push_back(domain ? *BlsSignIn(*domain, sks[i], msg) : *BlsSign(sks[i], msg));
+        return *BlsAggregate(sigs);
+    }
+    PosRoundCert Cert(PosRoundCertForm form, uint32_t round, const std::vector<int>& who) const
+    {
+        PosRoundCert c;
+        c.form = form;
+        c.leader_sig = std::vector<unsigned char>(71, 0x30);
+        c.round = round;
+        c.agg_sig = form == PosRoundCertForm::QUORUM ? Agg(who, Precommit(round), BlsDomain::PRECOMMIT)
+                                                     : Agg(who, Valve(), BlsDomain::VALVE);
+        c.bitfield = {0};
+        c.seats = 0;
+        for (int i : who) {
+            PosBitfieldSet(c.bitfield, i);
+            c.seats += rc.seats[i];
+        }
+        return c;
+    }
+    std::string Check(const PosRoundCert& c, const PosRoundCertContext* other = nullptr) const
+    {
+        std::string reason;
+        const int seats = PosCheckRoundCertificate(c, rc, other ? *other : ctx, reason);
+        return seats < 0 ? reason : "ok:" + std::to_string(seats);
+    }
+};
+
+//! Raw script bytes: a push of `data` with the given opcode, minimal or not.
+void RawPush(CScript& s, opcodetype op, const std::vector<unsigned char>& data)
+{
+    s.push_back((unsigned char)op);
+    if (op == OP_PUSHDATA1) s.push_back((unsigned char)data.size());
+    if (op == OP_PUSHDATA2) {
+        s.push_back((unsigned char)(data.size() & 0xff));
+        s.push_back((unsigned char)(data.size() >> 8));
+    }
+    s.insert(s.end(), data.begin(), data.end());
+}
 
 } // namespace
 
@@ -149,6 +219,245 @@ BOOST_AUTO_TEST_CASE(round_signature_domains_are_separate)
     BOOST_CHECK(!BlsSignIn(BlsDomain::PREVOTE, sk, std::vector<unsigned char>(31)).has_value());
     BOOST_CHECK(!BlsVerifyIn(BlsDomain::PREVOTE, pk, msg, std::vector<unsigned char>(96, 0)));
     BOOST_CHECK(!BlsFastAggregateVerifyIn(BlsDomain::PREVOTE, {}, msg, agg));
+}
+
+// The certificate grammar, as an accept/reject table: exactly five minimal
+// pushes, the second a four-byte round or the one-byte marker "V".
+BOOST_AUTO_TEST_CASE(round_certificate_grammar)
+{
+    const Committee c;
+    // Two-byte bitfields (a trailing zero byte, accepted as today's), so that a
+    // hand-built row below pushes them minimally and fails only for its own reason.
+    PosRoundCert q = c.Cert(PosRoundCertForm::QUORUM, 3, {0, 2});
+    q.bitfield.push_back(0);
+    PosRoundCert e = c.Cert(PosRoundCertForm::ESCAPE, 0, {1});
+    e.bitfield.push_back(0);
+    const CScript qs = BuildPosRoundCertSolution(q);
+    const CScript es = BuildPosRoundCertSolution(e);
+
+    // Both forms decode, and round-trip.
+    const auto qd = ParsePosRoundCertSolution(qs);
+    BOOST_REQUIRE(qd);
+    BOOST_CHECK(qd->form == PosRoundCertForm::QUORUM);
+    BOOST_CHECK_EQUAL(qd->round, 3u);
+    BOOST_CHECK(qd->agg_sig == q.agg_sig && qd->bitfield == q.bitfield && qd->leader_sig == q.leader_sig);
+    BOOST_CHECK_EQUAL(qd->seats, 5);
+    const auto ed = ParsePosRoundCertSolution(es);
+    BOOST_REQUIRE(ed);
+    BOOST_CHECK(ed->form == PosRoundCertForm::ESCAPE);
+    BOOST_CHECK_EQUAL(ed->seats, 1);
+    // The round is four bytes little-endian, at every value up to 2^32 - 1.
+    for (const uint32_t r : {0u, 1u, 16u, 0x7fffffffu, 0xffffffffu}) {
+        PosRoundCert x = q;
+        x.round = r;
+        const auto d = ParsePosRoundCertSolution(BuildPosRoundCertSolution(x));
+        BOOST_REQUIRE(d);
+        BOOST_CHECK_EQUAL(d->round, r);
+    }
+    // Seat totals: OP_1..OP_16 and minimal numbers above.
+    for (const int seats : {1, 16, 17, 127, 128, 250, MAX_POS_PUBLIC_COMMITTEE_SIZE}) {
+        PosRoundCert x = q;
+        x.seats = seats;
+        const auto d = ParsePosRoundCertSolution(BuildPosRoundCertSolution(x));
+        BOOST_REQUIRE(d);
+        BOOST_CHECK_EQUAL(d->seats, seats);
+    }
+
+    std::vector<unsigned char> r4(4, 0);
+    r4[0] = 3;
+    const auto rejects = [](const CScript& s) { return !ParsePosRoundCertSolution(s).has_value(); };
+    // Four pushes; six; something after the five.
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << q.bitfield));
+    BOOST_CHECK(rejects(CScript(qs) << std::vector<unsigned char>{0x01, 0x02}));
+    BOOST_CHECK(rejects(CScript(qs) << OP_1));
+    BOOST_CHECK(rejects(CScript(qs) << OP_NOP));
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << q.bitfield << OP_NOP));
+    // A non-minimal push: the round through OP_PUSHDATA1, the aggregate through
+    // OP_PUSHDATA2, the seat total as a padded number.
+    {
+        CScript s;
+        s << q.leader_sig;
+        RawPush(s, OP_PUSHDATA1, r4);
+        s << q.agg_sig << q.bitfield << (int64_t)5;
+        BOOST_CHECK(rejects(s));
+        CScript t;
+        t << q.leader_sig << r4;
+        RawPush(t, OP_PUSHDATA2, q.agg_sig);
+        t << q.bitfield << (int64_t)5;
+        BOOST_CHECK(rejects(t));
+        BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << q.bitfield << std::vector<unsigned char>{0x05, 0x00}));
+        // The same bytes pushed minimally are accepted (the table's control).
+        BOOST_CHECK(!rejects(CScript() << q.leader_sig << r4 << q.agg_sig << q.bitfield << (int64_t)5));
+    }
+    // The round above range (a fifth byte), or shorter than four bytes.
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << std::vector<unsigned char>{0, 0, 0, 0, 1} << q.agg_sig << q.bitfield << (int64_t)5));
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << std::vector<unsigned char>{3, 0, 0} << q.agg_sig << q.bitfield << (int64_t)5));
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << OP_3 << q.agg_sig << q.bitfield << (int64_t)5));
+    // A wrong marker byte, or the marker as an opcode.
+    BOOST_CHECK(rejects(CScript() << e.leader_sig << std::vector<unsigned char>{0x57} << e.agg_sig << e.bitfield << (int64_t)1));
+    BOOST_CHECK(rejects(CScript() << e.leader_sig << std::vector<unsigned char>{0x56, 0x00} << e.agg_sig << e.bitfield << (int64_t)1));
+    {
+        CScript s;
+        s << e.leader_sig;
+        s.push_back(0x56); // OP_6, the byte itself as an opcode rather than a push of it
+        s << e.agg_sig << e.bitfield << (int64_t)1;
+        BOOST_CHECK(rejects(s));
+    }
+    // No seats; a negative total; a total above the committee cap.
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << q.bitfield << (int64_t)0));
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << q.bitfield << (int64_t)-1));
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << q.bitfield << (int64_t)(MAX_POS_PUBLIC_COMMITTEE_SIZE + 1)));
+    // An aggregate of the wrong size; an empty bitfield or leader signature; a
+    // bitfield past the committee cap.
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << std::vector<unsigned char>(95, 1) << q.bitfield << (int64_t)5));
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << std::vector<unsigned char>{} << (int64_t)5));
+    BOOST_CHECK(rejects(CScript() << std::vector<unsigned char>{} << r4 << q.agg_sig << q.bitfield << (int64_t)5));
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig
+                                  << std::vector<unsigned char>((MAX_POS_PUBLIC_COMMITTEE_SIZE + 7) / 8 + 1, 1) << (int64_t)5));
+    BOOST_CHECK(rejects(CScript()));
+    // A one-byte bitfield from 1 to 16 is minimal only as OP_1..OP_16 (members
+    // 0 and 2: 0x05 is OP_5), and decodes to that byte.
+    BOOST_CHECK(c.Cert(PosRoundCertForm::QUORUM, 3, {0, 2}).bitfield == std::vector<unsigned char>{0x05});
+    BOOST_CHECK(rejects(CScript() << q.leader_sig << r4 << q.agg_sig << std::vector<unsigned char>{0x05} << (int64_t)5));
+    BOOST_CHECK(!rejects(CScript() << q.leader_sig << r4 << q.agg_sig << OP_5 << (int64_t)5));
+    {
+        PosRoundCert x = q;
+        for (const std::vector<unsigned char>& bf : {std::vector<unsigned char>{0x00}, std::vector<unsigned char>{0x81},
+                                                     std::vector<unsigned char>{0x10}, std::vector<unsigned char>{0x11},
+                                                     std::vector<unsigned char>{0x05, 0x00}}) {
+            x.bitfield = bf;
+            const auto d = ParsePosRoundCertSolution(BuildPosRoundCertSolution(x));
+            BOOST_REQUIRE(d);
+            BOOST_CHECK(d->bitfield == bf);
+        }
+    }
+
+    // The two grammars exclude each other: the bitfield certificate is not a
+    // round form, and neither round form is a bitfield certificate.
+    const CScript legacy = BuildPosBlsBitfieldSolution(q.leader_sig, q.agg_sig, q.bitfield, 5);
+    BOOST_CHECK(ParsePosBlsBitfieldSolution(legacy).has_value());
+    BOOST_CHECK(rejects(legacy));
+    BOOST_CHECK(rejects(BuildPosBlsBitfieldSolution(q.leader_sig, q.agg_sig, q.bitfield)));
+    BOOST_CHECK(!ParsePosBlsBitfieldSolution(qs).has_value());
+    BOOST_CHECK(!ParsePosBlsBitfieldSolution(es).has_value());
+}
+
+// The validity rule, as an accept/reject table, against a committee with real
+// keys: each row changes one thing and names why it fails.
+BOOST_AUTO_TEST_CASE(round_certificate_validity)
+{
+    const Committee c;
+    // Members 0 and 2 hold 5 seats, the quorum of 7.
+    BOOST_CHECK_EQUAL(c.ctx.quorum, 5);
+    BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2})), "ok:5");
+    BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::QUORUM, 0, {0, 1, 2, 3})), "ok:7");
+    BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::QUORUM, 0xffffffffu, {0, 2, 3})), "ok:6");
+    // A total below Q (one key's 3 seats, or 4 seats of three keys).
+    BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::QUORUM, 2, {0})), "bad-posround-quorum");
+    BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::QUORUM, 2, {1, 2, 3})), "bad-posround-quorum");
+    // A stated total that is not the signers' seats, above or below.
+    {
+        PosRoundCert x = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
+        x.seats = 6;
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-seats-mismatch");
+        x.seats = 4;
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-seats-mismatch");
+    }
+    // A phantom bit (member 5 of a four-member committee), in the last byte or
+    // a later one.
+    {
+        PosRoundCert x = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
+        PosBitfieldSet(x.bitfield, 5);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-bitfield-range");
+        PosRoundCert y = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
+        PosBitfieldSet(y.bitfield, 12);
+        BOOST_CHECK_EQUAL(c.Check(y), "bad-posround-bitfield-range");
+    }
+    // A duplicate bit: two members naming one BLS key would count its seats
+    // twice for one signature.
+    {
+        Committee d;
+        d.rc.bls[3] = d.rc.bls[1];
+        d.sks[3] = d.sks[1];
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 1, 3})), "bad-posround-bitfield-duplicate");
+        BOOST_CHECK_EQUAL(d.Check(d.Cert(PosRoundCertForm::QUORUM, 2, {0, 2})), "ok:5"); // the rest of that committee is fine
+    }
+    // A member with no registered key.
+    {
+        Committee d;
+        d.rc.bls[2].clear();
+        BOOST_CHECK_EQUAL(d.Check(c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2})), "bad-posround-member-unregistered");
+    }
+    // No signer at all.
+    {
+        PosRoundCert x = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
+        x.bitfield = {0};
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-bitfield-empty");
+    }
+    // An aggregate made over another round, over the prevote digest of this
+    // round, over the valve digest, or as legacy shares of the bare block hash.
+    {
+        PosRoundCert x = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
+        x.agg_sig = c.Agg({0, 2}, c.Precommit(3), BlsDomain::PRECOMMIT);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        x.agg_sig = c.Agg({0, 2}, c.Prevote(2), BlsDomain::PREVOTE);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        x.agg_sig = c.Agg({0, 2}, c.Precommit(2), BlsDomain::PREVOTE); // the right digest in the prevote domain
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        x.agg_sig = c.Agg({0, 2}, c.Valve(), BlsDomain::VALVE);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        x.agg_sig = c.Agg({0, 2}, c.ctx.block, std::nullopt);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        x.agg_sig = c.Agg({0}, c.Precommit(2), BlsDomain::PRECOMMIT); // one signer missing from the aggregate
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+    }
+    // A valid certificate for another chain, height, parent or block.
+    {
+        const PosRoundCert x = c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2});
+        for (int field = 0; field < 4; ++field) {
+            PosRoundCertContext o = c.ctx;
+            if (field == 0) o.genesis = Bytes(0x02);
+            if (field == 1) o.height += 1;
+            if (field == 2) o.parent = Bytes(0x42);
+            if (field == 3) o.block = Bytes(0x82);
+            BOOST_CHECK_EQUAL(c.Check(x, &o), "bad-posround-agg-invalid");
+        }
+    }
+
+    // The escape form: one signer is enough, on a valve-eligible block, and it
+    // stays the escape form whatever its seats.
+    BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::ESCAPE, 0, {3})), "ok:1");
+    BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::ESCAPE, 0, {0, 1, 2, 3})), "ok:7");
+    {
+        PosRoundCertContext o = c.ctx;
+        o.valve_eligible = false;
+        BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::ESCAPE, 0, {3}), &o), "bad-posround-escape-not-eligible");
+        BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::ESCAPE, 0, {0, 1, 2, 3}), &o), "bad-posround-escape-not-eligible");
+        // The quorum form needs no eligibility.
+        BOOST_CHECK_EQUAL(c.Check(c.Cert(PosRoundCertForm::QUORUM, 2, {0, 2}), &o), "ok:5");
+    }
+    {
+        PosRoundCert x = c.Cert(PosRoundCertForm::ESCAPE, 0, {3});
+        x.bitfield = {0};
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-bitfield-empty");
+        // Escape signatures in another domain, or precommits, do not make an escape certificate.
+        x = c.Cert(PosRoundCertForm::ESCAPE, 0, {0, 2});
+        x.agg_sig = c.Agg({0, 2}, c.Precommit(0), BlsDomain::PRECOMMIT);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        x.agg_sig = c.Agg({0, 2}, c.Valve(), BlsDomain::PRECOMMIT);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        x.agg_sig = c.Agg({0, 2}, c.Valve(), std::nullopt);
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+    }
+    // Precommits presented as the escape form, and the reverse, fail.
+    {
+        PosRoundCert x = c.Cert(PosRoundCertForm::QUORUM, 0, {0, 2});
+        x.form = PosRoundCertForm::ESCAPE;
+        BOOST_CHECK_EQUAL(c.Check(x), "bad-posround-agg-invalid");
+        PosRoundCert y = c.Cert(PosRoundCertForm::ESCAPE, 0, {0, 2});
+        y.form = PosRoundCertForm::QUORUM;
+        BOOST_CHECK_EQUAL(c.Check(y), "bad-posround-agg-invalid");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

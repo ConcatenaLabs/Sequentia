@@ -1288,6 +1288,71 @@ uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256
                           const uint256& block, int32_t vr);
 uint256 PosValveDigest(const uint256& genesis, const uint256& block);
 
+/** The two certificate forms from the round-certificate height. */
+enum class PosRoundCertForm : uint8_t {
+    QUORUM, //!< Q seats' precommits of one round: certified for fork choice and finality
+    ESCAPE, //!< escape signatures on a valve-eligible block: uncertified, as a below-quorum block
+};
+
+/** The escape form's marker: the one-byte push "V" where the quorum form has its round. */
+static constexpr unsigned char POS_ESCAPE_CERT_MARKER = 0x56;
+
+/** A decoded round-bound certificate, carried in the block's proof solution:
+ *      quorum: <leader_sig> <round(4, uint32 LE)> <agg_sig(96)> <bitfield> <seat total>
+ *      escape: <leader_sig> <0x56>                <agg_sig(96)> <bitfield> <seat total>
+ *  exactly five minimal pushes and nothing after them. The bitfield is the
+ *  bitfield certificate's (bit i: committee member i signed, LSB-first), and a
+ *  member's bit counts every seat it holds. */
+struct PosRoundCert {
+    PosRoundCertForm form{PosRoundCertForm::QUORUM};
+    std::vector<unsigned char> leader_sig; //!< the leader's ECDSA signature over the block hash
+    uint32_t round{0};                     //!< the precommits' round (quorum form only)
+    std::vector<unsigned char> agg_sig;    //!< 96-byte BLS aggregate of the signers' precommits or escape signatures
+    std::vector<unsigned char> bitfield;
+    int seats{0};                          //!< the seats the signers hold together
+};
+
+/** Encode a round-bound certificate into a block proof solution. */
+CScript BuildPosRoundCertSolution(const PosRoundCert& cert);
+
+/** Decode a round-bound certificate solution, or nullopt unless it is exactly
+ *  one of the two forms: five pushes, each minimal (CheckMinimalPush), the
+ *  second a four-byte round or the one byte POS_ESCAPE_CERT_MARKER, a 96-byte
+ *  aggregate, a non-empty bitfield within the committee cap, and a seat total
+ *  from 1 to the committee cap as a minimal script number. */
+std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution);
+
+/** The committee a round-bound certificate is checked against: each member's
+ *  registered BLS key (empty when it has none) and its seats, in bitfield order. */
+struct PosRoundCommittee {
+    std::vector<std::vector<unsigned char>> bls;
+    std::vector<int> seats;
+};
+
+/** What a round-bound certificate's signers must have signed, and what it must
+ *  carry, as the caller derives it from the block and its parent. */
+struct PosRoundCertContext {
+    uint256 genesis;
+    uint32_t height{0};
+    uint256 parent;
+    uint256 block;
+    int quorum{0};            //!< Q of the parent's stake state, in seats
+    bool valve_eligible{false}; //!< the block may escape a stall (the caller has checked both Bitcoin conditions)
+};
+
+/** The certificate rule from the round-certificate height, for a decoded
+ *  certificate against its committee. The bitfield names members (no bit
+ *  beyond the committee, no member without a registered key, no BLS key named
+ *  twice); the stated seat total equals the seats they hold. The quorum form:
+ *  that total is at least the quorum, and the aggregate verifies over the
+ *  precommit digest of the certificate's round and this block. The escape
+ *  form: the block is valve-eligible, at least one seat signs, and the
+ *  aggregate verifies over the valve digest. Returns the seat total, or -1
+ *  with `reason` set to a bad-posround-* string. Defined in validation.cpp,
+ *  beside PosVerifyBitfieldCertificate, so tools linking pos.o need no blst. */
+int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& committee,
+                             const PosRoundCertContext& ctx, std::string& reason);
+
 // --- On-chain stake registration (locked staking outputs) ---
 
 class CTxOut;
