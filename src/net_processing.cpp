@@ -5265,9 +5265,17 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     int nSendFlags = state.fWantsCmpctWitness ? 0 : SERIALIZE_TRANSACTION_NO_WITNESS;
 
                     bool fGotBlockFromCache = false;
+                    // SEQUENTIA: a block whose quorum certificate was adopted
+                    // after it was cached is announced with that certificate,
+                    // read through ReadBlockFromDisk (node::PosServedCertificate),
+                    // never from a cache that holds its escape form.
+                    const std::optional<CScript> pos_served = node::PosServedCertificate(pBestIndex, consensusParams);
                     {
                         LOCK(cs_most_recent_block);
-                        if (most_recent_block_hash == pBestIndex->GetBlockHash()) {
+                        const bool pos_stale = pos_served && most_recent_block &&
+                            (most_recent_block->proof.solution != *pos_served ||
+                             (most_recent_compact_block && most_recent_compact_block->header.proof.solution != *pos_served));
+                        if (most_recent_block_hash == pBestIndex->GetBlockHash() && !pos_stale) {
                             if (state.fWantsCmpctWitness || !fWitnessesPresentInMostRecentCompactBlock)
                                 m_connman.PushMessage(pto, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, *most_recent_compact_block));
                             else {

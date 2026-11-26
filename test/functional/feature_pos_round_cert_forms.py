@@ -82,17 +82,21 @@ class msg_poscert:
 
 
 class msg_rawheaders:
-    """A `headers` message carrying one already-serialized header."""
+    """A `headers` message carrying already-serialized headers (one, or a list)."""
     msgtype = b"headers"
 
     def __init__(self, header=b""):
-        self.header = header
+        self.headers = header if isinstance(header, list) else [header]
 
     def serialize(self):
-        return b"\x01" + self.header + b"\x00"
+        assert len(self.headers) < 253
+        return bytes([len(self.headers)]) + b"".join(h + b"\x00" for h in self.headers)
+
+    def deserialize(self, f):
+        self.headers = [f.read()]
 
     def __repr__(self):
-        return "msg_rawheaders(%d bytes)" % len(self.header)
+        return "msg_rawheaders(%d headers)" % len(self.headers)
 
 
 def garbage_aggregate(header_hex):
@@ -103,6 +107,40 @@ def garbage_aggregate(header_hex):
     assert_equal(len(h) - at, 2 + 96 + 3 + 1)
     h[at + 2 + 10] ^= 0x01
     return bytes(h)
+
+
+class msg_rawcmpctblock:
+    """A `cmpctblock` kept as bytes: the framework cannot decode an anchored header."""
+    msgtype = b"cmpctblock"
+
+    def __init__(self, payload=b""):
+        self.payload = payload
+
+    def serialize(self):
+        return self.payload
+
+    def deserialize(self, f):
+        self.payload = f.read()
+
+
+class CompactPeer(P2PInterface):
+    """A peer that asks for new blocks as high-bandwidth compact blocks and keeps them."""
+
+    def __init__(self):
+        super().__init__()
+        self.cmpct = []
+
+    def on_cmpctblock(self, message):
+        self.cmpct.append(message.payload)
+
+    def on_headers(self, message):
+        pass
+
+    def on_inv(self, message):
+        pass
+
+    def on_poscert(self, message):
+        pass
 
 
 class CertPeer(P2PInterface):
@@ -216,6 +254,8 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
 
     def run_test(self):
         MESSAGEMAP[b"poscert"] = msg_poscert
+        MESSAGEMAP[b"cmpctblock"] = msg_rawcmpctblock
+        MESSAGEMAP[b"headers"] = msg_rawheaders
         _, producer, held, strict = self.nodes
         keys = [w for w, _ in self.stakers]
 
@@ -333,6 +373,22 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         peer.sync_with_ping()
         assert_equal(self.header(held, e), (True, True, 8))
         assert_equal(held.getblockheader(e, False), q_e["header"])
+        held.disconnect_p2ps()
+
+        self.log.info("A fresh compact-block peer is announced the block in the quorum form, not from the cache")
+        # It asks for new blocks as high-bandwidth compact blocks, tells the node it
+        # holds every header up to E's parent, and so missed the certificate flood.
+        cpeer = held.add_p2p_connection(CompactPeer())
+        cpeer.send_message(msg_sendcmpct(announce=True, version=2))
+        cpeer.send_message(msg_rawheaders([bytes.fromhex(held.getblockheader(held.getblockhash(h), False)) for h in range(1, N + 1)]))
+        cpeer.sync_with_ping()
+        # E is announced again when the tip returns to it.
+        held.invalidateblock(e)
+        assert_equal(held.getbestblockhash(), b)
+        held.reconsiderblock(e)
+        self.wait_until(lambda: held.getbestblockhash() == e, timeout=30)
+        self.wait_until(lambda: len(cpeer.cmpct) > 0, timeout=30)
+        assert cpeer.cmpct[-1].startswith(bytes.fromhex(q_e["header"])), "announced in the escape form"
         held.disconnect_p2ps()
 
         self.log.info("The block is served with the quorum form, though its stored body holds the escape form")
