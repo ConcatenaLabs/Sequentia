@@ -2703,6 +2703,20 @@ void PosNoteCommitteeAddress(const CNode& node)
     g_pos_committee_addrs.Note(node.addr.ToStringIP(), PosSteadySeconds());
 }
 
+//! A bad signature from a known address: known no more, for 24 hours.
+void PosDemoteCommitteeAddress(const CNode& node)
+{
+    LOCK(g_pos_committee_addrs_mutex);
+    g_pos_committee_addrs.Demote(node.addr.ToStringIP(), PosSteadySeconds());
+}
+
+//! The key a peer's address counts its failed verifications under, across
+//! its connections.
+int64_t PosAddressKey(const CNode& node)
+{
+    return (int64_t)(std::hash<std::string>{}(node.addr.ToStringIP()) & 0x7fffffffffffffffULL);
+}
+
 //! posround and getposmsgs carry at most POS_ROUND_MAX_HASHES hashes: the count
 //! is read, and refused, before anything is allocated for them.
 enum class PosHashesRead { OK, MALFORMED, OVERSIZED };
@@ -2742,6 +2756,12 @@ void PeerManagerImpl::PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict ve
         break;
     case PosRoundBook::Verdict::PENALIZE:
         Misbehaving(node.GetId(), 10, "invalid round vote");
+        break;
+    case PosRoundBook::Verdict::BAD_SIGNATURE:
+        // A known address that sends a bad signature loses its standing (a
+        // manual connection keeps it: its operator vouches for it).
+        if (!node.IsManualConn()) PosDemoteCommitteeAddress(node);
+        Misbehaving(node.GetId(), 10, "round vote with a bad signature");
         break;
     case PosRoundBook::Verdict::DISCONNECT:
         LogPrint(BCLog::NET, "round vote with a bad signature from peer=%d, disconnecting\n", node.GetId());
@@ -4492,7 +4512,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
         const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
         if (!prod) return;
-        PosApplyRoundVerdict(pfrom, prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom)));
+        PosApplyRoundVerdict(pfrom, prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom)));
         return;
     }
 

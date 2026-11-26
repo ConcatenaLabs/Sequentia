@@ -32,10 +32,13 @@
 // an honest member's slot.
 //
 // Failed verifications share one budget: 200 a second for the node, 10 per 10 s
-// for one peer. A peer whose share is spent is disconnected; a bad signature
-// (at step 5 or 6) disconnects at once a peer that is not a known committee
-// address (one that relayed a valid committee message in the last 24 hours, or
-// that its operator configured), and costs a known one 10 misbehaviour points.
+// for one peer, counted per connection and per address alike (a reconnect does
+// not refill a share). A peer whose share is spent is disconnected; a bad
+// signature (at step 5 or 6) disconnects at once a peer that is not a known
+// committee address (one that relayed a valid committee message in the last
+// 24 hours, or that its operator configured), and costs a known one 10
+// misbehaviour points and its standing: the address is known no more, and is
+// not noted again for 24 hours (a manual connection stays known).
 // While the node's budget is spent, a vote that needs a verification waits: a
 // known peer's is queued (per peer, bounded), and the queues are served round-
 // robin once the budget frees, peers that sent a valid committee message in the
@@ -142,7 +145,8 @@ public:
         DUPLICATE,  //!< already filed: no relay
         FILED,      //!< new, verified, filed and counted: relay it
         EVIDENCE,   //!< a second valid vote in a filed slot: relay the pair once, never counted
-        PENALIZE,   //!< provably malformed, or a bad signature from a known committee address: 10 points
+        PENALIZE,   //!< provably malformed: 10 points
+        BAD_SIGNATURE, //!< a bad signature from a known committee address: 10 points, and the address demoted
         DISCONNECT, //!< a bad signature from an unknown peer, or a peer past its failed-verification share
         QUEUED,     //!< the node's budget is spent: kept to be verified when it frees (DrainWaiting)
     };
@@ -153,6 +157,7 @@ public:
         int64_t peer{-1};
         bool known{false};
         bool fetched{false};
+        int64_t addr{-1};
     };
 
     struct View {
@@ -168,8 +173,9 @@ public:
     /** Admit a vote from `peer` (any id; -1 for one this node made itself).
      *  `known` says the peer is a known committee address; `fetched` that the
      *  vote came through getposmsgs, which lifts the lower edge of the window.
-     *  `now_ms` is a steady clock's. */
-    Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms);
+     *  `now_ms` is a steady clock's. `addr` names the peer's address (-1:
+     *  none), whose failures count against one share across its connections. */
+    Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr = -1);
     /** Verify waiting votes while the budget allows: one per peer per pass,
      *  peers for which `recent` holds first. Each is admitted again from step 1
      *  (its parent or round may have gone meanwhile); returns each with its
@@ -220,11 +226,11 @@ private:
     };
     //! Whether a verification may be spent for `peer` now; sets `cut` when the
     //! peer must be disconnected rather than served.
-    bool MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut, bool& spent);
-    void NoteFailure(int64_t peer, int64_t now_ms);
+    bool MayVerify(int64_t peer, int64_t addr, bool known, int64_t now_ms, bool& cut, bool& spent);
+    void NoteFailure(int64_t peer, int64_t addr, int64_t now_ms);
     bool GlobalSpent(int64_t now_ms);
     //! Steps 1 to 6; `spent` reports that the node's budget stopped it.
-    Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, bool& spent);
+    Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent);
 
     View m_view;
     std::map<Slot, Filed> m_filed;
@@ -233,6 +239,7 @@ private:
     std::map<uint256, Slot> m_evidence_by_id;
     std::deque<int64_t> m_failed;                          //!< failure times, the last second
     std::map<int64_t, std::deque<int64_t>> m_failed_peer;  //!< failure times per peer, the last 10 s
+    std::map<int64_t, std::deque<int64_t>> m_failed_addr;  //!< failure times per address, the last 10 s
     std::map<int64_t, std::deque<Waiting>> m_waiting;      //!< votes waiting for the budget, per peer
     size_t m_waiting_total{0};
 };
@@ -253,10 +260,14 @@ public:
         return manual || book.Known(addr, now_s);
     }
     void Note(const std::string& addr, int64_t now_s);
+    /** A bad signature from `addr`: known no more, and not noted again for
+     *  WINDOW_S. */
+    void Demote(const std::string& addr, int64_t now_s);
     size_t Size() const { return m_seen.size(); }
 
 private:
     std::map<std::string, int64_t> m_seen;
+    std::map<std::string, int64_t> m_barred; //!< demoted, and when
 };
 
 /** What a node serves of round messages, and how fast (§13): a posround

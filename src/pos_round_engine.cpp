@@ -131,7 +131,7 @@ void PosRoundEngine::FollowTip()
     if (m_committee && (new_parent || !had_committee)) BuildQueriesLocked();
 }
 
-PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, bool known)
+PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, bool known, int64_t addr)
 {
     PosRoundBook::Verdict v;
     std::vector<std::pair<PosVote, int64_t>> relay;
@@ -145,7 +145,7 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
             fetched = it->second.peer == peer;
             EraseFetchLocked(it);
         }
-        v = m_book->Admit(vote, peer, known, fetched, now);
+        v = m_book->Admit(vote, peer, known, fetched, now, addr);
         if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
             if (peer >= 0) m_last_valid[peer] = now;
             if (!fetched || DirectLocked(vote)) {

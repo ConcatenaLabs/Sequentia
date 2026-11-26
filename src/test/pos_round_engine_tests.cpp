@@ -162,7 +162,7 @@ BOOST_AUTO_TEST_CASE(round_admission_forged_votes_first)
         PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), m);
         forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), m).sig; // a real signature over another block
         // From a known committee address: 10 points; from a stranger: cut at once.
-        BOOST_CHECK(f.book.Admit(forged, 7, true, false, t) == V::PENALIZE);
+        BOOST_CHECK(f.book.Admit(forged, 7, true, false, t) == V::BAD_SIGNATURE);
         BOOST_CHECK(f.book.Admit(forged, 100 + m, false, false, t) == V::DISCONNECT);
     }
     BOOST_CHECK_EQUAL(f.book.Seats(f.height, f.parent, 3, PosVoteKind::PREVOTE, H(0x81)), 0);
@@ -192,7 +192,7 @@ BOOST_AUTO_TEST_CASE(round_admission_evidence_once)
     PosVote bad = f.Vote(PosVoteKind::PRECOMMIT, 3, H(0x84), 2);
     BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PRECOMMIT, 3, H(0x81), 2), 1, true, false, t) == V::FILED);
     bad.sig = f.Vote(PosVoteKind::PRECOMMIT, 3, H(0x85), 2).sig;
-    BOOST_CHECK(f.book.Admit(bad, 1, true, false, t) == V::PENALIZE);
+    BOOST_CHECK(f.book.Admit(bad, 1, true, false, t) == V::BAD_SIGNATURE);
     // One kind does not fill another's slot, nor one round another's.
     BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 1), 1, true, false, t) == V::FILED);
     BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PRECOMMIT, 4, H(0x82), 1), 1, true, false, t) == V::FILED);
@@ -236,10 +236,10 @@ BOOST_AUTO_TEST_CASE(round_admission_failed_budget)
     int64_t t = 5000000;
     PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
     forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
-    for (int i = 0; i < 10; ++i) BOOST_CHECK(f.book.Admit(forged, 1, true, false, t) == V::PENALIZE);
+    for (int i = 0; i < 10; ++i) BOOST_CHECK(f.book.Admit(forged, 1, true, false, t) == V::BAD_SIGNATURE);
     BOOST_CHECK(f.book.Admit(forged, 1, true, false, t) == V::DISCONNECT); // share spent: not verified
     BOOST_CHECK_EQUAL(f.book.FailedLastSecond(t), 10u);
-    BOOST_CHECK(f.book.Admit(forged, 1, true, false, t + 10001) == V::PENALIZE); // its window has passed
+    BOOST_CHECK(f.book.Admit(forged, 1, true, false, t + 10001) == V::BAD_SIGNATURE); // its window has passed
     // The node's budget: 200 failures within a second from 21 known peers.
     Fixture g;
     t = 6000000;
@@ -248,7 +248,7 @@ BOOST_AUTO_TEST_CASE(round_admission_failed_budget)
     size_t failed = 0;
     for (int64_t peer = 10; peer < 31 && failed < 200; ++peer) {
         for (int i = 0; i < 10 && failed < 200; ++i, ++failed) {
-            BOOST_CHECK(g.book.Admit(forged2, peer, true, false, t + 1) == V::PENALIZE);
+            BOOST_CHECK(g.book.Admit(forged2, peer, true, false, t + 1) == V::BAD_SIGNATURE);
         }
     }
     BOOST_CHECK_EQUAL(g.book.FailedLastSecond(t + 1), 200u);
@@ -263,7 +263,7 @@ BOOST_AUTO_TEST_CASE(round_admission_failed_budget)
     BOOST_CHECK_EQUAL(g.book.Seats(g.height, g.parent, 3, PosVoteKind::PREVOTE, H(0x81)), 0);
     const auto done = g.book.DrainWaiting(t + 1002, nullptr);
     BOOST_REQUIRE_EQUAL(done.size(), 2u);
-    BOOST_CHECK(done[0].second == V::PENALIZE); // the forged one, verified at last
+    BOOST_CHECK(done[0].second == V::BAD_SIGNATURE); // the forged one, verified at last
     BOOST_CHECK(done[1].second == V::FILED);
     BOOST_CHECK_EQUAL(g.book.Seats(g.height, g.parent, 3, PosVoteKind::PREVOTE, H(0x81)), 5);
     BOOST_CHECK_EQUAL(g.book.WaitingCount(), 0u);
@@ -274,7 +274,7 @@ BOOST_AUTO_TEST_CASE(round_admission_failed_budget)
     PosVote bad_twin = k.Vote(PosVoteKind::PREVOTE, 3, H(0x83), 2);
     bad_twin.sig = k.Vote(PosVoteKind::PREVOTE, 3, H(0x84), 2).sig;
     BOOST_CHECK(k.book.Admit(bad_twin, 40, false, false, t) == V::DISCONNECT);
-    BOOST_CHECK(k.book.Admit(bad_twin, 41, true, false, t) == V::PENALIZE);
+    BOOST_CHECK(k.book.Admit(bad_twin, 41, true, false, t) == V::BAD_SIGNATURE);
 }
 
 // The queue: per peer and in all bounded, served round-robin with the peers
@@ -984,6 +984,48 @@ BOOST_AUTO_TEST_CASE(round_engine_unservable_query_keeps_the_slot)
     e.Tick();
     BOOST_CHECK_EQUAL(env.asked.size(), 3u); // four peers, three kinds
     for (const auto& [peer, q] : env.asked) BOOST_CHECK(q.kind >= 1 && q.kind <= 3);
+}
+
+// M: one address, one share. A known address loses its standing on its first
+// bad signature and is not noted again for 24 hours; a reconnect from it is a
+// stranger, cut on its first bad signature; its failures count across its
+// connections, so it cannot hold the budget spent.
+BOOST_AUTO_TEST_CASE(round_admission_one_share_per_address)
+{
+    Fixture f;
+    const int64_t t = 9500000;
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
+    // Ten connections from one address, each known: ten failures in all, then cut.
+    int bad = 0, cut = 0;
+    for (int64_t peer = 1; peer <= 20; ++peer) {
+        const V v = f.book.Admit(forged, peer, true, false, t, /*addr=*/77);
+        bad += v == V::BAD_SIGNATURE;
+        cut += v == V::DISCONNECT;
+    }
+    BOOST_CHECK_EQUAL(bad, 10);
+    BOOST_CHECK_EQUAL(cut, 10);
+    BOOST_CHECK_EQUAL(f.book.FailedLastSecond(t), 10u); // far from the node's 200
+    // A forgotten connection does not refill the address's share.
+    for (int64_t peer = 1; peer <= 20; ++peer) f.book.ForgetPeer(peer);
+    BOOST_CHECK(f.book.Admit(forged, 21, true, false, t + 1, 77) == V::DISCONNECT);
+    BOOST_CHECK(f.book.Admit(forged, 21, true, false, t + 10001, 77) == V::BAD_SIGNATURE);
+    // The address book: demoted at the first bad signature, barred for 24 hours.
+    PosCommitteeAddressBook b;
+    const int64_t s0 = 1000;
+    b.Note("10.0.0.7", s0); // one honest vote relayed
+    BOOST_CHECK(b.Known("10.0.0.7", s0));
+    b.Demote("10.0.0.7", s0 + 1);
+    BOOST_CHECK(!b.Known("10.0.0.7", s0 + 1));
+    b.Note("10.0.0.7", s0 + 2); // another honest vote: no standing back yet
+    BOOST_CHECK(!b.Known("10.0.0.7", s0 + 2));
+    BOOST_CHECK(!PosCommitteeAddressBook::KnownPeer(false, b, "10.0.0.7", s0 + 2));
+    BOOST_CHECK(PosCommitteeAddressBook::KnownPeer(true, b, "10.0.0.7", s0 + 2)); // manual stays known
+    b.Note("10.0.0.7", s0 + 2 + PosCommitteeAddressBook::WINDOW_S);
+    BOOST_CHECK(b.Known("10.0.0.7", s0 + 2 + PosCommitteeAddressBook::WINDOW_S));
+    // The reconnect, unknown now, is cut on its first bad signature.
+    Fixture g;
+    BOOST_CHECK(g.book.Admit(forged, 30, false, false, t, 77) == V::DISCONNECT);
 }
 
 // O: the same query is never asked of the same peer twice inside its window,

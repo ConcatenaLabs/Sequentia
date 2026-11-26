@@ -59,16 +59,20 @@ bool PosRoundBook::GlobalSpent(int64_t now_ms)
     return m_failed.size() >= FAILED_PER_SECOND;
 }
 
-bool PosRoundBook::MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut, bool& spent)
+bool PosRoundBook::MayVerify(int64_t peer, int64_t addr, bool known, int64_t now_ms, bool& cut, bool& spent)
 {
     cut = false;
     spent = false;
     while (!m_failed.empty() && m_failed.front() <= now_ms - 1000) m_failed.pop_front();
-    auto it = m_failed_peer.find(peer);
-    if (it != m_failed_peer.end()) {
+    // The share, per connection and per address: a reconnect does not refill it.
+    for (auto* m : {&m_failed_peer, &m_failed_addr}) {
+        const int64_t who = m == &m_failed_peer ? peer : addr;
+        if (m == &m_failed_addr && addr < 0) continue;
+        auto it = m->find(who);
+        if (it == m->end()) continue;
         while (!it->second.empty() && it->second.front() <= now_ms - FAILED_PEER_WINDOW_MS) it->second.pop_front();
         if (it->second.empty()) {
-            m_failed_peer.erase(it);
+            m->erase(it);
         } else if (it->second.size() >= FAILED_PER_PEER) {
             cut = true; // its share is spent
             return false;
@@ -83,10 +87,11 @@ bool PosRoundBook::MayVerify(int64_t peer, bool known, int64_t now_ms, bool& cut
     return true;
 }
 
-void PosRoundBook::NoteFailure(int64_t peer, int64_t now_ms)
+void PosRoundBook::NoteFailure(int64_t peer, int64_t addr, int64_t now_ms)
 {
     m_failed.push_back(now_ms);
     m_failed_peer[peer].push_back(now_ms);
+    if (addr >= 0) m_failed_addr[addr].push_back(now_ms);
 }
 
 size_t PosRoundBook::FailedLastSecond(int64_t now_ms)
@@ -95,10 +100,10 @@ size_t PosRoundBook::FailedLastSecond(int64_t now_ms)
     return m_failed.size();
 }
 
-PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms)
+PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr)
 {
     bool spent = false;
-    const Verdict v = AdmitInner(vote, peer, known, fetched, now_ms, spent);
+    const Verdict v = AdmitInner(vote, peer, known, fetched, now_ms, addr, spent);
     if (!spent) return v;
     // A known peer's vote waits for the budget, within the bounds.
     std::deque<Waiting>& q = m_waiting[peer];
@@ -106,7 +111,7 @@ PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, boo
         if (q.empty()) m_waiting.erase(peer);
         return Verdict::DROP;
     }
-    q.push_back(Waiting{vote, peer, known, fetched});
+    q.push_back(Waiting{vote, peer, known, fetched, addr});
     ++m_waiting_total;
     return Verdict::QUEUED;
 }
@@ -137,7 +142,7 @@ std::vector<std::pair<PosRoundBook::Waiting, PosRoundBook::Verdict>> PosRoundBoo
             --m_waiting_total;
             if (it->second.empty()) m_waiting.erase(it);
             bool spent = false;
-            Verdict v = AdmitInner(w.vote, w.peer, w.known, w.fetched, now_ms, spent);
+            Verdict v = AdmitInner(w.vote, w.peer, w.known, w.fetched, now_ms, w.addr, spent);
             if (spent) {
                 // Spent again meanwhile: back to the head of its queue.
                 m_waiting[peer].push_front(w);
@@ -152,7 +157,7 @@ std::vector<std::pair<PosRoundBook::Waiting, PosRoundBook::Verdict>> PosRoundBoo
     return out;
 }
 
-PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, bool& spent)
+PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent)
 {
     spent = false;
     // 1. Structure and size.
@@ -180,10 +185,10 @@ PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer
     if (filed != m_filed.end()) {
         if (filed->second.vote.SameSigned(vote)) return Verdict::DUPLICATE;
         if (m_evidence.count(slot)) return Verdict::DUPLICATE; // one pair, relayed once
-        if (!MayVerify(peer, known, now_ms, cut, spent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+        if (!MayVerify(peer, addr, known, now_ms, cut, spent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
         if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
-            NoteFailure(peer, now_ms);
-            return known ? Verdict::PENALIZE : Verdict::DISCONNECT;
+            NoteFailure(peer, addr, now_ms);
+            return known ? Verdict::BAD_SIGNATURE : Verdict::DISCONNECT;
         }
         const uint256 id = vote.Id();
         m_evidence.emplace(slot, Filed{vote, id});
@@ -191,10 +196,10 @@ PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer
         return Verdict::EVIDENCE;
     }
     // 6. Verify, then file.
-    if (!MayVerify(peer, known, now_ms, cut, spent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+    if (!MayVerify(peer, addr, known, now_ms, cut, spent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
     if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
-        NoteFailure(peer, now_ms);
-        return known ? Verdict::PENALIZE : Verdict::DISCONNECT;
+        NoteFailure(peer, addr, now_ms);
+        return known ? Verdict::BAD_SIGNATURE : Verdict::DISCONNECT;
     }
     const uint256 id = vote.Id();
     m_filed.emplace(slot, Filed{vote, id});
@@ -390,9 +395,11 @@ void PosRoundBook::ForgetPeer(int64_t peer)
 void PosRoundBook::Expire(int64_t now_ms)
 {
     while (!m_failed.empty() && m_failed.front() <= now_ms - 1000) m_failed.pop_front();
-    for (auto it = m_failed_peer.begin(); it != m_failed_peer.end();) {
-        while (!it->second.empty() && it->second.front() <= now_ms - FAILED_PEER_WINDOW_MS) it->second.pop_front();
-        it = it->second.empty() ? m_failed_peer.erase(it) : std::next(it);
+    for (auto* m : {&m_failed_peer, &m_failed_addr}) {
+        for (auto it = m->begin(); it != m->end();) {
+            while (!it->second.empty() && it->second.front() <= now_ms - FAILED_PEER_WINDOW_MS) it->second.pop_front();
+            it = it->second.empty() ? m->erase(it) : std::next(it);
+        }
     }
 }
 
@@ -415,8 +422,27 @@ bool PosCommitteeAddressBook::Known(const std::string& addr, int64_t now_s) cons
     return it != m_seen.end() && now_s - it->second <= WINDOW_S;
 }
 
+void PosCommitteeAddressBook::Demote(const std::string& addr, int64_t now_s)
+{
+    m_seen.erase(addr);
+    if (!m_barred.count(addr) && m_barred.size() >= CAP) {
+        for (auto it = m_barred.begin(); it != m_barred.end();) {
+            it = now_s - it->second > WINDOW_S ? m_barred.erase(it) : std::next(it);
+        }
+        if (m_barred.size() >= CAP) {
+            m_barred.erase(std::min_element(m_barred.begin(), m_barred.end(),
+                                            [](const auto& a, const auto& b) { return a.second < b.second; }));
+        }
+    }
+    m_barred[addr] = now_s;
+}
+
 void PosCommitteeAddressBook::Note(const std::string& addr, int64_t now_s)
 {
+    if (auto b = m_barred.find(addr); b != m_barred.end()) {
+        if (now_s - b->second <= WINDOW_S) return; // demoted: not noted again yet
+        m_barred.erase(b);
+    }
     if (!m_seen.count(addr) && m_seen.size() >= CAP) {
         for (auto it = m_seen.begin(); it != m_seen.end();) {
             it = now_s - it->second > WINDOW_S ? m_seen.erase(it) : std::next(it);

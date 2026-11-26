@@ -132,7 +132,7 @@ public:
      *  address. FILED and the first EVIDENCE are relayed, unless the vote was
      *  fetched and its round is older than the direct window. QUEUED votes are
      *  admitted later by Tick, their verdicts kept for TakeOutcomes. */
-    PosRoundBook::Verdict OnVote(const PosVote& vote, int64_t peer, bool known);
+    PosRoundBook::Verdict OnVote(const PosVote& vote, int64_t peer, bool known, int64_t addr = -1);
 
     /** The answer to getposround: nullopt when no height is scheduled, when the
      *  query is not for the working (height, parent), or when `peer` asks too
