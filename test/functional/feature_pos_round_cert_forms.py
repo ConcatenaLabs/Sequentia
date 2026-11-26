@@ -46,7 +46,7 @@ import time
 from test_framework.authproxy import JSONRPCException
 from test_framework.address import byte_to_base58
 from test_framework.key import ECKey
-from test_framework.messages import msg_sendcmpct
+from test_framework.messages import CBlockLocator, msg_getheaders, msg_sendcmpct
 from test_framework.p2p import MESSAGEMAP, P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
@@ -135,6 +135,23 @@ class CompactPeer(P2PInterface):
 
     def on_headers(self, message):
         pass
+
+    def on_inv(self, message):
+        pass
+
+    def on_poscert(self, message):
+        pass
+
+
+class HeadersPeer(P2PInterface):
+    """A peer that asks for headers and keeps the raw answer."""
+
+    def __init__(self):
+        super().__init__()
+        self.raw = None
+
+    def on_headers(self, message):
+        self.raw = message.headers[0]
 
     def on_inv(self, message):
         pass
@@ -246,6 +263,22 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         h = node.getblockheader(block_hash)
         return h["poscertified"], h["poscertifiedknown"], h["poscountersigs"]
 
+    def headers_serve_bodies(self, node, hashes):
+        """What a `headers` message carries for each block is what getblock serves."""
+        peer = node.add_p2p_connection(HeadersPeer())
+        locator = CBlockLocator()
+        locator.vHave = [int(node.getblockhash(0), 16)]
+        getheaders = msg_getheaders()
+        getheaders.locator = locator
+        peer.send_message(getheaders)
+        self.wait_until(lambda: peer.raw is not None, timeout=30)
+        for h in hashes:
+            header = node.getblockheader(h, False)
+            assert node.getblock(h, 0).startswith(header), "getblockheader is not getblock's header"
+            assert bytes.fromhex(header) in peer.raw, "headers serves another form"
+        peer.peer_disconnect()
+        peer.wait_for_disconnect()
+
     def tip_status(self, node, block_hash):
         for tip in node.getchaintips():
             if tip["hash"] == block_hash:
@@ -312,6 +345,10 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
             assert_equal(self.header(node, b), (True, True, 8))
             assert_equal(self.tip_status(node, b), "active")
             assert_equal(node.getblock(b, 0), q_b["hex"])
+        # held saw B's escape form first: its index now carries the body's form,
+        # and so does every headers message.
+        assert_equal(held.getblockheader(b, False), q_b["header"])
+        self.headers_serve_bodies(held, [b])
         self.wait_until(lambda: held.getposfinality()["finalized_height"] == N, timeout=60)
         assert_equal(held.getposfinality()["finalized_hash"], b)
 
@@ -345,10 +382,11 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         assert held.getblockheader(e)["anchorheight"] >= b_anchor + 3, "not valve-eligible"
         # Every seat, and still uncertified: the form decides, not the count.
         assert_equal(self.header(held, e), (False, True, COMMITTEE))
-        # The index holds the garbage header; the body connected and served is the
-        # escape form: a header never covers a stored body.
-        assert_equal(held.getblockheader(e, False), garbage.hex())
+        # The body's form replaced the garbage header in the index; the body
+        # connected and served is the escape form: a header never covers a body.
+        assert_equal(held.getblockheader(e, False), esc_e["header"])
         assert_equal(held.getblock(e, 0), esc_e["hex"])
+        self.headers_serve_bodies(held, [b, e])
         # Connected again from the disk, the block is read back as stored too.
         held.invalidateblock(e)
         assert_equal(held.getbestblockhash(), b)

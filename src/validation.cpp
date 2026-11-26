@@ -3904,7 +3904,16 @@ static void SetPosForkChoiceKeys(ChainstateManager& chainman, CBlockIndex* pinde
     }
     pindex->m_pos_countersigs = (uint16_t)std::min<size_t>(count, (size_t)PosMaxCommitteeMembers());
     // From the round-certificate height the form decides (PosJudgeCertified);
-    // the index entry is written with the block data, as below.
+    // the index entry is written with the block data, as below. The index
+    // proof becomes the body's: the block hash does not cover the certificate,
+    // so the header that created the entry may carry another form (an escape
+    // form, or a garbage one relayed first), and the index must not serve, in
+    // getblockheader and in every headers message, a certificate other than
+    // the one its status judges the block by.
+    if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight) &&
+        pindex->get_proof().solution != block.proof.solution) {
+        (void)pindex->SetProofSolution(block.proof.solution);
+    }
     (void)PosNoteRoundCertForm(pindex, block);
     // Certified against the quorum of the parent's stake state, never this
     // node's tip: provisional when that quorum is not known yet. The index
