@@ -375,18 +375,26 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         ptx, pr, vout = self.paid(lock)  # node 0 records the payment's block; node 2 does not
         claim = self.claim(lock, pr["record"], vout, out_spk=OP_TRUE_WSH)
         n0.sendrawtransaction(claim.serialize().hex())
+        held_early = False
         try:
             n2.sendrawtransaction(claim.serialize().hex())
             raise AssertionError("the lagging producer took the claim")
         except JSONRPCException as e:
-            assert "btcpay-not-in-anchor-chain" in e.error["message"], e.error["message"]
+            # A node with the early set (section 6.4) holds it beside the mempool (-37) for the block that records
+            # its target; one without refuses it.
+            held_early = e.error["code"] == -37
+            assert held_early or "btcpay-not-in-anchor-chain" in e.error["message"], e.error["message"]
         self.connect_nodes(2, 0)
         self.sync_blocks()
-        time.sleep(3)
-        assert claim.hash not in n2.getrawmempool()
-        self.mine_on(2)
-        self.sync_blocks()
-        assert self.wait_pooled(n2, [claim.hash]), "not offered after the producer caught up"
+        if held_early:
+            # Caught up, its tip's anchor reaches the target: the early set pools it itself.
+            assert self.wait_pooled(n2, [claim.hash]), "held early, not pooled once the producer caught up"
+        else:
+            time.sleep(3)
+            assert claim.hash not in n2.getrawmempool()
+            self.mine_on(2)
+            self.sync_blocks()
+            assert self.wait_pooled(n2, [claim.hash]), "not offered after the producer caught up"
         self.mine_on(2)
         self.sync_blocks()
         self.results.append((self.current, "refused while lagging; offered at the first tip after"))

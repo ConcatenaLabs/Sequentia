@@ -3918,7 +3918,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 }
 
                 PartiallyDownloadedBlock& partialBlock = *(*queuedBlockIt)->partialBlock;
-                ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
+                // SEQUENTIA: and the early set's claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+                std::vector<std::pair<uint256, CTransactionRef>> extra_txn{vExtraTxnForCompact};
+                for (auto& t : BtcPayEarlyAll()) extra_txn.push_back(std::move(t));
+                ReadStatus status = partialBlock.InitData(cmpctblock, extra_txn);
                 if (status == READ_STATUS_INVALID) {
                     RemoveBlockRequest(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
@@ -3973,7 +3976,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // Optimistically try to reconstruct anyway since we might be
                 // able to without any round trips.
                 PartiallyDownloadedBlock tempBlock(&m_mempool);
-                ReadStatus status = tempBlock.InitData(cmpctblock, vExtraTxnForCompact);
+                // SEQUENTIA: and the early set's claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+                std::vector<std::pair<uint256, CTransactionRef>> extra_txn{vExtraTxnForCompact};
+                for (auto& t : BtcPayEarlyAll()) extra_txn.push_back(std::move(t));
+                ReadStatus status = tempBlock.InitData(cmpctblock, extra_txn);
                 if (status != READ_STATUS_OK) {
                     // TODO: don't ignore failures
                     return;

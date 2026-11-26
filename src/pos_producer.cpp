@@ -293,6 +293,10 @@ std::shared_ptr<CBlock> ReconstructPosProposal(const PosCompactProposal& compact
         LOCK(mempool.cs);
         for (const uint256& txid : compact.txids) {
             CTransactionRef tx = mempool.get(txid);
+            // SEQUENTIA: or a claim held in the early set, with the transactions
+            // following it (doc/sequentia/bitcoin-payment-proof.md 6.4): the block
+            // that records its target carries it. The merkle root below checks it.
+            if (!tx) tx = BtcPayEarlyGet(txid, nullptr, nullptr, /*unchecked_too=*/true);
             if (!tx) return nullptr; // a referenced transaction is not in our mempool
             block->vtx.push_back(std::move(tx));
         }

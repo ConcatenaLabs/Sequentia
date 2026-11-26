@@ -2104,10 +2104,14 @@ static RPCHelpMan getbtcpaymentearly()
         "\nReturns the claims held beside the mempool for the block that records their Bitcoin block, with the transactions held to follow them.\n",
         {},
         RPCResult{RPCResult::Type::OBJ, "", "", {
-            {RPCResult::Type::NUM, "count", "claims and dependents held"},
+            {RPCResult::Type::NUM, "count", "checked claims and dependents held"},
             {RPCResult::Type::NUM, "bytes", "their serialized bytes and entry costs"},
             {RPCResult::Type::NUM, "maxcount", "the limit on count"},
             {RPCResult::Type::NUM, "maxbytes", "the limit on bytes"},
+            {RPCResult::Type::NUM, "unchecked_count", "claims and dependents held whose Bitcoin block is not checked yet"},
+            {RPCResult::Type::NUM, "unchecked_bytes", "their serialized bytes and entry costs"},
+            {RPCResult::Type::NUM, "maxunchecked_count", "the limit on unchecked_count"},
+            {RPCResult::Type::NUM, "maxunchecked_bytes", "the limit on unchecked_bytes"},
             {RPCResult::Type::ARR, "claims", "", {{RPCResult::Type::OBJ, "", "", {
                 {RPCResult::Type::STR_HEX, "txid", ""},
                 {RPCResult::Type::STR_HEX, "wtxid", ""},
@@ -2117,19 +2121,23 @@ static RPCHelpMan getbtcpaymentearly()
                 {RPCResult::Type::NUM_TIME, "held_at", ""},
                 {RPCResult::Type::NUM, "fee_value", "the fees of the claim and its dependents, in the reference unit"},
                 {RPCResult::Type::NUM, "vsize", "the virtual size of the claim and its dependents"},
+                {RPCResult::Type::NUM, "rank", "the best fee per virtual byte of the claim with its first dependents"},
                 {RPCResult::Type::ARR, "dependents", "", {{RPCResult::Type::STR_HEX, "", "txid"}}},
             }}}},
         }},
         RPCExamples{HelpExampleCli("getbtcpaymentearly", "")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
-    const auto [count, bytes] = BtcPayEarlyUsage();
-    const auto [max_count, max_bytes] = BtcPayEarlyLimits();
+    const BtcPayEarlyUse u = BtcPayEarlyUsage();
     UniValue ret(UniValue::VOBJ);
-    ret.pushKV("count", (uint64_t)count);
-    ret.pushKV("bytes", bytes);
-    ret.pushKV("maxcount", (uint64_t)max_count);
-    ret.pushKV("maxbytes", max_bytes);
+    ret.pushKV("count", (uint64_t)u.count);
+    ret.pushKV("bytes", u.bytes);
+    ret.pushKV("maxcount", (uint64_t)u.max_count);
+    ret.pushKV("maxbytes", u.max_bytes);
+    ret.pushKV("unchecked_count", (uint64_t)u.unchecked_count);
+    ret.pushKV("unchecked_bytes", u.unchecked_bytes);
+    ret.pushKV("maxunchecked_count", (uint64_t)u.max_unchecked_count);
+    ret.pushKV("maxunchecked_bytes", u.max_unchecked_bytes);
     UniValue claims(UniValue::VARR);
     for (const BtcPayEarlyInfo& i : BtcPayEarlyEntries()) {
         UniValue c(UniValue::VOBJ);
@@ -2141,6 +2149,7 @@ static RPCHelpMan getbtcpaymentearly()
         c.pushKV("held_at", i.held_at);
         c.pushKV("fee_value", i.fee_value);
         c.pushKV("vsize", i.vsize);
+        c.pushKV("rank", i.rank);
         UniValue deps(UniValue::VARR);
         for (const uint256& d : i.deps) deps.push_back(d.GetHex());
         c.pushKV("dependents", deps);

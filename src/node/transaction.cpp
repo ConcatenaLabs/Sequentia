@@ -44,6 +44,13 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
     uint256 txid = tx->GetHash();
     uint256 wtxid = tx->GetWitnessHash();
     bool callback_set = false;
+    // SEQUENTIA: a claim held in the early set beside the mempool, or a spend of
+    // one (doc/sequentia/bitcoin-payment-proof.md 6.4), is relayed and answered
+    // with HELD_EARLY: it is not in the mempool, and the caller must not count
+    // it there. This node's Bitcoin view is read first, outside the chain lock,
+    // so a claim on the block just mined is checked at once.
+    bool held_early = false;
+    if (BtcPayCarriesProof(*tx)) BtcPayEarlyReadBitcoin(*node.chainman);
 
     {
         LOCK(cs_main);
@@ -89,19 +96,18 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
             // SEQUENTIA: a claim whose proof ends at a Bitcoin block above the
             // tip's anchor, or a spend of one, may be held in the early set
             // beside the mempool (doc/sequentia/bitcoin-payment-proof.md 6.4).
-            bool held_early = false;
             const auto early = [&](const TxValidationState& st) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> std::optional<TransactionError> {
                 CChainState& cs = node.chainman->ActiveChainstate();
                 BtcPayEarlyOutcome o = BtcPayEarlyOutcome::NOT_EARLY;
                 if (st.GetResult() == TxValidationResult::TX_MISSING_INPUTS) {
-                    o = BtcPayEarlyOfferChild(cs, tx);
+                    o = BtcPayEarlyOfferChild(cs, tx, max_tx_fee);
                 } else if (st.GetRejectReason() == "btcpay-not-in-anchor-chain") {
                     o = BtcPayEarlyOffer(cs, tx, max_tx_fee);
                 }
                 if (o == BtcPayEarlyOutcome::FEE_TOO_HIGH) return TransactionError::MAX_FEE_EXCEEDED;
                 if (o == BtcPayEarlyOutcome::NOT_EARLY) return std::nullopt;
                 held_early = true;
-                return TransactionError::OK;
+                return TransactionError::HELD_EARLY;
             };
             // Transaction is not already in the mempool.
             if (max_tx_fee > 0 && !same_txid_variant) {
@@ -111,7 +117,7 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
                 if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
                     const std::optional<TransactionError> e = early(result.m_state);
                     if (!e) return HandleATMPError(result.m_state, err_string);
-                    if (*e != TransactionError::OK) return *e;
+                    if (*e != TransactionError::HELD_EARLY) return *e;
                 } else if (g_con_any_asset_fees) {
                     CValue mBaseFeesValue = ExchangeRateMap::GetInstance().ConvertAmountToValue(result.m_base_fees.value(), tx->GetFeeAsset(::policyAsset));
                     if (mBaseFeesValue.GetValue() > max_tx_fee) {
@@ -127,7 +133,7 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
                 if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
                     const std::optional<TransactionError> e = early(result.m_state);
                     if (!e) return HandleATMPError(result.m_state, err_string);
-                    if (*e != TransactionError::OK) return *e;
+                    if (*e != TransactionError::HELD_EARLY) return *e;
                 }
             }
 
@@ -168,7 +174,7 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
         node.peerman->RelayTransaction(txid, wtxid, /*reannounce=*/true);
     }
 
-    return TransactionError::OK;
+    return held_early ? TransactionError::HELD_EARLY : TransactionError::OK;
 }
 
 CTransactionRef GetTransaction(const CBlockIndex* const block_index, const CTxMemPool* const mempool, const uint256& hash, const Consensus::Params& consensusParams, uint256& hashBlock)

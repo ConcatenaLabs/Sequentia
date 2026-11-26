@@ -47,6 +47,7 @@ enum RPCErrorCode
     RPC_VERIFY_REJECTED             = -26, //!< Transaction or block was rejected by network rules
     RPC_VERIFY_ALREADY_IN_CHAIN     = -27, //!< Transaction already in chain
     RPC_IN_WARMUP                   = -28, //!< Client still warming up
+    RPC_TRANSACTION_HELD_EARLY      = -37, //!< SEQUENTIA: a bitcoin-payment claim (or a spend of one) held beside the mempool and relayed, not in the mempool
     RPC_METHOD_DEPRECATED           = -32, //!< RPC method is deprecated
 
     //! Aliases for backward compatibility

@@ -49,6 +49,8 @@ bilingual_str TransactionErrorString(const TransactionError err)
             return Untranslated("Wallet does not have necessary blinding key");
         case TransactionError::MISSING_SIDECHANNEL_DATA:
             return Untranslated("A rangeproof did not encode necessary blinding data");
+        case TransactionError::HELD_EARLY:
+            return Untranslated("held early: relayed, and held beside the mempool for the block that records its Bitcoin block, not in the mempool (getbtcpaymentearly lists it)");
         // no default case, so the compiler can warn about missing cases
     }
     assert(false);

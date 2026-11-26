@@ -362,8 +362,10 @@ raise the claim through its tiers.
 **Rejected.**
 - *One block down (the parent's anchor).* The only block it leaves the claim is
   the jump block itself, which no mempool can fill, because the claim cannot be
-  pooled until the tip records the payment. A seller producing the next block
-  still takes both sides.
+  pooled until the tip records the payment. The early set (section 6.4) can
+  give it the claim only when the claim's proof ends at exactly the jump
+  block's anchor, which nothing guarantees, and a seller producing that block
+  leaves the claim out at will: it still takes both sides.
 - *A cap on how far one block's anchor may advance.* It would leave Sequentia
   trailing Bitcoin's tip after every contest, change the validity of every
   block, conflict with the anchor gap that lets a stalled chain resume, and
@@ -988,10 +990,17 @@ section 6.3) offers the early set every transaction the mempool refuses with
   ends at one and the same Bitcoin block above the tip's anchor, its *target*;
 - the target is this node's own Bitcoin best chain block at its height. The
   node reads its Bitcoin daemon's best chain at the heights above the tip's
-  anchor, the top six at most, on the re-attach thread, never under the chain lock or on the network
-  thread, and judges from that reading. A target one block past the reading
-  (the daemon has moved since) is held unchecked for at most 30 seconds, the
-  thread is woken to read again, and the claim is relayed only once checked;
+  anchor, the top six at most: on the re-attach thread, and before a local
+  submission, never under the chain lock or on the network thread. It judges
+  from that reading. A target one block past the reading (the daemon has moved
+  since) is held *unchecked*: for at most 30 seconds, in a bound of its own (16
+  transactions, 400,000 bytes) that never displaces or counts against a checked
+  entry, the thread woken to read again, and relayed only once checked. A proof's
+  headers carry no proof of work the node checks, so an unchecked target can be
+  made up for nothing; that is why it can only ever displace another unchecked
+  entry. Holding nothing unchecked would refuse a peer's claim for the seconds
+  its daemon trails the sender's, at every Bitcoin block, and that claim is not
+  offered again;
 - every check of the mempool passes, run as a test for a next block that
   records the target. Only the check of the proof's last link takes the target;
   nothing enters the mempool.
@@ -1003,56 +1012,78 @@ pass the mempool's checks as a package for a next block that records the
 target. These are the buyer's onward spends. They carry no payment record, stay
 within the mempool's descendant limits (`-limitdescendantcount`,
 `-limitdescendantsize`), and travel and leave with their claim. A transaction
-already waiting as an orphan is offered again when its parent is held. A claim
-that spends a coin a pooled transaction also spends (a refund it would replace)
-is held, but nothing is held with it, since the package test refuses conflicts.
+already waiting as an orphan is offered again when its parent is held. A
+newcomer spending a coin a held follower spends replaces that follower, and
+everything held after it that depends on it, only when its fee covers theirs
+plus the incremental relay fee for itself. The caller's fee ceiling
+(`maxfeerate`) applies to a follower as to a claim. A claim that spends a coin a
+pooled transaction also spends (a refund it would replace) is held, but nothing
+is held with it, since the package test refuses conflicts.
 
 **How large, and for how long.** At most twice the claims of 160 virtual bytes
 one block carries (1,250 on a chain of 400,000-weight blocks), counting the
 transactions held with them, and twice a block's weight in serialized bytes,
-plus 256 bytes per entry. Past either limit the entry paying least per virtual
-byte, claim and followers together, is dropped, and a newcomer paying less than
-every entry is not held. One entry spends a given coin: a newcomer spending a
-held entry's coin replaces it only at a fee rate higher by the incremental relay
-rate. One entry has a given transaction id: a newcomer replaces it only when
-lighter by a quarter (section 6.2), and keeps the transactions held with it. An
-entry leaves:
+plus 256 bytes per entry; unchecked entries have the bound above, apart. An
+entry's rank is the best fee per virtual byte of its claim with its first
+followers, any number of them, the claim alone included, so a follower never
+lowers its claim's standing. Past either limit the lowest-ranked entry is
+dropped, and a newcomer ranking below every entry is not held. When the entry
+that ranks lowest is the one a follower just joined, that follower is dropped,
+never its claim. One entry spends a given coin: a newcomer spending a held
+entry's coin replaces it as the mempool replaces, at a fee rate higher by the
+incremental relay rate than the entry's rank and with a fee covering everything
+it removes plus the incremental relay fee for itself; an unchecked newcomer
+never replaces a checked entry. One entry has a given transaction id: a
+newcomer replaces it only when lighter by a quarter (section 6.2), and keeps the
+transactions held with it. An entry leaves:
 
 - when the tip's anchor reaches its target: the claim and then the transactions
   held with it, parents first, go through the mempool in the ordinary way and
-  are relayed. A refusal (the chain anchored past the target without recording
-  it, or a block on another branch recorded it) drops them, and the claimant
-  links its proof again;
+  are relayed. When the mempool refuses the claim because the chain anchored
+  past its target without recording it (two Bitcoin blocks arrived between
+  Sequentia blocks, or a producer backed off a contested height), the claim and
+  its followers go to the re-attach thread (section 6.3), which links a fresh
+  proof to an anchor the chain recorded. Any other refusal drops them;
 - when its target is no longer its Bitcoin daemon's block at that height (the
   payment's block left Bitcoin's best chain), or was not found there in time;
 - when a coin it spends is spent or missing on the active chain (the claim was
-  mined, or something else spent the coin);
+  mined, or something else spent the coin). A follower whose own coin is spent
+  or missing there is dropped, with the followers after it, and its claim stays;
 - ten block spacings after it was held (600 seconds at a 60-second spacing),
   when the rule stops binding the next block, and at a restart.
 
-Everything is checked again whenever the tip moves, which wakes the thread.
+These are checked whenever the tip moves, which wakes the thread, and at every
+tick of it; the mempool's other checks run again when the entry enters the
+mempool, and the block's own checks at assembly.
 
 **What filling it costs.** Each entry needs a confirmed coin of its holder's own
 under a leaf that reads a proof (relay refuses records no opcode read, section
 6.1), a proof of any transaction in a Bitcoin block above the tip's anchor, and
 a fee rate above the lowest entry held. It cannot stay: at the next anchor step
 its target is recorded, and it enters the mempool and pays its fee when mined,
-or skipped, and it is dropped. To leave without paying, its holder must spend
+or the anchor passes the target without recording it, and the claim goes to the
+re-attacher, which links it to a recorded anchor and pools it to be mined the
+same way. To leave without paying, its holder must spend
 the coin in a block anchored below the target first: one mined transaction for
-each entry for each Bitcoin block. A target the node cannot see on its own
-Bitcoin best chain is never held, because such an entry would never become
-valid and would stay until it expired for nothing. And a claim kept out of a
-full set is mined one block later, from the mempool, as it would be without the
-set: the set only ever adds.
+each entry for each Bitcoin block. A target the node does not see on its own
+Bitcoin best chain is held only unchecked, apart, and for 30 seconds, because
+such an entry may never become valid. A checked entry can be displaced only by
+one that ranks higher; one displaced, or kept out of a full set, is mined from
+the mempool once its anchor is recorded, as it would be without the set, unless
+it reaches no node's mempool then (its submitter resends it then, as after any
+other refusal).
 
 **Relay.** A held, checked entry is announced like a mempool transaction,
 served from the set when a peer asks for it, and known to the node, so it is not
 fetched again; it is never put in the filter of recent refusals. A node that
 does not watch Bitcoin holds nothing and refuses the claim as before; a claim
 that reaches the producers only through such nodes is mined one block later.
-`sendrawtransaction` and the wallet's broadcast accept a claim or follower the
-set holds, return its transaction id, and relay it; `getbtcpaymentearly` lists
-what is held.
+`sendrawtransaction` relays a claim or follower the set holds and answers with
+its own error, `RPC_TRANSACTION_HELD_EARLY` (-37, "held early"), since the
+transaction is not in the mempool; the wallet records nothing for it.
+`getbtcpaymentearly` lists what is held. A block that carries held transactions
+is rebuilt from the set as from the mempool: a compact block's missing
+transactions and a committee proposal's are looked up there too.
 
 **Block assembly.** After the producer has chosen its anchor, and only when its
 block is the first to record it, the candidates are the entries whose target is
@@ -1061,13 +1092,16 @@ transactions held with it, is checked for this block outside the mempool: its
 coins unspent and not spent by the block so far, its amounts and fee, its lock
 times, its scripts under the next block's rules, each record (a proof ends at an
 anchor the branch recorded or at this block's own; the coin anchor; a floor
-against the block 60 below), stake records and supervision. Its fee is valued as
-the mempool values fees: its one fee asset at this node's exchange rate. The
-candidates then compete for the block's space by fee per virtual byte with the
-mempool's packages: one is placed when its rate is above the next mempool
-package's, never before, and a contested coin goes to whichever spend is placed
-first. A candidate that fails a check is left out and the rest of the template
-is unchanged. A finished template that took candidates and still fails the
+against the block 60 below), stake records and supervision, and the block's
+fees with its subsidy stay in the money range. Its fee is valued as the mempool
+values fees: its one fee asset at this node's exchange rate. The candidates then
+compete for the block's space with the mempool's packages, each by the best fee
+per virtual byte of its claim with its first followers: one is placed when that
+rate is above the next mempool package's, never before, and a contested coin
+goes to whichever spend is placed first. When that prefix fails a check, a
+shorter one is tried, down to the claim alone; the followers left over then
+compete on their own rate. What fails at every length is left out and the rest
+of the template is unchanged. A finished template that took candidates and still fails the
 block's validity test is built again without them, before any fall back to a
 block without transactions.
 
@@ -1321,8 +1355,12 @@ A portal operator runs a service that holds no key. A buyer's wallet hands it
 the signed claims, the signed payment and the signed cancels before it
 broadcasts the payment, and the service:
 
-- completes the claim as soon as a Sequentia block has anchored at the
-  payment's block or above. **The payment is a payment whose completed claim
+- completes the claim as soon as the payment is mined: with a proof ending at
+  the payment's own block, which nodes hold beside the mempool for the first
+  Sequentia block that records it (section 6.4; `sendrawtransaction` answers
+  "held early"), and again, once a Sequentia block has anchored at the
+  payment's block or above, with a proof linked to that anchor, which is
+  pooled. **The payment is a payment whose completed claim
   the node accepts, preferring the buyer's**: a transaction Bitcoin mines above
   `F` and at or below `D` paying the seller's address at least the amount,
   whoever made it and whatever coins it spends, since that is what a claim can
@@ -1394,7 +1432,8 @@ broadcasts the payment, and the service:
   (section 6.3), but the service never relies on what they kept: this duty is
   the swap's guarantee;
 - raises the claim to the top tier as soon as it misses one block it could have
-  been mined in: a block made after the claim was pooled. The top tier is
+  been mined in: a block made after the claim was pooled (a claim held early is
+  not pooled, so the first block that records the payment does not count). The top tier is
   priced for the blocks it is pooled in (below), so a later step would leave the
   seller the blocks before it to fill against a cheap tier. The cost is that a
   buyer whose claim misses one block in ordinary congestion pays the top tier,

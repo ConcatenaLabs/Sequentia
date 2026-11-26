@@ -374,6 +374,8 @@ RPCErrorCode RPCErrorFromTransactionError(TransactionError terr)
             return RPC_INVALID_PARAMETER;
         case TransactionError::SIGHASH_MISMATCH:
             return RPC_DESERIALIZATION_ERROR;
+        case TransactionError::HELD_EARLY:
+            return RPC_TRANSACTION_HELD_EARLY;
         default: break;
     }
     return RPC_TRANSACTION_ERROR;

@@ -2528,7 +2528,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         assert "btcpay-not-in-anchor-chain" in why, why
         self.results.append((self.current + " (mempool)", why))
         # The node holds it beside the mempool (section 6.4), never in it.
-        assert_equal(node.sendrawtransaction(c.serialize().hex()), c.hash)
+        assert_raises_rpc_error(-37, "held early", node.sendrawtransaction, c.serialize().hex())
         assert c.hash not in node.getrawmempool()
         self.wait_for(lambda: c.hash in {e["txid"] for e in node.getbtcpaymentearly()["claims"]}, "held early")
         b = self.btc_rpc()

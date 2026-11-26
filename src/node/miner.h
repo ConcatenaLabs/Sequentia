@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <set>
 #include <stdint.h>
 
@@ -182,16 +183,21 @@ private:
     bool m_coinbase_only{false};
     //! SEQUENTIA: claims of the early set whose proofs end at this block's anchor
     //! (doc/sequentia/bitcoin-payment-proof.md 6.4), each followed by the
-    //! transactions spending it, highest fee per vB first, placed among the
-    //! mempool's packages by that rate.
+    //! transactions spending it. Each is placed among the mempool's packages by
+    //! the best fee per vB of its next transactions (the claim alone counts, so
+    //! a dependent never lowers it); `start` is how many are already placed.
     struct EarlyPackage {
         std::vector<CTransactionRef> txs;
-        CAmount fee_value{0};
-        int64_t vsize{0};
+        std::vector<CAmount> fees;     //!< value terms, at this node's rates now
+        std::vector<int64_t> sizes;
+        size_t start{0};
+        //! The best prefix from `start`: its length, fee value and vsize.
+        std::tuple<size_t, CAmount, int64_t> Best() const;
     };
     std::vector<EarlyPackage> m_early;
-    size_t m_early_next{0};
     size_t m_early_added{0};
+    //! The coins as early transactions placed so far leave them, over the chain's.
+    std::unique_ptr<CCoinsViewCache> m_early_view;
     //! Build the template without early claims: the first fallback when a
     //! template that took some fails TestBlockValidity.
     bool m_no_early{false};
@@ -256,7 +262,7 @@ private:
     void addEarlyAbove(CAmount fees, uint64_t size) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** SEQUENTIA: check an early package for this block and add it; false, and
      *  nothing added, when any of its transactions fails. */
-    bool TryEarlyPackage(const EarlyPackage& p) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool TryEarlyPackage(const EarlyPackage& p, size_t len) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // helper functions for addPackageTxs()
     /** Remove confirmed (inBlock) entries from given set */

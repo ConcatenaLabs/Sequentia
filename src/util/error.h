@@ -39,6 +39,7 @@ enum class TransactionError {
     INVALID_ASSET_PROOF,
     MISSING_BLINDING_KEY,
     MISSING_SIDECHANNEL_DATA,
+    HELD_EARLY, //!< SEQUENTIA: held beside the mempool for the block that records its Bitcoin block, and relayed; not in the mempool
 };
 
 bilingual_str TransactionErrorString(const TransactionError error);

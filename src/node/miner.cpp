@@ -152,8 +152,8 @@ void BlockAssembler::resetBlock()
     m_submission_spent.clear();
     m_block_spent.clear();
     m_early.clear();
-    m_early_next = 0;
     m_early_added = 0;
+    m_early_view.reset();
 }
 
 //! The state package selection reads, and the weight reserved for what is not
@@ -354,25 +354,24 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // builds one from an empty mempool and adds exactly the transactions given.
     if (!m_coinbase_only && !m_no_early && m_btcpay_active && g_con_bitcoin_anchor &&
         &m_mempool == m_chainstate.GetMempool() && m_anchor_hash != pindexPrev->m_anchor_hash) {
-        for (std::vector<CTransactionRef>& txs : BtcPayEarlyCandidates(m_anchor_height, m_anchor_hash)) {
+        for (BtcPayEarlyCandidate& c : BtcPayEarlyCandidates(m_anchor_height, m_anchor_hash)) {
             EarlyPackage e;
-            for (const CTransactionRef& tx : txs) {
-                e.vsize += GetVirtualTransactionSize(*tx);
+            for (const CTransactionRef& tx : c.txs) {
+                e.sizes.push_back(GetVirtualTransactionSize(*tx));
+                CAmount value = 0;
                 const CAmountMap fees = GetFeeMap(*tx);
                 if (!g_con_any_asset_fees) {
                     const auto it = fees.find(::policyAsset);
-                    if (it != fees.end()) e.fee_value += std::max<CAmount>(0, it->second);
+                    if (it != fees.end()) value = std::max<CAmount>(0, it->second);
                 } else if (fees.size() == 1 && fees.begin()->second > 0) {
-                    e.fee_value += std::clamp<CAmount>(ExchangeRateMap::GetInstance().ConvertAmountToValue(
+                    value = std::clamp<CAmount>(ExchangeRateMap::GetInstance().ConvertAmountToValue(
                         fees.begin()->second, fees.begin()->first).GetValue(), 0, MAX_MONEY);
                 }
+                e.fees.push_back(value);
             }
-            e.txs = std::move(txs);
+            e.txs = std::move(c.txs);
             m_early.push_back(std::move(e));
         }
-        std::sort(m_early.begin(), m_early.end(), [](const EarlyPackage& a, const EarlyPackage& b) {
-            return (__int128)a.fee_value * b.vsize > (__int128)b.fee_value * a.vsize;
-        });
     }
     if (!m_coinbase_only) {
         if (SupervisionActive(nHeight)) {
@@ -981,38 +980,81 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
     }
 }
 
+std::tuple<size_t, CAmount, int64_t> BlockAssembler::EarlyPackage::Best() const
+{
+    std::tuple<size_t, CAmount, int64_t> best{0, 0, 1};
+    CAmount f = 0;
+    int64_t v = 0;
+    for (size_t i = start; i < txs.size(); ++i) {
+        f += fees[i];
+        v += sizes[i];
+        const auto& [len, bf, bv] = best;
+        if (len == 0 || (__int128)f * bv > (__int128)bf * v) best = {i - start + 1, f, v};
+    }
+    return best;
+}
+
 void BlockAssembler::addEarlyAbove(CAmount fees, uint64_t size)
 {
-    while (m_early_next < m_early.size()) {
-        const EarlyPackage& e = m_early[m_early_next];
-        if (size > 0 && !((__int128)e.fee_value * (__int128)size > (__int128)fees * (__int128)e.vsize)) return;
-        ++m_early_next;
-        if (e.fee_value < blockMinFeeRate.GetFee(e.vsize)) continue;
-        TryEarlyPackage(e);
+    while (!m_early.empty()) {
+        // The early package whose best next transactions pay the most per vB.
+        size_t pick = 0;
+        for (size_t k = 1; k < m_early.size(); ++k) {
+            const auto [la, fa, va] = m_early[k].Best();
+            const auto [lb, fb, vb] = m_early[pick].Best();
+            if ((__int128)fa * vb > (__int128)fb * va) pick = k;
+        }
+        EarlyPackage& e = m_early[pick];
+        const auto [len, bf, bv] = e.Best();
+        if (size > 0 && !((__int128)bf * (__int128)size > (__int128)fees * (__int128)bv)) return;
+        bool placed = false;
+        if (bf >= blockMinFeeRate.GetFee(bv)) {
+            // The best prefix, or a shorter one when it fails: the claim alone at
+            // the least, whatever its dependents do.
+            for (size_t l = len; l >= 1 && !placed; --l) {
+                CAmount f = 0;
+                int64_t v = 0;
+                for (size_t i = e.start; i < e.start + l; ++i) {
+                    f += e.fees[i];
+                    v += e.sizes[i];
+                }
+                if (f < blockMinFeeRate.GetFee(v)) continue;
+                if (TryEarlyPackage(e, l)) {
+                    e.start += l;
+                    placed = true;
+                }
+            }
+        }
+        if (!placed || e.start >= e.txs.size()) m_early.erase(m_early.begin() + pick);
     }
 }
 
-bool BlockAssembler::TryEarlyPackage(const EarlyPackage& p)
+bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
 {
     AssertLockHeld(cs_main);
     const bool nocheck = gArgs.GetBoolArg("-btcpayearlynocheck", false);
     const Consensus::Params& consensus = chainparams.GetConsensus();
     CBlockIndex* tip = m_chainstate.m_chain.Tip();
-    const uint256 txid = p.txs.front()->GetHash();
+    const std::vector<CTransactionRef> txs(pkg.txs.begin() + pkg.start, pkg.txs.begin() + pkg.start + len);
+    const uint256 txid = pkg.txs.front()->GetHash();
+    const char* what = pkg.start == 0 ? (len == 1 ? "early claim" : "early claim with dependents") : "dependents of early claim";
     const auto skip = [&](const std::string& why) {
-        LogPrint(BCLog::MEMPOOL, "CreateNewBlock: early claim %s not taken: %s\n", txid.ToString(), why);
+        LogPrint(BCLog::MEMPOOL, "CreateNewBlock: %s %s not taken: %s\n", what, txid.ToString(), why);
         return false;
     };
+    int64_t vsize = 0;
+    for (size_t i = pkg.start; i < pkg.start + len; ++i) vsize += pkg.sizes[i];
     // Measured as TestPackage measures a mempool package.
-    if (nBlockWeight + WITNESS_SCALE_FACTOR * (uint64_t)p.vsize >= nBlockMaxWeight) return skip("no room left in the block");
-    CCoinsViewCache view(&m_chainstate.CoinsTip());
+    if (nBlockWeight + WITNESS_SCALE_FACTOR * (uint64_t)vsize >= nBlockMaxWeight) return skip("no room left in the block");
+    if (!m_early_view) m_early_view = std::make_unique<CCoinsViewCache>(&m_chainstate.CoinsTip());
+    CCoinsViewCache view(m_early_view.get());
     PosRecordState records = *m_pos_records;
     const auto fedpegscripts = GetValidFedpegScripts(tip, consensus, true);
     std::vector<CAmountMap> fee_maps;
     std::vector<int64_t> sigops;
     CAmountMap package_fees;
     int64_t package_sigops = 0;
-    for (const CTransactionRef& tx : p.txs) {
+    for (const CTransactionRef& tx : txs) {
         for (const CTxIn& in : tx->vin) {
             if (in.m_is_pegin) return skip("a peg-in input");
             if (!view.HaveCoin(in.prevout)) return skip("a coin it spends is missing or spent");
@@ -1057,10 +1099,15 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& p)
         AddCoins(view, *tx, nHeight);
     }
     if (nBlockSigOpsCost + package_sigops >= MAX_BLOCK_SIGOPS_COST) return skip("too many signature operations");
-    CAmountMap reward = feeMap + package_fees;
-    if (!MoneyRange(reward)) return skip("the block's fees would leave the valid range");
-    for (size_t i = 0; i < p.txs.size(); ++i) {
-        const CTransactionRef& tx = p.txs[i];
+    // As ConnectBlock: the fees of each asset, and the coinbase's claim (fees
+    // plus subsidy), in range.
+    const CAmountMap fees_after = feeMap + package_fees;
+    CAmountMap reward = fees_after;
+    reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
+    if (!MoneyRange(fees_after) || !MoneyRange(reward)) return skip("the block's fees would leave the valid range");
+    view.Flush();
+    for (size_t i = 0; i < txs.size(); ++i) {
+        const CTransactionRef& tx = txs[i];
         CAmount fee = 0;
         for (const auto& [asset, amount] : fee_maps[i]) fee += amount;
         pblocktemplate->block.vtx.emplace_back(tx);
@@ -1077,8 +1124,10 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& p)
     }
     *m_pos_records = std::move(records);
     ++m_early_added;
-    LogPrintf("CreateNewBlock: early claim %s taken with %u dependent(s) at %.3f per vB, for anchor %u %s\n", txid.ToString(),
-              (unsigned)p.txs.size() - 1, (double)p.fee_value / (double)std::max<int64_t>(1, p.vsize), m_anchor_height,
+    CAmount fee_value = 0;
+    for (size_t i = pkg.start; i < pkg.start + len; ++i) fee_value += pkg.fees[i];
+    LogPrintf("CreateNewBlock: %s %s taken: %u transaction(s) at %.3f per vB, for anchor %u %s\n", what, txid.ToString(),
+              (unsigned)len, (double)fee_value / (double)std::max<int64_t>(1, vsize), m_anchor_height,
               m_anchor_hash.ToString());
     return true;
 }
