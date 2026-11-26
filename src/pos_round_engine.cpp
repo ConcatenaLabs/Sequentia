@@ -5,10 +5,23 @@
 #include <pos_round_engine.h>
 
 #include <logging.h>
-
-#include <algorithm>
 #include <streams.h>
 #include <version.h>
+
+#include <algorithm>
+
+namespace {
+//! This node asks a peer at most once per its inventory window, with a margin
+//! for the delays the peer sees between two of our requests.
+constexpr int64_t ASK_WINDOW_MS = PosRoundServeBudget::PEER_WINDOW_MS + 500;
+
+size_t WireSize(const PosVote& v)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << v;
+    return ss.size();
+}
+} // namespace
 
 PosRoundEngine::PosRoundEngine(PosRoundEnv& env) : m_env(env)
 {
@@ -28,79 +41,133 @@ uint32_t PosRoundEngine::CurrentRoundLocked(uint32_t, const uint256&) const
     return 0;
 }
 
+bool PosRoundEngine::DirectLocked(const PosVote& vote) const
+{
+    if (vote.kind == PosVoteKind::VALVE || !m_parent) return true;
+    const uint32_t current = CurrentRoundLocked(vote.height, vote.parent);
+    // By subtraction: no wrap at the top of the round numbers.
+    return vote.round >= current || current - vote.round <= 1;
+}
+
+void PosRoundEngine::ClearRequestsLocked()
+{
+    m_pending.clear();
+    m_queries.clear();
+    m_fetches.clear();
+    m_fetches_by_peer.clear();
+    m_fetch_expiry.clear();
+}
+
+void PosRoundEngine::BuildQueriesLocked()
+{
+    m_pending.clear();
+    if (!m_parent) return;
+    const uint32_t h = m_parent->height + 1;
+    const uint32_t r = CurrentRoundLocked(h, m_parent->hash);
+    auto add = [&](uint32_t round, PosRoundMsgKind kind) {
+        m_pending.push_back(Pending{PosRoundQuery{h, m_parent->hash, round, (uint8_t)kind}, false});
+    };
+    // In order of worth: what this round needs, escape signatures (every one
+    // is filed at round 0), the nominations, then the round before.
+    add(r, PosRoundMsgKind::PREVOTE);
+    add(r, PosRoundMsgKind::PRECOMMIT);
+    add(0, PosRoundMsgKind::VALVE);
+    add(r, PosRoundMsgKind::NOMINATE);
+    if (r > 0) {
+        add(r - 1, PosRoundMsgKind::PREVOTE);
+        add(r - 1, PosRoundMsgKind::PRECOMMIT);
+        add(r - 1, PosRoundMsgKind::NOMINATE);
+    }
+}
+
+void PosRoundEngine::EraseFetchLocked(std::map<uint256, FetchState>::iterator it)
+{
+    if (auto p = m_fetches_by_peer.find(it->second.peer); p != m_fetches_by_peer.end()) {
+        p->second.erase(it->first);
+        if (p->second.empty()) m_fetches_by_peer.erase(p);
+    }
+    m_fetches.erase(it); // its expiry entry is stale now, skipped when it comes up
+}
+
+void PosRoundEngine::ReopenLocked(const PosRoundQuery& query)
+{
+    for (Pending& p : m_pending) {
+        if (p.query == query) p.answered = false;
+    }
+}
+
 void PosRoundEngine::FollowTip()
 {
-    const std::optional<PosRoundEnv::Parent> tip = m_env.ActiveTip();
-    std::vector<PosRoundQuery> ask;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (!tip) {
-            m_parent.reset();
-            m_committee.reset();
-            return;
-        }
-        if (m_parent && m_parent->hash == tip->hash) return;
-        const bool same_height = m_parent && m_parent->height == tip->height;
-        const std::optional<PosRoundEnv::Parent> old = m_parent;
-        m_parent = tip;
-        m_committee = m_env.Committee(*tip);
-        // The book holds one parent per height, the active one: the votes for
-        // this height on another parent go (evidence too), and every lower height.
-        if (old) m_book->DropParent(old->height + 1, old->hash);
-        m_book->PruneBelow(tip->height + 1);
-        // A switch to another parent at a height already being worked on: ask
-        // at once what peers hold for the new one, at the current round and the
-        // one before, every kind. (A new height starts from nothing: there is
-        // nothing to catch up on yet.)
-        if (same_height) {
-            const uint32_t h = tip->height + 1;
-            const uint32_t r = CurrentRoundLocked(h, tip->hash);
-            for (uint32_t round : {r, r > 0 ? r - 1 : r}) {
-                for (uint8_t kind = 1; kind <= 4; ++kind) {
-                    PosRoundQuery q{h, tip->hash, round, kind};
-                    if (std::find_if(ask.begin(), ask.end(), [&](const PosRoundQuery& x) {
-                            return x.round == q.round && x.kind == q.kind;
-                        }) == ask.end()) {
-                        ask.push_back(q);
-                    }
-                }
-            }
-        }
+    const std::optional<PosRoundEnv::Work> work = m_env.ActiveWork();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!work) {
+        // No height scheduled at the tip's child (a reorganization below the
+        // round-certificate height, or none yet): nothing held, asked or served.
+        if (m_parent) m_book->Clear();
+        m_parent.reset();
+        m_committee.reset();
+        ClearRequestsLocked();
+        return;
     }
-    for (const PosRoundQuery& q : ask) m_env.AskRound(q);
+    const bool new_parent = !m_parent || m_parent->hash != work->parent.hash;
+    if (!new_parent && m_committee) return;
+    const bool had_committee = !new_parent && m_committee.has_value();
+    const std::optional<PosRoundEnv::Parent> old = m_parent;
+    m_parent = work->parent;
+    m_committee = work->committee;
+    if (new_parent) {
+        // The book holds one parent per height, the active one: the votes for
+        // the old one go (evidence too), and every lower height.
+        if (old) m_book->DropParent(old->height + 1, old->hash);
+        m_book->PruneBelow(work->parent.height + 1);
+        // A query not answered was not counted by its peer (a node counts only
+        // what it answers): its window is free for the new parent's queries.
+        for (const auto& [peer, asked] : m_queries) m_last_asked.erase(peer);
+        ClearRequestsLocked();
+    }
+    // Every newly observed working parent is caught up on, whatever brought it:
+    // a new height, a switch, a restart, a parent connected late.
+    if (m_committee && (new_parent || !had_committee)) BuildQueriesLocked();
 }
 
 PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, bool known)
 {
     PosRoundBook::Verdict v;
-    std::optional<PosVote> pair_first;
-    bool fetched = false;
+    std::vector<std::pair<PosVote, int64_t>> relay;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (auto it = m_asked.find(vote.Id()); it != m_asked.end() && it->second.first == peer) {
-            fetched = true;
-            m_asked.erase(it);
+        const int64_t now = m_env.SteadyMs();
+        bool fetched = false;
+        if (auto it = m_fetches.find(vote.Id()); it != m_fetches.end()) {
+            // Fetched only when it answers this node's own fetch to that peer;
+            // from anyone, it is no longer wanted.
+            fetched = it->second.peer == peer;
+            EraseFetchLocked(it);
         }
-        v = m_book->Admit(vote, peer, known, fetched, m_env.NowMs());
-        if (v == PosRoundBook::Verdict::EVIDENCE) {
-            for (const auto& [first, second] : m_book->Evidence()) {
-                if (second.SameSigned(vote)) pair_first = first;
+        v = m_book->Admit(vote, peer, known, fetched, now);
+        if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
+            if (peer >= 0) m_last_valid[peer] = now;
+            if (!fetched || DirectLocked(vote)) {
+                if (v == PosRoundBook::Verdict::EVIDENCE) {
+                    // The pair, once: the filed vote and the one that contradicts it.
+                    for (const auto& [first, second] : m_book->Evidence()) {
+                        if (second.SameSigned(vote)) relay.emplace_back(first, peer);
+                    }
+                }
+                relay.emplace_back(vote, peer);
             }
         }
     }
-    if (!fetched && v == PosRoundBook::Verdict::FILED) m_env.Broadcast(vote, peer);
-    if (!fetched && v == PosRoundBook::Verdict::EVIDENCE) {
-        // The pair, once: the filed vote and the one that contradicts it.
-        if (pair_first) m_env.Broadcast(*pair_first, peer);
-        m_env.Broadcast(vote, peer);
-    }
+    for (const auto& [vote_out, except] : relay) m_env.Broadcast(vote_out, except);
     return v;
 }
 
 std::optional<PosRoundInventory> PosRoundEngine::AnswerQuery(const PosRoundQuery& query, int64_t peer)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_serve.TakeInventory(peer, m_env.NowMs())) return std::nullopt;
+    if (!WorkingLocked()) return std::nullopt;
+    if (query.height != m_parent->height + 1 || query.parent != m_parent->hash) return std::nullopt;
+    if (!m_serve.TakeInventory(peer, m_env.SteadyMs())) return std::nullopt;
     PosRoundInventory inv;
     inv.query = query;
     if (query.kind >= 1 && query.kind <= 3) {
@@ -109,39 +176,47 @@ std::optional<PosRoundInventory> PosRoundEngine::AnswerQuery(const PosRoundQuery
     return inv;
 }
 
-std::vector<uint256> PosRoundEngine::Missing(const PosRoundInventory& inventory, int64_t peer)
+bool PosRoundEngine::OnInventory(const PosRoundInventory& inventory, int64_t peer)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    const int64_t now = m_env.NowMs();
-    // Requests older than a minute are forgotten (asked of another peer later).
-    for (auto it = m_asked.begin(); it != m_asked.end();) {
-        it = now - it->second.second > 60000 ? m_asked.erase(it) : std::next(it);
+    std::vector<uint256> want;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!WorkingLocked()) return false;
+        // Only the answer to this node's own outstanding query to that peer.
+        const auto asked = m_queries.find(peer);
+        if (asked == m_queries.end() || !(asked->second.query == inventory.query)) return false;
+        m_queries.erase(asked);
+        for (Pending& p : m_pending) {
+            if (p.query == inventory.query) p.answered = true;
+        }
+        const int64_t now = m_env.SteadyMs();
+        for (const uint256& h : inventory.hashes) {
+            if (want.size() >= POS_ROUND_MAX_HASHES) break;
+            if (m_book->ById(h)) continue;
+            if (m_fetches.count(h)) continue; // being fetched already
+            if (m_fetches.size() >= FETCHES_TOTAL) break;
+            std::set<uint256>& mine = m_fetches_by_peer[peer];
+            if (mine.size() >= FETCHES_PER_PEER) break;
+            mine.insert(h);
+            m_fetches.emplace(h, FetchState{peer, now + FETCH_TIMEOUT_MS, inventory.query});
+            m_fetch_expiry.emplace_back(now + FETCH_TIMEOUT_MS, h);
+            want.push_back(h);
+        }
+        if (auto mine = m_fetches_by_peer.find(peer); mine != m_fetches_by_peer.end() && mine->second.empty()) {
+            m_fetches_by_peer.erase(mine);
+        }
     }
-    std::vector<uint256> out;
-    for (const uint256& h : inventory.hashes) {
-        if (out.size() >= POS_ROUND_MAX_HASHES) break;
-        if (m_book->ById(h) || m_asked.count(h)) continue;
-        m_asked[h] = {peer, now};
-        out.push_back(h);
-    }
-    return out;
+    if (!want.empty()) m_env.Fetch(peer, want);
+    return true;
 }
-
-namespace {
-size_t WireSize(const PosVote& v)
-{
-    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-    ss << v;
-    return ss.size();
-}
-} // namespace
 
 std::vector<PosVote> PosRoundEngine::Serve(const std::vector<uint256>& hashes, int64_t peer)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<PosVote> out;
+    if (!WorkingLocked()) return out;
     std::vector<uint256> later;
-    const int64_t now = m_env.NowMs();
+    const int64_t now = m_env.SteadyMs();
     for (const uint256& h : hashes) {
         const std::optional<PosVote> v = m_book->ById(h);
         if (!v) continue; // not held: no answer
@@ -155,17 +230,116 @@ std::vector<PosVote> PosRoundEngine::Serve(const std::vector<uint256>& hashes, i
     return out;
 }
 
-std::vector<std::pair<int64_t, PosVote>> PosRoundEngine::DrainDeferred()
+void PosRoundEngine::Tick()
+{
+    const std::vector<int64_t> peers = m_env.Peers();
+    std::vector<std::pair<int64_t, PosRoundQuery>> asks;
+    std::map<int64_t, std::vector<uint256>> fetches;
+    std::vector<std::pair<PosVote, int64_t>> relay;
+    std::vector<std::pair<int64_t, PosVote>> serves;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const int64_t now = m_env.SteadyMs();
+        if (m_last_tick >= 0 && now - m_last_tick < TICK_MS) return;
+        m_last_tick = now;
+
+        // Every window and request, expired.
+        m_book->Expire(now);
+        m_serve.Expire(now);
+        for (auto it = m_last_valid.begin(); it != m_last_valid.end();) {
+            it = now - it->second > RECENT_MS ? m_last_valid.erase(it) : std::next(it);
+        }
+        for (auto it = m_last_asked.begin(); it != m_last_asked.end();) {
+            it = now - it->second >= ASK_WINDOW_MS ? m_last_asked.erase(it) : std::next(it);
+        }
+        for (auto it = m_queries.begin(); it != m_queries.end();) {
+            if (now - it->second.sent >= QUERY_TIMEOUT_MS) {
+                // Unanswered, so not counted there: that peer may be asked again.
+                m_last_asked.erase(it->first);
+                it = m_queries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // A fetch unanswered in time is given up: its query opens again, for
+        // another peer to answer.
+        while (!m_fetch_expiry.empty() && m_fetch_expiry.front().first <= now) {
+            const auto [deadline, h] = m_fetch_expiry.front();
+            m_fetch_expiry.pop_front();
+            auto it = m_fetches.find(h);
+            if (it == m_fetches.end() || it->second.deadline != deadline) continue; // answered meanwhile
+            ReopenLocked(it->second.query);
+            EraseFetchLocked(it);
+        }
+
+        // The catch-up queries, dealt: each free peer whose window is open
+        // takes the first query neither answered nor outstanding elsewhere.
+        if (WorkingLocked()) {
+            for (const int64_t p : peers) {
+                if (m_queries.count(p) || m_last_asked.count(p)) continue;
+                for (Pending& q : m_pending) {
+                    if (q.answered) continue;
+                    const bool out = std::any_of(m_queries.begin(), m_queries.end(),
+                                                 [&](const auto& a) { return a.second.query == q.query; });
+                    if (out) continue;
+                    // Another peer first: once every peer has been tried, any.
+                    if (q.tried.count(p)) {
+                        const bool all = std::all_of(peers.begin(), peers.end(), [&](int64_t x) { return q.tried.count(x) > 0; });
+                        if (!all) continue;
+                        q.tried.clear();
+                    }
+                    q.tried.insert(p);
+                    m_queries[p] = Asked{q.query, now};
+                    m_last_asked[p] = now;
+                    asks.emplace_back(p, q.query);
+                    break;
+                }
+            }
+        }
+
+        // Votes that waited for the verification budget.
+        const auto drained = m_book->DrainWaiting(now, [&](int64_t p) { return m_last_valid.count(p) > 0; });
+        for (const auto& [w, v] : drained) {
+            if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
+                if (w.peer >= 0) m_last_valid[w.peer] = now;
+                if (!w.fetched || DirectLocked(w.vote)) {
+                    if (v == PosRoundBook::Verdict::EVIDENCE) {
+                        for (const auto& [first, second] : m_book->Evidence()) {
+                            if (second.SameSigned(w.vote)) relay.emplace_back(first, w.peer);
+                        }
+                    }
+                    relay.emplace_back(w.vote, w.peer);
+                }
+            }
+            if (v != PosRoundBook::Verdict::DROP && v != PosRoundBook::Verdict::DUPLICATE && w.peer >= 0) {
+                m_outcomes[w.peer].push_back(v);
+            }
+        }
+
+        // Fetches the serving caps held back.
+        const auto due = m_serve.DrainDeferred(now, [this](const uint256& h) -> std::optional<size_t> {
+            const std::optional<PosVote> v = m_book->ById(h);
+            if (!v) return std::nullopt;
+            return WireSize(*v);
+        });
+        for (const auto& [peer, h] : due) {
+            if (const std::optional<PosVote> v = m_book->ById(h)) serves.emplace_back(peer, *v);
+        }
+    }
+    for (const auto& [peer, query] : asks) m_env.AskRound(peer, query);
+    for (const auto& [peer, hashes] : fetches) m_env.Fetch(peer, hashes);
+    for (const auto& [vote, except] : relay) m_env.Broadcast(vote, except);
+    for (const auto& [peer, vote] : serves) m_env.SendVote(peer, vote);
+}
+
+std::vector<PosRoundBook::Verdict> PosRoundEngine::TakeOutcomes(int64_t peer)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    std::vector<std::pair<int64_t, PosVote>> out;
-    const auto due = m_serve.DrainDeferred(m_env.NowMs(), [this](const uint256& h) -> std::optional<size_t> {
-        const std::optional<PosVote> v = m_book->ById(h);
-        if (!v) return std::nullopt;
-        return WireSize(*v);
-    });
-    for (const auto& [peer, h] : due) {
-        if (const std::optional<PosVote> v = m_book->ById(h)) out.emplace_back(peer, *v);
+    std::vector<PosRoundBook::Verdict> out;
+    if (auto it = m_outcomes.find(peer); it != m_outcomes.end()) {
+        out = std::move(it->second);
+        m_outcomes.erase(it);
     }
     return out;
 }
@@ -174,12 +348,28 @@ void PosRoundEngine::ForgetPeer(int64_t peer)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_serve.ForgetPeer(peer);
+    m_book->ForgetPeer(peer);
+    m_queries.erase(peer); // its query is free for the next peer
+    m_last_asked.erase(peer);
+    m_last_valid.erase(peer);
+    m_outcomes.erase(peer);
+    // Its fetches are given up at once; their queries open again.
+    if (auto mine = m_fetches_by_peer.find(peer); mine != m_fetches_by_peer.end()) {
+        const std::set<uint256> hashes = mine->second;
+        for (const uint256& h : hashes) {
+            if (auto it = m_fetches.find(h); it != m_fetches.end()) {
+                ReopenLocked(it->second.query);
+                EraseFetchLocked(it);
+            }
+        }
+    }
+    m_last_tick = -1; // the next tick deals them at once
 }
 
 std::optional<std::pair<uint32_t, uint256>> PosRoundEngine::Working() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_parent) return std::nullopt;
+    if (!WorkingLocked()) return std::nullopt;
     return std::make_pair(m_parent->height + 1, m_parent->hash);
 }
 
@@ -206,5 +396,25 @@ std::vector<PosVote> PosRoundEngine::Votes(uint32_t round, PosVoteKind kind) con
 size_t PosRoundEngine::FailedLastSecond()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_book->FailedLastSecond(m_env.NowMs());
+    return m_book->FailedLastSecond(m_env.SteadyMs());
+}
+
+PosRoundEngine::Stats PosRoundEngine::GetStats() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    Stats s;
+    s.fetches = m_fetches.size();
+    s.queries_pending = std::count_if(m_pending.begin(), m_pending.end(), [](const Pending& p) { return !p.answered; });
+    s.queries_out = m_queries.size();
+    s.waiting = m_book->WaitingCount();
+    s.failed_peers = m_book->FailedPeers();
+    s.served_peers = m_serve.Peers();
+    std::set<int64_t> peers;
+    for (const auto& [p, _] : m_last_asked) peers.insert(p);
+    for (const auto& [p, _] : m_last_valid) peers.insert(p);
+    for (const auto& [p, _] : m_outcomes) peers.insert(p);
+    for (const auto& [p, _] : m_fetches_by_peer) peers.insert(p);
+    for (const auto& [p, _] : m_queries) peers.insert(p);
+    s.tracked_peers = peers.size();
+    return s;
 }

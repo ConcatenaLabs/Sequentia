@@ -13,9 +13,23 @@
 // It holds the votes of one parent per height: the node's active best parent,
 // the only one whose committee it can compute (a committee needs the stake
 // registry at its parent's state, which the node holds for its active tip
-// only). When the active parent at a height changes, the votes for the old
-// one are dropped and the engine asks its peers at once for what they hold for
-// the new one, at the current round and the one before, every kind.
+// only). On every newly observed working parent (a new height, a switch at the
+// same height, a restart, a parent connected late) the votes held for another
+// parent go, and the engine asks its peers what they hold for the new one:
+// one query per peer at a time and per peer's 10-second window, the queries
+// in order of worth and dealt across peers, retried until each is answered or
+// the height passes. Where no height is scheduled it holds, asks and answers
+// nothing.
+//
+// Catch-up (getposround, posround, getposmsgs): a posround counts only as the
+// answer to this node's own outstanding getposround to that peer for that
+// query. Each hash it lacks is fetched from that peer. A fetch unanswered
+// after FETCH_TIMEOUT_MS, or whose peer disconnects, is given up and its query
+// opened again, to be asked of another peer, which lists the hash anew (a
+// vote is listed under one query only, so no other answer names it). A vote is
+// "fetched" only when it answers this node's own outstanding fetch to that
+// peer; a fetched vote of a round older than the direct window is filed but
+// not relayed, and one inside the window is relayed as any other.
 
 #ifndef BITCOIN_POS_ROUND_ENGINE_H
 #define BITCOIN_POS_ROUND_ENGINE_H
@@ -23,10 +37,12 @@
 #include <pos_round.h>
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <vector>
 
 /** What a round message is, as getposround / posround name it. */
@@ -44,6 +60,10 @@ struct PosRoundQuery {
     uint32_t round{0};
     uint8_t kind{0};
     SERIALIZE_METHODS(PosRoundQuery, obj) { READWRITE(obj.height, obj.parent, obj.round, obj.kind); }
+    bool operator==(const PosRoundQuery& o) const
+    {
+        return height == o.height && parent == o.parent && round == o.round && kind == o.kind;
+    }
 };
 
 /** posround: the answer, the hashes of the messages held (at most 512). */
@@ -59,7 +79,10 @@ class PosRoundEnv
 public:
     virtual ~PosRoundEnv() = default;
     virtual uint256 Genesis() const = 0;
+    //! The wall clock (ms): what the rounds' schedule is read against.
     virtual int64_t NowMs() const = 0;
+    //! A steady clock (ms): every budget, window and request timeout.
+    virtual int64_t SteadyMs() const = 0;
 
     //! The parent of the next height: the active tip.
     struct Parent {
@@ -70,46 +93,69 @@ public:
         uint32_t anchor_height{0};
         uint256 anchor_hash;
     };
-    virtual std::optional<Parent> ActiveTip() const = 0;
-    //! The committee of the child of `parent` (the registry mirrors the active tip).
-    virtual std::optional<PosRoundCommitteeView> Committee(const Parent& parent) const = 0;
+    //! The active tip and the committee of its child, read together (one
+    //! snapshot of the tip and the stake registry, which mirrors it); the
+    //! committee is absent when it cannot be computed.
+    struct Work {
+        Parent parent;
+        std::optional<PosRoundCommitteeView> committee;
+    };
+    //! nullopt where the round-bound forms are not the rule at the tip's child.
+    virtual std::optional<Work> ActiveWork() const = 0;
 
+    //! The peers that may be asked (connected, past the handshake).
+    virtual std::vector<int64_t> Peers() const = 0;
     //! Send a vote to every peer but `except` (-1: all).
     virtual void Broadcast(const PosVote& vote, int64_t except) = 0;
-    //! Ask every peer what it holds for (height, parent, round, kind).
-    virtual void AskRound(const PosRoundQuery& query) = 0;
+    //! Send a vote to one peer (a fetch's answer).
+    virtual void SendVote(int64_t peer, const PosVote& vote) = 0;
+    //! getposround to one peer.
+    virtual void AskRound(int64_t peer, const PosRoundQuery& query) = 0;
+    //! getposmsgs to one peer.
+    virtual void Fetch(int64_t peer, const std::vector<uint256>& hashes) = 0;
 };
 
-/** The round engine. Thread-safe: every public method takes its lock. */
+/** The round engine. Thread-safe: every public method takes its lock, and
+ *  calls the environment's sending methods only outside it. */
 class PosRoundEngine
 {
 public:
     explicit PosRoundEngine(PosRoundEnv& env);
 
-    /** Follow the active tip: on a new parent, set the committee of its child,
-     *  drop what was held for the height on another parent, and ask peers for
-     *  what they hold on this one. Call before handling messages, and on every
-     *  tip change. */
+    /** Follow the active tip (call on every tip change): on a newly observed
+     *  working parent, set the committee of its child, drop what was held for
+     *  another parent and every lower height, and queue the catch-up queries.
+     *  Where nothing is scheduled any more, everything goes. */
     void FollowTip();
 
     /** A vote from `peer` (-1: this node's own). `known`: a known committee
-     *  address. A vote this node asked `peer` for by getposmsgs is a fetched one:
-     *  its round may be older than the window, and it is not relayed on arrival.
-     *  Any other is relayed when it is new (FILED) or the first evidence of its
-     *  slot (the pair, once). */
+     *  address. FILED and the first EVIDENCE are relayed, unless the vote was
+     *  fetched and its round is older than the direct window. QUEUED votes are
+     *  admitted later by Tick, their verdicts kept for TakeOutcomes. */
     PosRoundBook::Verdict OnVote(const PosVote& vote, int64_t peer, bool known);
 
-    /** The answer to getposround, or nullopt when `peer` asks too often. */
+    /** The answer to getposround: nullopt when no height is scheduled, when the
+     *  query is not for the working (height, parent), or when `peer` asks too
+     *  often. */
     std::optional<PosRoundInventory> AnswerQuery(const PosRoundQuery& query, int64_t peer);
-    /** Which of `inventory`'s hashes to fetch from `peer` (those not held), at
-     *  most 512; each is recorded as asked of `peer`. */
-    std::vector<uint256> Missing(const PosRoundInventory& inventory, int64_t peer);
+    /** A posround from `peer`: taken only as the answer to this node's
+     *  outstanding getposround to it for exactly that query; the hashes not
+     *  held are fetched (through the environment). Returns whether it counted. */
+    bool OnInventory(const PosRoundInventory& inventory, int64_t peer);
     /** The messages `peer` may be sent now for `hashes` (getposmsgs), within the
-     *  caps; the rest are kept and come back from DrainDeferred. Hashes not held
-     *  are skipped. */
+     *  caps; the rest are kept and sent by Tick. Hashes not held are skipped.
+     *  Nothing where no height is scheduled. */
     std::vector<PosVote> Serve(const std::vector<uint256>& hashes, int64_t peer);
-    /** Deferred fetches that the caps now allow, per peer. */
-    std::vector<std::pair<int64_t, PosVote>> DrainDeferred();
+
+    /** The periodic work, at most once per TICK_MS: expire every window and
+     *  request, give up timed-out fetches (their queries open again), deal the catch-up
+     *  queries, verify waiting votes as the budget frees, serve deferred
+     *  fetches. */
+    void Tick();
+    /** The verdicts of `peer`'s queued votes admitted since (to apply). */
+    std::vector<PosRoundBook::Verdict> TakeOutcomes(int64_t peer);
+    /** A peer is gone: every state kept for it goes, and the queries of its
+     *  fetches open again. */
     void ForgetPeer(int64_t peer);
 
     /** The height and parent the engine works on, if any. */
@@ -121,16 +167,72 @@ public:
     std::vector<PosVote> Votes(uint32_t round, PosVoteKind kind) const;
     size_t FailedLastSecond();
 
+    /** What the engine keeps, for tests and RPC. */
+    struct Stats {
+        size_t fetches{0};         //!< hashes being fetched
+        size_t queries_pending{0}; //!< catch-up queries not answered yet
+        size_t queries_out{0};     //!< getposround outstanding
+        size_t waiting{0};         //!< votes waiting for the verification budget
+        size_t failed_peers{0};    //!< peers with failure times kept
+        size_t served_peers{0};    //!< peers with serving state kept
+        size_t tracked_peers{0};   //!< peers in any other per-peer map
+    };
+    Stats GetStats() const;
+
+    static constexpr int64_t TICK_MS = 100;
+    static constexpr int64_t QUERY_TIMEOUT_MS = 5000;
+    static constexpr int64_t FETCH_TIMEOUT_MS = 5000;
+    static constexpr size_t FETCHES_PER_PEER = 2 * POS_ROUND_MAX_HASHES;
+    static constexpr size_t FETCHES_TOTAL = 16 * POS_ROUND_MAX_HASHES;
+    static constexpr int64_t RECENT_MS = 10 * 60 * 1000;
+
 private:
+    //! A hash being fetched: from whom, until when, for which query.
+    struct FetchState {
+        int64_t peer{-1};
+        int64_t deadline{0};
+        PosRoundQuery query; //!< the query whose answer listed it
+    };
+    //! A catch-up query of the working parent.
+    struct Pending {
+        PosRoundQuery query;
+        bool answered{false};
+        std::set<int64_t> tried; //!< peers asked for it (another is preferred)
+    };
+    //! A getposround outstanding.
+    struct Asked {
+        PosRoundQuery query;
+        int64_t sent{0};
+    };
+
     uint32_t CurrentRoundLocked(uint32_t height, const uint256& parent) const;
+    bool WorkingLocked() const { return m_parent.has_value() && m_committee.has_value(); }
+    //! Whether a vote's round is inside the direct window (current - 1 to + 1).
+    bool DirectLocked(const PosVote& vote) const;
+    void BuildQueriesLocked();
+    void ClearRequestsLocked();
+    void EraseFetchLocked(std::map<uint256, FetchState>::iterator it);
+    //! A fetch lost its last peer: its query is asked again, of another peer.
+    void ReopenLocked(const PosRoundQuery& query);
 
     PosRoundEnv& m_env;
     mutable std::mutex m_mutex;
-    std::optional<PosRoundEnv::Parent> m_parent;   //!< the active tip, whose child the engine works on
+    std::optional<PosRoundEnv::Parent> m_parent; //!< the active tip, whose child the engine works on
     std::optional<PosRoundCommitteeView> m_committee;
     std::unique_ptr<PosRoundBook> m_book;
     PosRoundServeBudget m_serve;
-    std::map<uint256, std::pair<int64_t, int64_t>> m_asked; //!< hash -> (peer, when) of getposmsgs requests
+    int64_t m_last_tick{-1};
+
+    std::vector<Pending> m_pending;          //!< in order of worth
+    std::map<int64_t, Asked> m_queries;      //!< at most one outstanding per peer
+    std::map<int64_t, int64_t> m_last_asked; //!< peer -> when this node last asked it (its window)
+
+    std::map<uint256, FetchState> m_fetches;
+    std::map<int64_t, std::set<uint256>> m_fetches_by_peer;
+    std::deque<std::pair<int64_t, uint256>> m_fetch_expiry; //!< (deadline, hash), in order
+
+    std::map<int64_t, int64_t> m_last_valid; //!< peer -> its last valid committee message
+    std::map<int64_t, std::vector<PosRoundBook::Verdict>> m_outcomes;
 };
 
 #endif // BITCOIN_POS_ROUND_ENGINE_H

@@ -420,46 +420,154 @@ BOOST_AUTO_TEST_CASE(round_serve_budget)
 }
 
 namespace {
-//! A node as an engine sees it, in memory: one tip, one committee, and a log of
-//! what the engine sent.
+//! A node as an engine sees it, in memory: one tip, its committee, its peers,
+//! two clocks, and a log of what the engine sent.
 struct FakeEnv final : public PosRoundEnv {
     uint256 genesis = H(0x01);
-    int64_t now = 1000000;
+    int64_t now = 1000000;     //!< wall
+    int64_t steady = 50000000; //!< steady
     std::optional<Parent> tip;
     std::map<uint256, PosRoundCommitteeView> committees;
-    std::vector<std::pair<PosVote, int64_t>> sent;
-    std::vector<PosRoundQuery> asked;
+    bool committee_missing{false};
+    std::vector<int64_t> peers;
+    mutable int work_reads{0};
+    std::vector<std::pair<PosVote, int64_t>> sent;                  //!< broadcasts (vote, except)
+    std::vector<std::pair<int64_t, PosVote>> votes_to;              //!< fetch answers
+    std::vector<std::pair<int64_t, PosRoundQuery>> asked;           //!< getposround
+    std::vector<std::pair<int64_t, std::vector<uint256>>> fetched;  //!< getposmsgs
     uint256 Genesis() const override { return genesis; }
     int64_t NowMs() const override { return now; }
-    std::optional<Parent> ActiveTip() const override { return tip; }
-    std::optional<PosRoundCommitteeView> Committee(const Parent& p) const override
+    int64_t SteadyMs() const override { return steady; }
+    std::optional<Work> ActiveWork() const override
     {
-        auto it = committees.find(p.hash);
-        if (it == committees.end()) return std::nullopt;
-        return it->second;
+        ++work_reads;
+        if (!tip) return std::nullopt;
+        Work w;
+        w.parent = *tip;
+        if (!committee_missing) {
+            if (auto it = committees.find(tip->hash); it != committees.end()) w.committee = it->second;
+        }
+        return w;
     }
+    std::vector<int64_t> Peers() const override { return peers; }
     void Broadcast(const PosVote& v, int64_t except) override { sent.emplace_back(v, except); }
-    void AskRound(const PosRoundQuery& q) override { asked.push_back(q); }
+    void SendVote(int64_t peer, const PosVote& v) override { votes_to.emplace_back(peer, v); }
+    void AskRound(int64_t peer, const PosRoundQuery& q) override { asked.emplace_back(peer, q); }
+    void Fetch(int64_t peer, const std::vector<uint256>& h) override { fetched.emplace_back(peer, h); }
+    void Attach(const uint256& parent, uint32_t height, const PosRoundCommitteeView& committee)
+    {
+        Parent p;
+        p.hash = parent;
+        p.height = height - 1;
+        tip = p;
+        committees[parent] = committee;
+    }
 };
+
+//! Engines joined in memory, as net_processing joins them: node i sees node j
+//! as peer j. A silent node answers nothing.
+struct Net {
+    struct Node {
+        FakeEnv env;
+        std::unique_ptr<PosRoundEngine> engine;
+        bool silent{false};
+    };
+    std::vector<std::unique_ptr<Node>> nodes;
+    Node& Add()
+    {
+        nodes.push_back(std::make_unique<Node>());
+        nodes.back()->engine = std::make_unique<PosRoundEngine>(nodes.back()->env);
+        return *nodes.back();
+    }
+    void Link(int64_t a, int64_t b)
+    {
+        nodes[a]->env.peers.push_back(b);
+        nodes[b]->env.peers.push_back(a);
+    }
+    void Unlink(int64_t a)
+    {
+        for (int64_t i = 0; i < (int64_t)nodes.size(); ++i) {
+            auto& ps = nodes[i]->env.peers;
+            if (std::find(ps.begin(), ps.end(), a) != ps.end()) {
+                ps.erase(std::remove(ps.begin(), ps.end(), a), ps.end());
+                nodes[i]->engine->ForgetPeer(a);
+            }
+        }
+        nodes[a]->env.peers.clear();
+    }
+    //! Deliver everything sent, until nothing is.
+    void Pump()
+    {
+        for (bool more = true; more;) {
+            more = false;
+            for (int64_t i = 0; i < (int64_t)nodes.size(); ++i) {
+                FakeEnv& e = nodes[i]->env;
+                auto asked = std::move(e.asked);
+                auto fetched = std::move(e.fetched);
+                auto sent = std::move(e.sent);
+                auto votes_to = std::move(e.votes_to);
+                e.asked.clear(); e.fetched.clear(); e.sent.clear(); e.votes_to.clear();
+                more |= !asked.empty() || !fetched.empty() || !sent.empty() || !votes_to.empty();
+                for (const auto& [to, q] : asked) {
+                    if (nodes[to]->silent) continue;
+                    if (auto inv = nodes[to]->engine->AnswerQuery(q, i)) nodes[i]->engine->OnInventory(*inv, to);
+                }
+                for (const auto& [to, hashes] : fetched) {
+                    if (nodes[to]->silent) continue;
+                    for (const PosVote& v : nodes[to]->engine->Serve(hashes, i)) nodes[i]->engine->OnVote(v, to, true);
+                }
+                for (const auto& [v, except] : sent) {
+                    for (const int64_t to : e.peers) {
+                        if (to != except && !nodes[to]->silent) nodes[to]->engine->OnVote(v, i, true);
+                    }
+                }
+                for (const auto& [to, v] : votes_to) nodes[to]->engine->OnVote(v, i, true);
+            }
+        }
+    }
+    //! Let `ms` pass on every node's steady clock, ticking every 100 ms.
+    void Run(int64_t ms)
+    {
+        for (int64_t t = 0; t < ms; t += PosRoundEngine::TICK_MS) {
+            for (auto& n : nodes) {
+                n->env.steady += PosRoundEngine::TICK_MS;
+                n->env.now += PosRoundEngine::TICK_MS;
+                n->engine->Tick();
+            }
+            Pump();
+        }
+    }
+    size_t Held(int64_t i, PosVoteKind kind) const { return nodes[i]->engine->Votes(0, kind).size(); }
+    size_t HeldAll(int64_t i) const
+    {
+        return Held(i, PosVoteKind::PREVOTE) + Held(i, PosVoteKind::PRECOMMIT) + Held(i, PosVoteKind::VALVE);
+    }
+};
+
+//! Fill `n` with the five prevotes, precommits and escape signatures of round 0.
+void Fill(const Fixture& f, PosRoundEngine& n)
+{
+    for (uint16_t m = 0; m < 5; ++m) {
+        BOOST_CHECK(n.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x91), m), -1, true) == V::FILED);
+        BOOST_CHECK(n.OnVote(f.Vote(PosVoteKind::PRECOMMIT, 0, H(0x91), m), -1, true) == V::FILED);
+        BOOST_CHECK(n.OnVote(f.Vote(PosVoteKind::VALVE, 0, H(0x91), m), -1, true) == V::FILED);
+    }
+}
 } // namespace
 
-// The engine's plumbing: what it relays, what it fetches and how it knows a
-// fetched vote, what it serves, and what a switch of the active parent does.
+// The engine's plumbing: what it relays, what it answers, how a posround it
+// asked for is fetched and a fetched vote known, what it serves.
 BOOST_AUTO_TEST_CASE(round_engine_plumbing)
 {
     Fixture f; // keys, committee and the vote maker
     f.current = 0;
     FakeEnv env;
-    PosRoundEnv::Parent p;
-    p.hash = f.parent;
-    p.height = f.height - 1;
-    env.tip = p;
-    env.committees[f.parent] = f.committee;
+    env.Attach(f.parent, f.height, f.committee);
+    env.peers = {3, 4, 5};
     PosRoundEngine engine(env);
     engine.FollowTip();
     BOOST_REQUIRE(engine.Working());
     BOOST_CHECK(engine.Working()->first == f.height);
-    BOOST_CHECK(env.asked.empty()); // a new height starts from nothing
 
     // A new vote is relayed to every peer but its sender; a duplicate is not.
     const PosVote v0 = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
@@ -474,59 +582,387 @@ BOOST_AUTO_TEST_CASE(round_engine_plumbing)
     BOOST_CHECK(env.sent[1].first.block == H(0x81) && env.sent[2].first.block == H(0x82));
     BOOST_CHECK_EQUAL(engine.Seats(0, PosVoteKind::PREVOTE, H(0x81)), 1);
 
-    // getposround: one answer per peer per 10 s.
+    // getposround: one answer per peer per 10 s; only for the working parent.
     PosRoundQuery q{f.height, f.parent, 0, (uint8_t)PosVoteKind::PREVOTE};
     const auto inv = engine.AnswerQuery(q, 3);
     BOOST_REQUIRE(inv);
     BOOST_CHECK_EQUAL(inv->hashes.size(), 1u);
     BOOST_CHECK(!engine.AnswerQuery(q, 3));
-    env.now += 10000;
+    env.steady += 10000;
     BOOST_CHECK(engine.AnswerQuery(q, 3));
+    BOOST_CHECK(!engine.AnswerQuery(PosRoundQuery{f.height, H(0x47), 0, 1}, 4));
+    BOOST_CHECK(!engine.AnswerQuery(PosRoundQuery{f.height + 1, f.parent, 0, 1}, 4));
 
-    // posround: only what is not held is fetched, and recorded against its peer.
+    // The catch-up queries were dealt one per peer at the first tick: peer 3
+    // the prevotes, 4 the precommits, 5 the escape signatures.
+    engine.Tick();
+    BOOST_REQUIRE_EQUAL(env.asked.size(), 3u);
+    BOOST_CHECK(env.asked[0].first == 3 && env.asked[0].second.kind == 1);
+    BOOST_CHECK(env.asked[1].first == 4 && env.asked[1].second.kind == 2);
+    BOOST_CHECK(env.asked[2].first == 5 && env.asked[2].second.kind == 3 && env.asked[2].second.round == 0);
+
+    // posround: the answer to that query from that peer; what is not held is fetched from it.
     const PosVote v1 = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1);
     PosRoundInventory theirs;
-    theirs.query = q;
+    theirs.query = env.asked[0].second;
     theirs.hashes = {v0.Id(), v1.Id()};
-    const std::vector<uint256> want = engine.Missing(theirs, 4);
-    BOOST_REQUIRE_EQUAL(want.size(), 1u);
-    BOOST_CHECK(want[0] == v1.Id());
-    BOOST_CHECK(engine.Missing(theirs, 5).empty()); // already asked
-    // The vote that comes back from peer 4 is a fetched one: filed, not relayed.
+    BOOST_CHECK(!engine.OnInventory(theirs, 4)); // asked of 3, not of 4
+    BOOST_CHECK(env.fetched.empty());
+    BOOST_CHECK(engine.OnInventory(theirs, 3));
+    BOOST_REQUIRE_EQUAL(env.fetched.size(), 1u);
+    BOOST_CHECK(env.fetched[0].first == 3 && env.fetched[0].second == std::vector<uint256>{v1.Id()});
+    BOOST_CHECK(!engine.OnInventory(theirs, 3)); // answered: a second copy is not asked for
+    // The fetched vote, of a round inside the direct window, is relayed all the same.
     const size_t before = env.sent.size();
-    BOOST_CHECK(engine.OnVote(v1, 4, true) == V::FILED);
-    BOOST_CHECK_EQUAL(env.sent.size(), before);
+    BOOST_CHECK(engine.OnVote(v1, 3, true) == V::FILED);
+    BOOST_CHECK_EQUAL(env.sent.size(), before + 1);
     BOOST_CHECK_EQUAL(engine.Seats(0, PosVoteKind::PREVOTE, H(0x81)), 6);
 
     // getposmsgs: served within the caps; a hash not held is skipped.
     const std::vector<PosVote> served = engine.Serve({v0.Id(), H(0x99), v1.Id()}, 11);
     BOOST_CHECK_EQUAL(served.size(), 2u);
-    BOOST_CHECK(engine.DrainDeferred().empty());
+}
 
-    // A switch of the active parent at the same height: the old parent's votes
-    // and evidence go, and the engine asks at once for the new one's, at the
-    // current round and the one before, every kind.
-    const uint256 other = H(0x43);
-    env.committees[other] = f.committee;
-    p.hash = other;
-    env.tip = p;
-    engine.FollowTip();
-    BOOST_CHECK(engine.Working()->second == other);
-    BOOST_CHECK_EQUAL(engine.Seats(0, PosVoteKind::PREVOTE, H(0x81)), 0);
-    BOOST_CHECK(engine.Votes(0, PosVoteKind::PREVOTE).empty());
-    BOOST_REQUIRE_EQUAL(env.asked.size(), 4u); // round 0 only (no round before it), four kinds
-    for (const PosRoundQuery& a : env.asked) BOOST_CHECK(a.height == f.height && a.parent == other && a.round == 0);
-    // Votes for the old parent are now dropped.
-    BOOST_CHECK(engine.OnVote(v0, 7, true) == V::DROP);
-    // A new height: nothing asked.
+// A (RV123 P2): an unsolicited posround is no inventory. It claims nothing,
+// records nothing, and the honest peer's answer fetches the vote, which is
+// relayed. On 371f2ae5ad the attacker's claim took the fetch and silenced the vote.
+BOOST_AUTO_TEST_CASE(round_engine_inventory_only_if_asked)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.peers = {7};
+    PosRoundEngine e(env);
+    e.FollowTip();
+    const PosVote honest = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1);
+    PosRoundInventory inv;
+    inv.query = PosRoundQuery{f.height, f.parent, 0, 1};
+    inv.hashes = {honest.Id()};
+    BOOST_CHECK(!e.OnInventory(inv, 66)); // the attacker, unasked
+    BOOST_CHECK(env.fetched.empty());
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, 0u);
+    // 2,000 unsolicited messages of 512 hashes: nothing kept.
+    for (uint64_t m = 0; m < 2000; ++m) {
+        PosRoundInventory j;
+        j.query = inv.query;
+        for (uint64_t k = 0; k < 512; ++k) j.hashes.push_back(ArithToUint256(arith_uint256(m * 512 + k + 1)));
+        BOOST_CHECK(!e.OnInventory(j, 66));
+    }
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, 0u);
+    BOOST_CHECK(env.fetched.empty());
+    // The honest peer, asked, answers; the vote is fetched from it and relayed.
+    env.steady += PosRoundEngine::TICK_MS;
+    e.Tick();
+    BOOST_REQUIRE(!env.asked.empty());
+    BOOST_CHECK(env.asked[0].first == 7 && env.asked[0].second == inv.query);
+    BOOST_CHECK(e.OnInventory(inv, 7));
+    BOOST_REQUIRE_EQUAL(env.fetched.size(), 1u);
+    BOOST_CHECK_EQUAL(env.fetched[0].first, 7);
+    BOOST_CHECK(e.OnVote(honest, 66, true) == V::FILED); // from anyone: no longer wanted
+    BOOST_CHECK_EQUAL(env.sent.size(), 1u);              // and relayed (not a fetch from 66)
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, 0u);
+}
+
+// A: a fetch belongs to one peer; a silent peer loses it after FETCH_TIMEOUT_MS,
+// a disconnected one at once, and its query is asked of another peer, which
+// lists the votes again. (On 371f2ae5ad one silent claimant held a hash for 60 s
+// against every peer.)
+BOOST_AUTO_TEST_CASE(round_engine_fetch_given_up)
+{
+    Fixture f;
+    f.current = 0;
+    Net net;
+    for (int i = 0; i < 3; ++i) net.Add().env.Attach(f.parent, f.height, f.committee);
+    net.Link(0, 1);
+    net.Link(0, 2);
+    for (int i = 1; i < 3; ++i) {
+        net.nodes[i]->engine->FollowTip();
+        Fill(f, *net.nodes[i]->engine);
+        net.nodes[i]->env.sent.clear();
+    }
+    // Node 0 starts late: asks 1 for prevotes and 2 for precommits; 1 goes silent
+    // after answering, so its fetch must move.
+    net.nodes[0]->engine->FollowTip();
+    net.nodes[0]->engine->Tick();
+    auto asks = std::move(net.nodes[0]->env.asked);
+    net.nodes[0]->env.asked.clear();
+    BOOST_REQUIRE_EQUAL(asks.size(), 2u);
+    // Peer 1 answers the prevote query, then serves nothing.
+    const PosRoundQuery qp = asks[0].second;
+    BOOST_CHECK(net.nodes[0]->engine->OnInventory(*net.nodes[1]->engine->AnswerQuery(qp, 0), 1));
+    BOOST_CHECK_EQUAL(net.nodes[0]->env.fetched.size(), 1u);
+    net.nodes[0]->env.fetched.clear();
+    net.nodes[1]->silent = true;
+    net.Pump();
+    BOOST_CHECK_EQUAL(net.Held(0, PosVoteKind::PREVOTE), 0u);
+    // Peer 2 answers its own query, the precommits, and serves them.
+    BOOST_CHECK_EQUAL(net.Held(0, PosVoteKind::PRECOMMIT), 0u);
+    net.nodes[0]->engine->OnInventory(*net.nodes[2]->engine->AnswerQuery(asks[1].second, 0), 2);
+    net.Pump();
+    BOOST_CHECK_EQUAL(net.Held(0, PosVoteKind::PRECOMMIT), 5u);
+    // Peer 1's fetch times out with no alternate: the prevote query is open
+    // again, and goes to peer 2 (not tried for it) when its window reopens.
+    net.Run(6000);
+    BOOST_CHECK_EQUAL(net.nodes[0]->engine->GetStats().fetches, 0u);
+    BOOST_CHECK_EQUAL(net.Held(0, PosVoteKind::PREVOTE), 0u);
+    net.Run(5000);
+    BOOST_CHECK_EQUAL(net.Held(0, PosVoteKind::PREVOTE), 5u);
+    // Disconnection releases at once: a fresh fetch from a peer that then leaves.
+    Fixture g;
+    g.current = 0;
+    Net n2;
+    for (int i = 0; i < 3; ++i) n2.Add().env.Attach(g.parent, g.height, g.committee);
+    n2.Link(0, 1);
+    n2.Link(0, 2);
+    for (int i = 1; i < 3; ++i) {
+        n2.nodes[i]->engine->FollowTip();
+        Fill(g, *n2.nodes[i]->engine);
+        n2.nodes[i]->env.sent.clear();
+    }
+    n2.nodes[0]->env.peers = {1}; // only 1 is asked first
+    n2.nodes[0]->engine->FollowTip();
+    n2.nodes[0]->engine->Tick();
+    BOOST_REQUIRE_EQUAL(n2.nodes[0]->env.asked.size(), 1u);
+    const PosRoundQuery q1 = n2.nodes[0]->env.asked[0].second;
+    n2.nodes[0]->env.asked.clear();
+    n2.nodes[0]->engine->OnInventory(*n2.nodes[1]->engine->AnswerQuery(q1, 0), 1);
+    n2.nodes[0]->env.fetched.clear(); // 1 never answers the fetch
+    BOOST_CHECK_EQUAL(n2.nodes[0]->engine->GetStats().fetches, 5u);
+    n2.nodes[0]->env.peers = {1, 2};
+    n2.Unlink(1);
+    BOOST_CHECK_EQUAL(n2.nodes[0]->engine->GetStats().fetches, 0u);
+    BOOST_CHECK_EQUAL(n2.nodes[0]->engine->GetStats().tracked_peers, 0u);
+    // The query is asked again, of 2, at the next tick.
+    n2.Run(200);
+    BOOST_CHECK_EQUAL(n2.Held(0, PosVoteKind::PREVOTE), 5u);
+}
+
+// C (RV123 P3): a switch to another parent at the same height. Queries in order
+// of worth, dealt across peers, the rest retried as windows reopen: with four
+// peers every vote is back within the first second; with one, the k-th query
+// waits k - 1 windows. On 371f2ae5ad one of four inventories, 5 of 15 votes.
+BOOST_AUTO_TEST_CASE(round_engine_switch_catchup)
+{
+    for (const int peers : {4, 1}) {
+        Fixture f;
+        f.current = 0;
+        const uint256 other = H(0x43);
+        Net net;
+        net.Add().env.Attach(f.parent, f.height, f.committee); // node 0, the switcher
+        for (int i = 0; i < peers; ++i) {
+            Net::Node& n = net.Add();
+            n.env.Attach(other, f.height, f.committee);
+            n.engine->FollowTip();
+            Fixture g = f;
+            g.parent = other;
+            Fill(g, *n.engine);
+            n.env.sent.clear();
+            net.Link(0, i + 1);
+        }
+        net.nodes[0]->engine->FollowTip();
+        net.Run(1000);
+        BOOST_CHECK_EQUAL(net.HeldAll(0), 0u); // its parent is another one
+        net.nodes[0]->env.Attach(other, f.height, f.committee);
+        net.nodes[0]->engine->FollowTip();
+        net.Run(1000);
+        if (peers == 4) {
+            BOOST_CHECK_EQUAL(net.HeldAll(0), 15u);
+        } else {
+            // Prevotes at once; precommits after one window, escape signatures after two.
+            BOOST_CHECK_EQUAL(net.HeldAll(0), 5u);
+            net.Run(10000);
+            BOOST_CHECK_EQUAL(net.HeldAll(0), 10u);
+            net.Run(10500);
+            BOOST_CHECK_EQUAL(net.HeldAll(0), 15u);
+        }
+        BOOST_CHECK_EQUAL(net.nodes[0]->engine->GetStats().queries_pending, peers == 4 ? 0u : 1u); // nominations: none answer yet
+    }
+}
+
+// C: a restart and a parent connected late are caught up on as a switch is.
+BOOST_AUTO_TEST_CASE(round_engine_restart_and_late_parent_catchup)
+{
+    Fixture f;
+    f.current = 0;
+    Net net;
+    for (int i = 0; i < 3; ++i) net.Add().env.Attach(f.parent, f.height, f.committee);
+    for (int i = 1; i < 3; ++i) {
+        net.nodes[i]->engine->FollowTip();
+        Fill(f, *net.nodes[i]->engine);
+        net.nodes[i]->env.sent.clear();
+        net.Link(0, i);
+    }
+    net.Link(1, 2);
+    // A restart: node 0 starts with nothing at a height the others work on.
+    net.nodes[0]->engine->FollowTip();
+    net.Run(11000);
+    BOOST_CHECK_EQUAL(net.HeldAll(0), 15u);
+    // A late parent: node 0 had no committee for it at first (it lags), then has.
+    Fixture g;
+    g.current = 0;
+    g.parent = H(0x51);
+    g.height = f.height + 1;
+    for (int i = 1; i < 3; ++i) {
+        net.nodes[i]->env.Attach(g.parent, g.height, g.committee);
+        net.nodes[i]->engine->FollowTip();
+        Fill(g, *net.nodes[i]->engine);
+    }
+    net.Pump();
+    net.nodes[0]->env.Attach(g.parent, g.height, g.committee);
+    net.nodes[0]->env.committee_missing = true;
+    net.nodes[0]->engine->FollowTip();
+    BOOST_CHECK(!net.nodes[0]->engine->Working());
+    net.nodes[0]->env.committee_missing = false;
+    net.nodes[0]->engine->FollowTip();
+    net.Run(22000);
+    BOOST_CHECK_EQUAL(net.HeldAll(0), 15u);
+}
+
+// D: every per-peer state ends with the peer, and with its windows when the
+// peer never returns.
+BOOST_AUTO_TEST_CASE(round_engine_peer_cleanup)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    PosRoundEngine e(env);
+    e.FollowTip();
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 0).sig;
+    const PosVote v0 = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    BOOST_CHECK(e.OnVote(v0, -1, true) == V::FILED);
+    // 150 one-shot peers: a bad vote, a query, a fetch beyond the caps.
+    for (int64_t p = 100; p < 250; ++p) {
+        e.OnVote(forged, p, true);
+        e.AnswerQuery(PosRoundQuery{f.height, f.parent, 0, 1}, p);
+        std::vector<uint256> many(POS_ROUND_MAX_HASHES, v0.Id());
+        e.Serve(many, p);
+    }
+    BOOST_CHECK(e.GetStats().failed_peers > 0);
+    BOOST_CHECK(e.GetStats().served_peers > 0);
+    for (int64_t p = 100; p < 175; ++p) e.ForgetPeer(p);
+    BOOST_CHECK_EQUAL(e.GetStats().failed_peers, 75u);
+    // The rest never come back: their windows expire.
+    env.steady += 11000;
+    e.Tick();
+    BOOST_CHECK_EQUAL(e.GetStats().failed_peers, 0u);
+    // Deferred fetches drain to peers that are still connected only (the
+    // forgotten ones are gone), then the idle state goes.
+    for (int i = 0; i < 400; ++i) {
+        env.steady += 1000;
+        e.Tick();
+    }
+    BOOST_CHECK_EQUAL(e.GetStats().served_peers, 0u);
+    BOOST_CHECK_EQUAL(e.GetStats().tracked_peers, 0u);
+}
+
+// E (RV123 P4): a step of the wall clock moves no window. On 371f2ae5ad a one-hour
+// step back kept honest votes dropped for the hour.
+BOOST_AUTO_TEST_CASE(round_engine_steady_clock)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.peers = {7};
+    PosRoundEngine e(env);
+    e.FollowTip();
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 0).sig;
+    for (int64_t peer = 1000; peer < 1200; ++peer) BOOST_CHECK(e.OnVote(forged, peer, false) == V::DISCONNECT);
+    env.now -= 3600 * 1000; // the wall clock steps back one hour
+    // A known peer's honest vote waits for the budget, and is filed and relayed
+    // once a steady second has passed.
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 7, true) == V::QUEUED);
+    env.steady += 1001;
+    e.Tick();
+    BOOST_CHECK_EQUAL(e.Seats(0, PosVoteKind::PREVOTE, H(0x81)), 5);
+    BOOST_CHECK_EQUAL(env.sent.size(), 1u);
+    const std::vector<V> out = e.TakeOutcomes(7);
+    BOOST_REQUIRE_EQUAL(out.size(), 1u);
+    BOOST_CHECK(out[0] == V::FILED);
+    // RV123 P1: honest votes from known peers, all five, while 200 strangers
+    // spend the budget: queued, then filed and relayed (on 371f2ae5ad: 5 of 5 dropped).
+    Fixture g;
+    g.current = 0;
+    FakeEnv env2;
+    env2.Attach(g.parent, g.height, g.committee);
+    PosRoundEngine e2(env2);
+    e2.FollowTip();
+    for (int64_t peer = 1000; peer < 1200; ++peer) e2.OnVote(forged, peer, false);
+    for (uint16_t m = 1; m < 5; ++m) BOOST_CHECK(e2.OnVote(g.Vote(PosVoteKind::PREVOTE, 0, H(0x81), m), 7, true) == V::QUEUED);
+    env2.steady += 2000;
+    e2.Tick();
+    BOOST_CHECK_EQUAL(e2.Seats(0, PosVoteKind::PREVOTE, H(0x81)), 9);
+    BOOST_CHECK_EQUAL(env2.sent.size(), 4u);
+}
+
+// F (KR176 7): a committee missing for the active parent is computed again on the
+// next FollowTip; on 371f2ae5ad an A-B-A left the engine without one for good.
+BOOST_AUTO_TEST_CASE(round_engine_committee_snapshot)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.committee_missing = true;
+    PosRoundEngine e(env);
+    e.FollowTip();
+    BOOST_CHECK(!e.Working());
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0), 7, true) == V::DROP);
+    env.committee_missing = false;
+    e.FollowTip();
+    BOOST_REQUIRE(e.Working());
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0), 7, true) == V::FILED);
+    // Votes read no tip (I: the tip-change signal drives FollowTip, not votes).
+    const int reads = env.work_reads;
+    PosVote elsewhere = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1);
+    elsewhere.parent = H(0x49);
+    BOOST_CHECK(e.OnVote(elsewhere, 7, true) == V::DROP);
+    BOOST_CHECK_EQUAL(env.work_reads, reads);
+}
+
+// G: inert where nothing is scheduled: nothing held, asked, answered or
+// served, also after a reorganization below the round-certificate height.
+BOOST_AUTO_TEST_CASE(round_engine_inert_unscheduled)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.peers = {3, 4};
+    PosRoundEngine e(env);
+    e.FollowTip(); // no tip scheduled
+    const PosRoundQuery q{f.height, f.parent, 0, 1};
+    BOOST_CHECK(!e.AnswerQuery(q, 3));
+    PosRoundInventory inv;
+    inv.query = q;
+    inv.hashes = {H(0x77)};
+    BOOST_CHECK(!e.OnInventory(inv, 3));
+    BOOST_CHECK(e.Serve({H(0x77)}, 3).empty());
+    env.steady += 1000;
+    e.Tick();
+    BOOST_CHECK(env.asked.empty() && env.fetched.empty());
+    // Active, with a vote; then the tip falls below the height: all of it goes.
+    env.Attach(f.parent, f.height, f.committee);
+    e.FollowTip();
+    const PosVote v = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    BOOST_CHECK(e.OnVote(v, 3, true) == V::FILED);
+    BOOST_CHECK_EQUAL(e.Serve({v.Id()}, 4).size(), 1u);
+    env.tip.reset();
+    e.FollowTip();
+    BOOST_CHECK(!e.Working());
+    BOOST_CHECK(e.Serve({v.Id()}, 4).empty());
+    BOOST_CHECK(!e.AnswerQuery(q, 4));
+    env.steady += 1000;
     env.asked.clear();
-    p.hash = H(0x44);
-    p.height = f.height;
-    env.committees[p.hash] = f.committee;
-    env.tip = p;
-    engine.FollowTip();
+    e.Tick();
     BOOST_CHECK(env.asked.empty());
-    BOOST_CHECK(engine.Working()->first == f.height + 1);
+    // Back on the same parent: the book was cleared.
+    env.Attach(f.parent, f.height, f.committee);
+    e.FollowTip();
+    BOOST_CHECK(e.Votes(0, PosVoteKind::PREVOTE).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

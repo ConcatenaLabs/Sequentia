@@ -231,6 +231,10 @@ public:
 protected:
     void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork,
                          bool fInitialDownload) override;
+    //! A block left the active chain: also where no UpdatedBlockTip follows
+    //! (invalidateblock, and the anchor watcher's invalidation of blocks whose
+    //! Bitcoin anchor was reorganized away), the round engine follows the tip.
+    void BlockDisconnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex) override;
 
 private:
     void ThreadLoop();

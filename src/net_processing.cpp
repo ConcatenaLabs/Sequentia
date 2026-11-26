@@ -634,6 +634,8 @@ private:
     bool BlockRequestAllowed(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool AlreadyHaveBlock(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv);
+    /** SEQUENTIA: what a round vote's verdict costs or earns its sender. */
+    void PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict);
 
     /**
      * Validation logic for compact filters request handling.
@@ -1348,6 +1350,8 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         // fSuccessfullyConnected set.
         m_addrman.Connected(node.addr);
     }
+    // SEQUENTIA: the round engine's state for the peer ends with it.
+    if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->RoundEngine().ForgetPeer(nodeid);
     LogPrint(BCLog::NET, "Cleared nodestate for peer=%d\n", nodeid);
 }
 
@@ -2676,32 +2680,63 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
 
 namespace {
 //! SEQUENTIA: addresses that relayed a valid committee message (a round vote)
-//! in the last 24 hours. A bad round signature from any other peer, unless the
-//! operator connected it by hand, disconnects it at once (pos_round.h).
+//! in the last 24 hours, by a steady clock, at most PosCommitteeAddressBook::CAP
+//! of them. A bad round signature from any other peer, unless the operator
+//! connected it by hand, disconnects it at once (pos_round.h).
 Mutex g_pos_committee_addrs_mutex;
-std::map<CNetAddr, int64_t> g_pos_committee_addrs GUARDED_BY(g_pos_committee_addrs_mutex);
-constexpr int64_t POS_COMMITTEE_ADDR_SECONDS = 24 * 60 * 60;
+PosCommitteeAddressBook g_pos_committee_addrs GUARDED_BY(g_pos_committee_addrs_mutex);
+
+int64_t PosSteadySeconds()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 bool PosKnownCommitteeAddress(const CNode& node)
 {
-    if (node.IsManualConn()) return true;
     LOCK(g_pos_committee_addrs_mutex);
-    const auto it = g_pos_committee_addrs.find(static_cast<CNetAddr>(node.addr));
-    return it != g_pos_committee_addrs.end() && GetTime() - it->second <= POS_COMMITTEE_ADDR_SECONDS;
+    return PosCommitteeAddressBook::KnownPeer(node.IsManualConn(), g_pos_committee_addrs, node.addr.ToStringIP(), PosSteadySeconds());
 }
 
 void PosNoteCommitteeAddress(const CNode& node)
 {
     LOCK(g_pos_committee_addrs_mutex);
-    if (g_pos_committee_addrs.size() > 10000) {
-        const int64_t cutoff = GetTime() - POS_COMMITTEE_ADDR_SECONDS;
-        for (auto it = g_pos_committee_addrs.begin(); it != g_pos_committee_addrs.end();) {
-            it = it->second < cutoff ? g_pos_committee_addrs.erase(it) : std::next(it);
-        }
+    g_pos_committee_addrs.Note(node.addr.ToStringIP(), PosSteadySeconds());
+}
+
+//! A round message decoded whole: a short one, or one with bytes left over,
+//! is malformed.
+template <typename T>
+bool PosDecodeWhole(CDataStream& vRecv, T& out)
+{
+    try {
+        vRecv >> out;
+    } catch (const std::ios_base::failure&) {
+        return false;
     }
-    g_pos_committee_addrs[static_cast<CNetAddr>(node.addr)] = GetTime();
+    return vRecv.empty();
 }
 } // namespace
+
+void PeerManagerImpl::PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict)
+{
+    switch (verdict) {
+    case PosRoundBook::Verdict::FILED:
+    case PosRoundBook::Verdict::EVIDENCE:
+        PosNoteCommitteeAddress(node);
+        break;
+    case PosRoundBook::Verdict::PENALIZE:
+        Misbehaving(node.GetId(), 10, "invalid round vote");
+        break;
+    case PosRoundBook::Verdict::DISCONNECT:
+        LogPrint(BCLog::NET, "round vote with a bad signature from peer=%d, disconnecting\n", node.GetId());
+        node.fDisconnect = true;
+        break;
+    case PosRoundBook::Verdict::DROP:
+    case PosRoundBook::Verdict::DUPLICATE:
+    case PosRoundBook::Verdict::QUEUED:
+        break;
+    }
+}
 
 void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, CDataStream& vRecv,
                                      const std::chrono::microseconds time_received,
@@ -4435,32 +4470,22 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         vote.kind = msg_type == NetMsgType::POSPREVOTE ? PosVoteKind::PREVOTE
                   : msg_type == NetMsgType::POSPRECOMMIT ? PosVoteKind::PRECOMMIT
                                                          : PosVoteKind::VALVE;
-        vRecv >> vote;
+        if (!PosDecodeWhole(vRecv, vote)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed round vote");
+            return;
+        }
         const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
         if (!prod) return;
-        prod->RoundEngine().FollowTip();
-        switch (prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom))) {
-        case PosRoundBook::Verdict::FILED:
-        case PosRoundBook::Verdict::EVIDENCE:
-            PosNoteCommitteeAddress(pfrom);
-            break;
-        case PosRoundBook::Verdict::PENALIZE:
-            Misbehaving(pfrom.GetId(), 10, "invalid round vote");
-            break;
-        case PosRoundBook::Verdict::DISCONNECT:
-            LogPrint(BCLog::NET, "round vote with a bad signature from peer=%d, disconnecting\n", pfrom.GetId());
-            pfrom.fDisconnect = true;
-            break;
-        case PosRoundBook::Verdict::DROP:
-        case PosRoundBook::Verdict::DUPLICATE:
-            break;
-        }
+        PosApplyRoundVerdict(pfrom, prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom)));
         return;
     }
 
     if (msg_type == NetMsgType::GETPOSROUND) {
         PosRoundQuery query;
-        vRecv >> query;
+        if (!PosDecodeWhole(vRecv, query)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed getposround");
+            return;
+        }
         const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
         if (!prod) return;
         if (const std::optional<PosRoundInventory> inv = prod->RoundEngine().AnswerQuery(query, pfrom.GetId())) {
@@ -4471,21 +4496,28 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
     if (msg_type == NetMsgType::POSROUND) {
         PosRoundInventory inv;
-        vRecv >> inv;
+        if (!PosDecodeWhole(vRecv, inv)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed posround");
+            return;
+        }
         if (inv.hashes.size() > POS_ROUND_MAX_HASHES) {
             Misbehaving(pfrom.GetId(), 20, "oversized posround");
             return;
         }
         const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
         if (!prod) return;
-        const std::vector<uint256> want = prod->RoundEngine().Missing(inv, pfrom.GetId());
-        if (!want.empty()) m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::GETPOSMSGS, want));
+        // Counted only as the answer to this node's own query (the engine
+        // fetches what it lacks); anything else is ignored.
+        (void)prod->RoundEngine().OnInventory(inv, pfrom.GetId());
         return;
     }
 
     if (msg_type == NetMsgType::GETPOSMSGS) {
         std::vector<uint256> hashes;
-        vRecv >> hashes;
+        if (!PosDecodeWhole(vRecv, hashes)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed getposmsgs");
+            return;
+        }
         if (hashes.size() > POS_ROUND_MAX_HASHES) {
             Misbehaving(pfrom.GetId(), 20, "oversized getposmsgs");
             return;
@@ -5119,6 +5151,14 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     // Don't send anything until the version handshake is complete
     if (!pto->fSuccessfullyConnected || pto->fDisconnect)
         return true;
+
+    // SEQUENTIA: the round engine's periodic work (at most once per its tick),
+    // and the verdicts of this peer's votes that waited for verification.
+    if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) {
+        prod->RoundEngine().Tick();
+        for (const PosRoundBook::Verdict v : prod->RoundEngine().TakeOutcomes(pto->GetId())) PosApplyRoundVerdict(*pto, v);
+        if (pto->fDisconnect) return true;
+    }
 
     // If we get here, the outgoing message serialization version is set and can't change.
     const CNetMsgMaker msgMaker(pto->GetCommonVersion());
