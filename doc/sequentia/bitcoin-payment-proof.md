@@ -40,7 +40,7 @@ is under any signature.
 
 | | Tapscript opcode | Simplicity jet | Witness field the node checks, no script |
 |---|---|---|---|
-| Only tightens | yes: the opcodes are `OP_SUCCESS` today (`src/script/script.cpp:451-459` covers 229 to 254), and the slot is ignored by consensus | no: a new jet is a program old nodes refuse to parse, so a spend using it is a relaxation | yes |
+| Only tightens | yes: the opcodes are `OP_SUCCESS` today (`IsOpSuccess` in `src/script/script.cpp` covers 229 to 254), and the slot is ignored by consensus | no: a new jet is a program old nodes refuse to parse, so a spend using it is a relaxation | yes |
 | What scripts can do with it | anything tapscript does around it: keys, deadlines, Elements introspection, 64-bit arithmetic | the most, once written | nothing: the node checks one fixed condition |
 | Code reused | the interpreter's `OP_SUCCESS` path, the Bitcoin transaction and header types of the peg-in code, and the anchors every block already records | the same node side, plus changes inside the vendored interpreter | the same node side |
 
@@ -50,7 +50,7 @@ read what the node has checked.
 
 **Why the opcodes do not read the chain themselves.** A script's result is cached
 under a key made from the witness transaction id and the script flags
-(`src/validation.cpp:2158-2162`) and reused when the transaction is mined, and
+(`CheckInputScripts` in `src/validation.cpp`) and reused when the transaction is mined, and
 scripts are checked in parallel with no block in hand. A script that read the
 containing block's anchor would be cached valid from the mempool and reused
 under a block with a lower anchor. So every script stays a pure function of the
@@ -61,12 +61,13 @@ how `OP_CHECKLOCKTIMEVERIFY` divides the work with `nLockTime`.
 ### 2.2 The records are under no signature
 
 The records go in the **peg-in witness of a non-peg-in input**: a per-input
-witness stack every Elements transaction serializes (`src/primitives/transaction.h:426`
-and `:493`), covered by the witness transaction id and by the block's witness
-commitment (`src/primitives/txwitness.cpp:22`), covered by no signature hash, and
-today refused only by the mempool (`extra-pegin-witness`,
-`src/validation.cpp:1041-1047`, in `MemPoolAccept::PreChecks`); a block carrying
-bytes there is valid.
+witness stack every Elements transaction serializes (the witness serialization
+in `src/primitives/transaction.h`), covered by the witness transaction id and by
+the block's witness commitment (`CTxInWitness::GetHash` in
+`src/primitives/txwitness.cpp`), covered by no signature hash. Without the rule
+only the mempool refuses bytes there (`extra-pegin-witness`, in
+`MemPoolAccept::PreChecks`, `src/validation.cpp`); a block carrying them is
+valid.
 
 Keeping the proof outside every signature is what lets the swap run with nobody
 online:
@@ -99,7 +100,7 @@ What being unsigned costs, and how each cost is closed:
 - **Anyone can change the records.** A change that makes the proof invalid makes
   a transaction with another witness id, which is refused on its own. The reject
   filter keys a failure of that kind by witness id only
-  (`src/net_processing.cpp:3520-3546`; proof failures are never reported as
+  (the transaction handler in `src/net_processing.cpp`; proof failures are never reported as
   `TX_INPUTS_NOT_STANDARD`, the one result that also files the transaction id),
   so the valid transaction is still fetched from other peers.
 - **A valid change could make the claim heavier**, lowering its fee rate to hold
@@ -496,7 +497,10 @@ the hashing, which the block weight already bounds.
   A claim whose payment is above every recorded anchor waits, about one block,
   until a block anchors at or above it, and is completed then.
 - A proof whose coin is still unconfirmed is refused (`btcpay-coin-unconfirmed`),
-  so a claim never shares a block with its lock.
+  so a relayed claim never shares a block with its lock. Consensus allows it:
+  a claim in the same block as the coin it spends takes that block's own anchor
+  as the coin anchor (check 7), and a producer that builds both may mine them
+  together.
 - **Relay refuses a record no executed opcode read**: every record in an input's
   slot must have been read by an opcode the input's script executed
   (`OP_INSPECTBTCPAYMENT` or `OP_INSPECTBTCTX` for a proof,
@@ -876,7 +880,7 @@ ignored on a non-peg-in input. It rejects blocks that were valid before, so it i
 height-gated as [`CONTRIBUTING.md`](../../CONTRIBUTING.md) requires, by
 `Consensus::Params::btc_payment_height` and `btc_payment_chain_genesis`, read
 through `BtcPaymentActiveAt(height)` in the shape of `SimplicityBudget4ActiveAt`
-(`src/consensus/params.h:485-502`):
+(`src/consensus/params.h`):
 
 - every chain not yet started (mainnet, regtest, every custom chain) has it from
   genesis; a custom chain can move it with `-con_btc_payment_height`, which the
@@ -924,10 +928,14 @@ refund:  <R> OP_CHECKANCHORHEIGHTVERIFY OP_DROP
          <seller key> OP_CHECKSIG
 ```
 
-- `F`, the floor: the anchor height of the Sequentia tip when the seller builds
-  the lock, read from the tip's header. The seller needs no Bitcoin view and
-  guesses nothing, and a payment older than the lock, even to an address used
-  before, is below it.
+- `F`, the floor: one below the anchor height `A` of the Sequentia tip when the
+  seller builds the lock (`A - 1`, or 0), read from the tip's header. The seller
+  needs no Bitcoin view and guesses nothing. A payment to the lock's fresh address
+  cannot predate the lock, and the floor keeps out every payment mined before
+  Bitcoin block `A`. It is one below `A`, not `A`, because a Bitcoin
+  reorganization replacing block `A` takes the lock with it, and when the lock is
+  mined again a payment mined again in the rival of `A` sits at `A`: with `F = A`
+  it could never open the lock, and the buyer would have paid for nothing.
 - `program` and `version`: the seller's receiving script (section 8.3).
 - `amount`: the price in satoshis.
 - `D`: the last Bitcoin height at which the payment may be mined.
@@ -986,7 +994,8 @@ accepted assets the claim can draw on, like any other.
 3. **The buyer's wallet checks before it pays:**
    - the lock's script, leaf for leaf, against the agreed terms, and that the
      receiving script is the seller's template (section 8.3);
-   - that `F <= L`, and that `D` leaves room to confirm a payment;
+   - that `F <= L`, that `F` is below Bitcoin's tip in its own view (every
+     honest lock meets this), and that `D` leaves room to confirm a payment;
    - that producers accept the asset the claim's fee is paid in (section 8.1);
    - that the lock's block is final: at or below the node's finalized height
      (`getposfinality`'s `finalized_height`), so it is certified by a full quorum
@@ -1012,7 +1021,13 @@ accepted assets the claim can draw on, like any other.
    completion service, which it does before it broadcasts the payment
    (section 8.5).
 5. **The buyer pays** the seller's address at least the amount, with an ordinary
-   Bitcoin transaction, at a fee for the next block.
+   Bitcoin transaction, at a fee for the next block, and with `nLockTime` at
+   least `F`, so that no Bitcoin reorganization, however deep, can mine it at or
+   below the floor. The buyer's wallet sets it to `F` or above itself. A wallet
+   that only sets `nLockTime` to its own tip against fee sniping meets this most
+   of the time and not always: Bitcoin Core sets a random tenth of its
+   transactions up to 99 blocks lower, and other wallets set 0. A payer that can
+   only send an amount cannot set it, and has the one block below `A` only.
 6. **Anyone completes the claim** once the payment is mined at `h` and a
    Sequentia block has anchored at `h` or above, usually one Sequentia block
    later: attaches the proof, linked to that anchor, and the coin anchor, and
@@ -1339,8 +1354,11 @@ lock and never reusing one. The chain keeps no list of spent payments. A rule
 refusing two proofs of one output in one transaction was rejected: two
 transactions would do the same.
 
-The floor covers the rest: a payment made before a lock existed never opens it,
-and a covenant using the relative floor cannot be filled twice by one payment.
+The floor covers the rest: a payment mined before the lock's anchor block
+never opens it, and a covenant using the relative floor cannot be filled twice by
+one payment. Since the floor is one below that block, it does not cover an
+address reused within it: the wallet's fresh key for every lock, kept across a
+restore and a rebuilt lock, is what does.
 
 ## 9. What each side can lose, and to whom
 
@@ -1387,9 +1405,11 @@ nothing once the lock is mined again: the coin anchor changes, the node fills it
 in, and the swap completes at any depth. What can still cost the buyer its payment:
 
 - the payment is mined again above `D` (as in 9.1);
-- the reorganization reaches below `F` and the payment is mined again at or
-  below `F`, which needs a Bitcoin reorganization deeper than every block since
-  the lock was built;
+- the payment is mined again at or below `F`. Its `nLockTime` at least `F`
+  (8.2, step 5) rules this out at any depth. Without it, it needs a Bitcoin
+  reorganization that replaces block `F` itself: two blocks when Bitcoin has not
+  moved since the lock was built (blocks `A - 1` and `A`), more for each block
+  Bitcoin mined before the payment was first mined;
 - a dishonest seller **respends the lock's inputs** after a Bitcoin
   reorganization reaching the lock's anchor block. The lock does not signal
   replacement, so honest mempools refuse the respend, but a producer chooses what
@@ -1400,9 +1420,10 @@ in, and the swap completes at any depth. What can still cost the buyer its payme
 
 So the buyer's risk after paying is a Bitcoin reorganization that mines the
 payment again outside the lock's heights (above `D`, which the deadline and the
-cancel of 9.1 bound, or at or below `F`, which needs a reorganization deeper
-than every block since the lock was built), or one that reaches the lock's anchor
-block while the seller leads a height of the chain that replaces it. A
+cancel of 9.1 bound, or at or below `F`, which a payment's `nLockTime` rules out
+and which otherwise needs a reorganization replacing block `F`), or one that
+reaches the lock's anchor block while the seller leads a height of the chain
+that replaces it. A
 reorganization that leaves the lock's anchor block in place and mines the payment
 again above `F` and at most `D` costs the buyer nothing, unless a quorum is
 dishonest.
