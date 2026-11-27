@@ -201,6 +201,42 @@ class Tap:
         return True
 
 
+def solution_pushes(sol):
+    """The pushes of a certificate solution, each as the bytes it pushes."""
+    out, o = [], 0
+    while o < len(sol):
+        c = sol[o]
+        if 1 <= c <= 75:
+            out.append(sol[o + 1:o + 1 + c])
+            o += 1 + c
+        elif c == 0x4c:
+            out.append(sol[o + 2:o + 2 + sol[o + 1]])
+            o += 2 + sol[o + 1]
+        elif c == 0:
+            out.append(b"")
+            o += 1
+        elif 0x51 <= c <= 0x60:
+            out.append(bytes([c - 0x50]))
+            o += 1
+        else:
+            out.append(bytes([c]))
+            o += 1
+    return out
+
+
+def certificate_round(header_hex):
+    """A round certificate's round (its second push, four bytes little-endian);
+    "escape" for the escape form; None for any other form."""
+    items = solution_pushes(parse_header(bytes.fromhex(header_hex))["solution"])
+    if len(items) != 5:
+        return None
+    if len(items[1]) == 4:
+        return struct.unpack("<I", items[1])[0]
+    if items[1] == b"\x56":
+        return "escape"
+    return None
+
+
 class Link:
     """One TCP connection pair, parsed into P2P frames in each direction."""
 
@@ -210,6 +246,7 @@ class Link:
         self.srv = socket.socket()
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", listen_port))
+        self.port = self.srv.getsockname()[1]  # listen_port 0: the system assigns a free one
         self.srv.listen(2)
         self.socks = [self.srv]
         threading.Thread(target=self.accept, daemon=True).start()
@@ -328,14 +365,14 @@ class PosRoundSecondCertificateTest(BitcoinTestFramework):
         self.start_node(O, extra_args=self.base_args(O) + observer)
         self.tap = self.make_tap(self.options.engine == "rounds")
         self.links = []
-        # The tap's listening ports: 16 per port seed, above the nodes' own.
-        port = 29000 + (p2p_port(0) - p2p_port(0) % 12) % 1000 // 12 * 16
+        # The tap's listening ports are the system's (bound to port 0, so free
+        # when taken); the nodes' own are the framework's.
         self.link_ports = {}
         for x, y in itertools.combinations(MEMBERS, 2):
-            self.links.append(self.make_link(port, x, y))
-            self.link_ports[(x, y)] = port
-            self.nodes[x].addnode("127.0.0.1:%d" % port, "onetry")
-            port += 1
+            link = self.make_link(0, x, y)
+            self.links.append(link)
+            self.link_ports[(x, y)] = link.port
+            self.nodes[x].addnode("127.0.0.1:%d" % link.port, "onetry")
         self.wait_until(lambda: all(len(self.nodes[i].getpeerinfo()) == 5 for i in MEMBERS), timeout=40)
 
     def weight_of(self, i):

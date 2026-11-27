@@ -145,14 +145,17 @@ class PosRoundRivalFromGossipTest(sc.PosRoundSecondCertificateTest):
         rounds = self.options.engine == "rounds"
         m1, o = self.nodes[1], self.nodes[O]
         self.wait_until(lambda: len({self.nodes[i].getbestblockhash() for i in MEMBERS}) == 1, timeout=300)
-        base = m1.getblockcount()
-        H = base + 1
-        for h in range(o.getblockcount() + 1, base + 1):
-            o.submitblock(m1.getblock(m1.getblockhash(h), 0))
+        # The height after the next: no proposal for it can have been sent yet
+        # (one for the next may already be out by the time the tap is armed).
+        H = m1.getblockcount() + 2
+        base = H - 1
         with self.tap.lock:
             self.tap.withheld_proposal, self.tap.hold_until, self.tap.withheld = None, None, 0
             self.tap.height = H
         self.wait_until(lambda: self.tap.withheld_proposal is not None, timeout=600)
+        self.wait_until(lambda: m1.getblockcount() >= base, timeout=120)
+        for h in range(o.getblockcount() + 1, base + 1):
+            o.submitblock(m1.getblock(m1.getblockhash(h), 0))
         self.wait_until(lambda: self.tap.hold_until is not None and time.time() >= self.tap.hold_until, timeout=120)
         released = time.time()
         released_round = m1.getposround().get("round") if rounds else None
@@ -201,13 +204,12 @@ class PosRoundRivalFromGossipTest(sc.PosRoundSecondCertificateTest):
                       % (attempt, H, self.tap.withheld, y[:16], took, sorted(b[:16] for b in tried), H, sorted(b[:16] for b in certified)))
         assert certified == {y}, "a rival certificate at height %d from gossip: %s" % (H, sorted(certified - {y}))
         if rounds:
-            import re
-            with open(m1.debug_log_path, encoding="utf-8") as f:
-                found = [int(m.group(1)) for m in re.finditer(r"certified block %s at height %d \(round (\d+)" % (y, H), f.read())]
-            certified_round = found[0] if found else None
+            # The round from the certificate itself, as any node holds it (member
+            # 1 may have adopted a relayed certificate rather than assembled one).
+            certified_round = sc.certificate_round(m1.getblockheader(y, False))
             self.log.info("  the hold ended in round %s; the certificate is of round %s" % (released_round, certified_round))
-            if certified_round is not None:
-                assert certified_round <= released_round + 2, (released_round, certified_round)
+            assert isinstance(certified_round, int), "the certificate of %s is not a quorum certificate: %s" % (y[:16], certified_round)
+            assert certified_round <= released_round + 2, (released_round, certified_round)
 
 if __name__ == '__main__':
     PosRoundRivalFromGossipTest().main()
