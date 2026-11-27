@@ -19,6 +19,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <map>
+#include <limits>
+#include <netbase.h>
 #include <vector>
 
 namespace {
@@ -70,6 +72,16 @@ struct Fixture {
 };
 
 using V = PosRoundBook::Verdict;
+
+//! Spend the node's failed-verification budget with known peers' failures from
+//! twenty addresses (strangers alone can take only half of it).
+template <typename AdmitFn>
+void SpendBudget(const PosVote& forged, AdmitFn admit)
+{
+    for (int64_t a = 0; a < 20; ++a) {
+        for (int i = 0; i < 10; ++i) admit(forged, 800000 + a, 5000 + a);
+    }
+}
 
 } // namespace
 
@@ -287,7 +299,7 @@ BOOST_AUTO_TEST_CASE(round_admission_waiting_order)
     int64_t t = 6600000;
     PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
     forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
-    for (int64_t peer = 1000; peer < 1200; ++peer) BOOST_CHECK(f.book.Admit(forged, peer, false, false, t) == V::DISCONNECT);
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { f.book.Admit(v, peer, true, false, t, addr); });
     // Peer 5 (not recent) queues members 0 and 1; peer 6 (recent) queues members 2 and 3.
     BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0), 5, true, false, t) == V::QUEUED);
     BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 1), 5, true, false, t) == V::QUEUED);
@@ -302,7 +314,7 @@ BOOST_AUTO_TEST_CASE(round_admission_waiting_order)
     BOOST_CHECK(done[3].first.peer == 5 && done[3].first.vote.member == 1);
     // Bounds: WAITING_PER_PEER for one peer, then dropped; ForgetPeer empties it.
     Fixture g;
-    for (int64_t peer = 1000; peer < 1200; ++peer) g.book.Admit(forged, peer, false, false, t);
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { g.book.Admit(v, peer, true, false, t, addr); });
     size_t queued = 0;
     for (size_t i = 0; i < PosRoundBook::WAITING_PER_PEER + 5; ++i) {
         PosVote v = g.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 4);
@@ -895,7 +907,7 @@ BOOST_AUTO_TEST_CASE(round_engine_steady_clock)
     e.FollowTip();
     PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
     forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 0).sig;
-    for (int64_t peer = 1000; peer < 1200; ++peer) BOOST_CHECK(e.OnVote(forged, peer, false) == V::DISCONNECT);
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { e.OnVote(v, peer, true, addr); });
     env.now -= 3600 * 1000; // the wall clock steps back one hour
     // A known peer's honest vote waits for the budget, and is filed and relayed
     // once a steady second has passed.
@@ -915,7 +927,7 @@ BOOST_AUTO_TEST_CASE(round_engine_steady_clock)
     env2.Attach(g.parent, g.height, g.committee);
     PosRoundEngine e2(env2);
     e2.FollowTip();
-    for (int64_t peer = 1000; peer < 1200; ++peer) e2.OnVote(forged, peer, false);
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { e2.OnVote(v, peer, true, addr); });
     for (uint16_t m = 1; m < 5; ++m) BOOST_CHECK(e2.OnVote(g.Vote(PosVoteKind::PREVOTE, 0, H(0x81), m), 7, true) == V::QUEUED);
     env2.steady += 2000;
     e2.Tick();
@@ -1359,10 +1371,10 @@ BOOST_AUTO_TEST_CASE(round_engine_nominations_wait_for_the_budget)
         env.now = sched.origin_ms + sched.StartUs(R) / 1000 + 10;
         PosRoundEngine e(env);
         e.FollowTip();
-        // 200 strangers' bad votes spend the budget.
+        // Known peers' bad votes spend the budget.
         PosVote forged = f.Vote(PosVoteKind::PREVOTE, R, H(0x81), 0);
         forged.sig = f.Vote(PosVoteKind::PREVOTE, R, H(0x82), 0).sig;
-        for (int64_t peer = 1000; peer < 1200; ++peer) e.OnVote(forged, peer, false);
+        SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { e.OnVote(v, peer, true, addr); });
         PosNomination n;
         n.height = f.height;
         n.parent = f.parent;
@@ -1384,6 +1396,291 @@ BOOST_AUTO_TEST_CASE(round_engine_nominations_wait_for_the_budget)
         BOOST_CHECK_EQUAL(e.BestNomination(R).has_value(), frees_in_time);
         BOOST_CHECK_EQUAL(env.noms_sent.size(), frees_in_time ? 1u : 0u);
         BOOST_CHECK_EQUAL(e.GetStats().waiting, 0u);
+    }
+}
+
+// R3 (RV125 Q1b the other way): strangers spend at most half of the 200 a
+// second, so a flood of strangers, a new one every 2 ms for 20 s, never makes
+// a known peer's vote wait; only known peers' own failures filling the rest do.
+BOOST_AUTO_TEST_CASE(round_admission_strangers_cannot_starve_known_peers)
+{
+    Fixture f;
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
+    int64_t t = 7000000;
+    int64_t stranger = 100000;
+    uint16_t member = 0;
+    for (int ms = 0; ms < 20000; ms += 2, t += 2) {
+        f.book.Admit(forged, stranger++, false, false, t);
+        if (ms % 4000 == 1000 && member < 5) {
+            BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), member), 7, true, false, t) == V::FILED);
+            ++member;
+        }
+    }
+    BOOST_CHECK(f.book.FailedLastSecond(t) <= PosRoundBook::FAILED_STRANGERS_PER_SECOND);
+    BOOST_CHECK_EQUAL(member, 5);
+    // Known peers' failures fill the rest: then a known vote waits.
+    Fixture g;
+    t = 8000000;
+    for (int64_t p = 0; p < 1000; ++p) g.book.Admit(forged, 200000 + p, false, false, t);
+    for (int64_t a = 0; a < 10; ++a) {
+        for (int i = 0; i < 10; ++i) g.book.Admit(forged, 300000 + a, true, false, t, /*addr=*/a);
+    }
+    BOOST_CHECK_EQUAL(g.book.FailedLastSecond(t), 200u);
+    BOOST_CHECK(g.book.Admit(g.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 1), 7, true, false, t) == V::QUEUED);
+}
+
+// R4 (RV125 Q6 the other way): the queue is fair per address. One address
+// over 16 connections queues no more than one peer's bound; when the queue is
+// full a newcomer takes the place of the longest address's last vote.
+BOOST_AUTO_TEST_CASE(round_admission_queue_fair_per_address)
+{
+    Fixture f;
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
+    const int64_t t = 9000000;
+    // Spend the budget with known failures (strangers alone cannot).
+    for (int64_t a = 0; a < 20; ++a) {
+        for (int i = 0; i < 10; ++i) f.book.Admit(forged, 400000 + a, true, false, t, 1000 + a);
+    }
+    auto junk = [&](uint64_t i) {
+        PosVote v = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 4);
+        v.block = ArithToUint256(arith_uint256(i + 1));
+        return v;
+    };
+    uint64_t n = 0;
+    size_t queued = 0;
+    for (int64_t conn = 0; conn < 16; ++conn) {
+        for (size_t i = 0; i < PosRoundBook::WAITING_PER_PEER; ++i) queued += f.book.Admit(junk(n++), 500 + conn, true, false, t, /*addr=*/66) == V::QUEUED;
+    }
+    BOOST_CHECK_EQUAL(queued, PosRoundBook::WAITING_PER_PEER);
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 2), 7, true, false, t, /*addr=*/7) == V::QUEUED);
+    // Full: sixteen addresses with a full share each.
+    for (int64_t a = 1; a < 16; ++a) {
+        for (size_t i = 0; i < PosRoundBook::WAITING_PER_PEER; ++i) f.book.Admit(junk(n++), 600 + a, true, false, t, 100 + a);
+    }
+    BOOST_CHECK(f.book.WaitingCount() <= PosRoundBook::WAITING_TOTAL);
+    const size_t full = f.book.WaitingCount();
+    BOOST_CHECK_EQUAL(full, PosRoundBook::WAITING_TOTAL);
+    f.book.TakeDiscarded();
+    // A newcomer takes the longest address's last place.
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 3), 8, true, false, t, /*addr=*/8) == V::QUEUED);
+    BOOST_CHECK_EQUAL(f.book.WaitingCount(), full);
+    BOOST_CHECK_EQUAL(f.book.TakeDiscarded().size(), 1u);
+    // Again: still from a longest address, never the newcomer's own short one.
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 1), 8, true, false, t, /*addr=*/8) == V::QUEUED);
+    BOOST_CHECK_EQUAL(f.book.WaitingCount(), full);
+    const auto evicted = f.book.TakeDiscarded();
+    BOOST_REQUIRE_EQUAL(evicted.size(), 1u);
+    BOOST_CHECK(evicted[0].addr != 8);
+}
+
+// R6 (RV125 Q5 the other way): a local or non-routable address is no address:
+// its peers share nothing, are demoted nothing; IPv6 is keyed by its /64.
+BOOST_AUTO_TEST_CASE(round_address_keys)
+{
+    auto key = [](const std::string& ip) {
+        CNetAddr a;
+        BOOST_REQUIRE(LookupHost(ip, a, false));
+        return PosRoundAddressKey(a);
+    };
+    BOOST_CHECK(!key("127.0.0.1"));
+    BOOST_CHECK(!key("10.1.2.3"));
+    BOOST_CHECK(!key("::1"));
+    BOOST_CHECK(*key("8.8.8.8") == "8.8.8.8");
+    BOOST_CHECK(*key("2001:4860:4860:1:aaaa::1") == *key("2001:4860:4860:1:bbbb::2"));
+    BOOST_CHECK(*key("2001:4860:4860:1::1") != *key("2001:4860:4860:2::1"));
+    // Peers keyed by their connection share no failure share: ten bad
+    // signatures on one connection leave another one's honest vote verified.
+    Fixture f;
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
+    for (int i = 0; i < 10; ++i) f.book.Admit(forged, 70, true, false, 100, /*addr=*/-1);
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 1), 71, true, false, 100, /*addr=*/-1) == V::FILED);
+}
+
+// The round window at the top of the round numbers: current = 2^32 - 1.
+BOOST_AUTO_TEST_CASE(round_window_at_the_top)
+{
+    Fixture f;
+    f.current = std::numeric_limits<uint32_t>::max();
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, std::numeric_limits<uint32_t>::max(), H(0x81), 0), 1, true, false, 100) == V::FILED);
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, std::numeric_limits<uint32_t>::max() - 1, H(0x81), 1), 1, true, false, 100) == V::FILED);
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, std::numeric_limits<uint32_t>::max() - 2, H(0x81), 2), 1, true, false, 100) == V::DROP);
+}
+
+// R5: a fetched vote that queues and is then discarded with its peer opens its
+// query again: a second peer holding the vote is asked, and the vote is filed.
+BOOST_AUTO_TEST_CASE(round_engine_discarded_fetch_reopens_its_query)
+{
+    Fixture f;
+    f.current = 0;
+    Net net;
+    for (int i = 0; i < 3; ++i) net.Add().env.Attach(f.parent, f.height, f.committee);
+    net.Link(0, 1);
+    net.Link(0, 2);
+    for (int i = 1; i < 3; ++i) {
+        net.nodes[i]->engine->FollowTip();
+        Fill(f, *net.nodes[i]->engine);
+        net.nodes[i]->env.sent.clear();
+    }
+    PosRoundEngine& e = *net.nodes[0]->engine;
+    net.nodes[0]->env.peers = {1};
+    e.FollowTip();
+    e.Tick();
+    BOOST_REQUIRE(!net.nodes[0]->env.asked.empty());
+    const PosRoundQuery q = net.nodes[0]->env.asked[0].second;
+    net.nodes[0]->env.asked.clear();
+    BOOST_REQUIRE(e.OnInventory(*net.nodes[1]->engine->AnswerQuery(q, 0), 1));
+    net.nodes[0]->env.fetched.clear();
+    // Known peers' failures spend the budget; peer 1's fetched votes queue.
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 0).sig;
+    for (int64_t a = 0; a < 20; ++a) {
+        for (int i = 0; i < 10; ++i) e.OnVote(forged, 900 + a, true, 2000 + a);
+    }
+    for (const PosVote& v : net.nodes[1]->engine->Serve(net.nodes[1]->engine->AnswerQuery(q, 5)->hashes, 0)) {
+        BOOST_CHECK(e.OnVote(v, 1, true) == V::QUEUED);
+    }
+    // Peer 1 leaves before its votes are verified: the query opens again and
+    // goes to peer 2, which serves them.
+    net.nodes[0]->env.peers = {1, 2};
+    net.Unlink(1);
+    BOOST_CHECK_EQUAL(e.GetStats().waiting, 0u);
+    BOOST_CHECK(e.GetStats().queries_pending >= 1u);
+    net.Run(1500);
+    BOOST_CHECK_EQUAL(net.Held(0, (PosVoteKind)q.kind), 5u);
+}
+
+// R8: the bounds not pinned elsewhere, each at its edge.
+BOOST_AUTO_TEST_CASE(round_bounds_pinned)
+{
+    // DEFERRED_PER_PEER: a peer's deferred requests stop at the bound.
+    PosRoundServeBudget d;
+    std::vector<uint256> many;
+    for (uint64_t i = 0; i < 3 * PosRoundServeBudget::DEFERRED_PER_PEER; ++i) many.push_back(ArithToUint256(arith_uint256(i + 1)));
+    d.Defer(1, many);
+    BOOST_CHECK_EQUAL(d.Deferred(1), PosRoundServeBudget::DEFERRED_PER_PEER);
+    // MSGS_PER_SECOND: 2,000 messages a second overall, from any number of peers.
+    PosRoundServeBudget m;
+    size_t sent = 0;
+    for (int64_t p = 0; p < 10; ++p) {
+        for (int i = 0; i < 400; ++i) sent += m.TakeMessage(p, 10, 5000);
+    }
+    BOOST_CHECK_EQUAL(sent, PosRoundServeBudget::MSGS_PER_SECOND);
+
+    // QUERY_TIMEOUT_MS and FETCH_TIMEOUT_MS, and the fetches' bound by construction.
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.peers = {1};
+    PosRoundEngine e(env);
+    e.FollowTip();
+    e.Tick();
+    BOOST_REQUIRE_EQUAL(env.asked.size(), 1u);
+    // A silent peer: its query is freed at QUERY_TIMEOUT_MS, not before.
+    env.steady += PosRoundEngine::QUERY_TIMEOUT_MS - 100;
+    e.Tick();
+    BOOST_CHECK_EQUAL(e.GetStats().queries_out, 1u);
+    env.steady += 200;
+    e.Tick();
+    BOOST_CHECK_EQUAL(env.asked.size(), 2u); // freed, and the peer asked the next query
+    // An answer of 512 unknown hashes: fetched; given up at FETCH_TIMEOUT_MS.
+    PosRoundInventory junk;
+    junk.query = env.asked[1].second;
+    for (uint64_t i = 0; i < POS_ROUND_MAX_HASHES; ++i) junk.hashes.push_back(ArithToUint256(arith_uint256(1000 + i)));
+    BOOST_REQUIRE(e.OnInventory(junk, 1));
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, POS_ROUND_MAX_HASHES);
+    env.steady += PosRoundEngine::FETCH_TIMEOUT_MS - 100;
+    e.Tick();
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, POS_ROUND_MAX_HASHES);
+    env.steady += 200;
+    e.Tick();
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, 0u);
+    // TICK_MS: a tick inside the last one's interval does nothing.
+    env.peers = {1, 2};
+    const size_t asks = env.asked.size();
+    env.steady += PosRoundEngine::TICK_MS / 2;
+    e.Tick();
+    BOOST_CHECK_EQUAL(env.asked.size(), asks);
+    env.steady += PosRoundEngine::TICK_MS;
+    e.Tick();
+    BOOST_CHECK(env.asked.size() > asks);
+}
+
+// RECENT_MS: the queue serves peers with a valid message in the last 10
+// minutes first, and only those.
+BOOST_AUTO_TEST_CASE(round_queue_recent_first)
+{
+    for (const int64_t gap_ms : {5 * 60 * 1000, 11 * 60 * 1000}) {
+        Fixture f;
+        f.current = 0;
+        FakeEnv env;
+        env.Attach(f.parent, f.height, f.committee);
+        env.tip->window_ms = 3600 * 1000; // still round 0 after 11 minutes
+        PosRoundEngine e(env);
+        e.FollowTip();
+        BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PRECOMMIT, 0, H(0x81), 0), 9, true) == V::FILED); // peer 9 is valid now
+        env.steady += gap_ms;
+        env.now += gap_ms;
+        e.Tick();
+        PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+        forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 0).sig;
+        for (int64_t a = 0; a < 20; ++a) {
+            for (int i = 0; i < 10; ++i) e.OnVote(forged, 900 + a, true, 2000 + a);
+        }
+        BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 5, true) == V::QUEUED);
+        BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 2), 9, true) == V::QUEUED);
+        env.sent.clear();
+        env.steady += 1001;
+        e.Tick();
+        BOOST_REQUIRE_EQUAL(env.sent.size(), 2u);
+        // Within 10 minutes peer 9 is recent and goes first; after, the order is by peer.
+        BOOST_CHECK_EQUAL(env.sent[0].second, gap_ms < PosRoundEngine::RECENT_MS ? 9 : 5);
+    }
+}
+
+// NOMS_WAITING_PER_ROUND and NOMS_WAITING_BYTES: the nomination queue's bounds.
+BOOST_AUTO_TEST_CASE(round_nomination_queue_bounds)
+{
+    for (const bool big : {false, true}) {
+        Fixture f;
+        FakeEnv env;
+        env.Attach(f.parent, f.height, f.committee);
+        env.seed = H(0x61);
+        CKey k;
+        std::vector<unsigned char> sk(32, 0x31);
+        k.Set(sk.begin(), sk.end(), true);
+        env.stake[k.GetPubKey()] = 1000;
+        env.tip->origin_ms = env.now;
+        env.tip->window_ms = 6750;
+        PosRoundSchedule sched;
+        sched.origin_ms = env.now;
+        sched.window_us = 6750000;
+        env.now = sched.origin_ms + sched.StartUs(2) / 1000 + 10;
+        PosRoundEngine e(env);
+        e.FollowTip();
+        PosVote forged = f.Vote(PosVoteKind::PREVOTE, 2, H(0x81), 0);
+        forged.sig = f.Vote(PosVoteKind::PREVOTE, 2, H(0x82), 0).sig;
+        for (int64_t a = 0; a < 20; ++a) {
+            for (int i = 0; i < 10; ++i) e.OnVote(forged, 900 + a, true, 2000 + a);
+        }
+        size_t queued = 0;
+        for (uint64_t i = 0; i < PosRoundEngine::NOMS_WAITING_PER_ROUND + 4; ++i) {
+            PosNomination n;
+            n.height = f.height;
+            n.parent = f.parent;
+            n.round = 2;
+            n.block = ArithToUint256(arith_uint256(i + 1));
+            if (big) n.body.assign(900000, 0x5a); // about 0.9 MB each: four fit in 4 MB
+            n.staker = k.GetPubKey();
+            n.vrf_proof = *VrfProve(k, PosRoundVrfAlpha(env.seed, 2));
+            BOOST_REQUIRE(k.Sign(n.Digest(f.genesis), n.sig));
+            queued += e.OnNomination(n, 3, true) == V::QUEUED;
+        }
+        // Small ones stop at the count; full-size ones at the bytes (4 of about 1 MB).
+        BOOST_CHECK_EQUAL(queued, big ? PosRoundEngine::NOMS_WAITING_BYTES / POS_NOMINATION_MAX_BODY : PosRoundEngine::NOMS_WAITING_PER_ROUND);
     }
 }
 

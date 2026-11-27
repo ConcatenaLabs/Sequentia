@@ -2693,30 +2693,46 @@ int64_t PosSteadySeconds()
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+//! The address a peer is known, shared and demoted by, across its
+//! connections: its IPv4 address, or its IPv6 /64 (one machine holds a whole
+//! /64). None for a local or non-routable address (every inbound onion peer
+//! arrives as 127.0.0.1): such a peer is keyed by its connection alone, with
+//! no address share, no demotion and no standing by address. Peers behind one
+//! NAT still share a key; that is a limit, not a fix.
+std::optional<std::string> PosAddressOf(const CNode& node) { return PosRoundAddressKey(node.addr); }
+
 bool PosKnownCommitteeAddress(const CNode& node)
 {
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) return node.IsManualConn();
     LOCK(g_pos_committee_addrs_mutex);
-    return PosCommitteeAddressBook::KnownPeer(node.IsManualConn(), g_pos_committee_addrs, node.addr.ToStringIP(), PosSteadySeconds());
+    return PosCommitteeAddressBook::KnownPeer(node.IsManualConn(), g_pos_committee_addrs, *addr, PosSteadySeconds());
 }
 
 void PosNoteCommitteeAddress(const CNode& node)
 {
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) return;
     LOCK(g_pos_committee_addrs_mutex);
-    g_pos_committee_addrs.Note(node.addr.ToStringIP(), PosSteadySeconds());
+    g_pos_committee_addrs.Note(*addr, PosSteadySeconds());
 }
 
 //! A bad signature from a known address: known no more, for 24 hours.
 void PosDemoteCommitteeAddress(const CNode& node)
 {
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) return;
     LOCK(g_pos_committee_addrs_mutex);
-    g_pos_committee_addrs.Demote(node.addr.ToStringIP(), PosSteadySeconds());
+    g_pos_committee_addrs.Demote(*addr, PosSteadySeconds());
 }
 
 //! The key a peer's address counts its failed verifications under, across
-//! its connections.
+//! its connections; -1 (the connection's own) when it has no address.
 int64_t PosAddressKey(const CNode& node)
 {
-    return (int64_t)(std::hash<std::string>{}(node.addr.ToStringIP()) & 0x7fffffffffffffffULL);
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) return -1;
+    return (int64_t)(std::hash<std::string>{}(*addr) & 0x7fffffffffffffffULL);
 }
 
 //! posround and getposmsgs carry at most POS_ROUND_MAX_HASHES hashes: the count

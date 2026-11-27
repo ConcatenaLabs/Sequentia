@@ -49,6 +49,7 @@
 #define BITCOIN_POS_ROUND_H
 
 #include <bls.h>
+#include <netaddress.h>
 #include <serialize.h>
 #include <uint256.h>
 
@@ -158,6 +159,10 @@ public:
         bool known{false};
         bool fetched{false};
         int64_t addr{-1};
+        //! For a vote that answered this node's own fetch: the query whose
+        //! answer listed it (height, parent, round, kind), opened again if the
+        //! vote is discarded unverified.
+        std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin;
     };
 
     struct View {
@@ -175,7 +180,11 @@ public:
      *  vote came through getposmsgs, which lifts the lower edge of the window.
      *  `now_ms` is a steady clock's. `addr` names the peer's address (-1:
      *  none), whose failures count against one share across its connections. */
-    Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr = -1);
+    Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr = -1,
+                  std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin = std::nullopt);
+    /** The waiting votes discarded unverified since the last call (evicted for
+     *  another's place, or gone with their peer), for their fetch's query. */
+    std::vector<Waiting> TakeDiscarded();
     /** Verify waiting votes while the budget allows: one per peer per pass,
      *  peers for which `recent` holds first. Each is admitted again from step 1
      *  (its parent or round may have gone meanwhile); returns each with its
@@ -188,7 +197,7 @@ public:
     enum class Budget { OK, CUT, SPENT };
     Budget Charge(int64_t peer, int64_t addr, bool known, int64_t now_ms);
     /** A verification `Charge` allowed has failed. */
-    void Failed(int64_t peer, int64_t addr, int64_t now_ms) { NoteFailure(peer, addr, now_ms); }
+    void Failed(int64_t peer, int64_t addr, bool known, int64_t now_ms) { NoteFailure(peer, addr, known, now_ms); }
 
     /** The seats behind `block` among the filed votes of (height, parent, round,
      *  kind), each BLS key counting its canonical holder's seats once. */
@@ -222,6 +231,10 @@ public:
     size_t FailedLastSecond(int64_t now_ms);
 
     static constexpr size_t FAILED_PER_SECOND = 200;
+    //! Of the node's 200 a second, what strangers' failures may take: the other
+    //! half is spent only by known peers' failures, so no number of strangers
+    //! makes a known peer's vote wait.
+    static constexpr size_t FAILED_STRANGERS_PER_SECOND = FAILED_PER_SECOND / 2;
     static constexpr size_t FAILED_PER_PEER = 10;
     static constexpr int64_t FAILED_PEER_WINDOW_MS = 10000;
     static constexpr size_t WAITING_PER_PEER = 256;
@@ -236,7 +249,9 @@ private:
     //! Whether a verification may be spent for `peer` now; sets `cut` when the
     //! peer must be disconnected rather than served.
     bool MayVerify(int64_t peer, int64_t addr, bool known, int64_t now_ms, bool& cut, bool& spent);
-    void NoteFailure(int64_t peer, int64_t addr, int64_t now_ms);
+    void NoteFailure(int64_t peer, int64_t addr, bool known, int64_t now_ms);
+    //! The queue's key for a waiting vote: its address, or its connection when it has none.
+    static int64_t QueueKey(int64_t peer, int64_t addr) { return addr >= 0 ? addr : -(peer + 2); }
     bool GlobalSpent(int64_t now_ms);
     //! Steps 1 to 6; `spent` reports that the node's budget stopped it.
     Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent);
@@ -247,11 +262,23 @@ private:
     std::map<uint256, Slot> m_by_id;
     std::map<uint256, Slot> m_evidence_by_id;
     std::deque<int64_t> m_failed;                          //!< failure times, the last second
+    std::deque<int64_t> m_failed_strangers;                //!< of them, strangers' failures
     std::map<int64_t, std::deque<int64_t>> m_failed_peer;  //!< failure times per peer, the last 10 s
     std::map<int64_t, std::deque<int64_t>> m_failed_addr;  //!< failure times per address, the last 10 s
     std::map<int64_t, std::deque<Waiting>> m_waiting;      //!< votes waiting for the budget, per peer
+    std::map<int64_t, size_t> m_waiting_by_key;            //!< how many wait, per address (QueueKey)
     size_t m_waiting_total{0};
+    std::vector<Waiting> m_discarded;
+    void PopWaiting(std::map<int64_t, std::deque<Waiting>>::iterator it, bool front);
 };
+
+/** The address a peer is known, shared and demoted by across its connections:
+ *  its IPv4 address, or its IPv6 /64 (one machine holds a whole /64). nullopt
+ *  for a local or non-routable address (every inbound onion peer arrives as
+ *  127.0.0.1): such a peer is keyed by its connection alone, with no address
+ *  share, no demotion and no standing by address. Peers behind one NAT still
+ *  share a key; that is a limit, not a fix. */
+std::optional<std::string> PosRoundAddressKey(const CNetAddr& addr);
 
 /** The addresses known as committee addresses: each relayed a valid committee
  *  message within the last 24 hours (steady seconds). At most CAP are kept;
@@ -358,6 +385,11 @@ public:
     /** Drop the state of peers with nothing left in any window. */
     void Expire(int64_t now_ms);
     size_t Peers() const { return m_peer.size(); }
+    size_t Deferred(int64_t peer) const
+    {
+        const auto it = m_peer.find(peer);
+        return it == m_peer.end() ? 0 : it->second.deferred.size();
+    }
 
     static constexpr int64_t PEER_WINDOW_MS = 10000;
     static constexpr size_t INV_PER_SECOND = 20;

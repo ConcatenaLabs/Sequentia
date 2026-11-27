@@ -192,13 +192,21 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
         std::lock_guard<std::mutex> lock(m_mutex);
         const int64_t now = m_env.SteadyMs();
         bool fetched = false;
+        std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin;
         if (auto it = m_fetches.find(vote.Id()); it != m_fetches.end()) {
             // Fetched only when it answers this node's own fetch to that peer;
             // from anyone, it is no longer wanted.
             fetched = it->second.peer == peer;
+            const PosRoundQuery& q = it->second.query;
+            if (fetched) origin = std::make_tuple(q.height, q.parent, q.round, q.kind);
             EraseFetchLocked(it);
         }
-        v = m_book->Admit(vote, peer, known, fetched, now, addr);
+        v = m_book->Admit(vote, peer, known, fetched, now, addr, origin);
+        // A fetched vote discarded unverified (evicted for another's place):
+        // its query opens again, for another peer.
+        for (const PosRoundBook::Waiting& w : m_book->TakeDiscarded()) {
+            if (w.origin) ReopenLocked(PosRoundQuery{std::get<0>(*w.origin), std::get<1>(*w.origin), std::get<2>(*w.origin), std::get<3>(*w.origin)});
+        }
         if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
             if (peer >= 0) m_last_valid[peer] = now;
             if (!fetched || DirectLocked(vote)) {
@@ -250,9 +258,11 @@ bool PosRoundEngine::OnInventory(const PosRoundInventory& inventory, int64_t pee
             if (want.size() >= POS_ROUND_MAX_HASHES) break;
             if (m_book->ById(h) || m_noms.ById(h)) continue;
             if (m_fetches.count(h)) continue; // being fetched already
-            if (m_fetches.size() >= FETCHES_TOTAL) break;
+            // No cap is needed here: a peer holds at most one outstanding query,
+            // an answer lists at most POS_ROUND_MAX_HASHES, and a query is asked
+            // again only once its fetches are given up, so at most
+            // (queries of the height, 7) x 512 = 3,584 hashes are being fetched.
             std::set<uint256>& mine = m_fetches_by_peer[peer];
-            if (mine.size() >= FETCHES_PER_PEER) break;
             mine.insert(h);
             m_fetches.emplace(h, FetchState{peer, now + FETCH_TIMEOUT_MS, inventory.query});
             m_fetch_expiry.emplace_back(now + FETCH_TIMEOUT_MS, h);
@@ -352,7 +362,7 @@ PosRoundBook::Verdict PosRoundEngine::AdmitNominationLocked(const PosNomination&
     if (!check.ok) {
         if (!check.verified) return V::PENALIZE; // shape or lookup (raced: nothing was spent)
         // A refusal that took a verification: a failed verification, like a bad vote.
-        m_book->Failed(peer, addr, now);
+        m_book->Failed(peer, addr, known, now);
         return known ? V::BAD_SIGNATURE : V::DISCONNECT;
     }
     V verdict = V::DUPLICATE;
@@ -556,6 +566,10 @@ void PosRoundEngine::ForgetPeer(int64_t peer)
     std::lock_guard<std::mutex> lock(m_mutex);
     m_serve.ForgetPeer(peer);
     m_book->ForgetPeer(peer);
+    // Its fetched votes still waiting go with it: their queries open again.
+    for (const PosRoundBook::Waiting& w : m_book->TakeDiscarded()) {
+        if (w.origin) ReopenLocked(PosRoundQuery{std::get<0>(*w.origin), std::get<1>(*w.origin), std::get<2>(*w.origin), std::get<3>(*w.origin)});
+    }
     m_queries.erase(peer); // its query is free for the next peer
     m_last_asked.erase(peer);
     m_recent_asks.erase(peer);

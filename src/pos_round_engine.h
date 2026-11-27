@@ -23,7 +23,8 @@
 //
 // Catch-up (getposround, posround, getposmsgs): a posround counts only as the
 // answer to this node's own outstanding getposround to that peer for that
-// query. Each hash it lacks is fetched from that peer. A fetch unanswered
+// query. Each hash it lacks is fetched from that peer (at most 512 an answer,
+// one outstanding query a peer: at most 7 x 512 hashes in all). A fetch unanswered
 // after FETCH_TIMEOUT_MS, or whose peer disconnects, is given up and its query
 // opened again, to be asked of another peer, which lists the hash anew (a
 // vote is listed under one query only, so no other answer names it). A vote is
@@ -226,8 +227,6 @@ public:
     static constexpr int64_t TICK_MS = 100;
     static constexpr int64_t QUERY_TIMEOUT_MS = 5000;
     static constexpr int64_t FETCH_TIMEOUT_MS = 5000;
-    static constexpr size_t FETCHES_PER_PEER = 2 * POS_ROUND_MAX_HASHES;
-    static constexpr size_t FETCHES_TOTAL = 16 * POS_ROUND_MAX_HASHES;
     static constexpr int64_t RECENT_MS = 10 * 60 * 1000;
     //! E = 4 proposers are expected a round, with a tail (P(N > 12) < 1e-4 at
     //! E = 4), and each may come with an evidence twin: 16.
