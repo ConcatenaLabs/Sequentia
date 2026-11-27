@@ -578,7 +578,8 @@ public:
         }
         for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
                                  "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
-                                 "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce"}) {
+                                 "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce",
+                                 "-btcpayearlynocheck", "-btcpayearlynoholdcheck"}) {
             if (args.IsArgSet(flag)) {
                 throw std::runtime_error(strprintf("%s is a test-only fault injection and is refused on the Sequentia network", flag));
             }
@@ -1206,7 +1207,8 @@ public:
         // the node into an attacker of the network it serves.
         for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
                                  "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
-                                 "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce"}) {
+                                 "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce",
+                                 "-btcpayearlynocheck", "-btcpayearlynoholdcheck"}) {
             if (args.IsArgSet(flag)) {
                 throw std::runtime_error(strprintf("%s is a test-only fault injection and is refused on the Sequentia testnet", flag));
             }

@@ -1069,12 +1069,16 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
             TxValidationState state;
             std::set<std::pair<uint256, COutPoint>> pegins_spent;
             fee_map.clear();
-            if (!Consensus::CheckTxInputs(*tx, state, view, nHeight, fee_map, pegins_spent, nullptr, false, true, fedpegscripts)) {
+            // Checked like the mempool: once on entry, amounts and scripts included;
+            // here only what can change (TestBlockValidity checks everything again).
+            if (!Consensus::CheckTxInputs(*tx, state, view, nHeight, fee_map, pegins_spent, nullptr, false,
+                                          /*fScriptChecks=*/false, fedpegscripts)) {
                 return skip(state.ToString());
             }
             if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return skip("non-final");
             if (!CheckSequenceLocks(tip, view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return skip("non-BIP68-final");
-            if (!CheckTemplateTxScripts(*tx, view, tip, consensus, state)) return skip(state.ToString());
+            // Found in the script cache, where the hold stored it; kept there.
+            if (!CheckTemplateTxScripts(*tx, view, tip, consensus, state, /*keep_cached=*/true)) return skip(state.ToString());
             std::string reason;
             if (!BtcPayTxValidForNewBlock(*tx, view, tip, m_anchor_height, m_anchor_hash, reason)) return skip(reason);
             if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&

@@ -101,7 +101,9 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
                 BtcPayEarlyOutcome o = BtcPayEarlyOutcome::NOT_EARLY;
                 if (st.GetResult() == TxValidationResult::TX_MISSING_INPUTS) {
                     o = BtcPayEarlyOfferChild(cs, tx, max_tx_fee);
-                } else if (st.GetRejectReason() == "btcpay-not-in-anchor-chain") {
+                } else if (st.GetRejectReason() == "btcpay-not-in-anchor-chain" || BtcPayEarlyNoHoldCheck()) {
+                    // (With -btcpayearlynoholdcheck, tests only, a transaction the
+                    // mempool refused for any reason is offered too.)
                     o = BtcPayEarlyOffer(cs, tx, max_tx_fee);
                 }
                 if (o == BtcPayEarlyOutcome::FEE_TOO_HIGH) return TransactionError::MAX_FEE_EXCEEDED;

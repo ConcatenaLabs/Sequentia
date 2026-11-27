@@ -1013,7 +1013,14 @@ section 6.3) offers the early set every transaction the mempool refuses with
   Bitcoin block, and that claim is not offered again;
 - every check of the mempool passes, run as a test for a next block that
   records the target. Only the check of the proof's last link takes the target;
-  nothing enters the mempool.
+  nothing enters the mempool. Its scripts are then checked under the next
+  block's consensus flags and its policy flags, the flags block assembly checks
+  them with, and the results are kept in the script cache, so a template does
+  not check them again. A script's result depends on the transaction and the
+  outputs it spends only: the records are read from its own witness, and their
+  judgement against the anchor and the Bitcoin view is made outside the scripts,
+  for each block and at every tick, so a cached result never makes a claim
+  valid.
 
 A transaction the mempool refuses for missing inputs is held with a claim when
 the inputs it lacks are outputs of that claim, or of a transaction already held
@@ -1115,12 +1122,15 @@ commitment in its coinbase, and on a mismatch the full proposal is fetched.
 **Block assembly.** After the producer has chosen its anchor, and only when its
 block is the first to record it, the candidates are the entries whose target is
 exactly that anchor, at that height. Each candidate, the claim and the
-transactions held with it, is checked for this block outside the mempool: its
-coins unspent and not spent by the block so far, its amounts and fee, its lock
-times, its scripts under the next block's rules, each record (a proof ends at an
-anchor the branch recorded or at this block's own; the coin anchor; a floor
-against the block 60 below), stake records and supervision, and the block's
-fees with its subsidy stay in the money range. Its fee is valued as the mempool
+transactions held with it, is checked for this block outside the mempool. The
+early set is checked like the mempool: once on entry, and assembly re-checks
+what can change. Its scripts and its amounts are functions of the transaction
+and the coins its outpoints name, verified when it was held, and the scripts
+are found in the script cache. What is checked again is: its coins unspent and
+not spent by the block so far, their maturity, its fee, its lock times, each
+record (a proof ends at an anchor the branch recorded or at this block's own;
+the coin anchor; a floor against the block 60 below), stake records and
+supervision, and the block's fees with its subsidy staying in the money range. Its fee is valued as the mempool
 values fees: its one fee asset at this node's exchange rate. The candidates then
 compete for the block's space with the mempool's packages, each by the best fee
 per virtual byte of its claim with its first followers: one is placed when that

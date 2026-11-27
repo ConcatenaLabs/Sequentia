@@ -71,7 +71,9 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
                 "checked_variant_replaces_unchecked", "tick_checks_after_a_follower_coin_left",
                 "replacement_kept_whole_at_the_count_cap", "replacement_kept_whole_at_the_byte_cap",
                 "replacing_several_kept_whole_at_the_byte_cap", "dependent_replacement_kept_whole_at_the_byte_cap",
-                "follower_replacement_keeps_the_rank", "unchecked_shared_by_source"]
+                "follower_replacement_keeps_the_rank", "unchecked_shared_by_source",
+                "cached_scripts_decide_nothing", "template_right_without_the_script_cache",
+                "bad_amounts_refused_at_the_hold", "template_stands_behind_bad_amounts"]
             for name in cases:
                 self.step(name)
                 getattr(self, name)()
@@ -1073,6 +1075,134 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
             peer.peer_disconnect()
         self.clear()
 
+    def cached_scripts_decide_nothing(self):
+        """A held claim's scripts are in the script cache from its hold. Bitcoin then replaces the claim's block: the
+        claim leaves the early set, the template leaves it out, and offered again it is refused by the anchor's
+        verdict, its cached script result notwithstanding."""
+        b2 = self.nodes[2]
+        lk, = self.locks(1)
+        (claim,), bh, h = self.early_claims([lk], [20000])
+        self.send_held(b2, claim)
+        self.wait_held(2, claim.hash)
+        b = self.btc_rpc()
+        b.invalidateblock(bh)
+        self.btc_mine(2)
+        self.wait_for(lambda: claim.hash not in self.early_txids(2), "the claim dropped with its Bitcoin block")
+        assert self.debug_lines(b2, "its Bitcoin block left this node's Bitcoin best chain"), "no drop line"
+        tmpl = [t["txid"] for t in b2.getblocktemplate({"rules": ["segwit"]})["transactions"]]
+        assert claim.hash not in tmpl, tmpl
+        assert_raises_rpc_error(-26, "btcpay-not-in-anchor-chain", b2.sendrawtransaction, claim.serialize().hex())
+        assert self.debug_lines(b2, "%s not held early: its proof ends at %s, not this node's Bitcoin block" %
+                                (claim.hash, bh)), "no anchor verdict line"
+        # bh stays invalidated: reconsidered, it would leave a competing Bitcoin branch, and producers back their
+        # anchor down below a contested height, which would hold the next case's claim out of its block.
+        self.results.append((self.current, "Bitcoin block replaced: dropped, left out of the template, refused again"))
+        self.clear()
+
+    def template_right_without_the_script_cache(self):
+        """With no room for script results in the cache (-maxsigcachesize=0), so that nothing stored at hold time is
+        found at build time, the first block recording the claim's Bitcoin block still carries it and its follower."""
+        self.restart_buyer(["-maxsigcachesize=0"])
+        b2 = self.nodes[2]
+        lk, = self.locks(1)
+        (claim,), bh, h = self.early_claims([lk], [20000])
+        self.send_held(b2, claim)
+        kid = self.child_of(claim, 0, 3000)
+        self.send_held(b2, kid)
+        self.wait_held(2, claim.hash, deps=1)
+        blk = self.generatetoaddress(b2, 1, b2.getnewaddress(), sync_fun=self.no_op)[0]
+        txs = b2.getblock(blk)["tx"]
+        assert claim.hash in txs and kid.hash in txs, txs
+        assert_equal(b2.getblockheader(blk)["anchorhash"], bh)
+        self.sync_blocks()
+        self.results.append((self.current, "no script cache: the claim and its follower in the first block anchored at it"))
+        self.restart_buyer()
+        self.clear()
+
+    def template_time_with_a_pooled_set(self):
+        """The baseline for the measurement: the same 1,250 transactions' worth of a template from the mempool alone
+        (spends of OP_TRUE_WSH coins, 25 to a chain), the early set empty."""
+        b2 = self.nodes[2]
+        self.restart_buyer(["-con_maxblockweight=400000", "-checkmempool=0"])   # regtest checks the whole pool at every call
+        empty = self.template_ms(b2)
+        coins = []
+        for _ in range(50):
+            tx, n, _ = self.op_true_coin(amount=1)
+            coins.append((tx, n))
+        sent, spent_s = 0, 0.0
+        for c, i in coins:
+            prev = (c, i)
+            for _ in range(25):
+                t = self.spend_op_true([prev], 300)
+                hexed = t.serialize().hex()
+                t0 = time.time()   # the mempool's own test, which a hold runs too (sendrawtransaction also waits
+                assert b2.testmempoolaccept([hexed])[0]["allowed"]   # for the validation queue, a hold does not)
+                spent_s += time.time() - t0
+                b2.sendrawtransaction(hexed)
+                prev = (t, 0)
+                sent += 1
+        full = self.template_ms(b2)
+        info = b2.getmempoolinfo()
+        self.log.info("    mempool: %d transactions, %d bytes pooled, early set empty; tested at %.2f ms a transaction "
+                      "(testmempoolaccept, RPC included); template package ms, validity ms: empty %s, full %s", info["size"], info["bytes"],
+                      1000 * spent_s / max(1, sent), empty, full)
+        self.results.append((self.current, "mempool %d tx: empty %s ms, full %s ms" % (info["size"], empty, full)))
+        self.restart_buyer()
+        while b2.getmempoolinfo()["size"]:   # the measured spends are mined, on every node
+            self.generatetoaddress(b2, 1, b2.getnewaddress(), sync_fun=self.no_op)
+        self.sync_blocks()
+        self.wait_for(lambda: all(not n.getrawmempool() for n in self.nodes), "the mempools empty")
+        self.clear()
+
+    def unbalanced_claim(self, lock, record, vout, fee):
+        """A claim whose first output pays one atom more than its inputs allow, signed by the buyer."""
+        tx = self.claim(lock, record, vout, fee=fee, out_spk=OP_TRUE_WSH)
+        tx.vout[0].nValue = CTxOutValue(tx.vout[0].nValue.getAmount() + 1)
+        sighash = TaprootSignatureHash(tx, [lock["txout"]], SIGHASH_DEFAULT, self.genesis, 0, scriptpath=True,
+                                       script=lock["claim"])
+        tx.wit.vtxinwit[0].scriptWitness.stack[-3] = sign_schnorr(lock["sk_b"], sighash)
+        tx.rehash()
+        return tx
+
+    def bad_amounts_refused_at_the_hold(self):
+        """The early set is checked like the mempool, once on entry: a claim whose amounts do not balance is refused
+        and never held."""
+        b2 = self.nodes[2]
+        lk, = self.locks(1)
+        (claim,), bh, h = self.early_claims([lk], [20000])
+        record, vout = self.proofs[0]
+        bad = self.unbalanced_claim(lk, record, vout, 20000)
+        assert_raises_rpc_error(-26, "bad-txns-in-ne-out", b2.sendrawtransaction, bad.serialize().hex())
+        assert bad.hash not in self.early_txids(2)
+        self.send_held(b2, claim)
+        self.wait_held(2, claim.hash)
+        self.results.append((self.current, "unbalanced claim refused (bad-txns-in-ne-out), never held"))
+        self.clear()
+
+    def template_stands_behind_bad_amounts(self):
+        """Assembly re-checks only what can change, so an entry with unbalanced amounts, forced into the set
+        (-btcpayearlynoholdcheck, tests only), is taken into the template; the template's validity test refuses it,
+        and the block is built again without early claims and is valid."""
+        self.restart_buyer(["-btcpayearlynoholdcheck"])
+        b2 = self.nodes[2]
+        lk, = self.locks(1)
+        (claim,), bh, h = self.early_claims([lk], [20000])
+        record, vout = self.proofs[0]
+        bad = self.unbalanced_claim(lk, record, vout, 20000)
+        self.send_held(b2, bad)
+        self.wait_held(2, bad.hash)
+        since = len(self.debug_lines(b2, "early claim package(s) failed validation"))
+        blk = self.generatetoaddress(b2, 1, b2.getnewaddress(), sync_fun=self.no_op)[0]
+        txs = b2.getblock(blk)["tx"]
+        assert bad.hash not in txs, txs
+        assert_equal(b2.getblockheader(blk)["anchorhash"], bh)
+        assert len(self.debug_lines(b2, "early claim package(s) failed validation")) > since, "no rebuild line"
+        assert self.debug_lines(b2, "bad-txns-in-ne-out"), "the validity test's reason not logged"
+        self.sync_blocks()
+        self.results.append((self.current, "unbalanced entry taken, template refused (bad-txns-in-ne-out), rebuilt without it"))
+        self.restart_buyer()
+        self.clear()
+
     def many_locks(self, n, sat=100_000):
         """n locks made at once, confirmed in as few blocks as hold them."""
         node = self.nodes[0]
@@ -1128,6 +1258,8 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         and as many single claims as the byte bound takes."""
         b2 = self.nodes[2]
         shape = os.environ.get("BTCPAY_SHAPE", "followers")
+        if shape == "mempool":
+            return self.template_time_with_a_pooled_set()
         n = 50 if shape == "followers" else int(os.environ.get("BTCPAY_SINGLES", "800"))
         locks = self.many_locks(n)
         pays, bh = self.many_payments(locks)
@@ -1136,23 +1268,33 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
             pr = self.proof_for(txid, lk["C"], bh, link=False)
             claims.append(self.claim(lk, pr["record"], self.vout_paying(txid, lk["addr"], bh), fee=20000,
                                      out_spk=OP_TRUE_WSH))
-        self.restart_buyer(["-con_maxblockweight=400000"])
+        self.restart_buyer(["-con_maxblockweight=400000", "-checkmempool=0"])
         empty = self.template_ms(b2)
+        hold_s = 0.0
+
+        def timed_hold(tx):
+            nonlocal hold_s
+            t0 = time.time()
+            try:
+                self.send_held(b2, tx)
+            finally:
+                hold_s += time.time() - t0
         for c in claims:
             try:
-                self.send_held(b2, c)
+                timed_hold(c)
             except Exception:
                 break
             if shape == "followers":
                 prev = c
                 for _ in range(24):
                     f = self.child_of(prev, 0, 300)
-                    self.send_held(b2, f)
+                    timed_hold(f)
                     prev = f
         e = self.early(2)
         full = self.template_ms(b2)
-        self.log.info("    %s: early set %d transactions, %d bytes (bound %d, %d); template package ms, validity ms: "
-                      "empty %s, full %s", shape, e["count"], e["bytes"], e["maxcount"], e["maxbytes"], empty, full)
+        self.log.info("    %s: early set %d transactions, %d bytes (bound %d, %d); held in %.1f s (%.2f ms a transaction, "
+                      "RPC included); template package ms, validity ms: empty %s, full %s", shape, e["count"], e["bytes"],
+                      e["maxcount"], e["maxbytes"], hold_s, 1000 * hold_s / max(1, e["count"]), empty, full)
         self.results.append((self.current, "%s: %d tx / %d B held; empty %s ms, full %s ms" %
                              (shape, e["count"], e["bytes"], empty, full)))
         self.restart_buyer()

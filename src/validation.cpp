@@ -3157,12 +3157,24 @@ static std::optional<std::pair<uint32_t, uint256>> BtcPayEarlyTarget(const CTran
     return target;
 }
 
+bool BtcPayEarlyNoHoldCheck()
+{
+    static const bool no_hold_check = gArgs.GetBoolArg("-btcpayearlynoholdcheck", false);
+    return no_hold_check;
+}
+
+static unsigned int NextBlockPolicyScriptFlags(const CBlockIndex* tip, const Consensus::Params& params);
+
 //! The mempool's checks on `txs` (parents first), judged for a next block that
 //! records `target`, adding nothing to the mempool.
 static bool BtcPayEarlyTest(CChainState& cs, const std::vector<CTransactionRef>& txs,
                             const std::pair<uint32_t, uint256>& target, std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     AssertLockHeld(cs_main);
+    // -btcpayearlynoholdcheck (tests only, refused on the named networks): hold
+    // without the mempool's checks, to show that block assembly and its validity
+    // test stand behind an entry that should never have been held.
+    if (BtcPayEarlyNoHoldCheck()) return true;
     CTxMemPool& pool = *cs.GetMempool();
     std::vector<COutPoint> coins_to_uncache;
     bool ok;
@@ -3192,6 +3204,41 @@ static bool BtcPayEarlyTest(CChainState& cs, const std::vector<CTransactionRef>&
             for (const auto& [wtxid, res] : r.m_tx_results) {
                 if (res.m_state.IsInvalid()) reason += "; " + res.m_state.ToString();
             }
+        }
+    }
+    // The scripts checked once more under the flags block assembly checks them
+    // with: the next block's policy flags (TryEarlyPackage) and its consensus
+    // flags (TestBlockValidity), the results stored in the script cache as a real
+    // accept stores them, so a template checks no held script again. A script's
+    // result depends on nothing but the transaction and the outputs it spends
+    // (records are parsed from its own witness, and their judgement against the
+    // anchor and the Bitcoin view, CheckTxBtcPaymentRecords, runs outside the
+    // scripts, per block), so a cached result never decides a claim's validity.
+    // A script that passes the policy flags cannot fail the consensus ones; the
+    // check refuses all the same.
+    if (ok) {
+        const CBlockIndex* tip = cs.m_chain.Tip();
+        CBlockIndex next;
+        next.pprev = const_cast<CBlockIndex*>(tip);
+        next.nHeight = tip->nHeight + 1;
+        const unsigned int consensus_flags = GetBlockScriptFlags(&next, cs.m_params.GetConsensus());
+        const unsigned int policy_flags = NextBlockPolicyScriptFlags(tip, cs.m_params.GetConsensus());
+        LOCK(pool.cs);
+        CCoinsViewMemPool mempool_view(&cs.CoinsTip(), pool);
+        CCoinsViewCache view(&mempool_view);
+        for (const CTransactionRef& t : txs) {
+            for (const CTxIn& in : t->vin) {
+                if (!in.m_is_pegin && !cs.CoinsTip().HaveCoinInCache(in.prevout)) coins_to_uncache.push_back(in.prevout);
+            }
+            TxValidationState state;
+            PrecomputedTransactionData txdata(cs.m_params.HashGenesisBlock());
+            if (!CheckInputScripts(*t, state, view, consensus_flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/true, txdata) ||
+                !CheckInputScripts(*t, state, view, policy_flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/true, txdata)) {
+                ok = false;
+                reason = "its scripts fail the next block's flags: " + state.ToString();
+                break;
+            }
+            AddCoins(view, *t, next.nHeight);
         }
     }
     for (const COutPoint& o : coins_to_uncache) cs.CoinsTip().Uncache(o);
@@ -4865,14 +4912,16 @@ static unsigned int NextBlockPolicyScriptFlags(const CBlockIndex* tip, const Con
 }
 
 bool CheckTemplateTxScripts(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* tip,
-                            const Consensus::Params& params, TxValidationState& state)
+                            const Consensus::Params& params, TxValidationState& state, bool keep_cached)
 {
     AssertLockHeld(cs_main);
     const unsigned int flags = NextBlockPolicyScriptFlags(tip, params);
     // ELEMENTS: a taproot signature hash commits to the genesis block, so the
     // precomputed data needs it, as the mempool's own (MemPoolAccept::Workspace).
     PrecomputedTransactionData txdata(Params().HashGenesisBlock());
-    return CheckInputScripts(tx, state, view, flags, /*cacheSigStore=*/false, /*cacheFullScriptStore=*/false, txdata);
+    // With keep_cached a result found in the script cache stays there (and one
+    // computed is stored), for transactions checked at every template.
+    return CheckInputScripts(tx, state, view, flags, /*cacheSigStore=*/false, /*cacheFullScriptStore=*/keep_cached, txdata);
 }
 
 bool PosRecordSpendFailsNextBlock(const CTransaction& tx, const CCoinsViewCache& view,

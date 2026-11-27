@@ -201,7 +201,7 @@ bool PosRecordSpendFailsNextBlock(const CTransaction& tx, const CCoinsViewCache&
 /** The input scripts of `tx` under the flags the mempool applies at the tip, for
  *  transactions that reach a block template without passing the mempool. */
 bool CheckTemplateTxScripts(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* tip,
-                            const Consensus::Params& params, TxValidationState& state)
+                            const Consensus::Params& params, TxValidationState& state, bool keep_cached = false)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /** SEQUENTIA PoS: derive every block's certified answer
@@ -495,6 +495,9 @@ enum class BtcPayEarlyOutcome {
     FEE_TOO_HIGH,     //!< not held: its fee is above the caller's limit
     NO_ROOM,          //!< not held: unchecked, and no room for its source; it may be held when offered again
 };
+/** -btcpayearlynoholdcheck (tests only, refused on the named networks): the early
+ *  set holds what it is offered without the mempool's checks. */
+bool BtcPayEarlyNoHoldCheck();
 /** Offer a transaction the mempool refused with btcpay-not-in-anchor-chain.
  *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit;
  *  `source` is the connection it came from (its node id), -1 for this node. */

@@ -20,6 +20,7 @@ static const char* const FAULT_SWITCHES[] = {
     "-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
     "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
     "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce",
+    "-btcpayearlynocheck", "-btcpayearlynoholdcheck",
 };
 
 BOOST_AUTO_TEST_CASE(fault_switches_are_refused_on_the_named_networks)
