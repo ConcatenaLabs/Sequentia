@@ -19,6 +19,7 @@
 #include <pos.h>
 #include <pos_round_engine.h>
 #include <pos_round_nominate.h>
+#include <pos_round_voter.h>
 #include <vrf.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
@@ -2019,17 +2020,21 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         PosSigningGate gate(PosSigningRoundEntryFor(sk, height, parent, r, v.block, block.m_anchor_height, block.m_anchor_hash,
                                                     m.key.GetPubKey()),
                             now);
-        if (!gate.Allowed()) return false;
         const uint256 digest = v.Digest(genesis);
-        const auto sig = BlsSignIn(v.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32));
-        if (!sig) return false;
-        v.sig = *sig;
-        if (!gate.Record()) {
+        PosRoundVoteSink sink;
+        sink.allowed = [&] { return gate.Allowed(); };
+        sink.sign = [&] { return BlsSignIn(v.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32)); };
+        sink.record = [&] {
+            if (gate.Record()) return true;
             LogPrintf("PoS rounds: not voting at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
             return false;
-        }
-        e.OnVote(v, -1, true);
-        e.NoteActed(r);
+        };
+        sink.send = [&](const std::vector<unsigned char>& sig) {
+            v.sig = sig;
+            e.OnVote(v, -1, true);
+            e.NoteActed(r);
+        };
+        if (!PosRoundSignRecordSend(sink)) return false;
         LogPrint(BCLog::VALIDATION, "PoS rounds: %s %s at height %d round %u\n",
                  kind == PosVoteKind::PREVOTE ? "prevote" : "precommit", v.block.GetHex(), height, r);
         return true;
@@ -2045,33 +2050,24 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             if (auto t = m_round_assembly_tried.find(b); t != m_round_assembly_tried.end() && now - t->second < 2000) continue;
             const std::shared_ptr<const CBlock> body = body_of(b);
             if (!body) continue;
-            PosRoundCert cert;
-            cert.form = PosRoundCertForm::QUORUM;
-            cert.round = cr;
             // The leader's signature rides in the proposal's staging solution.
+            std::vector<unsigned char> leader_sig;
             CScript::const_iterator pc = body->proof.solution.begin();
             opcodetype op;
-            if (!body->proof.solution.GetOp(pc, op, cert.leader_sig) || cert.leader_sig.empty()) continue;
-            cert.bitfield = PosRoundBitfield(committee.members.size());
-            std::vector<std::vector<unsigned char>> sigs;
-            for (const PosVote& v : e.Votes(cr, PosVoteKind::PRECOMMIT)) {
-                if (v.block != b || v.member >= committee.members.size()) continue;
-                // The canonical holder's bit, never the index the vote came with.
-                const std::optional<size_t> canonical = view->CanonicalHolder(view->bls[v.member]);
-                if (!canonical) continue;
-                const size_t holder = *canonical;
-                if (PosBitfieldTest(cert.bitfield, holder)) continue;
-                PosBitfieldSet(cert.bitfield, holder);
-                cert.seats += committee.seats[holder];
-                sigs.push_back(v.sig);
+            if (!body->proof.solution.GetOp(pc, op, leader_sig) || leader_sig.empty()) continue;
+            // Every precommit held at this height, any round: the assembler takes this round's.
+            std::vector<PosVote> held;
+            for (uint32_t any = 0; any <= r; ++any) {
+                for (const PosVote& v : e.Votes(any, PosVoteKind::PRECOMMIT)) held.push_back(v);
             }
-            const auto agg = BlsAggregate(sigs);
-            if (!agg) continue;
-            cert.agg_sig = *agg;
+            const std::optional<PosRoundCert> assembled = PosRoundAssemble(*view, held, cr, b, leader_sig, quorum);
+            if (!assembled) continue;
+            const PosRoundCert& cert = *assembled;
+            const size_t signers = PosBitfieldPopcount(cert.bitfield);
             auto final_block = std::make_shared<CBlock>(*body);
             final_block->proof.solution = BuildPosRoundCertSolution(cert, committee.members.size());
             // Marked only once accepted: one refused during a tip change is built again.
-            if (SubmitAssembled(final_block, height, (int)cr, sigs.size())) {
+            if (SubmitAssembled(final_block, height, (int)cr, signers)) {
                 if (m_round_assembled.size() > 1000) m_round_assembled.clear();
                 m_round_assembled.insert(b);
             } else {
@@ -2173,13 +2169,15 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         }
         if (choice) {
             for (const Mine& m : mine) {
-                // A recorded prevote, or a recorded precommit, closes this round's prevote step.
-                if (PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, m.key.GetPubKey(), height, parent, r)) continue;
-                if (PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, m.key.GetPubKey(), height, parent, r)) continue;
+                // A recorded prevote, or a recorded precommit, closes this round's
+                // prevote step; the lock decides the rest.
                 PosLockState st = lock_state(m.key.GetPubKey());
                 if (nominated_polka) st.polkas.push_back(*nominated_polka);
-                const PosLockAnswer lock = PosRoundLockAllows(st, as_round_block(*choice, r), r, relate);
-                if (lock.verdict != PosLockVerdict::ALLOWED) continue;
+                if (!PosRoundMayCastPrevote(st, as_round_block(*choice, r), r, relate,
+                                            PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, m.key.GetPubKey(), height, parent, r),
+                                            PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, m.key.GetPubKey(), height, parent, r))) {
+                    continue;
+                }
                 sign_vote(m, PosVoteKind::PREVOTE, *choice);
             }
         }
@@ -2195,17 +2193,22 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u precommit step: best prevoted block holds %d of %d seats (Q %d)\n",
                      height, r, best, committee.total, quorum);
         }
-        for (const PosRoundBlock& p : polkas) {
-            if (p.round != r) continue;
-            const auto body = body_of(p.block);
-            if (!body || !RoundBlockValid(*body)) continue;
-            for (const Mine& m : mine) {
-                if (PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, m.key.GetPubKey(), height, parent, r)) continue;
-                const PosLockAnswer lock = PosRoundMayPrecommit(lock_state(m.key.GetPubKey()), p, r, relate);
-                if (lock.verdict != PosLockVerdict::ALLOWED) continue;
-                sign_vote(m, PosVoteKind::PRECOMMIT, *body);
-            }
-            break; // one block per round
+        // This round's prevote tallies, for the blocks whose bodies are held.
+        std::vector<PosRoundTally> tallies;
+        std::set<uint256> seen;
+        for (const PosVote& v : e.Votes(r, PosVoteKind::PREVOTE)) {
+            if (!seen.insert(v.block).second) continue;
+            if (const auto body = body_of(v.block)) tallies.push_back(PosRoundTally{as_round_block(*body, r), e.Seats(r, PosVoteKind::PREVOTE, v.block)});
+        }
+        const auto valid = [&](const uint256& h) {
+            const auto body = body_of(h);
+            return body && RoundBlockValid(*body);
+        };
+        for (const Mine& m : mine) {
+            const std::optional<PosRoundBlock> pick = PosRoundPrecommitChoice(
+                tallies, r, quorum, lock_state(m.key.GetPubKey()), relate, valid,
+                PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, m.key.GetPubKey(), height, parent, r));
+            if (pick) sign_vote(m, PosVoteKind::PRECOMMIT, *body_of(pick->block));
         }
     }
     // Wake at the next step edge, or soon.

@@ -241,6 +241,7 @@ BITCOIN_CORE_H = \
   pos_round.h \
   pos_round_engine.h \
   pos_round_nominate.h \
+  pos_round_voter.h \
   pos_signing_record.h \
   bls.h \
   musig.h \
@@ -431,6 +432,7 @@ libbitcoin_node_a_SOURCES = \
   pos_round.cpp \
   pos_round_engine.cpp \
   pos_round_nominate.cpp \
+  pos_round_voter.cpp \
   pos_signing_record.cpp \
   node/psbt.cpp \
   node/transaction.cpp \
