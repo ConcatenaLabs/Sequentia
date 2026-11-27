@@ -304,6 +304,8 @@ BASE_SCRIPTS = [
     'feature_pos_round_competing_hold.py',
     'feature_pos_round_one_host.py',
     'feature_pos_valve_signature.py',
+    'feature_pos_valve_withdrawn.py',
+    'feature_pos_round_escape_ahead.py',
     'feature_pos_round_quorum_return.py',
     'feature_pos_round_body_source.py',
     'feature_pos_round_local_standing.py',
