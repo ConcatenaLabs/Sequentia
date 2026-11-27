@@ -7,6 +7,7 @@
 #include <pos_round_nominate.h>
 
 #include <algorithm>
+#include <limits>
 
 #include <bls.h>
 
@@ -102,9 +103,9 @@ std::optional<uint32_t> PosRoundEscapeStopFrom(const PosRoundSchedule& schedule,
     if (at.step != PosRoundSchedule::Step::BEFORE) {
         const uint32_t r = at.round;
         const int64_t edge = r == 0 ? schedule.PrevoteStartMs(0) : schedule.NominateAtMs(r);
-        joined_stop = (from < edge ? r : r + 1) + 2; // the end of the second round joined
+        joined_stop = PosRoundAfter(from < edge ? r : PosRoundAfter(r, 1), 2); // the end of the second round joined
     }
-    return std::max(*round_seen + 1, joined_stop);
+    return std::max(PosRoundAfter(*round_seen, 1), joined_stop);
 }
 
 PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in)
@@ -147,7 +148,12 @@ PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in)
     // proposal held, valid here and stamped at most 5 s ahead, by each member
     // that has given none and is not bound by a precommit of the last round.
     std::set<uint256> escape_blocks = in.escape_blocks;
-    if (in.escaping) {
+    // §8: a round that is certifying comes first. No escape signature while
+    // this member holds a polka of the current round, nor from a member that
+    // has prevoted in it, until that round has ended.
+    bool polka_now = false;
+    for (const auto& [rb, seats] : in.prevote_seats) polka_now |= rb.first == r && seats >= in.quorum;
+    if (in.escaping && !polka_now) {
         const PosRoundStepCandidate* valve = nullptr;
         for (const PosRoundStepCandidate& c : in.ranked) {
             if (c.valve_eligible && c.valid && PosRoundStampInBound(c.stamp_s, in.now_ms)) {
@@ -158,8 +164,10 @@ PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in)
         if (valve) {
             for (size_t i = 0; i < in.members.size(); ++i) {
                 const PosRoundStepMember& m = in.members[i];
-                if (m.escape_signed) continue;
-                if (m.last_precommit && r < *m.last_precommit + 2) continue; // bound until one silent round has passed
+                if (m.escape_signed || m.prevoted) continue;
+                // Bound until one silent round has passed after its last
+                // precommit (by difference: no round arithmetic that can wrap).
+                if (m.last_precommit && (r < *m.last_precommit || r - *m.last_precommit < 2)) continue;
                 out.actions.push_back(A{A::Kind::ESCAPE_SIG, i, valve->block.block, 0, -1});
                 escape_blocks.insert(valve->block.block);
             }
@@ -254,4 +262,31 @@ bool PosRoundArmHolds(bool bound, bool undecided, bool parent_final, bool anchor
     if (undecided) return true;
     if (parent_final) return false;
     return anchored ? !escape_evidence : !grace_passed;
+}
+
+uint32_t PosRoundAfter(uint32_t r, uint32_t n)
+{
+    return r > std::numeric_limits<uint32_t>::max() - n ? std::numeric_limits<uint32_t>::max() : r + n;
+}
+
+bool PosRoundVoteKindHasRound(PosVoteKind kind)
+{
+    return kind == PosVoteKind::PREVOTE || kind == PosVoteKind::PRECOMMIT;
+}
+
+bool PosRoundActionDue(const PosRoundSchedule& schedule, const PosRoundStepAction& action, uint32_t r, int64_t now_ms)
+{
+    using K = PosRoundStepAction::Kind;
+    switch (action.kind) {
+    case K::PREVOTE: return schedule.MayPrevote(r, now_ms);
+    case K::PRECOMMIT: return schedule.MayPrecommit(r, now_ms);
+    case K::NOMINATE: return schedule.NominationCounts(r, now_ms);
+    case K::ESCAPE_SIG: {
+        const PosRoundSchedule::Position at = schedule.At(now_ms);
+        return at.step != PosRoundSchedule::Step::BEFORE && at.round == r;
+    }
+    case K::ASSEMBLE:
+    case K::ASSEMBLE_ESCAPE: return true;
+    }
+    return false;
 }

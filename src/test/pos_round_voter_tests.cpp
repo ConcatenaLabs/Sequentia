@@ -14,6 +14,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
+
 namespace {
 uint256 H(unsigned char b)
 {
@@ -280,6 +282,68 @@ BOOST_AUTO_TEST_CASE(voter_second_arm_releases)
     BOOST_CHECK(!PosRoundArmHolds(true, false, false, false, false, true)); // unanchored: the grace
     BOOST_CHECK(PosRoundArmHolds(true, false, false, false, true, false));  // unanchored: no evidence to have
     BOOST_CHECK(PosRoundArmHolds(true, true, true, true, true, true));      // undecided: nothing releases
+}
+
+// KR188 H4, §8 ("a round that is certifying comes first"): no escape signature
+// while this member holds a polka of the current round, nor from a member that
+// has prevoted in it.
+BOOST_AUTO_TEST_CASE(voter_step_polka_of_the_round_holds_the_escape)
+{
+    PosRoundStepIn in = StepAt(5, PosRoundSchedule::Step::PRECOMMIT);
+    in.ranked = {Cand(0x10, 1, true, true)};
+    in.stopped = true;
+    in.escaping = true;
+    in.members = {PosRoundStepMember{}, PosRoundStepMember{}};
+    in.members[1].prevoted = true;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::ESCAPE_SIG), 1u); // the member that prevoted gives none
+    in.prevote_seats[{5, H(0x20)}] = 3;                                          // a polka of round 5 held
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::ESCAPE_SIG), 0u);
+    in.prevote_seats.clear();
+    in.prevote_seats[{4, H(0x20)}] = 3;                                          // an older round's polka holds nothing
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::ESCAPE_SIG), 1u);
+}
+
+// KR188 H5: an action decided in round r is carried out only while its step
+// lasts; one whose edge passed while the step was deciding is dropped.
+BOOST_AUTO_TEST_CASE(voter_step_actions_expire_at_their_edge)
+{
+    PosRoundSchedule s;
+    s.origin_ms = 1000000;
+    s.window_us = 6750000;
+    s.step0_us = 2360000;
+    SA prevote{SA::Kind::PREVOTE, 0, H(0x10), 0, -1};
+    SA precommit{SA::Kind::PRECOMMIT, 0, H(0x10), 0, -1};
+    SA escape{SA::Kind::ESCAPE_SIG, 0, H(0x10), 0, -1};
+    SA assemble{SA::Kind::ASSEMBLE, 0, H(0x10), 0, -1};
+    BOOST_CHECK(PosRoundActionDue(s, prevote, 0, 1006750));
+    BOOST_CHECK(!PosRoundActionDue(s, prevote, 0, 1009110));   // round 0's precommit step began
+    BOOST_CHECK(PosRoundActionDue(s, precommit, 0, 1011469));
+    BOOST_CHECK(!PosRoundActionDue(s, precommit, 0, 1011470)); // round 1 began: past a stop at 1
+    BOOST_CHECK(PosRoundActionDue(s, escape, 0, 1011469));
+    BOOST_CHECK(!PosRoundActionDue(s, escape, 0, 1011470));
+    BOOST_CHECK(PosRoundActionDue(s, assemble, 0, 1999999));
+}
+
+// KR188 H9 and H10: an escape signature sets no round floor (§4); round
+// arithmetic saturates at the top round instead of wrapping to round 0.
+BOOST_AUTO_TEST_CASE(voter_round_floor_and_top_round)
+{
+    BOOST_CHECK(PosRoundVoteKindHasRound(PosVoteKind::PREVOTE));
+    BOOST_CHECK(PosRoundVoteKindHasRound(PosVoteKind::PRECOMMIT));
+    BOOST_CHECK(!PosRoundVoteKindHasRound(PosVoteKind::VALVE));
+    const uint32_t top = std::numeric_limits<uint32_t>::max();
+    BOOST_CHECK_EQUAL(PosRoundAfter(5, 2), 7u);
+    BOOST_CHECK_EQUAL(PosRoundAfter(top, 1), top);
+    BOOST_CHECK_EQUAL(PosRoundAfter(top - 1, 2), top);
+    // A precommit in the top round binds every round after it there is.
+    PosRoundStepIn in = StepAt(top, PosRoundSchedule::Step::PRECOMMIT);
+    in.ranked = {Cand(0x10, 1, true, true)};
+    in.stopped = true;
+    in.escaping = true;
+    PosRoundStepMember m;
+    m.last_precommit = top;
+    in.members = {m};
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::ESCAPE_SIG), 0u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -126,6 +126,13 @@ struct PosRoundStepOut {
     bool prevote_step{false};              //!< the prevote step ran
     std::optional<uint256> prevote_choice; //!< and what it chose
 };
+/** `r + n`, saturating at the top round (a round past it does not exist). */
+uint32_t PosRoundAfter(uint32_t r, uint32_t n);
+
+/** Whether a vote of this kind sets the round a member may never go below
+ *  (§4: prevotes and precommits; an escape signature has no round). */
+bool PosRoundVoteKindHasRound(PosVoteKind kind);
+
 /** §12, the second arm, once the record has said what binds: `bound`, a block
  *  this member precommitted, escape-signed or shared at the parent's height,
  *  other than the parent, still binds (PosSigningBoundAt); `undecided`, Bitcoin
@@ -141,5 +148,13 @@ bool PosRoundArmHolds(bool bound, bool undecided, bool parent_final, bool anchor
  *  choice, the escape signature and its binding, and which certificates are due
  *  for assembly. Pure: the producer gathers its input and carries out the actions. */
 PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in);
+
+/** Whether an action the step decided in round `r` is still due at `now_ms`
+ *  (KR188 H5): a prevote within r's prevote step, a precommit within its
+ *  precommit step, an escape signature and a nomination within round r (a
+ *  nomination counts only before r's propose step ends); an assembly always.
+ *  An action whose step ended while the step was deciding is dropped. */
+bool PosRoundActionDue(const PosRoundSchedule& schedule, const PosRoundStepAction& action, uint32_t r, int64_t now_ms);
+
 
 #endif // BITCOIN_POS_ROUND_VOTER_H

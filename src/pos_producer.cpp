@@ -2203,7 +2203,9 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         sink.send = [&](const std::vector<unsigned char>& sig) {
             v.sig = sig;
             e.OnVote(v, -1, true);
-            e.NoteActed(r);
+            // §4: rounds never go back below a recorded prevote or precommit;
+            // an escape signature has no round (KR188 H9).
+            if (PosRoundVoteKindHasRound(kind)) e.NoteActed(r);
         };
         if (!PosRoundSignRecordSend(sink)) return false;
         LogPrint(BCLog::VALIDATION, "PoS rounds: %s %s at height %d round %u\n",
@@ -2258,7 +2260,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         m_escape_resume.erase(hp);
         if (!m_escape_seen.count(hp)) m_escape_seen[hp] = r;
     } else if (auto it = m_escape_seen.find(hp); it != m_escape_seen.end()) {
-        m_escape_resume[hp] = r + 1; // withdrawn: rounds resume at the next boundary
+        m_escape_resume[hp] = PosRoundAfter(r, 1); // withdrawn: rounds resume at the next boundary
         m_escape_seen.erase(it);
         LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition withdrawn in round %u; rounds resume at %u\n", height, r, r + 1);
     }
@@ -2450,6 +2452,13 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     }
     for (const PosRoundStepAction& a : out.actions) {
         using K = PosRoundStepAction::Kind;
+        // Deciding can take time (validity checks, the daemon): an action whose
+        // step has ended meanwhile is dropped, so nothing is signed after the
+        // edge it was due before, a stop's included (KR188 H5).
+        if (!PosRoundActionDue(*sched, a, r, GetTimeMillis())) {
+            LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u: an action decided in the step was due before an edge now passed; dropped\n", height, r);
+            continue;
+        }
         switch (a.kind) {
         case K::ESCAPE_SIG:
             if (const auto body = body_of(a.block); body && sign_vote(mine[a.who], PosVoteKind::VALVE, *body)) {
