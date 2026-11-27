@@ -149,10 +149,15 @@ public:
     PosRoundBook::Verdict OnVote(const PosVote& vote, int64_t peer, bool known, int64_t addr = -1);
 
     /** A nomination from `peer` (§6, §13): only for the working parent's
-     *  current round; checked in order (round VRF and eligibility, polka proof,
-     *  leader signature), a failed check spending the same budget as votes;
-     *  one per proposer per round is filed and relayed, a second different one
-     *  voids the proposer and is relayed once with the first as evidence. */
+     *  current round; checked in order (a staker, by lookup; round VRF and
+     *  eligibility; polka proof; leader signature), a refusal that took a
+     *  verification spending the same budget and share as a bad vote; one per
+     *  proposer per round is filed and relayed, a second different one voids
+     *  the proposer and is relayed once with the first as evidence. While the
+     *  budget is spent a known peer's nomination waits (QUEUED), at most
+     *  NOMS_WAITING_PER_ROUND per (height, parent, round) and
+     *  NOMS_WAITING_BYTES in all, each at its full size; it leaves the queue
+     *  unverified once its round's propose step is over. */
     PosRoundBook::Verdict OnNomination(const PosNomination& nom, int64_t peer, bool known, int64_t addr = -1);
     /** The nomination a member takes in `round`: the best-ranked, not void,
      *  received before the round's propose step ended. */
@@ -224,6 +229,10 @@ public:
     static constexpr size_t FETCHES_PER_PEER = 2 * POS_ROUND_MAX_HASHES;
     static constexpr size_t FETCHES_TOTAL = 16 * POS_ROUND_MAX_HASHES;
     static constexpr int64_t RECENT_MS = 10 * 60 * 1000;
+    //! E = 4 proposers are expected a round, with a tail (P(N > 12) < 1e-4 at
+    //! E = 4), and each may come with an evidence twin: 16.
+    static constexpr size_t NOMS_WAITING_PER_ROUND = 16;
+    static constexpr size_t NOMS_WAITING_BYTES = 4 * POS_NOMINATION_MAX_BODY;
 
 private:
     //! A hash being fetched: from whom, until when, for which query.
@@ -262,6 +271,21 @@ private:
     std::optional<uint32_t> m_highest_acted; //!< at the working (height, parent), in this run
     std::unique_ptr<PosRoundBook> m_book;
     PosNominationBook m_noms;
+    //! Nominations waiting for the verification budget.
+    struct NomWaiting {
+        PosNomination nom;
+        int64_t peer{-1};
+        bool known{false};
+        int64_t addr{-1};
+        int64_t received_ms{0}; //!< wall clock, for the propose step's edge
+        size_t bytes{0};
+    };
+    std::deque<NomWaiting> m_nom_waiting;
+    size_t m_nom_waiting_bytes{0};
+    //! One nomination's admission, with the lock held; `relay` gets what to send.
+    PosRoundBook::Verdict AdmitNominationLocked(const PosNomination& nom, int64_t peer, bool known, int64_t addr,
+                                                int64_t received_ms, bool may_queue,
+                                                std::vector<std::pair<PosNomination, int64_t>>& relay);
     std::optional<PosRoundEnv::Work> m_work; //!< seed and stake of the working parent
     PosRoundServeBudget m_serve;
     int64_t m_last_tick{-1};

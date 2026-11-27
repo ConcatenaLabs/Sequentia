@@ -1314,9 +1314,77 @@ BOOST_AUTO_TEST_CASE(round_engine_nominations)
     e2.FollowTip();
     const CKey& other = a_first ? b : a;
     BOOST_CHECK(e2.OnNomination(nominate(other, R, H(0x88), (int32_t)(R - 1), proof), 3, true) == V::FILED);
-    // A proof one seat short is refused, and spends a verification.
+    // Refused before any cryptography (a proof one seat short, a key that is no
+    // staker): 10 points, nothing spent. Refused by a verification (the round
+    // VRF of another round, an aggregate over another block): a failed
+    // verification, which cuts a stranger and counts against the budget.
+    const size_t failed = e2.FailedLastSecond();
     const auto short_proof = std::make_pair(proof->first, std::vector<unsigned char>{0x02});
-    BOOST_CHECK(e2.OnNomination(nominate(better, R, H(0x88), (int32_t)(R - 1), short_proof), 3, true) == V::BAD_SIGNATURE);
+    BOOST_CHECK(e2.OnNomination(nominate(better, R, H(0x88), (int32_t)(R - 1), short_proof), 3, true) == V::PENALIZE);
+    BOOST_CHECK(e2.OnNomination(nominate(key(0x77), R, H(0x88), -1), 9, false) == V::PENALIZE);
+    BOOST_CHECK_EQUAL(e2.FailedLastSecond(), failed);
+    PosNomination wrong_vrf = nominate(better, R, H(0x8a), -1);
+    wrong_vrf.vrf_proof = nominate(better, R + 1, H(0x8a), -1).vrf_proof;
+    BOOST_CHECK(e2.OnNomination(wrong_vrf, 9, false) == V::DISCONNECT);
+    BOOST_CHECK(e2.OnNomination(wrong_vrf, 3, true) == V::BAD_SIGNATURE);
+    const auto other_block = e.PolkaProof(R - 1, H(0x88));
+    BOOST_CHECK(e2.OnNomination(nominate(better, R, H(0x8b), (int32_t)(R - 1), other_block), 3, true) == V::BAD_SIGNATURE);
+    BOOST_CHECK_EQUAL(e2.FailedLastSecond(), failed + 3);
+}
+
+// A spent budget queues a nomination (ruling 2): verified when the budget
+// frees inside its propose step, and counted; discarded unverified when the
+// step ends first, never counted late.
+BOOST_AUTO_TEST_CASE(round_engine_nominations_wait_for_the_budget)
+{
+    for (const bool frees_in_time : {true, false}) {
+        Fixture f;
+        FakeEnv env;
+        env.Attach(f.parent, f.height, f.committee);
+        env.seed = H(0x61);
+        CKey k;
+        std::vector<unsigned char> sk(32, 0x31);
+        k.Set(sk.begin(), sk.end(), true);
+        env.stake[k.GetPubKey()] = 1000;
+        uint32_t R = 2;
+        for (;; ++R) {
+            const std::vector<unsigned char> proof = *VrfProve(k, PosRoundVrfAlpha(env.seed, R));
+            if (PosRoundProposerEligible(PosRoundProposerScore(*VrfProofToHash(proof), 1000, 1000))) break;
+        }
+        PosRoundSchedule sched;
+        sched.origin_ms = env.now;
+        sched.window_us = 6750000;
+        env.tip->origin_ms = env.now;
+        env.tip->window_ms = 6750;
+        env.now = sched.origin_ms + sched.StartUs(R) / 1000 + 10;
+        PosRoundEngine e(env);
+        e.FollowTip();
+        // 200 strangers' bad votes spend the budget.
+        PosVote forged = f.Vote(PosVoteKind::PREVOTE, R, H(0x81), 0);
+        forged.sig = f.Vote(PosVoteKind::PREVOTE, R, H(0x82), 0).sig;
+        for (int64_t peer = 1000; peer < 1200; ++peer) e.OnVote(forged, peer, false);
+        PosNomination n;
+        n.height = f.height;
+        n.parent = f.parent;
+        n.round = R;
+        n.block = H(0x81);
+        n.staker = k.GetPubKey();
+        n.vrf_proof = *VrfProve(k, PosRoundVrfAlpha(env.seed, R));
+        BOOST_REQUIRE(k.Sign(n.Digest(f.genesis), n.sig));
+        BOOST_CHECK(e.OnNomination(n, 3, true) == V::QUEUED);
+        BOOST_CHECK(!e.BestNomination(R));
+        if (frees_in_time) {
+            env.steady += 1001; // the budget frees; the clock is still in R's propose step
+            env.now += 1001;
+        } else {
+            env.now += 2 * sched.StepUs(R) / 1000; // the propose step ends first
+            env.steady += 1001;
+        }
+        e.Tick();
+        BOOST_CHECK_EQUAL(e.BestNomination(R).has_value(), frees_in_time);
+        BOOST_CHECK_EQUAL(env.noms_sent.size(), frees_in_time ? 1u : 0u);
+        BOOST_CHECK_EQUAL(e.GetStats().waiting, 0u);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

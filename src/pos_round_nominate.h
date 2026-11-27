@@ -144,16 +144,22 @@ struct PosNominationContext {
     int quorum{0};
 };
 
-/** A nomination's check, in order: its shape; the round VRF and eligibility;
- *  the polka proof (Q seats of canonical holders, the aggregate over the
- *  prevote digest of (vr, block)); the leader signature. `score` is set when
- *  the VRF verifies. */
+/** A nomination's check, in order: its shape; its key a staker at the
+ *  parent's state (a lookup); the round VRF and eligibility; the polka proof
+ *  (Q seats of canonical holders, the aggregate over the prevote digest of
+ *  (vr, block)); the leader signature. `score` is set when the VRF verifies.
+ *  `verified` says the refusal took a cryptographic check (a failed
+ *  verification, on the budget) rather than the shape or the lookup. */
 struct PosNominationCheck {
     bool ok{false};
+    bool verified{false};
     std::string reason;
     arith_uint256 score;
 };
 PosNominationCheck PosCheckNomination(const PosNomination& nom, const PosNominationContext& ctx);
+/** The checks that take no cryptography (the shape, the staker lookup): the
+ *  refusal's reason, or nullopt. PosCheckNomination runs it first. */
+std::optional<std::string> PosNominationPrecheck(const PosNomination& nom, const PosNominationContext& ctx);
 
 /** The seats a polka proof's bitfield names, each BLS key counting its canonical
  *  holder once (Appendix A.42); -1 with a reason when the bitfield is not one a

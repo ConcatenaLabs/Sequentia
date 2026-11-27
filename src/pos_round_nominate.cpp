@@ -78,6 +78,32 @@ int PosRoundBitfieldSeats(const std::vector<unsigned char>& bitfield, const PosR
     return seats;
 }
 
+std::optional<std::string> PosNominationPrecheck(const PosNomination& nom, const PosNominationContext& ctx)
+{
+    auto why = [](const char* r) { return std::string("bad-posnominate-") + r; };
+    // 1. Shape.
+    if (nom.round == 0) return why("round-zero"); // round 0 is the leaders'
+    if (nom.vr < -1 || (nom.vr >= 0 && (uint32_t)nom.vr >= nom.round)) return why("vr");
+    if (nom.vr >= 0 && (nom.polka_agg.size() != BLS_SIG_SIZE || !nom.body.empty())) return why("polka-shape");
+    if (nom.vr < 0 && (!nom.polka_agg.empty() || !nom.polka_bitfield.empty())) return why("polka-shape");
+    if (!nom.staker.IsFullyValid() || !nom.staker.IsCompressed()) return why("staker");
+    if (nom.vrf_proof.size() != PosNomination::VRF_PROOF_BYTES) return why("vrf-shape");
+    if (!PosRoundLeaderSigCanonical(nom.sig)) return why("sig-noncanonical");
+    if (nom.vr >= 0) {
+        // The polka's bitfield and its seats are read from the committee alone.
+        if (!ctx.committee) return why("no-committee");
+        std::vector<std::vector<unsigned char>> keys;
+        std::string bad;
+        const int seats = PosRoundBitfieldSeats(nom.polka_bitfield, *ctx.committee, keys, bad);
+        if (seats < 0) return "bad-posnominate-polka-" + bad;
+        if (seats < ctx.quorum) return why("polka-quorum");
+    }
+    // 2. A staker at the parent's state: a lookup, before any cryptography.
+    const uint64_t w = ctx.weight ? ctx.weight(nom.staker) : 0;
+    if (w == 0 || ctx.total_weight == 0) return why("not-staker");
+    return std::nullopt;
+}
+
 PosNominationCheck PosCheckNomination(const PosNomination& nom, const PosNominationContext& ctx)
 {
     PosNominationCheck out;
@@ -85,39 +111,29 @@ PosNominationCheck PosCheckNomination(const PosNomination& nom, const PosNominat
         out.reason = std::string("bad-posnominate-") + why;
         return out;
     };
-    // 1. Shape.
-    if (nom.round == 0) return fail("round-zero"); // round 0 is the leaders'
-    if (nom.vr < -1 || (nom.vr >= 0 && (uint32_t)nom.vr >= nom.round)) return fail("vr");
-    if (nom.vr >= 0 && (nom.polka_agg.size() != BLS_SIG_SIZE || !nom.body.empty())) return fail("polka-shape");
-    if (nom.vr < 0 && (!nom.polka_agg.empty() || !nom.polka_bitfield.empty())) return fail("polka-shape");
-    if (!nom.staker.IsFullyValid() || !nom.staker.IsCompressed()) return fail("staker");
-    if (nom.vrf_proof.size() != PosNomination::VRF_PROOF_BYTES) return fail("vrf-shape");
-    if (!PosRoundLeaderSigCanonical(nom.sig)) return fail("sig-noncanonical");
-    // 2. The round VRF, and eligibility at the parent's stake state.
+    if (const std::optional<std::string> pre = PosNominationPrecheck(nom, ctx)) {
+        out.reason = *pre;
+        return out;
+    }
+    const uint64_t w = ctx.weight(nom.staker);
+    // 3. The round VRF, and eligibility (the first verification).
     const std::vector<unsigned char> alpha = PosRoundVrfAlpha(ctx.seed, nom.round);
     uint256 beta;
+    out.verified = true; // every refusal from here on took a verification
     if (!VrfVerify(nom.staker, alpha, nom.vrf_proof, beta)) return fail("vrf");
-    const uint64_t w = ctx.weight ? ctx.weight(nom.staker) : 0;
-    if (w == 0 || ctx.total_weight == 0) return fail("not-staker");
     out.score = PosRoundProposerScore(beta, w, ctx.total_weight);
     if (!PosRoundProposerEligible(out.score)) return fail("not-eligible");
-    // 3. The polka proof: Q seats' prevotes of (vr, block).
+    // 4. The polka proof: Q seats' prevotes of (vr, block).
     if (nom.vr >= 0) {
-        if (!ctx.committee) return fail("no-committee");
         std::vector<std::vector<unsigned char>> keys;
         std::string why;
-        const int seats = PosRoundBitfieldSeats(nom.polka_bitfield, *ctx.committee, keys, why);
-        if (seats < 0) {
-            out.reason = "bad-posnominate-polka-" + why;
-            return out;
-        }
-        if (seats < ctx.quorum) return fail("polka-quorum");
+        (void)PosRoundBitfieldSeats(nom.polka_bitfield, *ctx.committee, keys, why); // checked in the precheck
         const uint256 digest = PosPrevoteDigest(ctx.genesis, nom.height, nom.parent, (uint32_t)nom.vr, nom.block);
         if (!BlsFastAggregateVerifyIn(BlsDomain::PREVOTE, keys, Span<const unsigned char>(digest.begin(), 32), nom.polka_agg)) {
             return fail("polka");
         }
     }
-    // 4. The leader signature.
+    // 5. The leader signature.
     if (!nom.staker.Verify(nom.Digest(ctx.genesis), nom.sig)) return fail("sig");
     out.ok = true;
     return out;

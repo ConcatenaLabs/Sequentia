@@ -141,6 +141,8 @@ void PosRoundEngine::FollowTip()
         // round-certificate height, or none yet): nothing held, asked or served.
         if (m_parent) m_book->Clear();
         m_noms.Clear();
+        m_nom_waiting.clear();
+        m_nom_waiting_bytes = 0;
         m_work.reset();
         m_parent.reset();
         m_committee.reset();
@@ -167,6 +169,8 @@ void PosRoundEngine::FollowTip()
         // what it answers): its window is free for the new parent's queries.
         for (const auto& [peer, asked] : m_queries) m_last_asked.erase(peer);
         ClearRequestsLocked();
+        m_nom_waiting.clear();
+        m_nom_waiting_bytes = 0;
         // One schedule per (height, parent), from the parent alone: a member
         // whose best parent changes mid-height takes the new parent's clock round.
         PosRoundSchedule sched;
@@ -290,64 +294,81 @@ std::vector<PosVote> PosRoundEngine::Serve(const std::vector<uint256>& hashes, i
 
 PosRoundBook::Verdict PosRoundEngine::OnNomination(const PosNomination& nom, int64_t peer, bool known, int64_t addr)
 {
-    using V = PosRoundBook::Verdict;
     std::vector<std::pair<PosNomination, int64_t>> relay;
-    V verdict = V::DROP;
+    PosRoundBook::Verdict verdict;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (auto it = m_fetches.find(nom.Id()); it != m_fetches.end()) EraseFetchLocked(it);
-        if (!WorkingLocked() || !m_work) return V::DROP;
-        // The working parent, and only its current round.
-        if (nom.height != m_parent->height + 1 || nom.parent != m_parent->hash) return V::DROP;
-        if (nom.round != CurrentRoundLocked(nom.height, nom.parent)) return V::DROP;
-        // A nomination already held, the same signed content: no verification.
-        if (m_noms.ById(nom.Id())) return V::DUPLICATE;
-        const int64_t now = m_env.SteadyMs();
-        switch (m_book->Charge(peer, addr, known, now)) {
-        case PosRoundBook::Budget::CUT: return V::DISCONNECT;
-        case PosRoundBook::Budget::SPENT: return V::DROP; // a nomination does not wait: it counts only in its round
-        case PosRoundBook::Budget::OK: break;
-        }
-        PosNominationContext ctx;
-        ctx.genesis = m_env.Genesis();
-        ctx.seed = m_work->seed;
-        ctx.total_weight = m_work->total_stake;
-        const std::map<CPubKey, uint64_t>& stake = m_work->stake;
-        ctx.weight = [&stake](const CPubKey& k) {
-            const auto it = stake.find(k);
-            return it == stake.end() ? (uint64_t)0 : it->second;
-        };
-        ctx.committee = &*m_committee;
-        int total = 0;
-        for (const int seats : m_committee->seats) total += seats;
-        ctx.quorum = total / 2 + 1 + (total & 1);
-        const PosNominationCheck check = PosCheckNomination(nom, ctx);
-        if (!check.ok) {
-            // A shape is the sender's fault without a verification; a failed one spends the budget.
-            const bool shape = check.reason == "bad-posnominate-round-zero" || check.reason == "bad-posnominate-vr" ||
-                               check.reason == "bad-posnominate-polka-shape" || check.reason == "bad-posnominate-staker" ||
-                               check.reason == "bad-posnominate-vrf-shape" || check.reason == "bad-posnominate-sig-noncanonical";
-            if (shape) return V::PENALIZE;
-            // Not a staker or not eligible is checkable by anyone: as malformed.
-            if (check.reason == "bad-posnominate-not-staker" || check.reason == "bad-posnominate-not-eligible") return V::PENALIZE;
-            m_book->Failed(peer, addr, now);
-            return known ? V::BAD_SIGNATURE : V::DISCONNECT;
-        }
-        switch (m_noms.Admit(nom, check.score, m_env.NowMs())) {
-        case PosNominationBook::Verdict::DUPLICATE: return V::DUPLICATE;
-        case PosNominationBook::Verdict::FILED:
-            verdict = V::FILED;
-            relay.emplace_back(nom, peer);
-            break;
-        case PosNominationBook::Verdict::EVIDENCE:
-            verdict = V::EVIDENCE;
-            if (const std::optional<PosNomination> first = m_noms.FirstOf(nom)) relay.emplace_back(*first, peer);
-            relay.emplace_back(nom, peer);
-            break;
-        }
-        if (peer >= 0) m_last_valid[peer] = now;
+        verdict = AdmitNominationLocked(nom, peer, known, addr, m_env.NowMs(), true, relay);
     }
     for (const auto& [n, except] : relay) m_env.BroadcastNomination(n, except);
+    return verdict;
+}
+
+PosRoundBook::Verdict PosRoundEngine::AdmitNominationLocked(const PosNomination& nom, int64_t peer, bool known, int64_t addr,
+                                                            int64_t received_ms, bool may_queue,
+                                                            std::vector<std::pair<PosNomination, int64_t>>& relay)
+{
+    using V = PosRoundBook::Verdict;
+    if (auto it = m_fetches.find(nom.Id()); it != m_fetches.end()) EraseFetchLocked(it);
+    if (!WorkingLocked() || !m_work || !m_schedule) return V::DROP;
+    // The working parent, and only its current round, before its propose step ended.
+    if (nom.height != m_parent->height + 1 || nom.parent != m_parent->hash) return V::DROP;
+    if (nom.round != CurrentRoundLocked(nom.height, nom.parent)) return V::DROP;
+    if (!m_schedule->NominationCounts(nom.round, received_ms)) return V::DROP;
+    // A nomination already held, the same bytes: no verification.
+    if (m_noms.ById(nom.Id())) return V::DUPLICATE;
+    const int64_t now = m_env.SteadyMs();
+    PosNominationContext ctx;
+    ctx.genesis = m_env.Genesis();
+    ctx.seed = m_work->seed;
+    ctx.total_weight = m_work->total_stake;
+    const std::map<CPubKey, uint64_t>& stake = m_work->stake;
+    ctx.weight = [&stake](const CPubKey& k) {
+        const auto it = stake.find(k);
+        return it == stake.end() ? (uint64_t)0 : it->second;
+    };
+    ctx.committee = &*m_committee;
+    int total = 0;
+    for (const int seats : m_committee->seats) total += seats;
+    ctx.quorum = total / 2 + 1 + (total & 1);
+    // The shape and the staker lookup cost nothing to check, and are checked
+    // before the budget is asked: a refusal there is a malformed message.
+    if (PosNominationPrecheck(nom, ctx)) return V::PENALIZE;
+    switch (m_book->Charge(peer, addr, known, now)) {
+    case PosRoundBook::Budget::CUT: return V::DISCONNECT;
+    case PosRoundBook::Budget::SPENT: {
+        if (!may_queue) return V::QUEUED; // the drain stops; the caller keeps it
+        size_t in_round = 0;
+        for (const NomWaiting& w : m_nom_waiting) in_round += w.nom.height == nom.height && w.nom.parent == nom.parent && w.nom.round == nom.round;
+        const size_t bytes = NominationSize(nom);
+        if (in_round >= NOMS_WAITING_PER_ROUND || m_nom_waiting_bytes + bytes > NOMS_WAITING_BYTES) return V::DROP;
+        m_nom_waiting.push_back(NomWaiting{nom, peer, known, addr, received_ms, bytes});
+        m_nom_waiting_bytes += bytes;
+        return V::QUEUED;
+    }
+    case PosRoundBook::Budget::OK: break;
+    }
+    const PosNominationCheck check = PosCheckNomination(nom, ctx);
+    if (!check.ok) {
+        if (!check.verified) return V::PENALIZE; // shape or lookup (raced: nothing was spent)
+        // A refusal that took a verification: a failed verification, like a bad vote.
+        m_book->Failed(peer, addr, now);
+        return known ? V::BAD_SIGNATURE : V::DISCONNECT;
+    }
+    V verdict = V::DUPLICATE;
+    switch (m_noms.Admit(nom, check.score, received_ms)) {
+    case PosNominationBook::Verdict::DUPLICATE: return V::DUPLICATE;
+    case PosNominationBook::Verdict::FILED:
+        verdict = V::FILED;
+        relay.emplace_back(nom, peer);
+        break;
+    case PosNominationBook::Verdict::EVIDENCE:
+        verdict = V::EVIDENCE;
+        if (const std::optional<PosNomination> first = m_noms.FirstOf(nom)) relay.emplace_back(*first, peer);
+        relay.emplace_back(nom, peer);
+        break;
+    }
+    if (peer >= 0) m_last_valid[peer] = now;
     return verdict;
 }
 
@@ -392,6 +413,7 @@ void PosRoundEngine::Tick()
     std::vector<std::pair<PosVote, int64_t>> relay;
     std::vector<std::pair<int64_t, PosVote>> serves;
     std::vector<std::pair<int64_t, PosNomination>> serve_noms;
+    std::vector<std::pair<PosNomination, int64_t>> nom_relay;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const int64_t now = m_env.SteadyMs();
@@ -463,6 +485,22 @@ void PosRoundEngine::Tick()
             }
         }
 
+        // Nominations that waited for the budget: verified while it allows, in
+        // order; one whose round's propose step is over leaves unverified.
+        while (!m_nom_waiting.empty()) {
+            NomWaiting w = m_nom_waiting.front();
+            if (!m_schedule || !m_schedule->NominationCounts(w.nom.round, m_env.NowMs())) {
+                m_nom_waiting_bytes -= w.bytes;
+                m_nom_waiting.pop_front();
+                continue;
+            }
+            const PosRoundBook::Verdict v = AdmitNominationLocked(w.nom, w.peer, w.known, w.addr, w.received_ms, false, nom_relay);
+            if (v == PosRoundBook::Verdict::QUEUED) break; // still spent: it stays first
+            m_nom_waiting_bytes -= w.bytes;
+            m_nom_waiting.pop_front();
+            if (v != PosRoundBook::Verdict::DROP && v != PosRoundBook::Verdict::DUPLICATE && w.peer >= 0) m_outcomes[w.peer].push_back(v);
+        }
+
         // Votes that waited for the verification budget.
         const auto drained = m_book->DrainWaiting(now, [&](int64_t p) { return m_last_valid.count(p) > 0; });
         for (const auto& [w, v] : drained) {
@@ -499,6 +537,7 @@ void PosRoundEngine::Tick()
     for (const auto& [vote, except] : relay) m_env.Broadcast(vote, except);
     for (const auto& [peer, vote] : serves) m_env.SendVote(peer, vote);
     for (const auto& [peer, nom] : serve_noms) m_env.SendNomination(peer, nom);
+    for (const auto& [nom, except] : nom_relay) m_env.BroadcastNomination(nom, except);
 }
 
 std::vector<PosRoundBook::Verdict> PosRoundEngine::TakeOutcomes(int64_t peer)
@@ -522,6 +561,14 @@ void PosRoundEngine::ForgetPeer(int64_t peer)
     m_recent_asks.erase(peer);
     m_last_valid.erase(peer);
     m_outcomes.erase(peer);
+    for (auto it = m_nom_waiting.begin(); it != m_nom_waiting.end();) {
+        if (it->peer == peer) {
+            m_nom_waiting_bytes -= it->bytes;
+            it = m_nom_waiting.erase(it);
+        } else {
+            ++it;
+        }
+    }
     // Its fetches are given up at once; their queries open again.
     if (auto mine = m_fetches_by_peer.find(peer); mine != m_fetches_by_peer.end()) {
         const std::set<uint256> hashes = mine->second;
@@ -575,7 +622,7 @@ PosRoundEngine::Stats PosRoundEngine::GetStats() const
     s.fetches = m_fetches.size();
     s.queries_pending = std::count_if(m_pending.begin(), m_pending.end(), [](const Pending& p) { return !p.answered; });
     s.queries_out = m_queries.size();
-    s.waiting = m_book->WaitingCount();
+    s.waiting = m_book->WaitingCount() + m_nom_waiting.size();
     s.failed_peers = m_book->FailedPeers();
     s.served_peers = m_serve.Peers();
     std::set<int64_t> peers;

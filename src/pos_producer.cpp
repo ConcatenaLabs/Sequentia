@@ -731,11 +731,12 @@ public:
         // Round proposers: every eligible stake at the parent's state, and the
         // slot seed of its child.
         w.seed = PosSeedForChild(tip);
+        // W as the leader election counts it (PosTotalWeight), and each key's w
+        // as eligible stake: one function, so the two elections never differ.
         for (const auto& [key, weight] : reg.Weights()) {
-            if (!PosIsEligibleStake(weight)) continue;
-            w.stake.emplace(key, weight);
-            w.total_stake += weight;
+            if (PosIsEligibleStake(weight)) w.stake.emplace(key, weight);
         }
+        w.total_stake = PosTotalWeight(reg);
         return w;
     }
 
