@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -920,6 +921,10 @@ PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
         }
     }
     m_debug_share_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsharedelayms", 0), 0, 10000);
+    m_test_late_prevote_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posroundtestlateprevotems", 0), 0, 600000);
+    m_test_split_nomination = gArgs.GetBoolArg("-posroundtestsplitnomination", false);
+    m_test_future_flood = (int)std::clamp<int64_t>(gArgs.GetIntArg("-posroundtestfutureflood", 0), 0, 100);
+    m_test_relabel = gArgs.GetBoolArg("-posroundtestrelabel", false);
     m_recovery_wait_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posanchorrecoverywait", 30), 0, 3600) * 1000;
     // Local liveness timings, NOT consensus rules (every node derives the
     // round index from the same global anchor, so nodes with different
@@ -2172,6 +2177,15 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     const int64_t now = GetTimeMillis();
     const uint256 genesis = m_chainparams.GetConsensus().hashGenesisBlock;
     const uint32_t r = pos->round;
+    // Test only: own prevotes held back by -posroundtestlateprevotems go out now.
+    for (auto it = m_late_votes.begin(); it != m_late_votes.end();) {
+        if (it->first > now) {
+            ++it;
+            continue;
+        }
+        e.OnVote(it->second, -1, true);
+        it = m_late_votes.erase(it);
+    }
 
     // The committee of the child, and this node's members in it.
     const uint256 seed = PosSeedForChild(tip);
@@ -2250,6 +2264,10 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         };
         sink.send = [&](const std::vector<unsigned char>& sig) {
             v.sig = sig;
+            if (kind == PosVoteKind::PREVOTE && m_test_late_prevote_ms > 0) {
+                m_late_votes.emplace_back(GetTimeMillis() + m_test_late_prevote_ms, v); // test only: shown late
+                return;
+            }
             e.OnVote(v, -1, true);
         };
         // §4: rounds never go back below a recorded prevote or precommit; an
@@ -2484,6 +2502,33 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             n.vrf_proof = *proof;
             if (!k.Sign(n.Digest(genesis), n.sig)) return;
             m_round_nominated.insert({(uint32_t)height, parent, r});
+            if (m_test_split_nomination) {
+                // Test only: a second nomination on another valid block, and
+                // each half of the peers gets one of the two.
+                std::shared_ptr<const CBlock> other;
+                for (const auto& b : ranked) {
+                    if (b->GetHash() != n.block && RoundBlockValid(*b)) {
+                        other = b;
+                        break;
+                    }
+                }
+                if (other) {
+                    PosNomination n2 = n;
+                    n2.block = other->GetHash();
+                    n2.vr = -1;
+                    n2.polka_agg.clear();
+                    n2.polka_bitfield.clear();
+                    n2.body.clear();
+                    n2.sig.clear();
+                    if (k.Sign(n2.Digest(genesis), n2.sig)) {
+                        const std::vector<int64_t> peers = m_round_env->Peers();
+                        for (size_t i = 0; i < peers.size(); ++i) m_round_env->SendNomination(peers[i], i % 2 ? n2 : n);
+                        LogPrintf("PoS rounds: test split nomination at height %d round %u: %s to half the peers, %s to the other\n",
+                                  height, r, n.block.GetHex(), n2.block.GetHex());
+                        return;
+                    }
+                }
+            }
             e.OnNomination(n, -1, true);
             LogPrint(BCLog::VALIDATION, "PoS rounds: nominated %s (vr %d) at height %d round %u\n", n.block.GetHex(), n.vr, height, r);
             return; // one nomination per node per round
@@ -2517,11 +2562,49 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         case K::ASSEMBLE: assemble(a.round, a.block); break;
         case K::NOMINATE: nominate(a.block, a.vr); break;
         case K::PREVOTE:
+            if (m_test_relabel) break; // test only: the copier sends no votes of its own
             if (const auto body = body_of(a.block)) sign_vote(mine[a.who], PosVoteKind::PREVOTE, *body);
             break;
         case K::PRECOMMIT:
+            if (m_test_relabel) break;
             if (const auto body = body_of(a.block)) sign_vote(mine[a.who], PosVoteKind::PRECOMMIT, *body);
             break;
+        }
+    }
+    // Test only (-posroundtestfutureflood): prevotes for the next rounds,
+    // signed and sent unrecorded, once a round.
+    if (m_test_future_flood > 0 && !ranked.empty() && m_flooded.insert({height, parent, r}).second) {
+        for (const Mine& m : mine) {
+            for (int k = 2; k <= 1 + m_test_future_flood; ++k) {
+                PosVote fv;
+                fv.kind = PosVoteKind::PREVOTE;
+                fv.height = (uint32_t)height;
+                fv.parent = parent;
+                fv.round = (uint32_t)std::min<uint64_t>((uint64_t)r + k, std::numeric_limits<uint32_t>::max());
+                fv.block = ranked.front()->GetHash();
+                fv.member = m.index;
+                const uint256 digest = fv.Digest(genesis);
+                const auto sig = BlsSignIn(fv.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32));
+                if (!sig) continue;
+                fv.sig = *sig;
+                m_round_env->Broadcast(fv, -1);
+            }
+        }
+    }
+    // Test only (-posroundtestrelabel): the votes of another member registered
+    // with this member's BLS key, re-sent under this member's index.
+    if (m_test_relabel) {
+        for (const Mine& m : mine) {
+            for (const PosVoteKind kind : {PosVoteKind::PREVOTE, PosVoteKind::PRECOMMIT, PosVoteKind::VALVE}) {
+                for (const PosVote& v : e.Votes(kind == PosVoteKind::VALVE ? 0 : r, kind)) {
+                    if (v.member == m.index || v.member >= view->bls.size() || m.index >= view->bls.size()) continue;
+                    if (view->bls[v.member] != view->bls[m.index]) continue;
+                    PosVote copy = v;
+                    copy.member = m.index;
+                    if (!m_relabelled.insert(copy.Id()).second) continue;
+                    m_round_env->Broadcast(copy, -1);
+                }
+            }
         }
     }
     // Wake at the next step edge, or soon.
@@ -3432,6 +3515,22 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
         const std::vector<unsigned char> registered = StakeRegistry::GetInstance().GetBls(share.pubkey);
         if (registered.empty() || registered != share.bls_pubkey) return PosGossipAction::Ignore;
         pop_known = true;
+    }
+    // Test only (-posroundtestrelabel): the share of another staker registered
+    // with one of this producer's BLS keys, re-sent under this producer's key.
+    if (m_test_relabel && g_pos_public_committee) {
+        const CBlockIndex* tip = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Tip());
+        for (const CKey& k : Keys()) {
+            const CPubKey pub = k.GetPubKey();
+            if (pub == share.pubkey || StakeRegistry::GetInstance().GetBls(pub) != share.bls_pubkey || !tip) continue;
+            PosShare copy = share;
+            copy.pubkey = pub;
+            const uint256 seed = PosSeedForChild(tip);
+            const auto proof = VrfProve(k, Span<const unsigned char>(seed.begin(), 32));
+            if (!proof) continue;
+            copy.vrf_proof = *proof;
+            if (m_relabelled.insert(SerializeHash(copy)).second) FloodShare(copy);
+        }
     }
     // Classify the share BEFORE any pairing: for the proposal we are backing
     // this round, for some other known candidate (a different round's leader —

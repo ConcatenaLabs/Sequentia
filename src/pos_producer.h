@@ -423,6 +423,15 @@ private:
     //! share before handling it, to stop a node with its message handler inside
     //! the producer. Always 0 on a real node.
     int64_t m_debug_share_delay_ms{0};
+    // Test-only round faults (refused on the named networks): each makes this
+    // producer misbehave only as a dishonest member could.
+    int64_t m_test_late_prevote_ms{0};                   //!< -posroundtestlateprevotems
+    bool m_test_split_nomination{false};                 //!< -posroundtestsplitnomination
+    int m_test_future_flood{0};                          //!< -posroundtestfutureflood
+    bool m_test_relabel{false};                          //!< -posroundtestrelabel
+    std::vector<std::pair<int64_t, PosVote>> m_late_votes; //!< own prevotes held back: (send at, vote)
+    std::set<std::tuple<int, uint256, uint32_t>> m_flooded; //!< rounds the future flood was sent in
+    std::set<uint256> m_relabelled;                      //!< votes and shares already re-sent
 
     //! One round candidate: a validated proposal and its leader's VRF.
     struct RoundCandidate {
