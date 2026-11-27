@@ -1417,8 +1417,10 @@ struct PosRoundCommitteeRecord {
 void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record);
 std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent);
 /** Prune (`escape_held_at(h)`: the active block at h is held with the escape
- *  form) and save, if anything changed. Called with the block index's flush. */
-void PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at);
+ *  form) and save, if anything changed. Called with the block index's flush;
+ *  false when the file could not be written (the entries stay to be written
+ *  again, and the flush fails with it). */
+[[nodiscard]] bool PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at);
 size_t PosRoundCommitteesCount();
 void PosRoundCommitteesResetForTesting();
 /** A quorum certificate offered for a block held with the escape form, checked

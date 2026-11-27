@@ -695,7 +695,7 @@ BOOST_AUTO_TEST_CASE(round_adoption_judged_by_recorded_committee)
     BOOST_CHECK(!PosRoundCommitteeOf(parent));
     for (int sibling = 0; sibling < 50; ++sibling) PosRecordRoundCommittee(at_parent);
     BOOST_CHECK_EQUAL(PosRoundCommitteesCount(), 1u);
-    PosRoundCommitteesFlush(-1, nullptr);
+    BOOST_CHECK(PosRoundCommitteesFlush(-1, nullptr));
     PosRoundCommitteesResetForTesting();
     const std::optional<PosRoundCommitteeRecord> back = PosRoundCommitteeOf(parent);
     BOOST_REQUIRE(back);
@@ -709,11 +709,11 @@ BOOST_AUTO_TEST_CASE(round_adoption_judged_by_recorded_committee)
     BOOST_CHECK(!PosRoundCommitteeOf(other.parent));
     BOOST_CHECK(PosRoundCommitteeOf(parent));
     // Final, with the active child held with the escape form: kept; without: gone.
-    PosRoundCommitteesFlush(at_parent.height, [&](int h) { return h == at_parent.height; });
+    BOOST_CHECK(PosRoundCommitteesFlush(at_parent.height, [&](int h) { return h == at_parent.height; }));
     BOOST_CHECK(PosRoundCommitteeOf(parent));
-    PosRoundCommitteesFlush(at_parent.height - 1, nullptr);
+    BOOST_CHECK(PosRoundCommitteesFlush(at_parent.height - 1, nullptr));
     BOOST_CHECK(PosRoundCommitteeOf(parent)); // not final yet
-    PosRoundCommitteesFlush(at_parent.height, nullptr);
+    BOOST_CHECK(PosRoundCommitteesFlush(at_parent.height, nullptr));
     BOOST_CHECK(!PosRoundCommitteeOf(parent));
     // The outer bound, with nothing final.
     PosRecordRoundCommittee(at_parent);
@@ -721,10 +721,26 @@ BOOST_AUTO_TEST_CASE(round_adoption_judged_by_recorded_committee)
     far.parent = Bytes(0x55);
     far.height = at_parent.height + 1441;
     PosRecordRoundCommittee(far);
-    PosRoundCommitteesFlush(-1, nullptr);
+    BOOST_CHECK(PosRoundCommitteesFlush(-1, nullptr));
     BOOST_CHECK(!PosRoundCommitteeOf(parent));
     BOOST_CHECK(PosRoundCommitteeOf(far.parent));
-    PosRoundCommitteesFlush(far.height, nullptr);
+    BOOST_CHECK(PosRoundCommitteesFlush(far.height, nullptr));
+    // G4: a save that cannot be written fails the flush, and the entry stays
+    // to be written by the next one (here the temporary file's name is taken
+    // by a directory).
+    PosRecordRoundCommittee(at_parent);
+    const fs::path blocker = gArgs.GetDataDirNet() / "posroundcommittees.dat.new";
+    fs::create_directories(blocker);
+    BOOST_CHECK(!PosRoundCommitteesFlush(-1, nullptr));
+    PosRoundCommitteesResetForTesting(); // a crash: the entry was never saved
+    BOOST_CHECK(!PosRoundCommitteeOf(at_parent.parent));
+    PosRecordRoundCommittee(at_parent);
+    BOOST_CHECK(!PosRoundCommitteesFlush(-1, nullptr));
+    fs::remove_all(blocker);
+    BOOST_CHECK(PosRoundCommitteesFlush(-1, nullptr)); // still dirty: written now
+    PosRoundCommitteesResetForTesting();
+    BOOST_CHECK(PosRoundCommitteeOf(at_parent.parent));
+    BOOST_CHECK(PosRoundCommitteesFlush(at_parent.height + 2000, nullptr));
     PosRoundCommitteesResetForTesting();
 }
 

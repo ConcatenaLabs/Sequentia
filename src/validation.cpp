@@ -3099,28 +3099,35 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
     }
 }
 
-void SaveRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
+//! Written whole under a temporary name, synced, renamed into place and the
+//! directory synced, as durable as the block index it is saved with.
+[[nodiscard]] bool SaveRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
 {
     const fs::path path = RoundCommitteesPath();
     const fs::path tmp = path + ".new";
     FILE* f = fsbridge::fopen(tmp, "wb");
     if (!f) {
         LogPrintf("PoS: cannot write %s\n", fs::PathToString(tmp));
-        return;
+        return false;
     }
     CAutoFile file(f, SER_DISK, CLIENT_VERSION);
     try {
         file << *g_round_committees;
     } catch (const std::exception& e) {
         LogPrintf("PoS: cannot write %s (%s)\n", fs::PathToString(tmp), e.what());
-        return;
+        return false;
     }
     if (!FileCommit(file.Get())) {
         LogPrintf("PoS: cannot sync %s\n", fs::PathToString(tmp));
-        return;
+        return false;
     }
     file.fclose();
-    if (!RenameOver(tmp, path)) LogPrintf("PoS: cannot rename %s\n", fs::PathToString(tmp));
+    if (!RenameOver(tmp, path)) {
+        LogPrintf("PoS: cannot rename %s\n", fs::PathToString(tmp));
+        return false;
+    }
+    DirectoryCommit(path.parent_path());
+    return true;
 }
 } // namespace
 
@@ -3162,10 +3169,10 @@ std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent
     return it->second;
 }
 
-void PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at)
+bool PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at)
 {
     LOCK(g_round_committees_mutex);
-    if (!g_round_committees) return;
+    if (!g_round_committees) return true;
     auto& m = *g_round_committees;
     int top = 0;
     for (const auto& [parent, r] : m) top = std::max(top, r.height);
@@ -3183,9 +3190,10 @@ void PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& e
         }
     }
     if (g_round_committees_dirty) {
-        SaveRoundCommittees();
+        if (!SaveRoundCommittees()) return false; // still dirty: the next flush writes it again
         g_round_committees_dirty = false;
     }
+    return true;
 }
 
 size_t PosRoundCommitteesCount()
@@ -4899,10 +4907,12 @@ bool CChainState::FlushStateToDisk(
                     if (!final_hash.IsNull()) {
                         if (const CBlockIndex* f = m_blockman.LookupBlockIndex(final_hash)) final_height = f->nHeight;
                     }
-                    PosRoundCommitteesFlush(final_height, [&](int h) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
-                        const CBlockIndex* c = m_chain[h];
-                        return c && (c->nStatus & BLOCK_POS_CERT_DECIDED) && !(c->nStatus & BLOCK_POS_CERTIFIED);
-                    });
+                    if (!PosRoundCommitteesFlush(final_height, [&](int h) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                            const CBlockIndex* c = m_chain[h];
+                            return c && (c->nStatus & BLOCK_POS_CERT_DECIDED) && !(c->nStatus & BLOCK_POS_CERTIFIED);
+                        })) {
+                        return AbortNode(state, "Failed to write the round committees (posroundcommittees.dat)");
+                    }
                 }
                 // SEQUENTIA: the finalized point goes to disk after the block
                 // index entry it names, so a restart restores exactly it.
