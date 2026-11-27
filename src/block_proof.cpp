@@ -113,7 +113,9 @@ static bool CheckProofGeneric(const CBlockHeader& block, const uint32_t max_bloc
 
 bool PosRoundLeaderSigCanonical(const std::vector<unsigned char>& sig)
 {
-    return CheckSignatureEncoding(sig, SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S | SCRIPT_NO_SIGHASH_BYTE, nullptr);
+    // The one encoding of a leader's signature, as the proposal path checks it
+    // (P7): one helper, so the round forms and gossip never disagree.
+    return IsStrictLowSEcdsaSignature(sig);
 }
 
 bool PosRoundLeaderSigRefused(const CBlockHeader& block, const Consensus::Params& params)
