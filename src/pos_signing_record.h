@@ -377,6 +377,18 @@ struct PosLockAnswer {
  *  yet. */
 PosLockAnswer PosRoundLockAllows(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate);
 
+/** For the round engine: the anchor relation as the signing check reads it
+ *  (the installed ancestor reader; UNKNOWN without one). */
+PosAnchorRelate PosSigningAnchorRelate();
+/** For the round engine: what the record says of `key` at (`height`,
+ *  `parent`): its precommits there (block, anchor, round), and the blocks it
+ *  signed at `height` (precommitted or escape-signed, any parent) with what the
+ *  daemon says of their anchors now. The caller adds the polkas it holds. Takes
+ *  the record's lock, then asks the judge with no lock held. */
+PosLockState PosSigningRoundLockState(const CPubKey& key, int height, const uint256& parent);
+/** Whether `key` recorded a prevote (or a precommit) at (height, parent, round). */
+bool PosSigningRoundRecorded(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round);
+
 /** Whether a member may precommit `v` in round `r`: it holds a polka of round r
  *  for v (never an older one), and the lock allows v in round r as for a prevote
  *  (the lock is checked for the precommit as well). */

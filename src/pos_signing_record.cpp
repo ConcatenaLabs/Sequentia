@@ -934,6 +934,64 @@ PosAnchorRelation PosAnchorsRelate(const PosAnchorAncestorReader& reader, uint32
     return *at == (a_higher ? b : a) ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::INCOMPARABLE;
 }
 
+PosAnchorRelate PosSigningAnchorRelate()
+{
+    PosAnchorAncestorReader reader;
+    {
+        LOCK(g_mutex);
+        reader = g_ancestor;
+    }
+    return [reader](uint32_t a_height, const uint256& a, uint32_t b_height, const uint256& b) {
+        if (!reader) return a_height == b_height && a == b ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::UNKNOWN;
+        return PosAnchorsRelate(reader, a_height, a, b_height, b);
+    };
+}
+
+PosLockState PosSigningRoundLockState(const CPubKey& key, int height, const uint256& parent)
+{
+    PosLockState st;
+    std::vector<std::pair<uint256, std::pair<uint32_t, uint256>>> signed_blocks;
+    PosAnchorJudge judge;
+    {
+        LOCK(g_mutex);
+        judge = g_judge;
+        for (const Stored& s : g_entries) {
+            const PosSigningEntry& e = s.entry;
+            if (s.dropped || e.height != height) continue;
+            if (std::find(e.signers.begin(), e.signers.end(), key) == e.signers.end()) continue;
+            if (e.kind == (uint8_t)PosSignKind::PRECOMMIT && e.parent_hash == parent) {
+                st.precommits.push_back(PosRoundBlock{e.block_hash, e.anchor_height, e.anchor_hash, e.round});
+            }
+            if (e.kind == (uint8_t)PosSignKind::PRECOMMIT || e.kind == (uint8_t)PosSignKind::ESCAPE_SIG) {
+                signed_blocks.push_back({e.block_hash, {e.anchor_height, e.anchor_hash}});
+            }
+        }
+    }
+    std::vector<std::pair<uint32_t, uint256>> anchors;
+    for (const auto& [block, anchor] : signed_blocks) anchors.push_back(anchor);
+    std::optional<std::vector<PosAnchorStanding>> standings;
+    if (judge && !anchors.empty()) standings = judge(anchors);
+    for (size_t i = 0; i < signed_blocks.size(); ++i) {
+        // A judge that answers nothing: the node does not watch Bitcoin
+        // (-validateanchor=0), and follows plain fork choice; its anchors are
+        // not "undecided" (the daemon's own UNDECIDED answers are).
+        const PosAnchorStanding standing = standings && i < standings->size() ? (*standings)[i] : PosAnchorStanding::STANDS;
+        st.signed_at_height.emplace_back(signed_blocks[i].first, standing);
+    }
+    return st;
+}
+
+bool PosSigningRoundRecorded(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round)
+{
+    LOCK(g_mutex);
+    for (const Stored& s : g_entries) {
+        const PosSigningEntry& e = s.entry;
+        if (s.dropped || e.kind != kind || e.height != height || e.parent_hash != parent || e.round != round) continue;
+        if (std::find(e.signers.begin(), e.signers.end(), key) != e.signers.end()) return true;
+    }
+    return false;
+}
+
 PosLockAnswer PosRoundLockAllows(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate)
 {
     PosLockAnswer out;

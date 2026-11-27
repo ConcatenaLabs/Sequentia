@@ -255,6 +255,16 @@ private:
     //! the committee converges on the next-lowest-VRF leader (paper P6 §9).
     //! Returns the poll interval (short while a round is in progress).
     int64_t DriveRound();
+    //! SEQUENTIA, from the round-certificate height: this node's part in the
+    //! rounds (pos_round_engine.h): prevote, precommit, nominate, assemble.
+    //! Returns how long to sleep (ms).
+    int64_t DriveRoundEngine(const CBlockIndex* tip);
+    //! Whether `block` (a candidate at the tip's child) is valid on this
+    //! node's view; cached per (tip, block). m_gossip_mutex not held.
+    bool RoundBlockValid(const CBlock& block);
+    std::map<std::pair<uint256, uint256>, bool> m_round_valid; //!< (tip, block) -> valid
+    std::set<uint256> m_round_assembled;                      //!< blocks this node assembled a certificate for
+    std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here
     //! Record a proposal as a round candidate (resetting on a new height). The
     //! first block seen from a given leader wins, so an equivocating leader's
     //! later blocks are dropped. m_gossip_mutex held.
