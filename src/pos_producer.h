@@ -23,6 +23,7 @@
 
 #include <key.h>
 #include <primitives/block.h>
+#include <pos_round_nominate.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <serialize.h>
@@ -265,6 +266,9 @@ private:
     std::map<std::tuple<uint256, uint256, uint256>, bool> m_round_valid; //!< (tip, block, Bitcoin tip seen) -> valid
     std::set<uint256> m_round_assembled;                      //!< blocks this node assembled a certificate for
     std::map<uint256, int64_t> m_round_assembly_tried;        //!< block -> when an assembly of it was last refused
+    std::map<std::pair<int, uint256>, uint32_t> m_escape_seen;   //!< (h, p) -> round the Bitcoin condition was first seen in
+    std::map<std::pair<int, uint256>, uint32_t> m_escape_resume; //!< (h, p) -> round the rounds resume at, once withdrawn
+    std::map<uint256, int> m_escape_assembled;                   //!< block -> seats of the escape certificate assembled here
     std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here
     std::tuple<int, uint32_t, int> m_round_logged{-1, 0, 0}; //!< the last (height, round, step) logged
     //! Record a proposal as a round candidate (resetting on a new height). The
@@ -404,6 +408,14 @@ private:
     std::mutex m_gossip_mutex;
     int m_round_height{0};                             //!< height we are running rounds for
     std::map<CPubKey, RoundCandidate> m_candidates;    //!< leader -> its validated proposal this round
+    //! From the round-certificate height (§6): proposals per (leader, anchor),
+    //! by block hash, with their leader; the store bounds them per leader.
+    std::map<uint256, std::pair<CPubKey, RoundCandidate>> m_round_candidates;
+    PosProposalStore m_round_store;
+    //! This node's own round proposals by (height, parent, anchor): re-sent
+    //! when its daemon returns to an anchor it already proposed on.
+    std::map<std::tuple<int, uint256, uint256>, std::shared_ptr<const CBlock>> m_own_round_proposals;
+    uint256 m_round_proposed_tip; //!< the daemon's tip when this node last proposed at a round height
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
     //! Leaders whose proposal this height could not be validated YET because
     //! its anchor is not (yet) on this node's view of the parent chain

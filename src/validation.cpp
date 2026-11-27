@@ -3124,6 +3124,24 @@ void SaveRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
 }
 } // namespace
 
+namespace {
+std::atomic<int64_t> g_pos_escape_deferred{0}; //!< the earliest deferred escape stamp, 0: none
+} // namespace
+
+void PosNoteEscapeDeferred(int64_t stamp)
+{
+    int64_t cur = g_pos_escape_deferred.load();
+    while ((cur == 0 || stamp < cur) && !g_pos_escape_deferred.compare_exchange_weak(cur, stamp)) {}
+}
+
+bool PosEscapeDeferredMatured(int64_t now)
+{
+    const int64_t note = g_pos_escape_deferred.load();
+    if (note == 0 || now < note - POS_PARENT_AHEAD_SLACK_SECONDS) return false;
+    int64_t expected = note;
+    return g_pos_escape_deferred.compare_exchange_strong(expected, 0);
+}
+
 void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
 {
     LOCK(g_round_committees_mutex);
@@ -8121,6 +8139,21 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
                 m_blockman.m_dirty_blockindex.insert(pindex);
             }
             return error("%s: %s", __func__, state.ToString());
+        }
+    }
+
+    // SEQUENTIA, from the round-certificate height (A.38): an escape-form block
+    // stamped more than 5 s ahead of this node's clock is deferred, not
+    // followed. Its certificate has verified above (the parent is the tip), so
+    // only now is its stamp noted; it is asked for again when it matures. Soft:
+    // not marked failed, the peer not punished.
+    if (g_con_pos && g_pos_public_committee && pindex->pprev == m_chain.Tip() && PosRoundCertsAt(pindex->nHeight)) {
+        const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(block.proof.solution);
+        const int64_t now = GetTime<std::chrono::seconds>().count();
+        if (cert && cert->form == PosRoundCertForm::ESCAPE && block.GetBlockTime() > now + POS_PARENT_AHEAD_SLACK_SECONDS) {
+            PosNoteEscapeDeferred(block.GetBlockTime());
+            return state.Invalid(BlockValidationResult::BLOCK_TIME_FUTURE, "time-too-new",
+                                 "an escape block stamped ahead of this node's clock, deferred until it matures");
         }
     }
 

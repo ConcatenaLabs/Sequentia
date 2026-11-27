@@ -64,3 +64,33 @@ std::optional<PosRoundCert> PosRoundAssemble(const PosRoundCommitteeView& view, 
     cert.agg_sig = *agg;
     return cert;
 }
+
+std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& view, const std::vector<PosVote>& valves,
+                                                   const uint256& block, const std::vector<unsigned char>& leader_sig)
+{
+    PosRoundCert cert;
+    cert.form = PosRoundCertForm::ESCAPE;
+    cert.leader_sig = leader_sig;
+    cert.bitfield = PosRoundBitfield(view.bls.size());
+    std::vector<std::vector<unsigned char>> sigs;
+    for (const PosVote& v : valves) {
+        if (v.kind != PosVoteKind::VALVE || v.block != block || v.member >= view.bls.size()) continue;
+        const std::optional<size_t> holder = view.CanonicalHolder(view.bls[v.member]);
+        if (!holder || PosBitfieldTest(cert.bitfield, *holder)) continue;
+        PosBitfieldSet(cert.bitfield, *holder);
+        cert.seats += view.seats[*holder];
+        sigs.push_back(v.sig);
+    }
+    if (sigs.empty()) return std::nullopt;
+    const std::optional<std::vector<unsigned char>> agg = BlsAggregate(sigs);
+    if (!agg) return std::nullopt;
+    cert.agg_sig = *agg;
+    return cert;
+}
+
+bool PosRoundStopped(std::optional<uint32_t> seen_in, uint32_t round)
+{
+    // Strictly after: seen in round s, the stop starts at round s + 1, so round
+    // 0 runs even for a member that sees the condition on entering the height.
+    return seen_in.has_value() && round > *seen_in;
+}

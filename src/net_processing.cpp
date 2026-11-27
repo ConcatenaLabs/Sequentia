@@ -5326,6 +5326,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         // since moved (anchor.h, NoteAnchorDeferredBlock). Ask the peer for the
         // headers past our best one, so the block is taken now rather than at
         // the next announcement. A block still unverifiable is left aside again.
+        // An escape block deferred for its stamp (A.38) matured: ask again.
+        if (PosEscapeDeferredMatured(GetTime<std::chrono::seconds>().count())) ++g_anchor_refetch_epoch;
         const uint64_t anchor_refetch = g_anchor_refetch_epoch.load();
         if (peer->m_anchor_refetch_seen != anchor_refetch) {
             peer->m_anchor_refetch_seen = anchor_refetch;

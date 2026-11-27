@@ -41,6 +41,7 @@ tip is the block's parent (its registry is then the parent's state).
 from decimal import Decimal
 import os
 import shutil
+import struct
 import time
 
 from test_framework.authproxy import JSONRPCException
@@ -377,6 +378,12 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         relay.sync_with_ping()
         assert_equal(held.getblockheader(e, False), garbage.hex())
         held.disconnect_p2ps()
+        # A.38: an escape-form block stamped more than 5 s ahead of the node's
+        # clock is deferred, soft (time-too-new), and taken once it matures.
+        stamp = struct.unpack("<I", bytes.fromhex(esc_e["header"])[68:72])[0]
+        if stamp > time.time() + 6:
+            assert_equal(held.submitblock(esc_e["hex"]), "time-too-new")
+            time.sleep(max(0, stamp - time.time() - 4))
         assert_equal(held.submitblock(esc_e["hex"]), None)
         assert_equal(held.getbestblockhash(), e)
         assert held.getblockheader(e)["anchorheight"] >= b_anchor + 3, "not valve-eligible"

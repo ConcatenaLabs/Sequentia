@@ -306,6 +306,14 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
  *  parent chain daemon could not yet vouch for their anchor. net_processing
  *  sends every peer one getheaders per bump. */
 extern std::atomic<uint64_t> g_anchor_refetch_epoch;
+/** SEQUENTIA, from the round-certificate height (A.38): an escape-form block
+ *  stamped more than POS_PARENT_AHEAD_SLACK_SECONDS ahead of this node's clock
+ *  is `time-too-new`, soft. Its stamp is noted, one value (the earliest), only
+ *  once its escape certificate has verified; when the clock passes it minus
+ *  5 s, every peer is asked for headers again (g_anchor_refetch_epoch). */
+void PosNoteEscapeDeferred(int64_t stamp);
+/** Whether a noted escape block has matured by `now` (and the note cleared). */
+bool PosEscapeDeferredMatured(int64_t now);
 
 /** Immediate-finality state, for getposfinality. */
 struct PosFinalityInfo {

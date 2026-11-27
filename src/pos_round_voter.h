@@ -54,4 +54,18 @@ std::optional<PosRoundCert> PosRoundAssemble(const PosRoundCommitteeView& view, 
                                              uint32_t round, const uint256& block, const std::vector<unsigned char>& leader_sig,
                                              int quorum);
 
+/** The escape certificate of `block` from the escape signatures held: every
+ *  one for that block, each BLS key's canonical holder's bit once; nullopt
+ *  with none. One seat suffices: it is valid only for a valve-eligible block,
+ *  which consensus checks. */
+std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& view, const std::vector<PosVote>& valves,
+                                                   const uint256& block, const std::vector<unsigned char>& leader_sig);
+
+/** Where a member stands with the escape at (h, p) (§8): it stops voting from
+ *  the first round boundary strictly after the Bitcoin condition holds on its
+ *  view (so round 0 always runs), and resumes at the next boundary while the
+ *  condition does not hold. `seen_in` is the round the condition was first
+ *  seen in (nullopt: not holding now). */
+bool PosRoundStopped(std::optional<uint32_t> seen_in, uint32_t round);
+
 #endif // BITCOIN_POS_ROUND_VOTER_H
