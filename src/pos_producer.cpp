@@ -2098,7 +2098,10 @@ bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
     // A damaged record entry is to count here too, as a precommit on an unknown
     // block at each height it covers: the recovery package's, through
     // PosSigningBoundAt (pos_signing_record.cpp, ReportDamaged).
-    const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(), probe, now_ms);
+    // The share-lock's escape (a query and a silent round) frees nothing here:
+    // §12 names the arm's releases in full, all keyed on the parent chain.
+    const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(), probe, now_ms,
+                                                                 /*escape_frees=*/false);
     if (!rival) return false;
     // The releases (PosRoundArmHolds): the parent final here; its escaping-stall
     // evidence (its anchor three Bitcoin blocks and 600 s of median time past

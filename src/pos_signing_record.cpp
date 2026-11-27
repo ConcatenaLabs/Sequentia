@@ -94,6 +94,8 @@ struct Held {
     bool escaped{false};         //!< the round passed with no certificate while its anchor stood
     uint64_t escaped_revivals{0}; //!< PosIndexState::revivals when it escaped
     bool certified{false};       //!< this node holds a verified full certificate for it
+    bool escape_signed{false};   //!< this member's escape signature is on it (§8: it binds every vote at its height)
+    bool precommitted{false};    //!< this member precommitted it
     std::string state{"not judged"};
 };
 
@@ -134,7 +136,7 @@ void NoteRound(int height, const uint256& parent, uint32_t round) EXCLUSIVE_LOCK
 //! The same package holds the entry for today's cross-height rules (§12): at
 //! every covered height and parent it counts as a precommit and an escape
 //! signature on an unknown block, in the signing check across parents
-//! (RunCheck, beside the round_vote skip) and for the second arm at the height
+//! (RunCheck, beside the round votes' rules) and for the second arm at the height
 //! above (PosSigningBoundAt), so the arm binds at the height above the mark.
 void ReportDamaged(PosSigningDamage d) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
@@ -314,7 +316,10 @@ void HoldEntry(const PosSigningEntry& e, bool from_disk) EXCLUSIVE_LOCKS_REQUIRE
     // A legacy share for a block at a round-certificate height counts nowhere
     // (§14): the rounds alone certify there.
     if (e.kind == (uint8_t)PosSignKind::SHARE && PosRoundCertsApply(g_genesis, e.height)) return;
-    HeldFor(e.block_hash, e.height, e.parent_hash, e.anchor_height, e.anchor_hash, from_disk).signed_here = true;
+    Held& h = HeldFor(e.block_hash, e.height, e.parent_hash, e.anchor_height, e.anchor_hash, from_disk);
+    h.signed_here = true;
+    if (e.kind == (uint8_t)PosSignKind::ESCAPE_SIG) h.escape_signed = true;
+    if (e.kind == (uint8_t)PosSignKind::PRECOMMIT) h.precommitted = true;
 }
 
 //! Whether a block anchored at `anchor_height` at `height` is past the window
@@ -632,14 +637,18 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
     // height is decided, and a proposal there is a leader's signature on a
     // rival of a certified block.
     const bool proposal = entry.kind == (uint8_t)PosSignKind::PROPOSAL;
-    // A prevote and a leader's stored proposal bind nothing either (neither
-    // certifies anything), and are refused only by a certified block (§12).
-    const bool certified_only = proposal || entry.kind == (uint8_t)PosSignKind::PREVOTE ||
-                                entry.kind == (uint8_t)PosSignKind::STORED_PROPOSAL;
-    // A vote at (height, parent): within one parent the lock and the escape's
-    // binding decide (§7, §8), so only blocks on other parents, and certified
-    // blocks on any, are judged here, as today's share-lock judges them.
-    const bool round_vote = PosSigningRoundKind(entry.kind);
+    // A leader's stored proposal binds nothing either, and is refused only by a
+    // certified block (§12).
+    const bool certified_only = proposal || entry.kind == (uint8_t)PosSignKind::STORED_PROPOSAL;
+    // The round votes (§8, §12), each held block judged as today's share-lock
+    // judges a share, with its query and silent round:
+    //  - an escape signature binds every later prevote, precommit and escape
+    //    signature at its height, on any parent;
+    //  - a precommit binds an escape signature on any parent, and a precommit
+    //    on another parent (within its own parent the lock decides, §7);
+    //  - a prevote is bound only by an escape signature or a certified block.
+    const bool prevote = entry.kind == (uint8_t)PosSignKind::PREVOTE;
+    const bool precommit = entry.kind == (uint8_t)PosSignKind::PRECOMMIT;
     const bool bare = entry.height < 0;
     // The check a producer runs before it has built its proposal names no
     // block: what it could conflict with is judged when the proposal is made.
@@ -676,7 +685,8 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
                 for (const auto& [hash, h] : at->second) {
                     if (hash == entry.block_hash) continue;
                     if (certified_only && !h.certified) continue;
-                    if (round_vote && !h.certified && h.parent == entry.parent_hash) continue;
+                    if (prevote && !h.certified && !h.escape_signed) continue;
+                    if (precommit && !h.certified && !h.escape_signed && h.parent == entry.parent_hash) continue;
                     held.emplace_back(hash, h);
                 }
             }
@@ -1591,7 +1601,8 @@ bool PosSigningGate::Record()
     return ok;
 }
 
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms)
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms,
+                                               bool escape_frees)
 {
     PosAnchorJudge judge;
     PosAnchorAncestorReader ancestor;
@@ -1640,7 +1651,10 @@ std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except
             // Replaced, but the block to sign could stand on its history: it
             // binds that block as any held block does, and says so.
             if (v.anchor == PosAnchorStanding::GONE) h.state = "anchor gone, binds a block on its history";
-            if (EscapeHolds(h, v) && v.anchor == PosAnchorStanding::STANDS) continue;
+            // The share-lock's timed release (a query and a silent round) frees
+            // today's arm; the round arm is keyed on the parent chain alone
+            // (§12), so for it the escape frees nothing.
+            if (escape_frees && EscapeHolds(h, v) && v.anchor == PosAnchorStanding::STANDS) continue;
             if (h.escaped && !EscapeHolds(h, v)) {
                 h.escaped = false;
                 h.grace_start_ms = 0;

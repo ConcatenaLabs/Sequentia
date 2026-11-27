@@ -158,10 +158,14 @@ PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int he
  *  precommit and an escape signature hold their height like a share (§12):
  *  across parents at that height (the signing check, with its query and its
  *  silent round) and for the second arm at the next height
- *  (PosSigningBoundAt). Within one parent the lock (PosRoundLockAllows) and the
- *  escape's binding decide instead, so the check skips a block on the vote's
- *  own parent unless it is certified. A prevote and a stored proposal bind
- *  nothing, and only a certified block refuses them. */
+ *  (PosSigningBoundAt). An escape signature binds as today's share (§8): no
+ *  prevote, precommit or escape signature at its height, on any parent, until
+ *  its block's certificate was asked for and one round passed with none, or its
+ *  anchor is replaced. A precommit binds an escape signature the same way on
+ *  any parent (§8, "today's release from X"); a precommit on its own parent is
+ *  the lock's business (PosRoundLockAllows), not the check's. A prevote and a
+ *  stored proposal bind nothing; a prevote is refused only by an escape
+ *  signature or a certified block, a stored proposal only by a certified block. */
 PosSigningEntry PosSigningRoundEntryFor(PosSignKind kind, int height, const uint256& parent, uint32_t round,
                                         const uint256& block, uint32_t anchor_height, const uint256& anchor_hash,
                                         const CPubKey& key);
@@ -440,14 +444,18 @@ PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t now_ms, in
  *  undecided and it has not escaped, or its anchor was replaced and `to_sign`
  *  can still stand on a Bitcoin history where it stands (the same test as at
  *  its own height). Starts its grace and its certificate query when they have
- *  not started. For the producer's ancestry arm. */
+ *  not started. For the producer's ancestry arm. `escape_frees`: whether the
+ *  share-lock's timed release (a query and a silent round) frees it, as for
+ *  today's arm below the round height; the round arm passes false, its
+ *  releases being keyed on the parent chain alone (§12). */
 struct PosBoundBlock {
     uint256 hash;
     int64_t grace_start_ms{0};
     bool undecided{false};
     bool certified{false};
 };
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms);
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms,
+                                               bool escape_frees = true);
 
 /** Whether this node signed a block at `height` whose anchor has not been
  *  replaced (escaped or not): it then never produces alone there. */
