@@ -1224,7 +1224,15 @@ int64_t PosProducer::Step()
             best_slot = slot;
         }
     }
-    if (best_idx < 0) return POS_PRODUCER_POLL_MS; // none of our keys is an eligible staker
+    if (best_idx < 0) {
+        // None of our keys is an eligible staker. From the round-certificate
+        // height any node assembles (A.19): the round step still runs, and with
+        // no seat of its own it only assembles certificates from what it holds.
+        if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, tip->nHeight + 1)) {
+            return std::min<int64_t>(DriveRoundEngine(tip), POS_PRODUCER_POLL_MS);
+        }
+        return POS_PRODUCER_POLL_MS;
+    }
 
     const int quorum = PosSlotQuorumAt(registry, tip->nHeight + 1);
     // The quorum is in seats under the public committee: weigh our own keys so.
