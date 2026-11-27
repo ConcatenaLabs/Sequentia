@@ -1289,6 +1289,15 @@ void PeerManagerImpl::ReattemptInitialBroadcast(CScheduler& scheduler)
     scheduler.scheduleFromNow([&] { ReattemptInitialBroadcast(scheduler); }, delta);
 }
 
+namespace {
+//! Connections with no address key (local, onion, non-routable) that relayed a
+//! valid committee message: known for that connection's life, until a bad
+//! signature on it.
+Mutex g_pos_known_connections_mutex;
+std::set<NodeId> g_pos_known_connections GUARDED_BY(g_pos_known_connections_mutex);
+
+} // namespace
+
 void PeerManagerImpl::FinalizeNode(const CNode& node)
 {
     NodeId nodeid = node.GetId();
@@ -1354,6 +1363,10 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     }
     // SEQUENTIA: the round engine's state for the peer ends with it.
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->RoundEngine().ForgetPeer(nodeid);
+    {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.erase(nodeid);
+    }
     LogPrint(BCLog::NET, "Cleared nodestate for peer=%d\n", nodeid);
 }
 
@@ -2704,7 +2717,11 @@ std::optional<std::string> PosAddressOf(const CNode& node) { return PosRoundAddr
 bool PosKnownCommitteeAddress(const CNode& node)
 {
     const std::optional<std::string> addr = PosAddressOf(node);
-    if (!addr) return node.IsManualConn();
+    if (!addr) {
+        if (node.IsManualConn()) return true;
+        LOCK(g_pos_known_connections_mutex);
+        return g_pos_known_connections.count(node.GetId()) > 0;
+    }
     LOCK(g_pos_committee_addrs_mutex);
     return PosCommitteeAddressBook::KnownPeer(node.IsManualConn(), g_pos_committee_addrs, *addr, PosSteadySeconds());
 }
@@ -2712,7 +2729,11 @@ bool PosKnownCommitteeAddress(const CNode& node)
 void PosNoteCommitteeAddress(const CNode& node)
 {
     const std::optional<std::string> addr = PosAddressOf(node);
-    if (!addr) return;
+    if (!addr) {
+        LOCK(g_pos_known_connections_mutex);
+        if (g_pos_known_connections.size() < 4096) g_pos_known_connections.insert(node.GetId());
+        return;
+    }
     LOCK(g_pos_committee_addrs_mutex);
     g_pos_committee_addrs.Note(*addr, PosSteadySeconds());
 }
@@ -2721,7 +2742,11 @@ void PosNoteCommitteeAddress(const CNode& node)
 void PosDemoteCommitteeAddress(const CNode& node)
 {
     const std::optional<std::string> addr = PosAddressOf(node);
-    if (!addr) return;
+    if (!addr) {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.erase(node.GetId());
+        return;
+    }
     LOCK(g_pos_committee_addrs_mutex);
     g_pos_committee_addrs.Demote(*addr, PosSteadySeconds());
 }
