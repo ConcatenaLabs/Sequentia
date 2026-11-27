@@ -2093,15 +2093,13 @@ bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
     // block whose anchor Bitcoin replaced frees the member for a parent that
     // cannot share a Bitcoin history with it (R1's tests), judged by the
     // parent's anchor, which every block built on it extends.
-    const PosSigningEntry probe = PosSigningRoundEntryFor(PosSignKind::PRECOMMIT, tip->nHeight + 1, tip->GetBlockHash(), 0,
-                                                          tip->GetBlockHash(), tip->m_anchor_height, tip->m_anchor_hash, CPubKey());
     // A damaged record entry is to count here too, as a precommit on an unknown
     // block at each height it covers: the recovery package's, through
-    // PosSigningBoundAt (pos_signing_record.cpp, ReportDamaged).
-    // The share-lock's escape (a query and a silent round) frees nothing here:
-    // §12 names the arm's releases in full, all keyed on the parent chain.
-    const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(), probe, now_ms,
-                                                                 /*escape_frees=*/false);
+    // PosSigningBoundAt (pos_signing_record.cpp, ReportDamaged). The
+    // share-lock's escape (a query and a silent round) frees nothing here: §12
+    // names the arm's releases in full, all keyed on the parent chain.
+    const std::optional<PosBoundBlock> rival = PosSigningRoundArmBound(tip->nHeight, tip->GetBlockHash(), tip->m_anchor_height,
+                                                                       tip->m_anchor_hash, now_ms);
     if (!rival) return false;
     // The releases (PosRoundArmHolds): the parent final here; its escaping-stall
     // evidence (its anchor three Bitcoin blocks and 600 s of median time past

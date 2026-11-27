@@ -1912,3 +1912,12 @@ void PosSigningRecordResetForTesting()
     g_damage.clear();
     g_high_round.clear();
 }
+
+std::optional<PosBoundBlock> PosSigningRoundArmBound(int parent_height, const uint256& parent, uint32_t anchor_height,
+                                                     const uint256& anchor_hash, int64_t now_ms)
+{
+    // Judged by the parent's anchor, which every block built on it extends.
+    const PosSigningEntry probe = PosSigningRoundEntryFor(PosSignKind::PRECOMMIT, parent_height + 1, parent, 0, parent,
+                                                          anchor_height, anchor_hash, CPubKey());
+    return PosSigningBoundAt(parent_height, parent, probe, now_ms, /*escape_frees=*/false);
+}

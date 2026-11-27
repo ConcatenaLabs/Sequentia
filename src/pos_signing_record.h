@@ -457,6 +457,14 @@ struct PosBoundBlock {
 std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms,
                                                bool escape_frees = true);
 
+/** §12, the round arm's lookup at the child of `parent` (at `parent_height`,
+ *  anchored at `anchor_height`/`anchor_hash`): the block this member
+ *  precommitted, escape-signed or shared at the parent's height, other than
+ *  the parent, that still binds; the share-lock's timed release frees nothing
+ *  here (the arm's releases are keyed on the parent chain). */
+std::optional<PosBoundBlock> PosSigningRoundArmBound(int parent_height, const uint256& parent, uint32_t anchor_height,
+                                                     const uint256& anchor_hash, int64_t now_ms);
+
 /** Whether this node signed a block at `height` whose anchor has not been
  *  replaced (escaped or not): it then never produces alone there. */
 bool PosSigningSignedAt(int height);

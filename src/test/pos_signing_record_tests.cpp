@@ -1522,4 +1522,42 @@ BOOST_AUTO_TEST_CASE(round_escape_released_after_its_anchor_is_replaced)
     BOOST_CHECK(!PosSigningCheckNow(z, 10000 + 10 * round).ok);
 }
 
+// RV138 M1: the timed release after a replaced anchor is for an escape
+// signature alone. On W itself, an escape signature beside this member's own
+// precommit on W, or beside a certificate it holds for W, keeps R1's hold.
+BOOST_AUTO_TEST_CASE(round_escape_release_excludes_own_precommit_and_certificate)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 120, 0x51, 0x61, 0xa1, 500, 2)));
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 120, 0x51, 0x61, 0xa1, 500)));
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 121, 0x52, 0x71, 0xa1, 500)));
+    Certify(0x71, 121, 0xa1, 500, PosCertRoute::CONNECTED, Hash32(0x52));
+    g_verdicts[Hash32(0xa1)] = PosAnchorStanding::GONE;
+    PosSigningParentMoved(498);
+    g_ancestors[{Hash32(0xa1), 499}] = Hash32(0xa0);
+    for (const int64_t later : {round, 10 * round}) {
+        BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 120, 0x51, 0x62, 0xa0, 499, 3), 10000).ok);
+        BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 120, 0x51, 0x62, 0xa0, 499, 3), 10000 + later).ok);
+        BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 121, 0x52, 0x72, 0xa0, 499, 3), 10000 + later).ok);
+    }
+}
+
+// RV138 M2: the round arm's own lookup (the producer's RoundArmHolds calls
+// exactly this) after a timed release at H still finds the signed block.
+BOOST_AUTO_TEST_CASE(round_arm_lookup_after_a_timed_release)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 130, 0x51, 0x61, 0xa1, 500, 1)));
+    const PosSigningEntry rival = RoundVote(PosSignKind::PRECOMMIT, 130, 0x52, 0x62, 0xa1, 500, 0);
+    BOOST_CHECK(!PosSigningCheckNow(rival, 10000).ok);
+    BOOST_CHECK(PosSigningCheckNow(rival, 10000 + round).ok); // released at H
+    const std::optional<PosBoundBlock> b = PosSigningRoundArmBound(130, Hash32(0x62), 500, Hash32(0xa1), 10000 + 2 * round);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x61));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
