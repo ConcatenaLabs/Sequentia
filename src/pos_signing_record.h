@@ -109,8 +109,16 @@ enum class PosSignKind : uint8_t {
     STORED_PROPOSAL = 12, //!< a leader's stored proposal on one anchor: height, parent, anchor, block
 };
 
+/** Or'd into a round vote's kind (PREVOTE, PRECOMMIT, ESCAPE_SIG), the mark
+ *  that the vote of the entry before it was recorded and never sent: found no
+ *  longer due after its record (RV141 L1). The vote's own entry still binds as
+ *  if sent; the mark binds nothing. It says only that the vote never left, so
+ *  that nothing re-sending recorded votes (after a restart) sends it after its
+ *  edge or beside a polka. Written in the round frame, retained like its vote. */
+constexpr uint8_t POS_SIGN_WITHHELD = 0x40;
+
 /** Whether `kind` is one of the round-bound kinds, written in the second frame
- *  format, and whether it names a round. */
+ *  format (a withheld mark among them), and whether it names a round. */
 bool PosSigningRoundKind(uint8_t kind);
 bool PosSigningKindHasRound(uint8_t kind);
 
@@ -415,6 +423,16 @@ struct PosSignCheck {
  *  rivals. Construct it before making any signature; sign only if Allowed();
  *  then Record() before the signature leaves. For an entry whose block is not
  *  known (a bare hash, height -1), the caller passes the active tip. */
+/** Append and sync the withheld mark of `vote`, a round vote's entry already
+ *  recorded (POS_SIGN_WITHHELD). False: the record failed (nothing is sent
+ *  either way). */
+bool PosSigningRecordWithheld(const PosSigningEntry& vote);
+
+/** Whether `key`'s round vote of `kind` at (height, parent, round) on `block`
+ *  carries a withheld mark: recorded, and never sent. */
+bool PosSigningRoundWithheld(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round,
+                             const uint256& block);
+
 class PosSigningGate
 {
 public:
@@ -427,6 +445,8 @@ public:
     PosSigningEntry& Entry() { return m_entry; }
     //! Append the entry (PosSigningRecordAppend); false: release nothing.
     bool Record();
+    //! After Record: mark the entry withheld (PosSigningRecordWithheld).
+    bool Withhold() { return PosSigningRecordWithheld(m_entry); }
 
 private:
     PosSigningEntry m_entry;

@@ -938,13 +938,44 @@ bool PosSigningEntry::Locks() const
 
 bool PosSigningRoundKind(uint8_t kind)
 {
+    if (kind & POS_SIGN_WITHHELD) {
+        const uint8_t vote = kind & ~POS_SIGN_WITHHELD;
+        return vote == (uint8_t)PosSignKind::PREVOTE || vote == (uint8_t)PosSignKind::PRECOMMIT ||
+               vote == (uint8_t)PosSignKind::ESCAPE_SIG;
+    }
     return kind == (uint8_t)PosSignKind::PREVOTE || kind == (uint8_t)PosSignKind::PRECOMMIT ||
            kind == (uint8_t)PosSignKind::ESCAPE_SIG || kind == (uint8_t)PosSignKind::STORED_PROPOSAL;
 }
 
 bool PosSigningKindHasRound(uint8_t kind)
 {
+    if (kind & POS_SIGN_WITHHELD) {
+        if (!PosSigningRoundKind(kind)) return false;
+        kind &= ~POS_SIGN_WITHHELD;
+    }
     return kind == (uint8_t)PosSignKind::PREVOTE || kind == (uint8_t)PosSignKind::PRECOMMIT;
+}
+
+bool PosSigningRecordWithheld(const PosSigningEntry& vote)
+{
+    if (!PosSigningRoundKind(vote.kind) || (vote.kind & POS_SIGN_WITHHELD) || vote.kind == (uint8_t)PosSignKind::STORED_PROPOSAL) return false;
+    PosSigningEntry mark = vote;
+    mark.kind = vote.kind | POS_SIGN_WITHHELD;
+    return PosSigningRecordAppend(mark);
+}
+
+bool PosSigningRoundWithheld(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round,
+                             const uint256& block)
+{
+    const uint8_t mark = kind | POS_SIGN_WITHHELD;
+    const uint32_t r = PosSigningKindHasRound(kind) ? round : 0;
+    LOCK(g_mutex);
+    for (const Stored& s : g_entries) {
+        const PosSigningEntry& e = s.entry;
+        if (s.dropped || e.kind != mark || e.height != height || e.parent_hash != parent || e.round != r || e.block_hash != block) continue;
+        if (std::find(e.signers.begin(), e.signers.end(), key) != e.signers.end()) return true;
+    }
+    return false;
 }
 
 PosSigningEntry PosSigningRoundEntryFor(PosSignKind kind, int height, const uint256& parent, uint32_t round,

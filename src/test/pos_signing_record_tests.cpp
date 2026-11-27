@@ -1560,4 +1560,33 @@ BOOST_AUTO_TEST_CASE(round_arm_lookup_after_a_timed_release)
     BOOST_CHECK(b->hash == Hash32(0x61));
 }
 
+// RV141 L1: a recorded vote that was never sent carries a withheld mark, which
+// survives a restart, binds nothing of its own and leaves the vote binding.
+BOOST_AUTO_TEST_CASE(round_withheld_mark)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const PosSigningEntry esc = RoundVote(PosSignKind::ESCAPE_SIG, 140, 0x51, 0x61, 0xa1, 500);
+    const PosSigningEntry pre = RoundVote(PosSignKind::PREVOTE, 140, 0x51, 0x63, 0xa1, 500, 2);
+    BOOST_CHECK(PosSigningRecordAppend(esc));
+    BOOST_CHECK(PosSigningRecordAppend(pre));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::ESCAPE_SIG, CPubKey(), 140, Hash32(0x51), 0, Hash32(0x61)));
+    BOOST_CHECK(PosSigningRecordWithheld(esc));
+    BOOST_CHECK(!PosSigningRecordWithheld(PosSigningRoundEntryFor(PosSignKind::STORED_PROPOSAL, 140, Hash32(0x51), 0, Hash32(0x64), 500,
+                                                                   Hash32(0xa1), CPubKey())));
+    BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::ESCAPE_SIG, CPubKey(), 140, Hash32(0x51), 0, Hash32(0x61)));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::PREVOTE, CPubKey(), 140, Hash32(0x51), 2, Hash32(0x63)));
+    std::string error;
+    BOOST_REQUIRE(Reload(error));
+    BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::ESCAPE_SIG, CPubKey(), 140, Hash32(0x51), 0, Hash32(0x61)));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::PREVOTE, CPubKey(), 140, Hash32(0x51), 2, Hash32(0x63)));
+    // The escape signature, withheld, still binds its height as if sent: a
+    // prevote on another block at 140 is refused.
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 140, 0x51, 0x65, 0xa1, 500, 3), 10000).ok);
+    // The record lists the mark beside its vote.
+    size_t marks = 0;
+    for (const PosSigningEntry& e : PosSigningRecordEntries()) marks += e.kind == ((uint8_t)PosSignKind::ESCAPE_SIG | POS_SIGN_WITHHELD);
+    BOOST_CHECK_EQUAL(marks, 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

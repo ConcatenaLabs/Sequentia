@@ -2128,6 +2128,7 @@ static RPCHelpMan getsigningrecord()
                     {RPCResult::Type::ARR, "entries", "", {{RPCResult::Type::OBJ, "", "", {
                         {RPCResult::Type::STR, "kind", "share, proposal, certified, leader, partial, recertify, or unreadable (the stand-in for an unreadable last entry); "
                                                        "from the round-certificate height also prevote, precommit, escape or storedproposal"},
+                        {RPCResult::Type::BOOL, "withheld", /*optional=*/true, "true: not a vote but the mark that the vote of this kind before it was recorded and never sent"},
                         {RPCResult::Type::NUM, "round", /*optional=*/true, "the round of a prevote or a precommit"},
                         {RPCResult::Type::STR_HEX, "hash", "the block signed"},
                         {RPCResult::Type::NUM, "height", "its height, -1 when unknown"},
@@ -2174,7 +2175,10 @@ static RPCHelpMan getsigningrecord()
     UniValue entries(UniValue::VARR);
     for (const PosSigningEntry& e : PosSigningRecordEntries()) {
         UniValue o(UniValue::VOBJ);
-        o.pushKV("kind", kinds[e.kind < 13 ? e.kind : 0]);
+        const uint8_t base = PosSigningRoundKind(e.kind) ? (uint8_t)(e.kind & ~POS_SIGN_WITHHELD) : e.kind;
+        o.pushKV("kind", kinds[base < 13 ? base : 0]);
+        // The mark that the vote of that kind, recorded, was never sent (RV141 L1).
+        if (base != e.kind) o.pushKV("withheld", true);
         if (PosSigningKindHasRound(e.kind)) o.pushKV("round", (uint64_t)e.round);
         o.pushKV("hash", e.block_hash.GetHex());
         o.pushKV("height", e.height);
