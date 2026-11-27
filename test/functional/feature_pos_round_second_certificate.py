@@ -328,11 +328,26 @@ class PosRoundSecondCertificateTest(BitcoinTestFramework):
         self.links = []
         # The tap's listening ports: 16 per port seed, above the nodes' own.
         port = 29000 + (p2p_port(0) - p2p_port(0) % 12) % 1000 // 12 * 16
+        self.link_ports = {}
         for x, y in itertools.combinations(MEMBERS, 2):
             self.links.append(self.make_link(port, x, y))
+            self.link_ports[(x, y)] = port
             self.nodes[x].addnode("127.0.0.1:%d" % port, "onetry")
             port += 1
         self.wait_until(lambda: all(len(self.nodes[i].getpeerinfo()) == 5 for i in MEMBERS), timeout=40)
+
+    def member_args(self, i):
+        return self.base_args(i) + ["-posproducer=1", "-posproducerkey=%s" % self.stakers[i - 1][0]]
+
+    def restart_member(self, i, extra=()):
+        """Start member i again and connect it back into the tap's mesh."""
+        self.start_node(i, extra_args=self.member_args(i) + list(extra))
+        for (x, y), port in self.link_ports.items():
+            if i not in (x, y):
+                continue
+            other = y if x == i else x
+            if self.nodes[other].running:
+                self.nodes[x].addnode("127.0.0.1:%d" % port, "onetry")  # the link's first member dials
 
     def make_tap(self, rounds):
         return Tap(rounds)
