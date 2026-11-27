@@ -739,9 +739,42 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
             out.why = std::move(why);
         };
         if (v.anchor == PosAnchorStanding::GONE) {
-            if (h.state != "anchor gone") {
+            // §8, read as the lead ruled: an escape signature (never in a quorum
+            // certificate, and its block losing to any quorum certificate at
+            // its height) is released by its query and one silent round even
+            // when its anchor was replaced and the block to sign could share
+            // its Bitcoin history. A share, a precommit or a certified block
+            // keeps R1's hold with no timer: revived, it could still gather a
+            // quorum.
+            const bool escape_only = h.escape_signed && !h.precommitted && !h.certified;
+            const bool timed = !other_branch[i] && escape_only && !bare;
+            if (h.state != "anchor gone" && h.state != "anchor gone, escape timed") {
                 LogPrintf("Signing record: %s %s at height %d; Bitcoin replaced its anchor %s at %u, or one below it: it binds nothing for a block that cannot share a Bitcoin history with it\n",
                           h.signed_here ? "signed" : "certified", held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height);
+            }
+            if (timed) {
+                if (h.state != "anchor gone, escape timed") {
+                    h.state = "anchor gone, escape timed";
+                    h.escaped = false;
+                    h.grace_start_ms = now_ms;
+                    h.queried = false;
+                }
+                if (h.escaped) continue;
+                if (!h.queried) {
+                    h.queried = true;
+                    queries.push_back(held[i].first);
+                }
+                if (now_ms - h.grace_start_ms >= round_ms) {
+                    LogPrintf("Signing record: no certificate for %s at height %d within a round; its escape signature no longer holds the height\n",
+                              held[i].first.GetHex(), h.height);
+                    h.escaped = true;
+                    continue;
+                }
+                refuse(strprintf("this member escape-signed %s at height %d, whose Bitcoin anchor %s at %u was replaced; it asked "
+                                 "its peers for that block's certificate and signs no other block there for %d ms more",
+                                 held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height,
+                                 (int)(h.grace_start_ms + round_ms - now_ms)));
+                continue;
             }
             h.state = "anchor gone";
             h.escaped = false;

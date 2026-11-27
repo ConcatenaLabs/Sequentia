@@ -1493,4 +1493,33 @@ BOOST_AUTO_TEST_CASE(round_arm_is_not_freed_by_the_timed_release)
     BOOST_CHECK(!PosSigningBoundAt(100, Hash32(0x62), on_p, 10000 + 2 * round));
 }
 
+// The lead's ruling on §8's first bullet: an escape signature on W whose
+// Bitcoin anchor was replaced releases after its query and one silent round,
+// even for a block that could share W's Bitcoin history; a precommit (or a
+// share) on such a block keeps R1's hold with no timer.
+BOOST_AUTO_TEST_CASE(round_escape_released_after_its_anchor_is_replaced)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 110, 0x51, 0x61, 0xa1, 500)));
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 111, 0x52, 0x71, 0xa1, 500, 2)));
+    // Bitcoin replaces A (500); the blocks to sign are anchored at 499, below
+    // it on its own ancestry, so they can share A's history.
+    g_verdicts[Hash32(0xa1)] = PosAnchorStanding::GONE;
+    PosSigningParentMoved(498);
+    g_ancestors[{Hash32(0xa1), 499}] = Hash32(0xa0);
+    const PosSigningEntry y = RoundVote(PosSignKind::PREVOTE, 110, 0x51, 0x62, 0xa0, 499, 3);
+    PosSignCheck c = PosSigningCheckNow(y, 10000);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x61));
+    BOOST_CHECK(!PosSigningCheckNow(y, 10000 + round - 1).ok);
+    BOOST_CHECK(PosSigningCheckNow(y, 10000 + round).ok); // the escape signer resumes
+    BOOST_CHECK(PosSigningCheckNow(y, 10000 + 3 * round).ok);
+    // The precommit signer is still held, however long, for a block on A's history.
+    const PosSigningEntry z = RoundVote(PosSignKind::PRECOMMIT, 111, 0x53, 0x72, 0xa0, 499, 3);
+    BOOST_CHECK(!PosSigningCheckNow(z, 10000).ok);
+    BOOST_CHECK(!PosSigningCheckNow(z, 10000 + 10 * round).ok);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
