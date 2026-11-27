@@ -1559,6 +1559,9 @@ void AnchorWatchTask(ChainstateManager& chainman)
     // make a block left aside meanwhile verifiable even with the tip unchanged.
     static bool s_daemon_was_unreachable{false};
     uint256 best;
+    // When this poll's query is sent: its answer is a reading made after that
+    // moment, never before it (§8's fresh answer, KR188 H6).
+    const int64_t asked_ms = GetTimeMillis();
     if (!GetMainchainBestBlockHash(best)) {
         s_daemon_was_unreachable = true;
         g_mainchain_failed_since_refetch = true;
@@ -1614,8 +1617,9 @@ void AnchorWatchTask(ChainstateManager& chainman)
         // ask it rather than trust a snapshot saying it is behind or unreachable.
         WITH_LOCK(g_anchor_mutex, g_mainchain_sync_checked = 0);
     }
-    // The daemon answered, and g_last_mainchain_tip is that answer's tip.
-    WITH_LOCK(g_anchor_mutex, g_last_mainchain_answer_ms = GetTimeMillis());
+    // The daemon answered a query sent at asked_ms, and g_last_mainchain_tip is
+    // that answer's tip.
+    WITH_LOCK(g_anchor_mutex, g_last_mainchain_answer_ms = asked_ms);
     RefetchDeferredBlocks(best);
 
     // PoS checkpoints (paper §11): scan new parent blocks for committed

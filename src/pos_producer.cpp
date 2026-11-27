@@ -2243,7 +2243,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     const int64_t answer_ms = MainchainLastAnswerMs();
     if (entered && !m_escape_answer.count(hp) && answer_ms > *entered) {
         m_escape_answer[hp] = answer_ms;
-        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin daemon's first answer since entry, %d ms after it\n",
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin daemon's first answer since entry, to a query sent %d ms after it\n",
                  height, answer_ms - *entered);
     }
     const bool fresh = m_escape_answer.count(hp) > 0;
