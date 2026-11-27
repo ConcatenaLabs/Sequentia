@@ -9,11 +9,11 @@ certificate height N scheduled and runs a producer whose key holds no stake,
 so its round engine runs and it never proposes. A mock peer speaks the round
 messages to node1:
 
-  * a round message is consumed whole: a short one, or one with a byte left
-    over, costs 10 points; an inventory or fetch of more than 512 hashes 20,
-    refused from its count before anything is allocated;
-  * while node1's next height is below N nothing is answered, fetched or
-    asked (getposround, posround, getposmsgs);
+  * while node1's next height is below N a round message is not even read:
+    nothing is answered, fetched or asked, and nothing scores, malformed or not;
+  * at N a round message is consumed whole: a short one, or one with a byte
+    left over, costs 10 points; an inventory or fetch of more than 512 hashes
+    20, refused from its count before anything is allocated;
   * once its next height is N, node1 asks its peers what they hold for it,
     one query each; it answers a query for its working parent once per
     10 seconds and no other; it fetches from a posround only when it is the
@@ -163,21 +163,18 @@ class PosRoundMessagesTest(BitcoinTestFramework):
         tip = node.getbestblockhash()
         h = node.getblockcount()
 
-        self.log.info("Shapes: consumed whole, oversized lists refused")
-        vote = ser_prevote(h + 1, tip, 0, bytes(32), 0)
-        self.penalised(node, b"posprevote", vote + b"\x00", "malformed round vote")
-        self.penalised(node, b"posprevote", vote[:-1], "malformed round vote")
         query = ser_query(h + 1, tip, 0, 1)
-        self.penalised(node, b"getposround", query + b"\x00", "malformed getposround")
-        self.penalised(node, b"posround", query + ser_hashes([bytes(32)]) + b"\x00", "malformed posround")
-        self.penalised(node, b"getposmsgs", ser_hashes([bytes(32)]) + b"\x00", "malformed getposmsgs")
+        self.log.info("Below N: malformed and oversized round messages are not even read")
         many = [struct.pack("<I", i) + bytes(28) for i in range(513)]
-        self.penalised(node, b"posround", query + ser_hashes(many), "oversized posround")
-        self.penalised(node, b"getposmsgs", ser_hashes(many), "oversized getposmsgs")
-        # A count past 512 is refused as it is read, before anything is allocated.
-        huge = b"\xfe" + struct.pack("<I", 1000000)
-        self.penalised(node, b"posround", query + huge, "oversized posround")
-        self.penalised(node, b"getposmsgs", huge, "oversized getposmsgs")
+        unread = [(b"posprevote", ser_prevote(h + 1, tip, 0, bytes(32), 0) + b"\x00"), (b"getposround", query + b"\x00"),
+                  (b"posround", query + ser_hashes(many)), (b"getposmsgs", ser_hashes(many)),
+                  (b"posnominate", b"\x01\x02")]
+        peer = node.add_p2p_connection(RoundPeer())
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["Misbehaving"]):
+            for t, payload in unread:
+                peer.send_message(raw_message(t)(payload))
+            peer.sync_with_ping()
+        node.disconnect_p2ps()
 
         self.log.info("Below N: nothing answered, fetched or asked")
         peer = node.add_p2p_connection(RoundPeer())
@@ -193,6 +190,22 @@ class PosRoundMessagesTest(BitcoinTestFramework):
             self.sync_blocks()
         tip = node.getbestblockhash()
         assert_equal(node.getblockcount(), N - 1)
+        self.log.info("At N: shapes consumed whole, oversized lists refused")
+        vote = ser_prevote(N, tip, 0, bytes(32), 0)
+        self.penalised(node, b"posprevote", vote + b"\x00", "malformed round vote")
+        self.penalised(node, b"posprevote", vote[:-1], "malformed round vote")
+        query = ser_query(N, tip, 0, 1)
+        self.penalised(node, b"getposround", query + b"\x00", "malformed getposround")
+        self.penalised(node, b"posround", query + ser_hashes([bytes(32)]) + b"\x00", "malformed posround")
+        self.penalised(node, b"getposmsgs", ser_hashes([bytes(32)]) + b"\x00", "malformed getposmsgs")
+        many = [struct.pack("<I", i) + bytes(28) for i in range(513)]
+        self.penalised(node, b"posround", query + ser_hashes(many), "oversized posround")
+        self.penalised(node, b"getposmsgs", ser_hashes(many), "oversized getposmsgs")
+        # A count past 512 is refused as it is read, before anything is allocated.
+        huge = b"\xfe" + struct.pack("<I", 1000000)
+        self.penalised(node, b"posround", query + huge, "oversized posround")
+        self.penalised(node, b"getposmsgs", huge, "oversized getposmsgs")
+
         peer = node.add_p2p_connection(RoundPeer())
         # Its catch-up for the working parent: the first query, to this peer.
         self.wait_until(lambda: len(peer.got[b"getposround"]) > 0, timeout=30)

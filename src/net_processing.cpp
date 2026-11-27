@@ -4516,6 +4516,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     // their catch-up (pos_round.h, pos_round_engine.h). The producer judges them;
     // a node without one neither keeps nor relays them.
     if (msg_type == NetMsgType::POSPREVOTE || msg_type == NetMsgType::POSPRECOMMIT || msg_type == NetMsgType::POSVALVESIG) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
         PosVote vote;
         vote.kind = msg_type == NetMsgType::POSPREVOTE ? PosVoteKind::PREVOTE
                   : msg_type == NetMsgType::POSPRECOMMIT ? PosVoteKind::PRECOMMIT
@@ -4533,6 +4537,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     }
 
     if (msg_type == NetMsgType::POSNOMINATE) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
         PosNomination nom;
         if (!PosDecodeWhole(vRecv, nom)) {
             Misbehaving(pfrom.GetId(), 10, "malformed round nomination");
@@ -4548,13 +4556,15 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     }
 
     if (msg_type == NetMsgType::GETPOSROUND) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
         PosRoundQuery query;
         if (!PosDecodeWhole(vRecv, query)) {
             Misbehaving(pfrom.GetId(), 10, "malformed getposround");
             return;
         }
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) return;
         if (const std::optional<PosRoundInventory> inv = prod->RoundEngine().AnswerQuery(query, pfrom.GetId())) {
             m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSROUND, *inv));
         }
@@ -4562,6 +4572,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     }
 
     if (msg_type == NetMsgType::POSROUND) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
         PosRoundInventory inv;
         PosHashesRead read = PosHashesRead::MALFORMED;
         try {
@@ -4577,8 +4591,6 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             Misbehaving(pfrom.GetId(), 10, "malformed posround");
             return;
         }
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) return;
         // Counted only as the answer to this node's own query (the engine
         // fetches what it lacks); anything else is ignored.
         (void)prod->RoundEngine().OnInventory(inv, pfrom.GetId());
@@ -4586,6 +4598,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     }
 
     if (msg_type == NetMsgType::GETPOSMSGS) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
         std::vector<uint256> hashes;
         const PosHashesRead read = PosReadHashes(vRecv, hashes);
         if (read == PosHashesRead::OVERSIZED) {
@@ -4596,8 +4612,6 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             Misbehaving(pfrom.GetId(), 10, "malformed getposmsgs");
             return;
         }
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) return;
         for (const PosVote& vote : prod->RoundEngine().Serve(hashes, pfrom.GetId())) {
             const char* type = vote.kind == PosVoteKind::PREVOTE ? NetMsgType::POSPREVOTE
                              : vote.kind == PosVoteKind::PRECOMMIT ? NetMsgType::POSPRECOMMIT
