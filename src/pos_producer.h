@@ -33,6 +33,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -177,6 +178,15 @@ int PosRecertifyBlock(ChainstateManager& chainman, CBlock& block, const CKey& le
  *  paper's soft lower-bound cadence floor). */
 class PosRoundEngine;
 class ProducerRoundEnv;
+
+/** §12's second arm at the child of `tip` (RV141 M1: the lookup and the
+ *  releases in one function a case can drive): the block this member signed at
+ *  the parent's height, other than the parent, that still binds, when none of
+ *  the arm's releases holds; nullopt when the member may vote and lead.
+ *  `parent_final`: the parent is immediately final here; `evidence`: it
+ *  carries the escaping-stall evidence (both asked only when they decide). */
+std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t now_ms, int64_t round_ms, bool anchoring,
+                                              const std::function<bool()>& parent_final, const std::function<bool()>& evidence);
 
 class PosProducer final : public CValidationInterface, public std::enable_shared_from_this<PosProducer>
 {

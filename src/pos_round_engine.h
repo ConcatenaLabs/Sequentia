@@ -37,9 +37,11 @@
 
 #include <pos_round.h>
 #include <pos_round_nominate.h>
+#include <pos_round_voter.h>
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -155,6 +157,14 @@ public:
      *  fetched and its round is older than the direct window. QUEUED votes are
      *  admitted later by Tick, their verdicts kept for TakeOutcomes. */
     PosRoundBook::Verdict OnVote(const PosVote& vote, int64_t peer, bool known, int64_t addr = -1);
+    /** This node's own escape signature, filed and relayed only if no polka of
+     *  `round` is held (§8), the check and the filing under one lock. False:
+     *  a polka was there, and nothing was filed or sent. */
+    bool OnOwnEscape(const PosVote& vote, uint32_t round, int quorum);
+    //! Whether some block holds `quorum` prevote seats in `round` (a polka).
+    bool PolkaHeld(uint32_t round, int quorum) const;
+    //! The highest round this node has acted in at the working parent (§4).
+    std::optional<uint32_t> HighestActed() const;
 
     /** A nomination from `peer` (§6, §13): only for the working parent's
      *  current round; checked in order (a staker, by lookup; round VRF and
@@ -290,6 +300,9 @@ private:
     std::optional<PosRoundSchedule> m_schedule;
     std::optional<uint32_t> m_highest_acted; //!< at the working (height, parent), in this run
     std::optional<int64_t> m_entered_ms;     //!< when the working parent was attached
+    bool PolkaHeldLocked(uint32_t round, int quorum) const;
+    PosRoundBook::Verdict OnVoteLocked(const PosVote& vote, int64_t peer, bool known, int64_t addr,
+                                       std::vector<std::pair<PosVote, int64_t>>& relay, bool& source);
     std::unique_ptr<PosRoundBook> m_book;
     PosNominationBook m_noms;
     //! Nominations waiting for the verification budget.
@@ -325,5 +338,30 @@ private:
     std::map<int64_t, int64_t> m_last_valid; //!< peer -> its last valid committee message
     std::map<int64_t, std::vector<PosRoundBook::Verdict>> m_outcomes;
 };
+
+
+/** The parts of one of this node's own votes that are not the engine's: the
+ *  signing check, the signature, the record, the withheld mark, and the clock
+ *  the schedule runs on. `divert` (test only) may take the vote instead of the
+ *  engine, true when it did. */
+struct PosRoundOwnVoteParts {
+    std::function<bool()> allowed;
+    std::function<std::optional<std::vector<unsigned char>>()> sign;
+    std::function<bool()> record;
+    std::function<void()> withhold;
+    std::function<int64_t()> clock;
+    std::function<bool(const PosVote&)> divert;
+};
+
+/** The sink of this node's own `vote` in `round` (RV141 M1): every check it
+ *  makes is built here from the engine's tallies and the schedule, so a case
+ *  can drive it. The kind is the vote's; still_due reads the edge from
+ *  `schedule` at `parts.clock()`, and for an escape signature a polka of
+ *  `round` from the engine; an escape signature is filed through
+ *  OnOwnEscape (KR193 H1), any other vote through OnVote; only a vote whose
+ *  kind has a round raises the floor (§4). `vote` is kept by reference and
+ *  takes its signature at the send. */
+PosRoundVoteSink PosRoundOwnVoteSink(PosRoundEngine& engine, const PosRoundSchedule& schedule, PosVote& vote, uint32_t round,
+                                     int quorum, PosRoundOwnVoteParts parts);
 
 #endif // BITCOIN_POS_ROUND_ENGINE_H

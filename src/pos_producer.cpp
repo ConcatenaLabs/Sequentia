@@ -2129,7 +2129,8 @@ bool PosProducer::RoundBlockValid(const CBlock& block)
     return valid;
 }
 
-bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
+std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t now_ms, int64_t round_ms, bool anchoring,
+                                              const std::function<bool()>& parent_final, const std::function<bool()>& evidence)
 {
     // The block this member signed (precommitted, escape-signed or, below the
     // round height, shared) at the parent's height, other than the parent, that
@@ -2144,17 +2145,27 @@ bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
     // names the arm's releases in full, all keyed on the parent chain.
     const std::optional<PosBoundBlock> rival = PosSigningRoundArmBound(tip->nHeight, tip->GetBlockHash(), tip->m_anchor_height,
                                                                        tip->m_anchor_hash, now_ms);
-    if (!rival) return false;
+    if (!rival) return std::nullopt;
     // The releases (PosRoundArmHolds): the parent final here; its escaping-stall
     // evidence (its anchor three Bitcoin blocks and 600 s of median time past
     // its own parent's); without anchoring, today's grace of two rounds.
-    const bool parent_final = !rival->undecided && PosIsImmediatelyFinal(m_chainman, tip);
-    const bool evidence = !rival->undecided && !parent_final && g_con_bitcoin_anchor && tip->pprev &&
-                          PosEscapingStallAllowed(tip->pprev->m_anchor_height, tip->m_anchor_height) &&
-                          CheckEscapingStallMtpGap(tip->pprev->m_anchor_hash, tip->m_anchor_hash, tip->nHeight,
-                                                   /*record_unverified=*/false) == EscapeStallTimeVerdict::ALLOWED;
-    const bool grace = now_ms - rival->grace_start_ms >= 2 * RoundMs();
-    if (!PosRoundArmHolds(true, rival->undecided, parent_final, g_con_bitcoin_anchor, evidence, grace)) return false;
+    const bool final_here = !rival->undecided && parent_final();
+    const bool stall = !rival->undecided && !final_here && anchoring && evidence();
+    const bool grace = now_ms - rival->grace_start_ms >= 2 * round_ms;
+    if (!PosRoundArmHolds(true, rival->undecided, final_here, anchoring, stall, grace)) return std::nullopt;
+    return rival;
+}
+
+bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
+{
+    const std::optional<PosBoundBlock> rival = PosRoundArmRival(
+        tip, now_ms, RoundMs(), g_con_bitcoin_anchor, [&] { return PosIsImmediatelyFinal(m_chainman, tip); },
+        [&] {
+            return tip->pprev && PosEscapingStallAllowed(tip->pprev->m_anchor_height, tip->m_anchor_height) &&
+                   CheckEscapingStallMtpGap(tip->pprev->m_anchor_hash, tip->m_anchor_hash, tip->nHeight,
+                                            /*record_unverified=*/false) == EscapeStallTimeVerdict::ALLOWED;
+        });
+    if (!rival) return false;
     const auto once = std::make_pair(tip->nHeight + 1, tip->GetBlockHash());
     if (m_arm_logged != once) {
         m_arm_logged = once;
@@ -2243,36 +2254,28 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
                                                     m.key.GetPubKey()),
                             now);
         const uint256 digest = v.Digest(genesis);
-        PosRoundVoteSink sink;
-        sink.kind = kind;
-        sink.allowed = [&] { return gate.Allowed(); };
-        sink.sign = [&] { return BlsSignIn(v.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32)); };
-        sink.record = [&] {
+        // The sink, built from the engine's tallies and the schedule (RV141 M1).
+        PosRoundOwnVoteParts parts;
+        parts.allowed = [&] { return gate.Allowed(); };
+        parts.sign = [&] { return BlsSignIn(v.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32)); };
+        parts.record = [&] {
             if (gate.Record()) return true;
             LogPrintf("PoS rounds: not voting at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
             return false;
         };
-        sink.still_due = [&] {
-            // Read again here, after the check (which may have waited on the
-            // daemon) and the record: the edge, and for an escape signature
-            // a polka of this round filed meanwhile.
-            bool polka = false;
-            if (kind == PosVoteKind::VALVE) {
-                for (const PosVote& pv : e.Votes(r, PosVoteKind::PREVOTE)) polka |= e.Seats(r, PosVoteKind::PREVOTE, pv.block) >= quorum;
-            }
-            return PosRoundVoteStillDue(*sched, kind, r, GetTimeMillis(), polka);
+        parts.withhold = [&] {
+            LogPrint(BCLog::VALIDATION, "PoS rounds: %s at height %d round %u recorded and withheld (no longer due)\n",
+                     kind == PosVoteKind::PREVOTE ? "prevote" : kind == PosVoteKind::PRECOMMIT ? "precommit" : "escape signature", height, r);
+            if (!gate.Withhold()) LogPrintf("PoS rounds: the withheld mark at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
         };
-        sink.send = [&](const std::vector<unsigned char>& sig) {
-            v.sig = sig;
-            if (kind == PosVoteKind::PREVOTE && m_test_late_prevote_ms > 0) {
-                m_late_votes.emplace_back(GetTimeMillis() + m_test_late_prevote_ms, v); // test only: shown late
-                return;
-            }
-            e.OnVote(v, -1, true);
-        };
-        // §4: rounds never go back below a recorded prevote or precommit; an
-        // escape signature has no round (KR188 H9; the sink decides by kind).
-        sink.acted = [&] { e.NoteActed(r); };
+        parts.clock = [] { return GetTimeMillis(); };
+        if (kind == PosVoteKind::PREVOTE && m_test_late_prevote_ms > 0) {
+            parts.divert = [&](const PosVote& vote) {
+                m_late_votes.emplace_back(GetTimeMillis() + m_test_late_prevote_ms, vote); // test only: shown late
+                return true;
+            };
+        }
+        const PosRoundVoteSink sink = PosRoundOwnVoteSink(e, *sched, v, r, quorum, std::move(parts));
         if (!PosRoundSignRecordSend(sink)) return false;
         LogPrint(BCLog::VALIDATION, "PoS rounds: %s %s at height %d round %u\n",
                  kind == PosVoteKind::PREVOTE ? "prevote" : kind == PosVoteKind::PRECOMMIT ? "precommit" : "escape signature",

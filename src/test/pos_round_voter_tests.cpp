@@ -86,7 +86,7 @@ BOOST_AUTO_TEST_CASE(voter_records_before_it_sends)
     sink.sign = [&] { steps.push_back("sign"); return std::optional<std::vector<unsigned char>>(std::vector<unsigned char>(96, 1)); };
     bool durable = false;
     sink.record = [&] { steps.push_back("record"); return durable; };
-    sink.send = [&](const std::vector<unsigned char>&) { steps.push_back("send"); };
+    sink.send = [&](const std::vector<unsigned char>&) { steps.push_back("send"); return true; };
     BOOST_CHECK(!PosRoundSignRecordSend(sink));
     BOOST_CHECK(steps == std::vector<std::string>({"check", "sign", "record"}));
     steps.clear();
@@ -357,21 +357,42 @@ BOOST_AUTO_TEST_CASE(voter_sink_checks_again_before_sending)
     sink.allowed = [&] { trace.push_back("check"); return true; };
     sink.sign = [&] { trace.push_back("sign"); return std::optional<std::vector<unsigned char>>{std::vector<unsigned char>(96, 1)}; };
     sink.record = [&] { trace.push_back("record"); return true; };
-    bool due = false;
-    sink.still_due = [&] { trace.push_back("due?"); return due; };
-    sink.send = [&](const std::vector<unsigned char>&) { trace.push_back("send"); };
+    // Due at the first ask, not at the second (RV141 L1: asked after the check
+    // too, so a wait in the check drops the vote before it binds).
+    std::vector<bool> due;
+    sink.still_due = [&] {
+        trace.push_back("due?");
+        const bool d = due.empty() ? true : due.front();
+        if (!due.empty()) due.erase(due.begin());
+        return d;
+    };
+    bool sent_ok = true;
+    sink.send = [&](const std::vector<unsigned char>&) { trace.push_back("send"); return sent_ok; };
+    sink.withhold = [&] { trace.push_back("withheld"); };
     sink.acted = [&] { trace.push_back("acted"); };
     sink.kind = PosVoteKind::PRECOMMIT;
+    due = {false};
     BOOST_CHECK(!PosRoundSignRecordSend(sink));
-    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "record", "due?"})); // recorded, not sent
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?"})); // not due after the check: never recorded
     trace.clear();
-    due = true;
+    due = {true, false};
+    BOOST_CHECK(!PosRoundSignRecordSend(sink));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "due?", "withheld"})); // recorded, not sent
+    trace.clear();
+    due = {true, true};
     BOOST_CHECK(PosRoundSignRecordSend(sink));
-    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "record", "due?", "send", "acted"}));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "due?", "send", "acted"}));
     trace.clear();
     sink.kind = PosVoteKind::VALVE;
+    due = {true, true};
     BOOST_CHECK(PosRoundSignRecordSend(sink));
-    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "record", "due?", "send"})); // no round floor
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "due?", "send"})); // no round floor
+    trace.clear();
+    // Refused at the send (a polka filed at the last moment): marked withheld.
+    due = {true, true};
+    sent_ok = false;
+    BOOST_CHECK(!PosRoundSignRecordSend(sink));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "due?", "send", "withheld"}));
 }
 
 // What still_due asks of the producer's votes: the edge, read again, and for an

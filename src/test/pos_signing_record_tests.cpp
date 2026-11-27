@@ -5,6 +5,7 @@
 #include <pos_signing_record.h>
 
 #include <pos.h>
+#include <pos_producer.h>
 
 #include <chain.h>
 #include <fs.h>
@@ -1558,6 +1559,32 @@ BOOST_AUTO_TEST_CASE(round_arm_lookup_after_a_timed_release)
     const std::optional<PosBoundBlock> b = PosSigningRoundArmBound(130, Hash32(0x62), 500, Hash32(0xa1), 10000 + 2 * round);
     BOOST_REQUIRE(b);
     BOOST_CHECK(b->hash == Hash32(0x61));
+}
+
+// RV141 M1: the producer's arm (PosRoundArmRival, which RoundArmHolds calls)
+// after a timed release at H still holds the member on the parent P.
+BOOST_AUTO_TEST_CASE(round_arm_rival_after_a_timed_release)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 130, 0x51, 0x61, 0xa1, 500, 1)));
+    const PosSigningEntry rival = RoundVote(PosSignKind::PRECOMMIT, 130, 0x52, 0x62, 0xa1, 500, 0);
+    BOOST_CHECK(!PosSigningCheckNow(rival, 10000).ok);
+    BOOST_CHECK(PosSigningCheckNow(rival, 10000 + round).ok); // released at H
+    const uint256 p_hash = Hash32(0x62);
+    CBlockIndex p;
+    p.phashBlock = &p_hash;
+    p.nHeight = 130;
+    p.m_anchor_height = 500;
+    p.m_anchor_hash = Hash32(0xa1);
+    const auto no = [] { return false; };
+    const std::optional<PosBoundBlock> b = PosRoundArmRival(&p, 10000 + 2 * round, round, true, no, no);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x61));
+    // Its releases: P final here, or P carrying the escaping-stall evidence.
+    BOOST_CHECK(!PosRoundArmRival(&p, 10000 + 2 * round, round, true, [] { return true; }, no));
+    BOOST_CHECK(!PosRoundArmRival(&p, 10000 + 2 * round, round, true, no, [] { return true; }));
 }
 
 // RV141 L1: a recorded vote that was never sent carries a withheld mark, which

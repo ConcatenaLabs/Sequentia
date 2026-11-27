@@ -46,12 +46,18 @@ struct PosRoundVoteSink {
     std::function<bool()> allowed;
     std::function<std::optional<std::vector<unsigned char>>()> sign;
     std::function<bool()> record;
-    //! Asked after the record, just before the send (KR188 H5, KR190 H1-H2):
-    //! the signing check may have waited on the daemon, and votes may have been
-    //! filed meanwhile. A vote recorded and found no longer due is not sent,
-    //! which is safe: a recorded vote binds as if sent.
+    //! Asked twice (KR188 H5, KR190 H1-H2, RV141 L1): after the signing check,
+    //! which may have waited on the daemon, so a vote no longer due is dropped
+    //! before it binds; and after the record, just before the send, as votes
+    //! may have been filed meanwhile. A vote recorded and then found no longer
+    //! due is not sent, which is safe (a recorded vote binds as if sent), and
+    //! is marked withheld.
     std::function<bool()> still_due;
-    std::function<void(const std::vector<unsigned char>& sig)> send;
+    //! False: refused at the last moment (an escape signature beside a polka,
+    //! checked and filed as one operation: KR193 H1); nothing left.
+    std::function<bool(const std::vector<unsigned char>& sig)> send;
+    //! A recorded vote that was not sent: mark it so (POS_SIGN_WITHHELD).
+    std::function<void()> withhold;
     //! After a send of a vote whose kind has a round (§4: rounds never go back).
     std::function<void()> acted;
 };

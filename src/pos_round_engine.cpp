@@ -206,44 +206,121 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
     bool source = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        const int64_t now = m_env.SteadyMs();
-        bool fetched = false;
-        std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin;
-        if (auto it = m_fetches.find(vote.Id()); it != m_fetches.end()) {
-            // Fetched only when it answers this node's own fetch to that peer;
-            // from anyone, it is no longer wanted.
-            fetched = it->second.peer == peer;
-            const PosRoundQuery& q = it->second.query;
-            if (fetched) origin = std::make_tuple(q.height, q.parent, q.round, q.kind);
-            EraseFetchLocked(it);
-        }
-        const auto lv = m_last_valid.find(peer);
-        const bool recent = peer >= 0 && lv != m_last_valid.end() && now - lv->second <= BYPASS_MS;
-        v = m_book->Admit(vote, peer, known, fetched, now, addr, origin, recent);
-        // A failure from a recent peer ends its bypass (its address is demoted
-        // by the network layer on BAD_SIGNATURE).
-        if (recent && (v == PosRoundBook::Verdict::BAD_SIGNATURE || v == PosRoundBook::Verdict::DISCONNECT)) m_last_valid.erase(peer);
-        // A fetched vote discarded unverified (evicted for another's place):
-        // its query opens again, for another peer.
-        for (const PosRoundBook::Waiting& w : m_book->TakeDiscarded()) {
-            if (w.origin) ReopenLocked(PosRoundQuery{std::get<0>(*w.origin), std::get<1>(*w.origin), std::get<2>(*w.origin), std::get<3>(*w.origin)});
-        }
-        // Filed, or the same bytes as a vote already held: either way the
-        // sender named the block, so it is a source of the body.
-        source = (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::DUPLICATE) && peer >= 0;
-        if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
-            if (peer >= 0) m_last_valid[peer] = now;
-            if (!fetched || DirectLocked(vote)) {
-                if (v == PosRoundBook::Verdict::EVIDENCE) {
-                    // The pair, once: the filed vote and the one that contradicts it.
-                    if (const std::optional<PosVote> first = m_book->FiledInSlotOf(vote)) relay.emplace_back(*first, peer);
-                }
-                relay.emplace_back(vote, peer);
-            }
-        }
+        v = OnVoteLocked(vote, peer, known, addr, relay, source);
     }
     for (const auto& [vote_out, except] : relay) m_env.Broadcast(vote_out, except);
     if (source) m_env.BodySource(vote.block, vote.parent, peer);
+    return v;
+}
+
+bool PosRoundEngine::OnOwnEscape(const PosVote& vote, uint32_t round, int quorum)
+{
+    std::vector<std::pair<PosVote, int64_t>> relay;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        // §8 (KR193 H1): no escape signature while a polka of the current round
+        // is held. Checked and filed under one lock, so no prevote admitted from
+        // the network can complete a polka between the two.
+        if (PolkaHeldLocked(round, quorum)) return false;
+        bool source = false;
+        OnVoteLocked(vote, -1, true, -1, relay, source);
+    }
+    for (const auto& [vote_out, except] : relay) m_env.Broadcast(vote_out, except);
+    return true;
+}
+
+bool PosRoundEngine::PolkaHeldLocked(uint32_t round, int quorum) const
+{
+    if (!m_parent) return false;
+    for (const PosVote& pv : m_book->Votes(m_parent->height + 1, m_parent->hash, round, PosVoteKind::PREVOTE)) {
+        if (m_book->Seats(m_parent->height + 1, m_parent->hash, round, PosVoteKind::PREVOTE, pv.block) >= quorum) return true;
+    }
+    return false;
+}
+
+bool PosRoundEngine::PolkaHeld(uint32_t round, int quorum) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return PolkaHeldLocked(round, quorum);
+}
+
+std::optional<uint32_t> PosRoundEngine::HighestActed() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_highest_acted;
+}
+
+PosRoundVoteSink PosRoundOwnVoteSink(PosRoundEngine& engine, const PosRoundSchedule& schedule, PosVote& vote, uint32_t round,
+                                     int quorum, PosRoundOwnVoteParts parts)
+{
+    PosRoundVoteSink sink;
+    sink.kind = vote.kind;
+    sink.allowed = parts.allowed;
+    sink.sign = parts.sign;
+    sink.record = parts.record;
+    sink.withhold = parts.withhold;
+    const PosVoteKind kind = vote.kind;
+    sink.still_due = [&engine, schedule, kind, round, quorum, clock = parts.clock] {
+        // The edge, read again; for an escape signature, a polka of this
+        // round filed meanwhile (KR190 H2).
+        const bool polka = kind == PosVoteKind::VALVE && engine.PolkaHeld(round, quorum);
+        return PosRoundVoteStillDue(schedule, kind, round, clock(), polka);
+    };
+    sink.send = [&engine, &vote, round, quorum, divert = parts.divert](const std::vector<unsigned char>& sig) {
+        vote.sig = sig;
+        if (divert && divert(vote)) return true;
+        // The escape signature's last check and its filing are one operation
+        // under the engine's lock: no prevote admitted from the network can
+        // complete a polka between them (KR193 H1).
+        if (vote.kind == PosVoteKind::VALVE) return engine.OnOwnEscape(vote, round, quorum);
+        engine.OnVote(vote, -1, true);
+        return true;
+    };
+    // §4: rounds never go back below a recorded prevote or precommit; an
+    // escape signature has no round (KR188 H9; the sink calls it by kind).
+    sink.acted = [&engine, round] { engine.NoteActed(round); };
+    return sink;
+}
+
+PosRoundBook::Verdict PosRoundEngine::OnVoteLocked(const PosVote& vote, int64_t peer, bool known, int64_t addr,
+                                                   std::vector<std::pair<PosVote, int64_t>>& relay, bool& source)
+{
+    PosRoundBook::Verdict v;
+    const int64_t now = m_env.SteadyMs();
+    bool fetched = false;
+    std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin;
+    if (auto it = m_fetches.find(vote.Id()); it != m_fetches.end()) {
+        // Fetched only when it answers this node's own fetch to that peer;
+        // from anyone, it is no longer wanted.
+        fetched = it->second.peer == peer;
+        const PosRoundQuery& q = it->second.query;
+        if (fetched) origin = std::make_tuple(q.height, q.parent, q.round, q.kind);
+        EraseFetchLocked(it);
+    }
+    const auto lv = m_last_valid.find(peer);
+    const bool recent = peer >= 0 && lv != m_last_valid.end() && now - lv->second <= BYPASS_MS;
+    v = m_book->Admit(vote, peer, known, fetched, now, addr, origin, recent);
+    // A failure from a recent peer ends its bypass (its address is demoted
+    // by the network layer on BAD_SIGNATURE).
+    if (recent && (v == PosRoundBook::Verdict::BAD_SIGNATURE || v == PosRoundBook::Verdict::DISCONNECT)) m_last_valid.erase(peer);
+    // A fetched vote discarded unverified (evicted for another's place):
+    // its query opens again, for another peer.
+    for (const PosRoundBook::Waiting& w : m_book->TakeDiscarded()) {
+        if (w.origin) ReopenLocked(PosRoundQuery{std::get<0>(*w.origin), std::get<1>(*w.origin), std::get<2>(*w.origin), std::get<3>(*w.origin)});
+    }
+    // Filed, or the same bytes as a vote already held: either way the
+    // sender named the block, so it is a source of the body.
+    source = (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::DUPLICATE) && peer >= 0;
+    if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
+        if (peer >= 0) m_last_valid[peer] = now;
+        if (!fetched || DirectLocked(vote)) {
+            if (v == PosRoundBook::Verdict::EVIDENCE) {
+                // The pair, once: the filed vote and the one that contradicts it.
+                if (const std::optional<PosVote> first = m_book->FiledInSlotOf(vote)) relay.emplace_back(*first, peer);
+            }
+            relay.emplace_back(vote, peer);
+        }
+    }
     return v;
 }
 

@@ -21,6 +21,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include <map>
+#include <memory>
+#include <string>
 #include <limits>
 #include <netbase.h>
 #include <vector>
@@ -1955,6 +1957,135 @@ BOOST_AUTO_TEST_CASE(round_votes_name_body_sources)
     e.Tick();
     BOOST_REQUIRE_EQUAL(env.sources.size(), before + 1);
     BOOST_CHECK(env.sources.back() == Src(H(0x84), f.parent, 11));
+}
+
+// RV141 M1, KR193 H1: the producer's own-vote sink, built by
+// PosRoundOwnVoteSink from the engine's tallies and the schedule. Committee
+// 1, 5, 2, 1, 1 seats; quorum 7 here.
+namespace {
+struct OwnVote {
+    Fixture f;
+    FakeEnv env;
+    std::unique_ptr<PosRoundEngine> e;
+    PosRoundSchedule s;
+    std::vector<std::string> trace;
+    int64_t now{0};
+    OwnVote()
+    {
+        f.current = 0;
+        env.Attach(f.parent, f.height, f.committee);
+        e = std::make_unique<PosRoundEngine>(env);
+        e->FollowTip();
+        s.origin_ms = 1000000;
+        s.window_us = 6750000;
+        s.step0_us = 2360000;
+    }
+    PosVote Unsigned(PosVoteKind kind, const uint256& block, uint16_t member) const
+    {
+        PosVote v = f.Vote(kind, 0, block, member);
+        v.sig.clear();
+        return v;
+    }
+    PosRoundOwnVoteParts Parts(const PosVote& v)
+    {
+        PosRoundOwnVoteParts p;
+        p.allowed = [this] { trace.push_back("check"); return true; };
+        p.sign = [this, v] {
+            trace.push_back("sign");
+            return std::optional<std::vector<unsigned char>>{f.Vote(v.kind, v.round, v.block, v.member).sig};
+        };
+        p.record = [this] { trace.push_back("record"); return true; };
+        p.withhold = [this] { trace.push_back("withheld"); };
+        p.clock = [this] { return now; };
+        return p;
+    }
+    size_t Escapes() const { return e->Votes(0, PosVoteKind::VALVE).size(); }
+};
+} // namespace
+
+// M3: the edge is read from the schedule at the clock, before the record: a
+// prevote past its edge is neither recorded nor sent.
+BOOST_AUTO_TEST_CASE(round_own_vote_sink_edge)
+{
+    OwnVote o;
+    PosVote v = o.Unsigned(PosVoteKind::PREVOTE, H(0x81), 3);
+    const PosRoundVoteSink sink = PosRoundOwnVoteSink(*o.e, o.s, v, 0, 7, o.Parts(v));
+    o.now = 1009110; // the prevote step's edge has passed
+    BOOST_CHECK(!PosRoundSignRecordSend(sink));
+    BOOST_CHECK(o.trace == (std::vector<std::string>{"check", "sign"}));
+    BOOST_CHECK(o.e->Votes(0, PosVoteKind::PREVOTE).empty());
+    o.trace.clear();
+    o.now = 1007000;
+    BOOST_CHECK(PosRoundSignRecordSend(sink));
+    BOOST_CHECK(o.trace == (std::vector<std::string>{"check", "sign", "record"}));
+    BOOST_CHECK_EQUAL(o.e->Votes(0, PosVoteKind::PREVOTE).size(), 1u);
+}
+
+// M4: an escape signature asks the engine for a polka of its round before the
+// record: with Q prevote seats held it is neither recorded nor sent.
+BOOST_AUTO_TEST_CASE(round_own_vote_sink_polka)
+{
+    OwnVote o;
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 7, true) == V::FILED); // 5 seats
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 2), 7, true) == V::FILED); // 7: a polka
+    PosVote v = o.Unsigned(PosVoteKind::VALVE, H(0x82), 3);
+    const PosRoundVoteSink sink = PosRoundOwnVoteSink(*o.e, o.s, v, 0, 7, o.Parts(v));
+    o.now = 1011000; // inside the escape's window
+    BOOST_CHECK(!PosRoundSignRecordSend(sink));
+    BOOST_CHECK(o.trace == (std::vector<std::string>{"check", "sign"})); // never recorded
+    BOOST_CHECK_EQUAL(o.Escapes(), 0u);
+}
+
+// M7: the kind is the vote's: an escape signature raises no round floor, a
+// prevote does (§4; KR188 H9).
+BOOST_AUTO_TEST_CASE(round_own_vote_sink_kind)
+{
+    OwnVote o;
+    o.now = 1011000;
+    PosVote esc = o.Unsigned(PosVoteKind::VALVE, H(0x82), 3);
+    BOOST_CHECK(PosRoundSignRecordSend(PosRoundOwnVoteSink(*o.e, o.s, esc, 0, 7, o.Parts(esc))));
+    BOOST_CHECK_EQUAL(o.Escapes(), 1u);
+    BOOST_CHECK(!o.e->HighestActed());
+    o.now = 1007000;
+    PosVote pv = o.Unsigned(PosVoteKind::PREVOTE, H(0x81), 4);
+    BOOST_CHECK(PosRoundSignRecordSend(PosRoundOwnVoteSink(*o.e, o.s, pv, 0, 7, o.Parts(pv))));
+    BOOST_REQUIRE(o.e->HighestActed());
+    BOOST_CHECK_EQUAL(*o.e->HighestActed(), 0u);
+}
+
+// KR193 H1: the Qth prevote admitted from the network after the escape's
+// last still_due and before its filing. The filing re-checks under the
+// engine's lock: the escape is not filed or relayed, and is marked withheld.
+BOOST_AUTO_TEST_CASE(round_own_escape_qth_prevote_at_the_seam)
+{
+    OwnVote o;
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 7, true) == V::FILED); // 5 seats
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0), 7, true) == V::FILED); // 6: Q - 1
+    PosVote v = o.Unsigned(PosVoteKind::VALVE, H(0x82), 3);
+    PosRoundVoteSink sink = PosRoundOwnVoteSink(*o.e, o.s, v, 0, 7, o.Parts(v));
+    o.now = 1011000;
+    int asks = 0;
+    const auto due = sink.still_due;
+    sink.still_due = [&] {
+        const bool d = due();
+        // After the last ask has answered "due": member 2's prevote (2 seats) arrives.
+        if (++asks == 2) BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 2), 8, true) == V::FILED);
+        return d;
+    };
+    const size_t relayed = o.env.sent.size();
+    BOOST_CHECK(!PosRoundSignRecordSend(sink));
+    BOOST_CHECK_EQUAL(asks, 2);
+    BOOST_CHECK(o.trace == (std::vector<std::string>{"check", "sign", "record", "withheld"}));
+    BOOST_CHECK_EQUAL(o.Escapes(), 0u);
+    BOOST_CHECK_EQUAL(o.env.sent.size(), relayed + 1); // the prevote's relay only
+    for (size_t i = relayed; i < o.env.sent.size(); ++i) BOOST_CHECK(o.env.sent[i].first.kind == PosVoteKind::PREVOTE);
+    // Without the polka the same escape is filed and relayed.
+    OwnVote p;
+    BOOST_CHECK(p.e->OnVote(p.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 7, true) == V::FILED);
+    PosVote w = p.Unsigned(PosVoteKind::VALVE, H(0x82), 3);
+    p.now = 1011000;
+    BOOST_CHECK(PosRoundSignRecordSend(PosRoundOwnVoteSink(*p.e, p.s, w, 0, 7, p.Parts(w))));
+    BOOST_CHECK_EQUAL(p.Escapes(), 1u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
