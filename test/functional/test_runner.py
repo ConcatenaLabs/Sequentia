@@ -306,6 +306,7 @@ BASE_SCRIPTS = [
     'feature_pos_valve_signature.py',
     'feature_pos_round_quorum_return.py',
     'feature_pos_round_body_source.py',
+    'feature_pos_round_local_standing.py',
     'feature_pos_template_poison.py',
     'feature_pos_hardening.py',
     'feature_pos_committee_seats.py',
