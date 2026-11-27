@@ -743,6 +743,25 @@ BOOST_AUTO_TEST_CASE(round_adoption_judged_by_recorded_committee)
     BOOST_CHECK(PosRoundCommitteeOf(at_parent.parent));
     BOOST_CHECK(PosRoundCommitteesFlush(at_parent.height + 2000, nullptr));
     PosRoundCommitteesResetForTesting();
+    // G11: two parents at one height (siblings, each with a child checked):
+    // an entry each, both read back after a restart, and both gone once that
+    // height is final (or both kept while the active block there is held
+    // with the escape form).
+    PosRoundCommitteeRecord sibling = at_parent;
+    sibling.parent = Bytes(0x58);
+    PosRecordRoundCommittee(at_parent);
+    PosRecordRoundCommittee(sibling);
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(), 2u);
+    BOOST_CHECK(PosRoundCommitteesFlush(-1, nullptr));
+    PosRoundCommitteesResetForTesting();
+    BOOST_CHECK(PosRoundCommitteeOf(at_parent.parent) && PosRoundCommitteeOf(sibling.parent));
+    BOOST_CHECK(PosRoundCommitteesFlush(at_parent.height, [&](int h) { return h == at_parent.height; }));
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(), 2u);
+    BOOST_CHECK(PosRoundCommitteesFlush(at_parent.height, nullptr));
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(), 0u);
+    PosRoundCommitteesResetForTesting();
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(), 0u); // the prune was saved
+    PosRoundCommitteesResetForTesting();
 }
 
 // The registry-bound verifier derives the committee, its seats and its quorum
