@@ -3422,6 +3422,16 @@ bool PosCertificateSeenBefore(const CBlockHeader& header)
     return false;
 }
 
+PosCertJudge PosCertificateJudge(bool parent_is_tip, bool held, bool record_present)
+{
+    // Whether the block is held does not enter: a held child of the tip is
+    // transient (between a disconnect and the next ActivateBestChain, which
+    // connects it), and the parent's state is the same either way.
+    (void)held;
+    if (parent_is_tip) return PosCertJudge::REGISTRY;
+    return record_present ? PosCertJudge::RECORD : PosCertJudge::IGNORE;
+}
+
 PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManager& chainman,
                                      const Consensus::Params& consensus, int& height_out)
 {
@@ -3468,13 +3478,15 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
         std::string reason;
         PosRoundCertForm form{PosRoundCertForm::QUORUM};
         int seats;
-        if (!parent_is_tip) {
+        std::optional<PosRoundCommitteeRecord> record;
+        if (!parent_is_tip) record = PosRoundCommitteeOf(header.hashPrevBlock);
+        const PosCertJudge judge = PosCertificateJudge(parent_is_tip, already_have, record.has_value());
+        if (judge == PosCertJudge::IGNORE) return PosGossipAction::Ignore;
+        if (judge == PosCertJudge::RECORD) {
             // A parent that is not the tip: judged by the committee its state
             // leaves, from the record written when a child of it was checked
             // (a sibling of the tip is the competing certificate the hold
-            // exists for). No record: nothing to judge it by.
-            const std::optional<PosRoundCommitteeRecord> record = PosRoundCommitteeOf(header.hashPrevBlock);
-            if (!record) return PosGossipAction::Ignore;
+            // exists for).
             seats = PosVerifyAdoptedRoundCertificate(header, *record, reason);
             if (seats < 0) return reason == "bad-posround-malformed" ? PosGossipAction::Invalid : PosGossipAction::Ignore;
             height_out = height;

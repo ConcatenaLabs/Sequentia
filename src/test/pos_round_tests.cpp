@@ -18,6 +18,7 @@
 #include <streams.h>
 #include <chainparamsbase.h>
 #include <pos.h>
+#include <pos_producer.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
 #include <script/interpreter.h>
@@ -1578,6 +1579,24 @@ BOOST_AUTO_TEST_CASE(round_test_signer_refused_on_real_chains)
     }
     BOOST_CHECK(PosRoundTestSignerAllowed("elementsregtest"));
     BOOST_CHECK(PosRoundTestSignerAllowed("anycustomchain"));
+}
+
+// G1 (KR184): a round certificate whose parent is the tip is judged by the
+// registry, that parent's state, whether its block is held or not; another
+// parent's, by its committee record, and with none it is ignored. A held child
+// of the tip (between a disconnect and the next ActivateBestChain) once went
+// to the record, which a parent never checked before lacks: its valid
+// certificate was ignored and marked seen.
+BOOST_AUTO_TEST_CASE(round_certificate_judge)
+{
+    using J = PosCertJudge;
+    BOOST_CHECK(PosCertificateJudge(true, false, false) == J::REGISTRY);
+    BOOST_CHECK(PosCertificateJudge(true, true, false) == J::REGISTRY); // held, no record: still the registry
+    BOOST_CHECK(PosCertificateJudge(true, true, true) == J::REGISTRY);
+    BOOST_CHECK(PosCertificateJudge(false, false, true) == J::RECORD);
+    BOOST_CHECK(PosCertificateJudge(false, true, true) == J::RECORD);
+    BOOST_CHECK(PosCertificateJudge(false, false, false) == J::IGNORE);
+    BOOST_CHECK(PosCertificateJudge(false, true, false) == J::IGNORE);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

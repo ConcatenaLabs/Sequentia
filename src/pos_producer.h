@@ -568,6 +568,15 @@ static constexpr int64_t POS_PROPOSAL_FETCH_ANSWER_MS = 1000;
  *  and certificate) was already judged, so it is not verified again. */
 bool PosCertificateSeenBefore(const CBlockHeader& header);
 
+/** SEQUENTIA: which committee judges a round certificate (§12). A parent that
+ *  is the tip: the registry, which is that parent's state, whether the block is
+ *  held or not. Another parent: its committee record, written when a child of
+ *  it was checked; none, and nothing judges it (ignored). A held child of the
+ *  tip exists only between a disconnect and the next ActivateBestChain, so the
+ *  choice must not turn on whether the block happens to be held. */
+enum class PosCertJudge { REGISTRY, RECORD, IGNORE };
+PosCertJudge PosCertificateJudge(bool parent_is_tip, bool held, bool record_present);
+
 PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManager& chainman,
                                      const Consensus::Params& consensus, int& height_out);
 
