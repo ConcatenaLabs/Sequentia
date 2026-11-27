@@ -2830,6 +2830,13 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
             !parts->leader.Verify(hash, leader_sig)) {
             return PosGossipAction::Invalid;
         }
+        // From the round-certificate height the certificate carries this
+        // signature, and the round forms take it only strict DER with a low S:
+        // a relayed lax twin would be copied into every certificate and refused
+        // there. Checked before anything is filed, the sender's fault.
+        if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height) && !PosRoundLeaderSigCanonical(leader_sig)) {
+            return PosGossipAction::Invalid;
+        }
     }
     // Equivocation handling BEFORE the costly full validation (the leader's
     // signature already proves authorship of this hash). Two cases, both cheap:
