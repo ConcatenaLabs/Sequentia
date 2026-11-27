@@ -344,16 +344,17 @@ BOOST_AUTO_TEST_CASE(round_committee_address_book)
     BOOST_CHECK(PosCommitteeAddressBook::KnownPeer(false, b, "10.0.0.1", t));
     // The cap: the oldest goes when nothing has expired.
     PosCommitteeAddressBook c;
-    for (size_t i = 0; i < PosCommitteeAddressBook::CAP; ++i) c.Note("a" + std::to_string(i), t + (int64_t)i);
-    BOOST_CHECK_EQUAL(c.Size(), PosCommitteeAddressBook::CAP);
+    // The bound is 4,096 (written out: a case that read the constant would follow it).
+    for (size_t i = 0; i < 4096; ++i) c.Note("a" + std::to_string(i), t + (int64_t)i);
+    BOOST_CHECK_EQUAL(c.Size(), 4096u);
     c.Note("new", t + 5000);
-    BOOST_CHECK_EQUAL(c.Size(), PosCommitteeAddressBook::CAP);
+    BOOST_CHECK_EQUAL(c.Size(), 4096u);
     BOOST_CHECK(!c.Known("a0", t + 5000));
     BOOST_CHECK(c.Known("a1", t + 5000));
     BOOST_CHECK(c.Known("new", t + 5000));
     // Past the window, the expired go first.
     c.Note("later", t + PosCommitteeAddressBook::WINDOW_S + 5000);
-    BOOST_CHECK(c.Size() < PosCommitteeAddressBook::CAP);
+    BOOST_CHECK(c.Size() < 4096u);
 }
 
 // Inventories and fetches by id; pruning by height.
@@ -1566,9 +1567,9 @@ BOOST_AUTO_TEST_CASE(round_bounds_pinned)
     // DEFERRED_PER_PEER: a peer's deferred requests stop at the bound.
     PosRoundServeBudget d;
     std::vector<uint256> many;
-    for (uint64_t i = 0; i < 3 * PosRoundServeBudget::DEFERRED_PER_PEER; ++i) many.push_back(ArithToUint256(arith_uint256(i + 1)));
+    for (uint64_t i = 0; i < 3 * 2048; ++i) many.push_back(ArithToUint256(arith_uint256(i + 1)));
     d.Defer(1, many);
-    BOOST_CHECK_EQUAL(d.Deferred(1), PosRoundServeBudget::DEFERRED_PER_PEER);
+    BOOST_CHECK_EQUAL(d.Deferred(1), 2048u); // 4 x 512, written out
     // MSGS_PER_SECOND: 2,000 messages a second overall, from any number of peers.
     PosRoundServeBudget m;
     size_t sent = 0;
@@ -1588,7 +1589,7 @@ BOOST_AUTO_TEST_CASE(round_bounds_pinned)
     e.Tick();
     BOOST_REQUIRE_EQUAL(env.asked.size(), 1u);
     // A silent peer: its query is freed at QUERY_TIMEOUT_MS, not before.
-    env.steady += PosRoundEngine::QUERY_TIMEOUT_MS - 100;
+    env.steady += 4900; // the timeout is 5 s, written out
     e.Tick();
     BOOST_CHECK_EQUAL(e.GetStats().queries_out, 1u);
     env.steady += 200;
@@ -1600,7 +1601,7 @@ BOOST_AUTO_TEST_CASE(round_bounds_pinned)
     for (uint64_t i = 0; i < POS_ROUND_MAX_HASHES; ++i) junk.hashes.push_back(ArithToUint256(arith_uint256(1000 + i)));
     BOOST_REQUIRE(e.OnInventory(junk, 1));
     BOOST_CHECK_EQUAL(e.GetStats().fetches, POS_ROUND_MAX_HASHES);
-    env.steady += PosRoundEngine::FETCH_TIMEOUT_MS - 100;
+    env.steady += 4900; // the timeout is 5 s, written out
     e.Tick();
     BOOST_CHECK_EQUAL(e.GetStats().fetches, POS_ROUND_MAX_HASHES);
     env.steady += 200;
@@ -1609,10 +1610,10 @@ BOOST_AUTO_TEST_CASE(round_bounds_pinned)
     // TICK_MS: a tick inside the last one's interval does nothing.
     env.peers = {1, 2};
     const size_t asks = env.asked.size();
-    env.steady += PosRoundEngine::TICK_MS / 2;
+    env.steady += 50; // the tick is 100 ms, written out
     e.Tick();
     BOOST_CHECK_EQUAL(env.asked.size(), asks);
-    env.steady += PosRoundEngine::TICK_MS;
+    env.steady += 100;
     e.Tick();
     BOOST_CHECK(env.asked.size() > asks);
 }
@@ -1645,7 +1646,7 @@ BOOST_AUTO_TEST_CASE(round_queue_recent_first)
         e.Tick();
         BOOST_REQUIRE_EQUAL(env.sent.size(), 2u);
         // Within 10 minutes peer 9 is recent and goes first; after, the order is by peer.
-        BOOST_CHECK_EQUAL(env.sent[0].second, gap_ms < PosRoundEngine::RECENT_MS ? 9 : 5);
+        BOOST_CHECK_EQUAL(env.sent[0].second, gap_ms < 10 * 60 * 1000 ? 9 : 5); // 10 minutes, written out
     }
 }
 
@@ -1675,7 +1676,7 @@ BOOST_AUTO_TEST_CASE(round_nomination_queue_bounds)
             for (int i = 0; i < 10; ++i) e.OnVote(forged, 900 + a, true, 2000 + a);
         }
         size_t queued = 0;
-        for (uint64_t i = 0; i < PosRoundEngine::NOMS_WAITING_PER_ROUND + 4; ++i) {
+        for (uint64_t i = 0; i < 20; ++i) {
             PosNomination n;
             n.height = f.height;
             n.parent = f.parent;
@@ -1688,7 +1689,7 @@ BOOST_AUTO_TEST_CASE(round_nomination_queue_bounds)
             queued += e.OnNomination(n, 3, true) == V::QUEUED;
         }
         // Small ones stop at the count; full-size ones at the bytes (4 of about 1 MB).
-        BOOST_CHECK_EQUAL(queued, big ? PosRoundEngine::NOMS_WAITING_BYTES / POS_NOMINATION_MAX_BODY : PosRoundEngine::NOMS_WAITING_PER_ROUND);
+        BOOST_CHECK_EQUAL(queued, big ? 4u : 16u); // 4 MB of 0.9 MB bodies; 16 a round (written out)
     }
 }
 
