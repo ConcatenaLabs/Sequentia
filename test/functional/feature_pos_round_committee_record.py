@@ -15,7 +15,10 @@ must be there after:
     whatever its last flush kept, B connects again if it was lost, and P's
     record is written again by that connect;
   * a reindex with the record file deleted: rebuilding the chain from the
-    stored blocks checks B against P's state again and writes the record.
+    stored blocks checks B against P's state again and writes the record;
+  * a flush whose record save fails (KR188 H7): the node stops before its
+    coins are written, so the restart connects again, from its last coins
+    flush, every block since, and C's connect writes B's record again.
 """
 
 import os
@@ -103,6 +106,43 @@ class PosRoundCommitteeRecordTest(hold.PosRoundCompetingHoldTest):
         self.wait_until(lambda: strict.getbestblockhash() == b, timeout=120)
         self.log.info("  rebuilt to B; B2's certificate is judged by P's record again: asked %s" % self.asks_for_b2(q_b2["header"]))
 
+        self.log.info("A flush whose record save fails, with C (a child of B) connected since the last flush")
+        # C and C2: quorum-certified siblings on B at N + 1, signed on a node whose tip is B.
+        producer.reconsiderblock(b)  # produce() left it invalidated on the unscheduled producer
+        self.nodes[2].submitblock(q_b["hex"])
+        assert_equal(producer.getbestblockhash(), b)
+        assert_equal(self.nodes[2].getbestblockhash(), b)
+        c, c_raw = self.produce()
+        time.sleep(1.5)
+        c2, c2_raw = self.produce()
+        q_c = self.sign(c_raw, "quorum", 0, keys[:8])
+        q_c2 = self.sign(c2_raw, "quorum", 0, keys[:8])
+        assert_equal(strict.submitblock(q_c["hex"]), None)
+        assert_equal(strict.getbestblockhash(), c)
+        record = os.path.join(strict.datadir, strict.chain, "posroundcommittees.dat")
+        blocker = record + ".new"
+        os.makedirs(blocker)
+        try:
+            strict.gettxoutsetinfo()
+        except Exception:
+            pass
+        strict.process.wait(timeout=60)
+        strict.running = False
+        strict.process = None
+        strict.rpc_connected = False
+        strict.rpc = None
+        os.rmdir(blocker)
+        self.start_node(STRICT, extra_args=self.strict_args())
+        strict = self.nodes[STRICT]
+        restarted_at = strict.getblockcount()
+        if strict.getbestblockhash() != c:
+            for raw in raws:
+                strict.submitblock(raw)
+            strict.submitblock(q_b["hex"])
+            assert_equal(strict.submitblock(q_c["hex"]), None)
+        assert_equal(strict.getbestblockhash(), c)
+        self.log.info("  the node stopped and restarted at height %d (C %s); C2's certificate is judged by B's record: asked %s"
+                      % (restarted_at, "kept" if restarted_at > N else "connected again", self.asks_for_b2(q_c2["header"])))
 
 if __name__ == '__main__':
     PosRoundCommitteeRecordTest().main()
