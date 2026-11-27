@@ -131,6 +131,10 @@ public:
     //! The highest round this node's record holds a vote in at (height,
     //! parent): rounds never go back, across a restart too.
     virtual std::optional<uint32_t> RecordedRound(uint32_t height, const uint256& parent) const = 0;
+    //! `peer` sent a vote or a nomination for `block` (on `parent`) that was
+    //! filed, at once or after waiting for the budget: it announced the block,
+    //! so it is one the body may be fetched from (the proposal fetch book).
+    virtual void BodySource(const uint256& block, const uint256& parent, int64_t peer) = 0;
 };
 
 /** The round engine. Thread-safe: every public method takes its lock, and

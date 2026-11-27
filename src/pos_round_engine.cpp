@@ -203,6 +203,7 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
 {
     PosRoundBook::Verdict v;
     std::vector<std::pair<PosVote, int64_t>> relay;
+    bool source = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const int64_t now = m_env.SteadyMs();
@@ -227,6 +228,9 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
         for (const PosRoundBook::Waiting& w : m_book->TakeDiscarded()) {
             if (w.origin) ReopenLocked(PosRoundQuery{std::get<0>(*w.origin), std::get<1>(*w.origin), std::get<2>(*w.origin), std::get<3>(*w.origin)});
         }
+        // Filed, or the same bytes as a vote already held: either way the
+        // sender named the block, so it is a source of the body.
+        source = (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::DUPLICATE) && peer >= 0;
         if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
             if (peer >= 0) m_last_valid[peer] = now;
             if (!fetched || DirectLocked(vote)) {
@@ -239,6 +243,7 @@ PosRoundBook::Verdict PosRoundEngine::OnVote(const PosVote& vote, int64_t peer, 
         }
     }
     for (const auto& [vote_out, except] : relay) m_env.Broadcast(vote_out, except);
+    if (source) m_env.BodySource(vote.block, vote.parent, peer);
     return v;
 }
 
@@ -332,6 +337,9 @@ PosRoundBook::Verdict PosRoundEngine::OnNomination(const PosNomination& nom, int
         verdict = AdmitNominationLocked(nom, peer, known, addr, m_env.NowMs(), true, relay);
     }
     for (const auto& [n, except] : relay) m_env.BroadcastNomination(n, except);
+    if ((verdict == PosRoundBook::Verdict::FILED || verdict == PosRoundBook::Verdict::DUPLICATE) && peer >= 0) {
+        m_env.BodySource(nom.block, nom.parent, peer);
+    }
     return verdict;
 }
 
@@ -445,6 +453,7 @@ void PosRoundEngine::Tick()
     std::vector<std::pair<int64_t, PosVote>> serves;
     std::vector<std::pair<int64_t, PosNomination>> serve_noms;
     std::vector<std::pair<PosNomination, int64_t>> nom_relay;
+    std::vector<std::tuple<uint256, uint256, int64_t>> sources; //!< (block, parent, peer) filed from the queues
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const int64_t now = m_env.SteadyMs();
@@ -528,6 +537,9 @@ void PosRoundEngine::Tick()
             }
             const PosRoundBook::Verdict v = AdmitNominationLocked(w.nom, w.peer, w.known, w.addr, w.received_ms, false, nom_relay);
             if (v == PosRoundBook::Verdict::QUEUED) break; // still spent: it stays first
+            if ((v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::DUPLICATE) && w.peer >= 0) {
+                sources.emplace_back(w.nom.block, w.nom.parent, w.peer);
+            }
             m_nom_waiting_bytes -= w.bytes;
             m_nom_waiting.pop_front();
             if (v != PosRoundBook::Verdict::DROP && v != PosRoundBook::Verdict::DUPLICATE && w.peer >= 0) m_outcomes[w.peer].push_back(v);
@@ -536,6 +548,9 @@ void PosRoundEngine::Tick()
         // Votes that waited for the verification budget.
         const auto drained = m_book->DrainWaiting(now, [&](int64_t p) { return m_last_valid.count(p) > 0; });
         for (const auto& [w, v] : drained) {
+            if ((v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::DUPLICATE) && w.peer >= 0) {
+                sources.emplace_back(w.vote.block, w.vote.parent, w.peer);
+            }
             if (v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::EVIDENCE) {
                 if (w.peer >= 0) m_last_valid[w.peer] = now;
                 if (!w.fetched || DirectLocked(w.vote)) {
@@ -570,6 +585,7 @@ void PosRoundEngine::Tick()
     for (const auto& [peer, vote] : serves) m_env.SendVote(peer, vote);
     for (const auto& [peer, nom] : serve_noms) m_env.SendNomination(peer, nom);
     for (const auto& [nom, except] : nom_relay) m_env.BroadcastNomination(nom, except);
+    for (const auto& [block, parent, peer] : sources) m_env.BodySource(block, parent, peer);
 }
 
 std::vector<PosRoundBook::Verdict> PosRoundEngine::TakeOutcomes(int64_t peer)

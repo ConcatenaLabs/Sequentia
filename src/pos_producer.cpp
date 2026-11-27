@@ -40,6 +40,7 @@
 #include <atomic>
 
 #include <algorithm>
+#include <functional>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -744,8 +745,14 @@ static int64_t GossipStampFloor(const Consensus::Params& cparams, const CBlockIn
 class ProducerRoundEnv final : public PosRoundEnv
 {
 public:
-    ProducerRoundEnv(ChainstateManager& chainman, const CChainParams& params, CConnman* connman)
-        : m_chainman(chainman), m_params(params), m_connman(connman) {}
+    using BodySourceFn = std::function<void(const uint256&, const uint256&, int64_t)>;
+    ProducerRoundEnv(ChainstateManager& chainman, const CChainParams& params, CConnman* connman, BodySourceFn body_source)
+        : m_chainman(chainman), m_params(params), m_connman(connman), m_body_source(std::move(body_source)) {}
+
+    void BodySource(const uint256& block, const uint256& parent, int64_t peer) override
+    {
+        if (m_body_source) m_body_source(block, parent, peer);
+    }
 
     uint256 Genesis() const override { return m_params.GetConsensus().hashGenesisBlock; }
     int64_t NowMs() const override { return GetTimeMillis(); }
@@ -876,6 +883,7 @@ private:
     ChainstateManager& m_chainman;
     const CChainParams& m_params;
     CConnman* m_connman;
+    BodySourceFn m_body_source;
 };
 
 PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
@@ -906,7 +914,10 @@ PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
     // formula default (500+25/member window, 700+35/member rounds).
     m_window_override_ms = std::clamp<int64_t>(gArgs.GetIntArg("-poswindowms", 0), 0, 60000);
     m_round_override_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posroundms", 0), 0, 60000);
-    m_round_env = std::make_unique<ProducerRoundEnv>(chainman, chainparams, connman);
+    m_round_env = std::make_unique<ProducerRoundEnv>(chainman, chainparams, connman,
+                                                     [this](const uint256& block, const uint256& parent, int64_t peer) {
+                                                         NoteRoundBodySource(block, parent, peer);
+                                                     });
     m_round = std::make_unique<PosRoundEngine>(*m_round_env);
 }
 
@@ -2923,6 +2934,21 @@ void PosProducer::ForgetProposalPeer(int64_t peer)
         m_source_marks.erase(marks);
     }
     for (const uint256& hash : moved) FetchProposal(hash);
+}
+
+void PosProducer::NoteRoundBodySource(const uint256& block, const uint256& parent, int64_t peer)
+{
+    // A round message names a block: its sender announced it, the same as a
+    // compact proposal or a certificate does, so it goes in the one fetch book
+    // and the body is asked of the first announcer that may be asked.
+    if (GetProposalBlock(block)) return;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(block);
+        if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA)) return;
+    }
+    NoteProposalSource(block, parent, peer);
+    FetchProposal(block);
 }
 
 void PosProducer::FetchProposal(const uint256& hash)

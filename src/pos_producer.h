@@ -250,6 +250,9 @@ public:
     //! `peer` disconnected: it is no source any more, and a request pending on it
     //! moves on to the next announcer.
     void ForgetProposalPeer(int64_t peer);
+    //! A round vote or nomination from `peer` named `block`: it is a source of
+    //! the body, which is fetched through the same book if this node lacks it.
+    void NoteRoundBodySource(const uint256& block, const uint256& parent, int64_t peer);
 
 protected:
     void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork,

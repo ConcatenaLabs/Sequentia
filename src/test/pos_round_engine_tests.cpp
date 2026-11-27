@@ -480,6 +480,8 @@ struct FakeEnv final : public PosRoundEnv {
     std::vector<std::pair<int64_t, PosNomination>> noms_to;
     void BroadcastNomination(const PosNomination& n, int64_t except) override { noms_sent.emplace_back(n, except); }
     void SendNomination(int64_t peer, const PosNomination& n) override { noms_to.emplace_back(peer, n); }
+    std::vector<std::tuple<uint256, uint256, int64_t>> sources; //!< BodySource (block, parent, peer)
+    void BodySource(const uint256& b, const uint256& p, int64_t peer) override { sources.emplace_back(b, p, peer); }
     std::map<std::pair<uint32_t, uint256>, uint32_t> recorded;
     std::optional<uint32_t> RecordedRound(uint32_t h, const uint256& p) const override
     {
@@ -1896,6 +1898,43 @@ BOOST_AUTO_TEST_CASE(round_escape_stop_from_entry)
     BOOST_CHECK_EQUAL(s.NominateAtMs(11), 1000000 + 395937 + 20000);
     BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000 + 395938 + 10000, true, 11), 13u);
     BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000 + 395938 + 30000, true, 11), 14u);
+}
+
+// G2: every sender of a vote that names a block is a source of its body: a
+// filed vote, the same bytes from a second peer, and a vote filed later from
+// the queue, once the budget allows. A vote refused names nobody.
+BOOST_AUTO_TEST_CASE(round_votes_name_body_sources)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    PosRoundEngine e(env);
+    e.FollowTip();
+    using Src = std::tuple<uint256, uint256, int64_t>;
+    const PosVote vote = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    BOOST_CHECK(e.OnVote(vote, 7, true, 70) == V::FILED);
+    BOOST_REQUIRE_EQUAL(env.sources.size(), 1u);
+    BOOST_CHECK(env.sources[0] == Src(H(0x81), f.parent, 7));
+    BOOST_CHECK(e.OnVote(vote, 8, true, 80) == V::DUPLICATE); // the duplicate announcer
+    BOOST_REQUIRE_EQUAL(env.sources.size(), 2u);
+    BOOST_CHECK(env.sources[1] == Src(H(0x81), f.parent, 8));
+    // A forged vote names nobody.
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 1);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x83), 1).sig;
+    BOOST_CHECK(e.OnVote(forged, 9, true, 90) == V::BAD_SIGNATURE);
+    BOOST_CHECK_EQUAL(env.sources.size(), 2u);
+    // The budget spent: a vote waits, naming nobody yet; filed from the queue,
+    // its sender is named.
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { e.OnVote(v, peer, true, addr); });
+    const size_t before = env.sources.size();
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x84), 2), 11, true, 110) == V::QUEUED);
+    BOOST_CHECK_EQUAL(env.sources.size(), before);
+    env.steady += 1100;
+    env.now += 1100;
+    e.Tick();
+    BOOST_REQUIRE_EQUAL(env.sources.size(), before + 1);
+    BOOST_CHECK(env.sources.back() == Src(H(0x84), f.parent, 11));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
