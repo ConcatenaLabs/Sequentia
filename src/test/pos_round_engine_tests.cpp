@@ -9,6 +9,7 @@
 #include <pos.h>
 #include <pos_round.h>
 #include <pos_round_engine.h>
+#include <pos_signing_record.h>
 #include <streams.h>
 #include <version.h>
 #include <vrf.h>
@@ -477,6 +478,13 @@ struct FakeEnv final : public PosRoundEnv {
     std::vector<std::pair<int64_t, PosNomination>> noms_to;
     void BroadcastNomination(const PosNomination& n, int64_t except) override { noms_sent.emplace_back(n, except); }
     void SendNomination(int64_t peer, const PosNomination& n) override { noms_to.emplace_back(peer, n); }
+    std::map<std::pair<uint32_t, uint256>, uint32_t> recorded;
+    std::optional<uint32_t> RecordedRound(uint32_t h, const uint256& p) const override
+    {
+        const auto it = recorded.find({h, p});
+        if (it == recorded.end()) return std::nullopt;
+        return it->second;
+    }
     void Attach(const uint256& parent, uint32_t height, const PosRoundCommitteeView& committee)
     {
         Parent p;
@@ -1682,6 +1690,67 @@ BOOST_AUTO_TEST_CASE(round_nomination_queue_bounds)
         // Small ones stop at the count; full-size ones at the bytes (4 of about 1 MB).
         BOOST_CHECK_EQUAL(queued, big ? PosRoundEngine::NOMS_WAITING_BYTES / POS_NOMINATION_MAX_BODY : PosRoundEngine::NOMS_WAITING_PER_ROUND);
     }
+}
+
+// C1: rounds never go back across a restart. The engine attaching a parent
+// takes its floor from the record; with the clock a round behind it, the member
+// does not act until the clock reaches the recorded round.
+BOOST_AUTO_TEST_CASE(round_floor_from_the_record)
+{
+    Fixture f;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.tip->window_ms = 6750;
+    PosRoundSchedule sched;
+    sched.origin_ms = env.now;
+    sched.window_us = 6750000;
+    env.recorded[{f.height, f.parent}] = 2; // a precommit of round 2 before the restart
+    env.now = sched.origin_ms + sched.StartUs(1) / 1000 + 10; // the clock in round 1
+    PosRoundEngine e(env); // a fresh start
+    e.FollowTip();
+    BOOST_CHECK_EQUAL(e.Position()->round, 1u);
+    BOOST_CHECK(!e.ActingPosition());
+    env.now = sched.origin_ms + sched.StartUs(2) / 1000 + 10;
+    BOOST_REQUIRE(e.ActingPosition());
+    BOOST_CHECK_EQUAL(e.ActingPosition()->round, 2u);
+    // Nothing recorded at another parent: no floor there.
+    env.Attach(H(0x46), f.height, f.committee);
+    env.tip->window_ms = 6750;
+    env.tip->origin_ms = sched.origin_ms;
+    env.now = sched.origin_ms + sched.StartUs(1) / 1000 + 10;
+    e.FollowTip();
+    BOOST_CHECK(e.ActingPosition());
+}
+
+// C3: round 0's window is the chain's at round heights; a local option moves it
+// only on a custom chain, where it is that chain's configuration.
+BOOST_AUTO_TEST_CASE(round_window_is_the_chains)
+{
+    for (const char* net : {"test", "sequentia"}) {
+        BOOST_CHECK_EQUAL(PosRoundWindowMsFor(net, 1050, 250), PosRoundWindowMsFor(net, 6750, 250));
+        BOOST_CHECK_EQUAL(PosRoundWindowMsFor(net, 1050, 250), 6750);
+        BOOST_CHECK_EQUAL(PosRoundWindowMsFor(net, 0, 20), 1000);
+    }
+    BOOST_CHECK_EQUAL(PosRoundWindowMsFor("elementsregtest", 0, 250), 6750);
+    BOOST_CHECK_EQUAL(PosRoundWindowMsFor("elementsregtest", 1050, 250), 1050);
+}
+
+// C2: one quorum function. At one seat a polka is that seat's prevote, and a
+// nomination's polka proof of one seat checks.
+BOOST_AUTO_TEST_CASE(round_quorum_at_one_seat)
+{
+    BOOST_CHECK_EQUAL(PosPublicQuorum(1), 1);
+    Fixture f;
+    PosRoundCommitteeView one;
+    one.bls = {f.committee.bls[0]};
+    one.seats = {1};
+    f.committee = one;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, one);
+    PosRoundEngine e(env);
+    e.FollowTip();
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0), 3, true) == V::FILED);
+    BOOST_CHECK(e.PolkaProof(0, H(0x81)).has_value());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

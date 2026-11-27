@@ -14,6 +14,7 @@ its quorum form (round, aggregate, bitfield, seats), and the hosts must agree.
 """
 
 import os
+import re
 import shutil
 
 from test_framework.address import byte_to_base58
@@ -40,7 +41,7 @@ class PosRoundEngineTest(BitcoinTestFramework):
             "-posslotinterval=1", "-con_max_block_sig_size=8000",
             "-signblockscript=51", "-con_blocksubsidy=0", "-initialfreecoins=1000000000000",
             "-con_connect_genesis_outputs=1", "-anyonecanspendaremine=1", "-validatepegin=0",
-            "-acceptnonstdtxn=1", "-par=1", "-debug=validation",
+            "-acceptnonstdtxn=1", "-par=1", "-debug=validation", "-posblockspacing=15", "-posblockspacingheight=1",
         ]
 
     def setup_network(self):
@@ -74,6 +75,16 @@ class PosRoundEngineTest(BitcoinTestFramework):
             assert_equal(len(witness), 5)
             assert witness[1] != "86", witness
         self.log.info("Every block from N carries the quorum form; %d heights past N" % (h - N + 1))
+        # With a spacing, every height certifies in round 0.
+        rounds = {}
+        for n in self.nodes:
+            with open(os.path.join(n.datadir, self.chain, "debug.log"), encoding="utf-8") as f:
+                for line in f:
+                    m = re.search(r"certified block [0-9a-f]{64} at height (\d+) \(round (\d+),", line)
+                    if m:
+                        rounds.setdefault(int(m.group(1)), set()).add(int(m.group(2)))
+        for height in range(N, h + 1):
+            assert_equal(rounds.get(height), {0})
 
         self.log.info("getposround shows the engine at the next height")
         r = self.nodes[0].getposround()

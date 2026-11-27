@@ -50,6 +50,7 @@
 
 #include <bls.h>
 #include <netaddress.h>
+#include <pubkey.h>
 #include <serialize.h>
 #include <uint256.h>
 
@@ -131,6 +132,7 @@ struct PosVote {
 struct PosRoundCommitteeView {
     std::vector<std::vector<unsigned char>> bls;
     std::vector<int> seats;
+    std::vector<CPubKey> members; //!< the members' staking keys, in the same order (where the node knows them)
     /** The index of `key`'s canonical holder: the member registered with that
      *  BLS key holding the most seats, ties by the lowest index; nullopt when no
      *  member has it. */

@@ -603,6 +603,12 @@ void LoadPosCheckpointState() EXCLUSIVE_LOCKS_REQUIRED(!g_anchor_mutex)
 
 } // namespace
 
+uint256 MainchainLastTip()
+{
+    LOCK(g_anchor_mutex);
+    return g_last_mainchain_tip;
+}
+
 int MainchainKnownHeight()
 {
     if (!MainchainSyncedTo(0)) return -1;

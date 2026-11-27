@@ -5,6 +5,7 @@
 #include <pos_round_engine.h>
 
 #include <logging.h>
+#include <pos.h>
 #include <streams.h>
 #include <version.h>
 
@@ -177,7 +178,9 @@ void PosRoundEngine::FollowTip()
         sched.origin_ms = work->parent.origin_ms;
         sched.window_us = work->parent.window_ms * 1000;
         m_schedule = sched;
-        m_highest_acted.reset();
+        // Rounds never go back, across a restart too: the floor is the highest
+        // round the record holds a vote in at this (height, parent).
+        m_highest_acted = m_env.RecordedRound(work->parent.height + 1, work->parent.hash);
     }
     // Every newly observed working parent is caught up on, whatever brought it:
     // a new height, a switch, a restart, a parent connected late.
@@ -340,7 +343,7 @@ PosRoundBook::Verdict PosRoundEngine::AdmitNominationLocked(const PosNomination&
     ctx.committee = &*m_committee;
     int total = 0;
     for (const int seats : m_committee->seats) total += seats;
-    ctx.quorum = total / 2 + 1 + (total & 1);
+    ctx.quorum = PosPublicQuorum(total);
     // The shape and the staker lookup cost nothing to check, and are checked
     // before the budget is asked: a refusal there is a malformed message.
     if (PosNominationPrecheck(nom, ctx)) return V::PENALIZE;
@@ -409,7 +412,7 @@ std::optional<std::pair<std::vector<unsigned char>, std::vector<unsigned char>>>
         seats += m_committee->seats[*holder];
         sigs.push_back(v.sig);
     }
-    if (seats < total / 2 + 1 + (total & 1) || sigs.empty()) return std::nullopt;
+    if (seats < PosPublicQuorum(total) || sigs.empty()) return std::nullopt;
     const std::optional<std::vector<unsigned char>> agg = BlsAggregate(sigs);
     if (!agg) return std::nullopt;
     return std::make_pair(*agg, bitfield);
@@ -594,6 +597,20 @@ void PosRoundEngine::ForgetPeer(int64_t peer)
         }
     }
     m_last_tick = -1; // the next tick deals them at once
+}
+
+std::optional<std::pair<std::map<CPubKey, uint64_t>, uint64_t>> PosRoundEngine::StakeView() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!WorkingLocked() || !m_work) return std::nullopt;
+    return std::make_pair(m_work->stake, m_work->total_stake);
+}
+
+std::optional<PosRoundCommitteeView> PosRoundEngine::CommitteeView() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!WorkingLocked()) return std::nullopt;
+    return m_committee;
 }
 
 std::optional<std::pair<uint32_t, uint256>> PosRoundEngine::Working() const

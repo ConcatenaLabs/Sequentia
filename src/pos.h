@@ -1317,6 +1317,12 @@ extern uint256 g_pos_round_certs_genesis;
  *  height on; every height below keeps the bitfield certificate for good, so a
  *  reorganization that returns below it validates by the old rule. */
 bool PosRoundCertsActiveAt(const uint256& genesis, int height);
+/** Where the round-bound forms are the rule, for the producer, the round
+ *  engine, its message handlers and its RPC: a public BLS committee with a cap
+ *  above one seat, at a scheduled height. With a cap of one there is no
+ *  committee: a block's challenge is the single signer's, its certificate the
+ *  leader's signature at every height (CheckProof), so nothing is scheduled. */
+bool PosRoundCertsApply(const uint256& genesis, int height);
 
 /** The two certificate forms from the round-certificate height. */
 enum class PosRoundCertForm : uint8_t {

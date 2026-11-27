@@ -300,6 +300,7 @@ BASE_SCRIPTS = [
     'feature_pos_round_messages.py',
     'feature_pos_round_engine.py',
     'feature_pos_round_competing_hold.py',
+    'feature_pos_round_one_host.py',
     'feature_pos_template_poison.py',
     'feature_pos_hardening.py',
     'feature_pos_committee_seats.py',

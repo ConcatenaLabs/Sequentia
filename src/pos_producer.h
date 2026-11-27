@@ -262,8 +262,9 @@ private:
     //! Whether `block` (a candidate at the tip's child) is valid on this
     //! node's view; cached per (tip, block). m_gossip_mutex not held.
     bool RoundBlockValid(const CBlock& block);
-    std::map<std::pair<uint256, uint256>, bool> m_round_valid; //!< (tip, block) -> valid
+    std::map<std::tuple<uint256, uint256, uint256>, bool> m_round_valid; //!< (tip, block, Bitcoin tip seen) -> valid
     std::set<uint256> m_round_assembled;                      //!< blocks this node assembled a certificate for
+    std::map<uint256, int64_t> m_round_assembly_tried;        //!< block -> when an assembly of it was last refused
     std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here
     std::tuple<int, uint32_t, int> m_round_logged{-1, 0, 0}; //!< the last (height, round, step) logged
     //! Record a proposal as a round candidate (resetting on a new height). The
@@ -324,7 +325,7 @@ private:
     //! `backed` with a certificate from the collected shares, or nullptr.
     std::shared_ptr<CBlock> AssembleCollected(const CBlock& backed, const CBlockIndex* tip, int height, size_t& members_n);
     //! Submit an assembled block and flood its certificate.
-    void SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
+    bool SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
     //! The round in which this member signed `block` has ended without a
     //! quorum: assemble it below quorum if the stall release allows it. Returns
     //! true if a block was submitted. Takes m_gossip_mutex internally.

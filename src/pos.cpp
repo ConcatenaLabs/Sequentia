@@ -999,6 +999,11 @@ uint256 PosValveDigest(const uint256& genesis, const uint256& block)
     return RoundDigest("SEQ/VALVE/1").Hash(genesis).Hash(block).Final();
 }
 
+bool PosRoundCertsApply(const uint256& genesis, int height)
+{
+    return g_pos_bls && g_pos_public_committee && g_pos_committee_size > 1 && PosRoundCertsActiveAt(genesis, height);
+}
+
 bool PosRoundCertsActiveAt(const uint256& genesis, int height)
 {
     if (g_pos_round_certs_height == POS_ROUND_CERTS_NEVER) return false;

@@ -128,6 +128,9 @@ public:
     //! A nomination to every peer but `except`, or to one peer.
     virtual void BroadcastNomination(const PosNomination& nom, int64_t except) = 0;
     virtual void SendNomination(int64_t peer, const PosNomination& nom) = 0;
+    //! The highest round this node's record holds a vote in at (height,
+    //! parent): rounds never go back, across a restart too.
+    virtual std::optional<uint32_t> RecordedRound(uint32_t height, const uint256& parent) const = 0;
 };
 
 /** The round engine. Thread-safe: every public method takes its lock, and
@@ -192,6 +195,11 @@ public:
      *  fetches open again. */
     void ForgetPeer(int64_t peer);
 
+    /** The stake of the working parent's state, as snapshotted with it: each
+     *  eligible key's weight and the total (PosTotalWeight). */
+    std::optional<std::pair<std::map<CPubKey, uint64_t>, uint64_t>> StakeView() const;
+    /** The committee of the working height, as snapshotted with its parent. */
+    std::optional<PosRoundCommitteeView> CommitteeView() const;
     /** The height and parent the engine works on, if any. */
     std::optional<std::pair<uint32_t, uint256>> Working() const;
     /** The current round at (height, parent): the clock's round at the

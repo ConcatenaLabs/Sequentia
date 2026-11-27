@@ -4,6 +4,7 @@
 
 #include <pos_signing_record.h>
 
+#include <chainparams.h>
 #include <clientversion.h>
 #include <fs.h>
 #include <hash.h>
@@ -1074,6 +1075,19 @@ int64_t PosSigningWindowMs()
 {
     const int64_t o = std::clamp<int64_t>(gArgs.GetIntArg("-poswindowms", 0), 0, 60000);
     return o > 0 ? o : 500 + 25 * (int64_t)g_pos_committee_size;
+}
+
+int64_t PosRoundWindowMsFor(const std::string& network, int64_t option_ms, int committee_cap)
+{
+    const bool fixed = network == "test" || network == "sequentia";
+    if (!fixed && option_ms > 0) return option_ms;
+    return 500 + 25 * (int64_t)committee_cap;
+}
+
+int64_t PosRoundWindowMs()
+{
+    return PosRoundWindowMsFor(Params().NetworkIDString(), std::clamp<int64_t>(gArgs.GetIntArg("-poswindowms", 0), 0, 60000),
+                               g_pos_committee_size);
 }
 
 int64_t PosSigningDaemonBudgetMs()

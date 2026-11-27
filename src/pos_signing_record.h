@@ -468,6 +468,12 @@ void PosSigningSendQueries(const std::vector<uint256>& hashes);
  *  (-posroundms, -poswindowms, or the per-member formula). */
 int64_t PosSigningRoundMs();
 int64_t PosSigningWindowMs();
+/** Round 0's collection window at a round-certificate height: the chain's
+ *  500 + 25 x the committee cap, the same on every node. On `test` and
+ *  `sequentia` a local -poswindowms has no effect here; on a custom chain a
+ *  non-zero value is that chain's configuration (every node must set it alike). */
+int64_t PosRoundWindowMsFor(const std::string& network, int64_t option_ms, int committee_cap);
+int64_t PosRoundWindowMs();
 
 /** The longest one signing check waits for the parent chain's daemon: half a
  *  round, at least 500 ms, and never more than -mainchainrpctimeout. The check

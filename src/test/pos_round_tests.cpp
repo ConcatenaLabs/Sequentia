@@ -1529,4 +1529,27 @@ BOOST_AUTO_TEST_CASE(round_lock_rule_edges)
     BOOST_CHECK(PosAnchorsRelate(nullptr, 100, FA, 101, A) == PosAnchorRelation::UNKNOWN);
 }
 
+// A committee of one: the certificate of its one seat encodes and reads back,
+// at round 0 and later, and is not read as the bitfield form.
+BOOST_AUTO_TEST_CASE(round_certificate_one_member)
+{
+    for (const uint32_t round : {0u, 3u}) {
+        PosRoundCert c;
+        c.form = PosRoundCertForm::QUORUM;
+        CKey k;
+        k.MakeNewKey(true);
+        BOOST_REQUIRE(k.Sign(uint256::ONE, c.leader_sig));
+        c.round = round;
+        c.agg_sig.assign(96, 0x11);
+        c.bitfield = PosRoundBitfield(1);
+        PosBitfieldSet(c.bitfield, 0);
+        c.seats = 1;
+        const CScript sol = BuildPosRoundCertSolution(c, 1);
+        const std::optional<PosRoundCert> back = ParsePosRoundCertSolution(sol);
+        BOOST_CHECK_MESSAGE(back.has_value(), "round " << round << ": " << HexStr(sol));
+        if (back) BOOST_CHECK(back->seats == 1 && back->bitfield == c.bitfield && back->round == round);
+        BOOST_CHECK_MESSAGE(!ParsePosBlsBitfieldSolution(sol), "read as a bitfield certificate: " << HexStr(sol));
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

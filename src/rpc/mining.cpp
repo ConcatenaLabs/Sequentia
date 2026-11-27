@@ -2616,7 +2616,9 @@ static RPCHelpMan recertifyposblock()
 static RPCHelpMan signposroundcert()
 {
     return RPCHelpMan{"signposroundcert",
-                "\nCUSTOM CHAINS ONLY, for tests of the round-bound certificate rule. Sign precommits of one round, or "
+                "\nCUSTOM CHAINS ONLY, for tests of the round-bound certificate rule; refused on test, sequentia and main. "
+                "It bypasses a member's lock and its one-vote-per-round rule (it signs any block and round with the keys "
+                "given), so it stands in for lying seats. Sign precommits of one round, or "
                 "escape signatures, for a block with the given committee members' staking keys, record each signature "
                 "in the signing record (synced before this call returns), and return the block carrying the "
                 "certificate they make. The leader signature is the one the block already carries. The block hash is "
@@ -2684,7 +2686,7 @@ static RPCHelpMan signposroundcert()
     }
     const int height = tip->nHeight + 1;
     // Round entries are written only where the round forms are the rule.
-    if (!PosRoundCertsActiveAt(Params().GetConsensus().hashGenesisBlock, height)) {
+    if (!PosRoundCertsApply(Params().GetConsensus().hashGenesisBlock, height)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "The block's height is below the round-certificate height");
     }
     const StakeRegistry& reg = StakeRegistry::GetInstance();
