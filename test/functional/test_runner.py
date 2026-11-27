@@ -316,6 +316,7 @@ BASE_SCRIPTS = [
     'feature_pos_round_nominate.py',
     'feature_pos_round_dos.py',
     'feature_pos_round_second_certificate.py',
+    'feature_pos_round_rival_from_gossip.py',
     'feature_pos_template_poison.py',
     'feature_pos_hardening.py',
     'feature_pos_committee_seats.py',
