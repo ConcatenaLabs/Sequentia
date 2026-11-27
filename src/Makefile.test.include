@@ -124,6 +124,7 @@ BITCOIN_TESTS =\
   test/pos_tests.cpp \
   test/pos_round_tests.cpp \
   test/pos_round_engine_tests.cpp \
+  test/pos_round_nominate_tests.cpp \
   test/pos_signing_record_tests.cpp \
   test/pos_scratch_registry_tests.cpp \
   test/anchor_batch_tests.cpp \
