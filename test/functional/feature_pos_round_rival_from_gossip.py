@@ -34,6 +34,7 @@ GROUP_TWO = {4, 5, 6}
 def group(node):
     return 2 if node in GROUP_TWO else 1
 HOLD_SECONDS = 30
+SPACING = 60  # -posblockspacing in the FS2 base
 
 
 class WithholdingTap(sc.Tap):
@@ -57,9 +58,8 @@ class WithholdingTap(sc.Tap):
             if not known or known[0] != self.height:
                 return False
             if self.withheld_proposal is None:
-                self.withheld_proposal = block_hash
-                self.hold_until = time.time() + HOLD_SECONDS
-            held = time.time() < self.hold_until and group(self.origin[block_hash]) == 1 and group(dst) == 2
+                self.withheld_proposal = block_hash  # the hold begins; the test sets its end
+            held = (self.hold_until is None or time.time() < self.hold_until) and group(self.origin[block_hash]) == 1 and group(dst) == 2
             self.withheld += held
             return held
 
@@ -154,9 +154,15 @@ class PosRoundRivalFromGossipTest(sc.PosRoundSecondCertificateTest):
             self.tap.height = H
         self.wait_until(lambda: self.tap.withheld_proposal is not None, timeout=600)
         self.wait_until(lambda: m1.getblockcount() >= base, timeout=120)
+        # A height's first proposals leave when its parent connects, a spacing
+        # before its slot: the hold runs from the first of them to HOLD_SECONDS
+        # past the slot, the same on both engines (the rounds start there).
+        slot = m1.getblockheader(m1.getblockhash(base))["time"] + SPACING
+        with self.tap.lock:
+            self.tap.hold_until = slot + HOLD_SECONDS
         for h in range(o.getblockcount() + 1, base + 1):
             o.submitblock(m1.getblock(m1.getblockhash(h), 0))
-        self.wait_until(lambda: self.tap.hold_until is not None and time.time() >= self.tap.hold_until, timeout=120)
+        self.wait_until(lambda: time.time() >= self.tap.hold_until, timeout=SPACING + HOLD_SECONDS + 60)
         released = time.time()
         released_round = m1.getposround().get("round") if rounds else None
         self.wait_until(lambda: all(self.nodes[i].getblockcount() >= H for i in MEMBERS), timeout=900)
