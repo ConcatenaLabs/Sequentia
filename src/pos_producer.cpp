@@ -2122,6 +2122,16 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             const auto body = body_of(best->block);
             if (body && PosRoundStampInBound(body->GetBlockTime(), now) && RoundBlockValid(*body)) choice = body;
         }
+        // Once per (height, round): what this node held when its prevote step came.
+        if (m_round_logged != std::make_tuple(height, r, 1)) {
+            m_round_logged = std::make_tuple(height, r, 1);
+            std::string why;
+            if (choice) why = "prevoting " + choice->GetHash().GetHex();
+            else if (r == 0) why = ranked.empty() ? "no proposal held" : "no held proposal valid and in time";
+            else why = e.BestNomination(r) ? "nominee's body missing or invalid" : "no nomination received in time";
+            LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u prevote step (+%d ms from E): %u candidate(s); %s\n",
+                     height, r, (int)(now - sched->origin_ms), (unsigned)ranked.size(), why);
+        }
         if (choice) {
             for (const Mine& m : mine) {
                 if (PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, m.key.GetPubKey(), height, parent, r)) continue;
@@ -2135,6 +2145,13 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     // The precommit step: on a polka of this round for a block valid here and
     // allowed by the lock. One per member per round.
     if (pos->step == PosRoundSchedule::Step::PRECOMMIT) {
+        if (m_round_logged != std::make_tuple(height, r, 2)) {
+            m_round_logged = std::make_tuple(height, r, 2);
+            int best = 0;
+            for (const PosVote& v : e.Votes(r, PosVoteKind::PREVOTE)) best = std::max(best, e.Seats(r, PosVoteKind::PREVOTE, v.block));
+            LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u precommit step: best prevoted block holds %d of %d seats (Q %d)\n",
+                     height, r, best, committee.total, quorum);
+        }
         for (const PosRoundBlock& p : polkas) {
             if (p.round != r) continue;
             const auto body = body_of(p.block);

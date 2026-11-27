@@ -265,6 +265,7 @@ private:
     std::map<std::pair<uint256, uint256>, bool> m_round_valid; //!< (tip, block) -> valid
     std::set<uint256> m_round_assembled;                      //!< blocks this node assembled a certificate for
     std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here
+    std::tuple<int, uint32_t, int> m_round_logged{-1, 0, 0}; //!< the last (height, round, step) logged
     //! Record a proposal as a round candidate (resetting on a new height). The
     //! first block seen from a given leader wins, so an equivocating leader's
     //! later blocks are dropped. m_gossip_mutex held.

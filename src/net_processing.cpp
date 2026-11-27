@@ -636,6 +636,8 @@ private:
     void ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv);
     /** SEQUENTIA: what a round vote's verdict costs or earns its sender. */
     void PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict);
+    /** SEQUENTIA: ask `node` for a round block's body this node lacks (getposproposal). */
+    void PosFetchRoundBody(CNode& node, PosProducer& prod, const uint256& hash);
 
     /**
      * Validation logic for compact filters request handling.
@@ -2747,6 +2749,18 @@ bool PosDecodeWhole(CDataStream& vRecv, T& out)
 }
 } // namespace
 
+void PeerManagerImpl::PosFetchRoundBody(CNode& node, PosProducer& prod, const uint256& hash)
+{
+    if (prod.GetProposalBlock(hash)) return;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);
+        if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA)) return;
+    }
+    if (!prod.ShouldFetchProposal(hash)) return;
+    m_connman.PushMessage(&node, CNetMsgMaker(node.GetCommonVersion()).Make(NetMsgType::GETPOSPROPOSAL, hash));
+}
+
 void PeerManagerImpl::PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict)
 {
     switch (verdict) {
@@ -4510,9 +4524,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             Misbehaving(pfrom.GetId(), 10, "malformed round vote");
             return;
         }
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) return;
-        PosApplyRoundVerdict(pfrom, prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom)));
+        const PosRoundBook::Verdict verdict = prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom));
+        PosApplyRoundVerdict(pfrom, verdict);
+        // A vote counts without the body; to prevote or precommit the block a
+        // member needs it, so a prevoted block it lacks is fetched from the voter.
+        if (verdict == PosRoundBook::Verdict::FILED && vote.kind != PosVoteKind::VALVE) PosFetchRoundBody(pfrom, *prod, vote.block);
         return;
     }
 
@@ -4522,9 +4538,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             Misbehaving(pfrom.GetId(), 10, "malformed round nomination");
             return;
         }
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) return;
-        PosApplyRoundVerdict(pfrom, prod->RoundEngine().OnNomination(nom, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom)));
+        const PosRoundBook::Verdict verdict = prod->RoundEngine().OnNomination(nom, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom));
+        PosApplyRoundVerdict(pfrom, verdict);
+        // The nominated block's body, if this node lacks it: at once, from the
+        // peer that sent the nomination (and from a later announcer once the
+        // fetch's retry interval has passed).
+        if (verdict == PosRoundBook::Verdict::FILED) PosFetchRoundBody(pfrom, *prod, nom.block);
         return;
     }
 
