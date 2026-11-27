@@ -132,17 +132,21 @@ class PosRoundCommitteeRecordTest(hold.PosRoundCompetingHoldTest):
         strict.rpc_connected = False
         strict.rpc = None
         os.rmdir(blocker)
+        with open(strict.debug_log_path, encoding="utf-8") as fh:
+            log_before = len(fh.read().splitlines())
         self.start_node(STRICT, extra_args=self.strict_args())
         strict = self.nodes[STRICT]
         restarted_at = strict.getblockcount()
+        with open(strict.debug_log_path, encoding="utf-8") as fh:
+            reconnected = any("UpdateTip: new best=%s" % c in line for line in fh.read().splitlines()[log_before:])
         if strict.getbestblockhash() != c:
             for raw in raws:
                 strict.submitblock(raw)
             strict.submitblock(q_b["hex"])
             assert_equal(strict.submitblock(q_c["hex"]), None)
         assert_equal(strict.getbestblockhash(), c)
-        self.log.info("  the node stopped and restarted at height %d (C %s); C2's certificate is judged by B's record: asked %s"
-                      % (restarted_at, "kept" if restarted_at > N else "connected again", self.asks_for_b2(q_c2["header"])))
+        self.log.info("  the node stopped and restarted (tip at height %d; C %s after the restart); C2's certificate is judged by B's record: asked %s"
+                      % (restarted_at, "connected again" if reconnected else "not connected again", self.asks_for_b2(q_c2["header"])))
 
 if __name__ == '__main__':
     PosRoundCommitteeRecordTest().main()
