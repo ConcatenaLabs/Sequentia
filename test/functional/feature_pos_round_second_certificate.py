@@ -324,15 +324,22 @@ class PosRoundSecondCertificateTest(BitcoinTestFramework):
             self.start_node(i, extra_args=self.base_args(i) + ["-posproducer=1", "-posproducerkey=%s" % self.stakers[i - 1][0]])
         observer = ["-posproducer=1", "-posproducerkey=%s" % self.observer[0]] if self.options.engine == "rounds" else []
         self.start_node(O, extra_args=self.base_args(O) + observer)
-        self.tap = Tap(self.options.engine == "rounds")
+        self.tap = self.make_tap(self.options.engine == "rounds")
         self.links = []
         # The tap's listening ports: 16 per port seed, above the nodes' own.
         port = 29000 + (p2p_port(0) - p2p_port(0) % 12) % 1000 // 12 * 16
         for x, y in itertools.combinations(MEMBERS, 2):
-            self.links.append(Link(self.tap, port, p2p_port(y)))
+            self.links.append(self.make_link(port, x, y))
             self.nodes[x].addnode("127.0.0.1:%d" % port, "onetry")
             port += 1
         self.wait_until(lambda: all(len(self.nodes[i].getpeerinfo()) == 5 for i in MEMBERS), timeout=40)
+
+    def make_tap(self, rounds):
+        return Tap(rounds)
+
+    def make_link(self, port, x, y):
+        """The tap's link from member x to member y, listening on `port`."""
+        return Link(self.tap, port, p2p_port(y))
 
     def certified_at(self, node, height):
         out = set()
