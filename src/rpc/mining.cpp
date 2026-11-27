@@ -21,6 +21,7 @@
 #include <bls.h>
 #include <pos.h>
 #include <pos_producer.h>
+#include <pos_round_engine.h>
 #include <pos_signing_record.h>
 #include <vrf.h>
 #include <node/context.h>
@@ -1987,6 +1988,90 @@ static RPCHelpMan musigpartialsign()
     };
 }
 
+static RPCHelpMan getposround()
+{
+    return RPCHelpMan{"getposround",
+        "\nSEQUENTIA: where this node's round engine stands at the next height: the\n"
+        "parent it works on, the clock's round and step, and what it holds of each\n"
+        "round (prevotes and precommits per block, in seats; nominations; escape\n"
+        "signatures). Empty where the round-bound certificate forms are not the rule\n"
+        "at the next height, or without a producer (-posproducer).\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "active", "whether the engine works on a height"},
+                {RPCResult::Type::NUM, "height", /*optional=*/true, "the height worked on"},
+                {RPCResult::Type::STR_HEX, "parent", /*optional=*/true, "its parent, the active tip"},
+                {RPCResult::Type::NUM, "round", /*optional=*/true, "the clock's round"},
+                {RPCResult::Type::STR, "step", /*optional=*/true, "before, propose, prevote or precommit"},
+                {RPCResult::Type::NUM, "step_end", /*optional=*/true, "when the step ends (ms since the epoch)"},
+                {RPCResult::Type::BOOL, "acting", /*optional=*/true, "false while the clock is behind a round this node already acted in"},
+                {RPCResult::Type::ARR, "rounds", /*optional=*/true, "the rounds up to the current one", {
+                    {RPCResult::Type::OBJ, "", "", {
+                        {RPCResult::Type::NUM, "round", "the round"},
+                        {RPCResult::Type::OBJ_DYN, "prevotes", "seats per block", {{RPCResult::Type::NUM, "block", "seats"}}},
+                        {RPCResult::Type::OBJ_DYN, "precommits", "seats per block", {{RPCResult::Type::NUM, "block", "seats"}}},
+                        {RPCResult::Type::STR_HEX, "nominee", /*optional=*/true, "the block of the best nomination received in time"},
+                    }},
+                }},
+                {RPCResult::Type::NUM, "valve_signatures", /*optional=*/true, "escape signatures held"},
+                {RPCResult::Type::OBJ, "held", /*optional=*/true, "what the engine keeps", {
+                    {RPCResult::Type::NUM, "fetches", "hashes being fetched"},
+                    {RPCResult::Type::NUM, "queries_pending", "catch-up queries not answered"},
+                    {RPCResult::Type::NUM, "waiting", "messages waiting for the verification budget"},
+                    {RPCResult::Type::NUM, "failed_last_second", "failed verifications in the last second"},
+                }},
+            }},
+        RPCExamples{HelpExampleCli("getposround", "") + HelpExampleRpc("getposround", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            UniValue result(UniValue::VOBJ);
+            const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+            const auto working = prod ? prod->RoundEngine().Working() : std::nullopt;
+            result.pushKV("active", working.has_value());
+            if (!working) return result;
+            PosRoundEngine& e = prod->RoundEngine();
+            result.pushKV("height", (int)working->first);
+            result.pushKV("parent", working->second.GetHex());
+            const auto pos = e.Position();
+            const uint32_t current = pos ? pos->round : 0;
+            if (pos) {
+                static const char* const names[] = {"before", "propose", "prevote", "precommit"};
+                result.pushKV("round", (int64_t)pos->round);
+                result.pushKV("step", names[(int)pos->step]);
+                result.pushKV("step_end", pos->step_end_ms);
+                result.pushKV("acting", e.ActingPosition().has_value());
+            }
+            UniValue rounds(UniValue::VARR);
+            for (uint32_t r = current > 16 ? current - 16 : 0; r <= current; ++r) {
+                UniValue o(UniValue::VOBJ);
+                o.pushKV("round", (int64_t)r);
+                for (const PosVoteKind kind : {PosVoteKind::PREVOTE, PosVoteKind::PRECOMMIT}) {
+                    UniValue blocks(UniValue::VOBJ);
+                    std::set<uint256> seen;
+                    for (const PosVote& v : e.Votes(r, kind)) {
+                        if (seen.insert(v.block).second) blocks.pushKV(v.block.GetHex(), e.Seats(r, kind, v.block));
+                    }
+                    o.pushKV(kind == PosVoteKind::PREVOTE ? "prevotes" : "precommits", blocks);
+                }
+                if (r >= 1) {
+                    if (const auto best = e.BestNomination(r)) o.pushKV("nominee", best->block.GetHex());
+                }
+                rounds.push_back(o);
+            }
+            result.pushKV("rounds", rounds);
+            result.pushKV("valve_signatures", (int64_t)e.Votes(0, PosVoteKind::VALVE).size());
+            const PosRoundEngine::Stats st = e.GetStats();
+            UniValue held(UniValue::VOBJ);
+            held.pushKV("fetches", (int64_t)st.fetches);
+            held.pushKV("queries_pending", (int64_t)st.queries_pending);
+            held.pushKV("waiting", (int64_t)st.waiting);
+            held.pushKV("failed_last_second", (int64_t)e.FailedLastSecond());
+            result.pushKV("held", held);
+            return result;
+        },
+    };
+}
+
 static RPCHelpMan getsigningrecord()
 {
     return RPCHelpMan{"getsigningrecord",
@@ -2977,6 +3062,7 @@ static const CRPCCommand commands[] =
     { "hidden",              &generatetodescriptor,    },
     { "hidden",              &generateblock,           },
     { "hidden",              &getsigningrecord,        },
+    { "mining",              &getposround,             },
 
     { "util",                &estimatesmartfee,        },
 

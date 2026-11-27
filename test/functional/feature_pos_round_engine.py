@@ -75,6 +75,13 @@ class PosRoundEngineTest(BitcoinTestFramework):
             assert witness[1] != "86", witness
         self.log.info("Every block from N carries the quorum form; %d heights past N" % (h - N + 1))
 
+        self.log.info("getposround shows the engine at the next height")
+        r = self.nodes[0].getposround()
+        assert r["active"], r
+        assert_equal(r["height"], self.nodes[0].getblockheader(r["parent"])["height"] + 1)
+        assert r["step"] in ("before", "propose", "prevote", "precommit"), r
+        assert_equal(len(r["rounds"]), r["round"] + 1)
+
 
 if __name__ == '__main__':
     PosRoundEngineTest().main()
