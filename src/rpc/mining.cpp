@@ -2647,8 +2647,7 @@ static RPCHelpMan signposroundcert()
                 RPCExamples{HelpExampleCli("signposroundcert", "\"<blockhex>\" \"quorum\" 0 '[\"cV...\"]'")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
-    const std::string chain = Params().NetworkIDString();
-    if (chain == CBaseChainParams::TESTNET || chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::MAIN) {
+    if (!PosRoundTestSignerAllowed(Params().NetworkIDString())) {
         throw JSONRPCError(RPC_METHOD_NOT_FOUND, "signposroundcert is for custom chains only");
     }
     if (!g_con_pos || !g_pos_bls || !g_pos_public_committee) {

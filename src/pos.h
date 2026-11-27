@@ -1323,6 +1323,10 @@ bool PosRoundCertsActiveAt(const uint256& genesis, int height);
  *  committee: a block's challenge is the single signer's, its certificate the
  *  leader's signature at every height (CheckProof), so nothing is scheduled. */
 bool PosRoundCertsApply(const uint256& genesis, int height);
+/** Whether the test-only round signer (signposroundcert, which bypasses a
+ *  member's lock) may run on the chain named `network`: never on test,
+ *  sequentia or main. */
+bool PosRoundTestSignerAllowed(const std::string& network);
 
 /** The two certificate forms from the round-certificate height. */
 enum class PosRoundCertForm : uint8_t {

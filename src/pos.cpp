@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <pos.h>
+#include <chainparamsbase.h>
 
 #include <arith_uint256.h>
 #include <chain.h>
@@ -997,6 +998,11 @@ uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256
 uint256 PosValveDigest(const uint256& genesis, const uint256& block)
 {
     return RoundDigest("SEQ/VALVE/1").Hash(genesis).Hash(block).Final();
+}
+
+bool PosRoundTestSignerAllowed(const std::string& network)
+{
+    return network != CBaseChainParams::TESTNET && network != CBaseChainParams::SEQUENTIA && network != CBaseChainParams::MAIN;
 }
 
 bool PosRoundCertsApply(const uint256& genesis, int height)

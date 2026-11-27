@@ -16,6 +16,7 @@
 #include <fs.h>
 #include <hash.h>
 #include <streams.h>
+#include <chainparamsbase.h>
 #include <pos.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
@@ -1550,6 +1551,17 @@ BOOST_AUTO_TEST_CASE(round_certificate_one_member)
         if (back) BOOST_CHECK(back->seats == 1 && back->bitfield == c.bitfield && back->round == round);
         BOOST_CHECK_MESSAGE(!ParsePosBlsBitfieldSolution(sol), "read as a bitfield certificate: " << HexStr(sol));
     }
+}
+
+// C10: the test-only round signer bypasses a member's lock; it is refused on
+// the chains that matter, by the guard its RPC calls.
+BOOST_AUTO_TEST_CASE(round_test_signer_refused_on_real_chains)
+{
+    for (const std::string& net : {CBaseChainParams::TESTNET, CBaseChainParams::SEQUENTIA, CBaseChainParams::MAIN}) {
+        BOOST_CHECK_MESSAGE(!PosRoundTestSignerAllowed(net), net);
+    }
+    BOOST_CHECK(PosRoundTestSignerAllowed("elementsregtest"));
+    BOOST_CHECK(PosRoundTestSignerAllowed("anycustomchain"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
