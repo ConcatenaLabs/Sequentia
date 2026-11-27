@@ -28,7 +28,7 @@ from test_framework.messages import (COutPoint, CTransaction, CTxIn, CTxInWitnes
                                      CTxOutWitness)
 from test_framework.address import program_to_witness
 from test_framework.authproxy import JSONRPCException
-from test_framework.messages import deser_compact_size, msg_tx
+from test_framework.messages import CInv, MSG_WTX, deser_compact_size, msg_inv, msg_tx
 from test_framework.p2p import P2PInterface
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -37,6 +37,25 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 OP_TRUE_WSH = b"\x00\x20" + hashlib.sha256(b"\x51").digest()
 # sendrawtransaction's answer for a transaction held in the early set: relayed, not in the mempool.
 HELD_EARLY = -37
+
+
+class TxServer(P2PInterface):
+    """A peer that announces transactions by wtxid and serves them when asked, and keeps what it was asked for."""
+    def __init__(self):
+        super().__init__()
+        self.store = {}
+        self.asked = []
+
+    def offer(self, tx):
+        self.store[int(tx.getwtxid(), 16)] = tx
+        self.store[tx.sha256] = tx
+        self.send_message(msg_inv([CInv(MSG_WTX, int(tx.getwtxid(), 16))]))
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            self.asked.append(inv.hash)
+            if inv.hash in self.store:
+                self.send_message(msg_tx(self.store[inv.hash]))
 
 
 class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
@@ -73,7 +92,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
                 "replacing_several_kept_whole_at_the_byte_cap", "dependent_replacement_kept_whole_at_the_byte_cap",
                 "follower_replacement_keeps_the_rank", "follower_bump_raises_the_fee", "room_refusal_costs_no_test",
                 "sybil_sources_leave_room", "sybil_sources_leave_room_for_an_outbound_peer",
-                "disconnected_sources_yield",
+                "disconnected_sources_yield", "next_announcer_after_a_full_share", "reoffer_after_the_share_shrinks",
                 "cached_scripts_decide_nothing", "template_right_without_the_script_cache",
                 "bad_amounts_refused_at_the_hold", "template_stands_behind_bad_amounts"]
             for name in cases:
@@ -1101,6 +1120,10 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
                       "dropped unchecked, %.2f ms each", room, 1000 * t_fresh / 300, dropped, 1000 * t_same / 300)
         assert_equal(room, 300)
         assert_equal(dropped, 300)
+        # The memory keeps the last 64 a connection, oldest out first: the 64th from the end is still remembered.
+        dropped0 = len(self.debug_lines(b2, "dropped: refused for room in its share before"))
+        self.send_p2p(peer, variants[-64])
+        assert_equal(len(self.debug_lines(b2, "dropped: refused for room in its share before")) - dropped0, 1)
         lines = self.debug_lines(b2, "%s not held early: " % variants[-1].hash)
         assert all("no room for it in the unchecked share of its source" in line for line in lines), "a test ran"
         self.results.append((self.current, "300 variants refused for room at %.2f ms each; 300 repeats dropped at %.2f ms" %
@@ -1192,6 +1215,65 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         self.results.append((self.current, "bound %d full of disconnected sources: the newcomer held, the oldest yielded" % cap))
         newcomer.peer_disconnect()
         self.restart_buyer()
+        self.clear()
+
+    def next_announcer_after_a_full_share(self):
+        """A connection whose share is full announces an honest unchecked claim first, and another 0.5 s later. The
+        node asks the first, refuses it for room in that connection's share, then asks the second, which only
+        answers the request, and holds the claim from it."""
+        b2 = self.nodes[2]
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 0, "no unchecked entry left from before", 60)
+        locks = self.locks(5)
+        bh = self.btc_rpc().getbestblockhash()
+        h = self.btc_rpc().getblockcount()
+        # Everything built first: an unchecked entry leaves after 30 s.
+        honest, blkhex = self.prebuilt_claim(locks[4], 5000)
+        fakes = [self.fake_claim(lk, bh, h + 1) for lk in locks[:4]]
+        full = b2.add_p2p_connection(TxServer())
+        honest_peer = b2.add_p2p_connection(TxServer())
+        self.send_p2p(full, *fakes)
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 4, "the first connection holds its share")
+        w = int(honest.getwtxid(), 16)
+        full.offer(honest)
+        time.sleep(0.5)
+        honest_peer.offer(honest)
+        self.wait_for(lambda: w in full.asked, "the node asks the first announcer", 30)
+        self.wait_for(lambda: w in honest_peer.asked, "the node asks the second announcer", 20)
+        self.wait_held(2, honest.hash, verified=False, timeout=20)
+        room = self.debug_lines(b2, "%s not held early: no room for it in the unchecked share of its source" % honest.hash)
+        assert_equal(len(room), 1)
+        self.results.append((self.current, "refused for the first announcer's share; asked of the second and held"))
+        for peer in (full, honest_peer):
+            peer.peer_disconnect()
+        self.clear()
+
+    def reoffer_after_the_share_shrinks(self):
+        """A connection holds a made-up claim with three followers (its share); a fifth transaction from it, another
+        made-up claim, is refused for room and remembered. One follower replacing the three frees two of the four
+        places, and the fifth offered again is held: the memory goes when the share shrinks."""
+        b2 = self.nodes[2]
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 0, "no unchecked entry left from before", 60)
+        locks = self.locks(2)
+        bh = self.btc_rpc().getbestblockhash()
+        h = self.btc_rpc().getblockcount()
+        f = self.fake_claim(locks[0], bh, h + 1)
+        c1 = self.child_of(f, 0, 300)
+        c2 = self.child_of(c1, 0, 300)
+        c3 = self.child_of(c2, 0, 300)
+        fifth = self.fake_claim(locks[1], bh, h + 1)
+        peer = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(peer, f, c1, c2, c3)
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 4, "the connection holds its share")
+        self.send_p2p(peer, fifth)
+        assert fifth.hash not in self.early_txids(2)
+        assert self.debug_lines(b2, "%s not held early: no room for it in the unchecked share of its source" % fifth.hash)
+        bump = self.child_of(f, 0, 5000)
+        self.send_p2p(peer, bump)
+        self.wait_for(lambda: self.held_map()[f.hash]["dependents"] == [bump.hash], "one follower in place of three")
+        self.send_p2p(peer, fifth)
+        self.wait_held(2, fifth.hash, verified=False, timeout=20)
+        self.results.append((self.current, "fifth refused for room, then held once the share shrank to two"))
+        peer.peer_disconnect()
         self.clear()
 
     def cached_scripts_decide_nothing(self):

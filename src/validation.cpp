@@ -2938,9 +2938,14 @@ static std::atomic<int64_t> g_btcpay_early_sources{DEFAULT_BTCPAY_EARLY_SOURCES}
 static std::set<int64_t> g_btcpay_early_live GUARDED_BY(g_btcpay_early_mutex){-1};
 //! Per source, the wtxids it offered that were refused only for room in its own
 //! share, so that the same transaction offered again is dropped before anything
-//! is checked. Forgotten when one of the source's entries leaves, when the
-//! Bitcoin view moves, and when the source disconnects.
-static std::map<int64_t, std::set<uint256>> g_btcpay_early_no_room GUARDED_BY(g_btcpay_early_mutex);
+//! is checked; the oldest goes first past BTCPAY_EARLY_NO_ROOM_PER_SOURCE.
+//! Forgotten whenever the source's share shrinks (an entry leaves, is trimmed or
+//! rewritten), when the Bitcoin view moves, and when the source disconnects.
+struct BtcPayEarlyNoRoom {
+    std::deque<uint256> order;
+    std::set<uint256> wtxids;
+};
+static std::map<int64_t, BtcPayEarlyNoRoom> g_btcpay_early_no_room GUARDED_BY(g_btcpay_early_mutex);
 static constexpr size_t BTCPAY_EARLY_NO_ROOM_PER_SOURCE = 64;
 
 static std::pair<size_t, int64_t> BtcPayEarlyUncheckedCaps()
@@ -2970,14 +2975,18 @@ bool BtcPayEarlyRefusedForRoom(int64_t source, const uint256& wtxid)
     if (g_btcpay_early_size.load() == 0) return false;
     LOCK(g_btcpay_early_mutex);
     const auto it = g_btcpay_early_no_room.find(source);
-    return it != g_btcpay_early_no_room.end() && it->second.count(wtxid);
+    return it != g_btcpay_early_no_room.end() && it->second.wtxids.count(wtxid);
 }
 
 static void BtcPayEarlyRememberNoRoom(int64_t source, const uint256& wtxid) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
 {
-    std::set<uint256>& seen = g_btcpay_early_no_room[source];
-    if (seen.size() >= BTCPAY_EARLY_NO_ROOM_PER_SOURCE) seen.clear();
-    seen.insert(wtxid);
+    BtcPayEarlyNoRoom& seen = g_btcpay_early_no_room[source];
+    if (!seen.wtxids.insert(wtxid).second) return;
+    seen.order.push_back(wtxid);
+    while (seen.order.size() > BTCPAY_EARLY_NO_ROOM_PER_SOURCE) {
+        seen.wtxids.erase(seen.order.front());
+        seen.order.pop_front();
+    }
 }
 
 //! The Bitcoin daemon's best chain: its block count, and its block at a height.
@@ -3037,6 +3046,10 @@ static int64_t BtcPayEarlyExpiry()
 //! bound it belongs to.
 static void BtcPayEarlyAccount(const BtcPayEarly& e, int sign) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
 {
+    // Every change that can shrink a source's share (an entry leaving, trimmed,
+    // or rewritten with other followers) takes the entry out first: what the
+    // source was refused for room is forgotten, since it may fit now.
+    if (sign < 0) g_btcpay_early_no_room.erase(e.source);
     const int64_t n = sign * (int64_t)(1 + e.deps.size());
     if (e.verified) {
         g_btcpay_early_count += n;
@@ -3074,7 +3087,6 @@ static void BtcPayEarlyRemove(const uint256& txid, const char* why) EXCLUSIVE_LO
         g_btcpay_early_by_hash.erase(d->GetWitnessHash());
     }
     BtcPayEarlyAccount(e, -1);
-    g_btcpay_early_no_room.erase(e.source); // its share has room again
     if (why) LogPrint(BCLog::MEMPOOL, "BtcPayment: early claim %s (%u dependent(s)) leaves the early set: %s\n",
                       txid.ToString(), (unsigned)e.deps.size(), why);
     g_btcpay_early.erase(it);

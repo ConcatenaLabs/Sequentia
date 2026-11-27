@@ -3626,9 +3626,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         // SEQUENTIA: this very transaction, from this peer, was refused only for
         // room in the peer's share of the early set's unchecked entries, and
         // nothing has changed for it since: dropped before anything is checked.
+        // The other announcers are not forgotten (only this peer's response is
+        // recorded, above): the refusal is of this peer's share, not of the
+        // transaction, so the tracker asks the next announcer.
         if (BtcPayEarlyRefusedForRoom(pfrom.GetId(), wtxid)) {
-            m_txrequest.ForgetTxHash(tx.GetHash());
-            m_txrequest.ForgetTxHash(tx.GetWitnessHash());
             LogPrint(BCLog::MEMPOOL, "BtcPayment: %s from peer=%d dropped: refused for room in its share before, and nothing has changed\n",
                      tx.GetHash().ToString(), pfrom.GetId());
             return;
@@ -3636,6 +3637,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
         const TxValidationState& state = result.m_state;
+        BtcPayEarlyOutcome early = BtcPayEarlyOutcome::NOT_EARLY;
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
             // As this version of the transaction was acceptable, we can forget about any
@@ -3660,26 +3662,35 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             ProcessOrphanTx(peer->m_orphan_work_set);
         }
         else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
-                 BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId()) !=
+                 (early = BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId())) !=
                      BtcPayEarlyOutcome::NOT_EARLY)
         {
             // SEQUENTIA: it spends a claim held in the early set (doc/sequentia/
-            // bitcoin-payment-proof.md 6.4) and is held to follow it.
-            m_txrequest.ForgetTxHash(tx.GetHash());
-            m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            // bitcoin-payment-proof.md 6.4) and is held to follow it, or was
+            // refused only for room in its claim's source's share. Such a refusal
+            // is of that share, not of the transaction: the other announcers are
+            // kept, and the tracker asks the next one.
+            if (early != BtcPayEarlyOutcome::NO_ROOM) {
+                m_txrequest.ForgetTxHash(tx.GetHash());
+                m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            }
             if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
         }
         else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS &&
                  state.GetRejectReason() == "btcpay-not-in-anchor-chain" &&
-                 BtcPayEarlyOffer(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId()) !=
+                 (early = BtcPayEarlyOffer(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId())) !=
                      BtcPayEarlyOutcome::NOT_EARLY)
         {
             // SEQUENTIA: a claim for the block that records its Bitcoin block,
             // held in the early set and never put in the recent-rejects filter;
-            // nor is one refused only for room among the unchecked entries
-            // (NO_ROOM), so that it is taken when offered again.
-            m_txrequest.ForgetTxHash(tx.GetHash());
-            m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            // nor is one refused only for room in its source's share of the
+            // unchecked entries (NO_ROOM), so that it is taken when offered
+            // again. That refusal is of the sender's share, not of the claim: the
+            // other announcers are kept, and the tracker asks the next one.
+            if (early != BtcPayEarlyOutcome::NO_ROOM) {
+                m_txrequest.ForgetTxHash(tx.GetHash());
+                m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            }
             if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
             // Orphans waiting for it are offered to follow it.
             m_orphanage.AddChildrenToWorkSet(tx, peer->m_orphan_work_set);
