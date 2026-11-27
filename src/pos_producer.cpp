@@ -2087,6 +2087,9 @@ bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
     // parent's anchor, which every block built on it extends.
     const PosSigningEntry probe = PosSigningRoundEntryFor(PosSignKind::PRECOMMIT, tip->nHeight + 1, tip->GetBlockHash(), 0,
                                                           tip->GetBlockHash(), tip->m_anchor_height, tip->m_anchor_hash, CPubKey());
+    // A damaged record entry is to count here too, as a precommit on an unknown
+    // block at each height it covers: the recovery package's, through
+    // PosSigningBoundAt (pos_signing_record.cpp, ReportDamaged).
     const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(), probe, now_ms);
     if (!rival) return false;
     // The releases (PosRoundArmHolds): the parent final here; its escaping-stall

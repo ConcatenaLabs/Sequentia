@@ -131,6 +131,11 @@ void NoteRound(int height, const uint256& parent, uint32_t round) EXCLUSIVE_LOCK
 //! window. None of that is built in this phase: the load goes on with today's
 //! behaviour after this call (a damaged entry before the last stops the
 //! start, a damaged last entry holds the next height).
+//! The same package holds the entry for today's cross-height rules (§12): at
+//! every covered height and parent it counts as a precommit and an escape
+//! signature on an unknown block, in the signing check across parents
+//! (RunCheck, beside the round_vote skip) and for the second arm at the height
+//! above (PosSigningBoundAt), so the arm binds at the height above the mark.
 void ReportDamaged(PosSigningDamage d) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     LogPrintf("Signing record: %s\n", d.Describe());

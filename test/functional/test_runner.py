@@ -311,6 +311,7 @@ BASE_SCRIPTS = [
     'feature_pos_round_local_standing.py',
     'feature_pos_round_bitcoin_return.py',
     'feature_pos_round_committee_record.py',
+    'feature_pos_round_activation.py',
     'feature_pos_template_poison.py',
     'feature_pos_hardening.py',
     'feature_pos_committee_seats.py',
