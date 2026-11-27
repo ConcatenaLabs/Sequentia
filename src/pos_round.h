@@ -312,6 +312,40 @@ private:
     std::map<std::string, int64_t> m_barred; //!< demoted, and when
 };
 
+/** Standing for connections with no address key (local, onion, unroutable),
+ *  kept per connection for its life (G7). A valid committee message makes a
+ *  connection known; a bad signature makes it demoted, and a demoted
+ *  connection earns nothing again until it disconnects (KR188 H8). Known
+ *  connections are capped (past the cap a connection earns no standing:
+ *  closed, not open); demotions are not, being bounded by the live
+ *  connections, so no demotion is ever lost (KR190 M3). */
+class PosConnectionStanding
+{
+public:
+    static constexpr size_t KNOWN_CAP = 4096;
+    bool Known(int64_t id) const { return m_known.count(id) > 0; }
+    void Note(int64_t id)
+    {
+        if (m_demoted.count(id) || m_known.size() >= KNOWN_CAP) return;
+        m_known.insert(id);
+    }
+    void Demote(int64_t id)
+    {
+        m_known.erase(id);
+        m_demoted.insert(id);
+    }
+    void Forget(int64_t id)
+    {
+        m_known.erase(id);
+        m_demoted.erase(id);
+    }
+    size_t DemotedCount() const { return m_demoted.size(); }
+
+private:
+    std::set<int64_t> m_known;
+    std::set<int64_t> m_demoted;
+};
+
 /** The rounds of one height and parent (§5), the same for every member: they
  *  are a function of the clock and of the origin E, which every member computes
  *  from the parent alone (the earliest stamp consensus allows a slot-0 leader on

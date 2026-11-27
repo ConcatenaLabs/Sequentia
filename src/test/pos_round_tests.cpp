@@ -1664,4 +1664,28 @@ BOOST_AUTO_TEST_CASE(round_certificate_judge)
     BOOST_CHECK(PosCertificateJudge(false, true, false) == J::IGNORE);
 }
 
+// KR190 M3: a demoted connection never earns standing again before it
+// disconnects, however many are demoted (no cap on demotions: they are bounded
+// by the live connections); past the known cap a connection earns none.
+BOOST_AUTO_TEST_CASE(round_connection_standing)
+{
+    PosConnectionStanding st;
+    for (int64_t id = 0; id < 4097; ++id) {
+        st.Note(id);
+        st.Demote(id);
+    }
+    BOOST_CHECK_EQUAL(st.DemotedCount(), 4097u);
+    st.Note(4096); // the 4,097th, valid again
+    BOOST_CHECK(!st.Known(4096));
+    st.Note(0);
+    BOOST_CHECK(!st.Known(0));
+    st.Forget(0); // disconnected: a new connection with that id starts fresh
+    st.Note(0);
+    BOOST_CHECK(st.Known(0));
+    PosConnectionStanding full;
+    for (int64_t id = 0; id < (int64_t)PosConnectionStanding::KNOWN_CAP; ++id) full.Note(id);
+    full.Note(999999);
+    BOOST_CHECK(!full.Known(999999)); // closed at the cap
+}
+
 BOOST_AUTO_TEST_SUITE_END()
