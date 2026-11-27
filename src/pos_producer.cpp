@@ -3209,13 +3209,11 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
         std::string reason;
         PosRoundCertForm form{PosRoundCertForm::QUORUM};
         int seats;
-        if (already_have || !parent_is_tip) {
-            // Every certificate is judged by the committee its parent's state
-            // leaves, never by this node's tip: for a block held (whose parent
-            // may be the tip's by now) or one whose parent is not the tip (a
-            // sibling of the tip: the competing certificate the hold exists
-            // for), that is the parent's record, written when a child of it was
-            // checked. No record: nothing to judge it by.
+        if (!parent_is_tip) {
+            // A parent that is not the tip: judged by the committee its state
+            // leaves, from the record written when a child of it was checked
+            // (a sibling of the tip is the competing certificate the hold
+            // exists for). No record: nothing to judge it by.
             const std::optional<PosRoundCommitteeRecord> record = PosRoundCommitteeOf(header.hashPrevBlock);
             if (!record) return PosGossipAction::Ignore;
             seats = PosVerifyAdoptedRoundCertificate(header, *record, reason);
@@ -3224,16 +3222,24 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
             if (already_have) return PosGossipAction::Relay;
             signer_count = seats;
         } else {
-        // A block not here yet whose parent is the active tip: the registry is
-        // that parent's state.
-        seats = PosVerifyRoundCertificate(header, parent, reg, reason, &form);
+        // The parent is the tip, so the registry is that parent's state, for a
+        // block held (stored, not connected) or not: verify against it, and
+        // record that parent's committee then.
+        PosRoundCommitteeRecord committee;
+        seats = PosVerifyRoundCertificate(header, parent, reg, reason, &form, &committee);
         if (seats < 0) {
             if (reason == "bad-posround-malformed") return PosGossipAction::Invalid;
-            if (parent_is_tip) {
+            {
                 LOCK(cs_main);
                 if (parent == chainman.ActiveChain().Tip()) return PosGossipAction::Invalid;
             }
             return PosGossipAction::Ignore;
+        }
+        PosRecordRoundCommittee(committee);
+        if (already_have) {
+            if (form != PosRoundCertForm::QUORUM) return PosGossipAction::Ignore;
+            height_out = height;
+            return PosGossipAction::Relay;
         }
         if (form != PosRoundCertForm::QUORUM) return PosGossipAction::Ignore;
         signer_count = seats;
