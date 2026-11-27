@@ -3078,7 +3078,8 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
 namespace {
 constexpr int POS_ROUND_COMMITTEE_KEEP = 1440;
 Mutex g_round_committees_mutex;
-std::optional<std::map<uint256, PosRoundCommitteeRecord>> g_round_committees GUARDED_BY(g_round_committees_mutex);
+std::optional<std::map<uint256, PosRoundCommitteeRecord>> g_round_committees GUARDED_BY(g_round_committees_mutex); //!< by parent hash
+bool g_round_committees_dirty GUARDED_BY(g_round_committees_mutex){false};
 
 fs::path RoundCommitteesPath() { return gArgs.GetDataDirNet() / "posroundcommittees.dat"; }
 
@@ -3123,39 +3124,64 @@ void SaveRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
 }
 } // namespace
 
-void PosRecordRoundCommittee(const uint256& block, const PosRoundCommitteeRecord& record)
+void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
 {
     LOCK(g_round_committees_mutex);
     LoadRoundCommittees();
     auto& m = *g_round_committees;
-    if (auto it = m.find(block); it != m.end() && it->second.height == record.height && it->second.parent == record.parent) return;
-    m[block] = record;
-    for (auto it = m.begin(); it != m.end();) {
-        it = it->second.height + POS_ROUND_COMMITTEE_KEEP < record.height ? m.erase(it) : std::next(it);
-    }
-    SaveRoundCommittees();
+    // One entry per parent: siblings share the parent's state and committee.
+    if (m.count(record.parent)) return;
+    m.emplace(record.parent, record);
+    g_round_committees_dirty = true;
 }
 
-std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& block)
+std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent)
 {
     LOCK(g_round_committees_mutex);
     LoadRoundCommittees();
-    const auto it = g_round_committees->find(block);
+    const auto it = g_round_committees->find(parent);
     if (it == g_round_committees->end()) return std::nullopt;
     return it->second;
 }
 
-void PosForgetRoundCommittee(const uint256& block)
+void PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at)
+{
+    LOCK(g_round_committees_mutex);
+    if (!g_round_committees) return;
+    auto& m = *g_round_committees;
+    int top = 0;
+    for (const auto& [parent, r] : m) top = std::max(top, r.height);
+    for (auto it = m.begin(); it != m.end();) {
+        const int h = it->second.height;
+        // Gone once its children's height is final here and the active chain's
+        // block there is not held with the escape form (whose quorum form may
+        // still come); always once 1,440 heights below the newest.
+        const bool final_done = final_height >= 0 && h <= final_height && !(escape_held_at && escape_held_at(h));
+        if (final_done || h + POS_ROUND_COMMITTEE_KEEP < top) {
+            it = m.erase(it);
+            g_round_committees_dirty = true;
+        } else {
+            ++it;
+        }
+    }
+    if (g_round_committees_dirty) {
+        SaveRoundCommittees();
+        g_round_committees_dirty = false;
+    }
+}
+
+size_t PosRoundCommitteesCount()
 {
     LOCK(g_round_committees_mutex);
     LoadRoundCommittees();
-    if (g_round_committees->erase(block)) SaveRoundCommittees();
+    return g_round_committees->size();
 }
 
 void PosRoundCommitteesResetForTesting()
 {
     LOCK(g_round_committees_mutex);
     g_round_committees.reset();
+    g_round_committees_dirty = false;
 }
 
 int PosVerifyAdoptedRoundCertificate(const CBlockHeader& header, const PosRoundCommitteeRecord& record, std::string& reason)
@@ -3666,6 +3692,10 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
             // The escape form is valve-eligible only with the parent-chain
             // time gap as well (anchor.h, incident 2026-07-17), whatever its
             // seats: it is never a quorum certificate.
+            // The committee it was checked against, its parent's: every
+            // certificate for a child of this parent, held or not, is judged by
+            // it later (one entry per parent; saved with the block index).
+            PosRecordRoundCommittee(committee);
             if (form == PosRoundCertForm::ESCAPE) {
                 switch (CheckEscapingStallMtpGap(pindexPrev->m_anchor_hash, block.m_anchor_hash, pindexPrev->nHeight + 1)) {
                 case EscapeStallTimeVerdict::ALLOWED: break;
@@ -3674,9 +3704,6 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                 case EscapeStallTimeVerdict::UNKNOWN:
                     return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-escape-stall-unverifiable", "cannot verify the escaping-stall parent-chain time gap");
                 }
-                // The committee it was checked against, the parent's: a quorum
-                // certificate adopted for it later is checked against this.
-                PosRecordRoundCommittee(block.GetHash(), committee);
             }
         } else if (!fJustCheck && !block.proof.solution.empty()) {
             std::string reason;
@@ -3910,6 +3937,12 @@ static void SetPosForkChoiceKeys(ChainstateManager& chainman, CBlockIndex* pinde
     // form, or a garbage one relayed first), and the index must not serve, in
     // getblockheader and in every headers message, a certificate other than
     // the one its status judges the block by.
+    // What a reader can assume: the proof is the measured body's, as unverified
+    // as that body until it connects. A body that then fails at connect leaves
+    // its proof here (DiscardBlockData does not put the earlier one back): the
+    // entry is marked failed, so it is neither on the active chain nor served or
+    // announced (headers walk the active chain), and only getblockheader on that
+    // failed hash shows it, until another body is measured.
     if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight) &&
         pindex->get_proof().solution != block.proof.solution) {
         (void)pindex->SetProofSolution(block.proof.solution);
@@ -4840,6 +4873,19 @@ bool CChainState::FlushStateToDisk(
                 if (!m_blockman.WriteBlockIndexDB()) {
                     return AbortNode(state, "Failed to write to block index database");
                 }
+                // SEQUENTIA: the round committees by parent, with the index
+                // (a connect after a crash records again).
+                if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
+                    int final_height = -1;
+                    const uint256 final_hash = PosFinalizedHashForDisk();
+                    if (!final_hash.IsNull()) {
+                        if (const CBlockIndex* f = m_blockman.LookupBlockIndex(final_hash)) final_height = f->nHeight;
+                    }
+                    PosRoundCommitteesFlush(final_height, [&](int h) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                        const CBlockIndex* c = m_chain[h];
+                        return c && (c->nStatus & BLOCK_POS_CERT_DECIDED) && !(c->nStatus & BLOCK_POS_CERTIFIED);
+                    });
+                }
                 // SEQUENTIA: the finalized point goes to disk after the block
                 // index entry it names, so a restart restores exactly it.
                 if (g_con_pos && this == &m_chainman.ActiveChainstate() &&
@@ -5301,10 +5347,6 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
     if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight) && (pindex->nStatus & BLOCK_HAVE_UNDO) &&
         (pindex->nStatus & BLOCK_POS_CERTIFIED)) {
         pindex->nStatus |= BLOCK_POS_ADOPTED;
-    }
-    // Certified now: no certificate replaces this one, so its committee record goes.
-    if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight) && (pindex->nStatus & BLOCK_POS_CERTIFIED)) {
-        PosForgetRoundCommittee(pindex->GetBlockHash());
     }
     // Judged again against the quorum of the parent's stake state, exactly as
     // on arrival; PosSetCertified keeps the candidate sets ordered.

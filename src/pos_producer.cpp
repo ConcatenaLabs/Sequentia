@@ -2985,21 +2985,23 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
         std::string reason;
         PosRoundCertForm form{PosRoundCertForm::QUORUM};
         int seats;
-        if (already_have) {
-            // A block this node holds: the certificate is checked against the
-            // committee of that block's parent state, recorded when the block
-            // was checked with its escape form, and against nothing else (the
-            // registry is the tip's by now). No record: nothing to judge it by.
-            const std::optional<PosRoundCommitteeRecord> record = PosRoundCommitteeOf(hash);
+        if (already_have || !parent_is_tip) {
+            // Every certificate is judged by the committee its parent's state
+            // leaves, never by this node's tip: for a block held (whose parent
+            // may be the tip's by now) or one whose parent is not the tip (a
+            // sibling of the tip: the competing certificate the hold exists
+            // for), that is the parent's record, written when a child of it was
+            // checked. No record: nothing to judge it by.
+            const std::optional<PosRoundCommitteeRecord> record = PosRoundCommitteeOf(header.hashPrevBlock);
             if (!record) return PosGossipAction::Ignore;
             seats = PosVerifyAdoptedRoundCertificate(header, *record, reason);
             if (seats < 0) return reason == "bad-posround-malformed" ? PosGossipAction::Invalid : PosGossipAction::Ignore;
             height_out = height;
-            return PosGossipAction::Relay;
-        }
-        // A block not here yet: the registry is its parent's state only when
-        // that parent is the active tip.
-        if (!parent_is_tip) return PosGossipAction::Ignore;
+            if (already_have) return PosGossipAction::Relay;
+            signer_count = seats;
+        } else {
+        // A block not here yet whose parent is the active tip: the registry is
+        // that parent's state.
         seats = PosVerifyRoundCertificate(header, parent, reg, reason, &form);
         if (seats < 0) {
             if (reason == "bad-posround-malformed") return PosGossipAction::Invalid;
@@ -3011,6 +3013,7 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
         }
         if (form != PosRoundCertForm::QUORUM) return PosGossipAction::Ignore;
         signer_count = seats;
+        }
     } else if (g_pos_public_committee) {
         // Bitfield certificate: aggregate + membership verified against the
         // registry via the SAME helper as ConnectBlock (so gossip-accept and

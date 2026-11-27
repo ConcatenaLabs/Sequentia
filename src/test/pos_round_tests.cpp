@@ -686,29 +686,44 @@ BOOST_AUTO_TEST_CASE(round_adoption_judged_by_recorded_committee)
     header.proof.solution = BuildPosRoundCertSolution(c.Cert(PosRoundCertForm::ESCAPE, 0, {0, 2}), 4);
     BOOST_CHECK_EQUAL(PosVerifyAdoptedRoundCertificate(header, at_parent, reason), -1);
 
-    // The record: kept across a restart (memory dropped, the file read again),
-    // forgotten on adoption, and pruned once far below a newer entry.
-    const uint256 e = c.ctx.block;
-    BOOST_CHECK(!PosRoundCommitteeOf(e));
-    PosRecordRoundCommittee(e, at_parent);
+    // The record, by parent: siblings share it (one entry however many);
+    // saved with the index's flush and read back after a restart; gone once
+    // its children's height is final, unless the active block there is held
+    // with the escape form; always gone 1,440 heights below the newest.
+    const uint256 parent = at_parent.parent;
+    BOOST_CHECK(!PosRoundCommitteeOf(parent));
+    for (int sibling = 0; sibling < 50; ++sibling) PosRecordRoundCommittee(at_parent);
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(), 1u);
+    PosRoundCommitteesFlush(-1, nullptr);
     PosRoundCommitteesResetForTesting();
-    const std::optional<PosRoundCommitteeRecord> back = PosRoundCommitteeOf(e);
+    const std::optional<PosRoundCommitteeRecord> back = PosRoundCommitteeOf(parent);
     BOOST_REQUIRE(back);
     BOOST_CHECK(back->bls == at_parent.bls && back->seats == at_parent.seats && back->quorum == at_parent.quorum &&
                 back->parent == at_parent.parent && back->height == at_parent.height);
-    PosForgetRoundCommittee(e);
+    // Not yet saved, an entry is lost with a crash (a connect after it records again).
+    PosRoundCommitteeRecord other = at_parent;
+    other.parent = Bytes(0x57);
+    PosRecordRoundCommittee(other);
     PosRoundCommitteesResetForTesting();
-    BOOST_CHECK(!PosRoundCommitteeOf(e));
-    PosRecordRoundCommittee(e, at_parent);
+    BOOST_CHECK(!PosRoundCommitteeOf(other.parent));
+    BOOST_CHECK(PosRoundCommitteeOf(parent));
+    // Final, with the active child held with the escape form: kept; without: gone.
+    PosRoundCommitteesFlush(at_parent.height, [&](int h) { return h == at_parent.height; });
+    BOOST_CHECK(PosRoundCommitteeOf(parent));
+    PosRoundCommitteesFlush(at_parent.height - 1, nullptr);
+    BOOST_CHECK(PosRoundCommitteeOf(parent)); // not final yet
+    PosRoundCommitteesFlush(at_parent.height, nullptr);
+    BOOST_CHECK(!PosRoundCommitteeOf(parent));
+    // The outer bound, with nothing final.
+    PosRecordRoundCommittee(at_parent);
     PosRoundCommitteeRecord far = at_parent;
+    far.parent = Bytes(0x55);
     far.height = at_parent.height + 1441;
-    PosRecordRoundCommittee(Bytes(0x55), far);
-    BOOST_CHECK(!PosRoundCommitteeOf(e));
-    BOOST_CHECK(PosRoundCommitteeOf(Bytes(0x55)));
-    PosRecordRoundCommittee(Bytes(0x56), far);
-    BOOST_CHECK(PosRoundCommitteeOf(Bytes(0x55)));
-    PosForgetRoundCommittee(Bytes(0x55));
-    PosForgetRoundCommittee(Bytes(0x56));
+    PosRecordRoundCommittee(far);
+    PosRoundCommitteesFlush(-1, nullptr);
+    BOOST_CHECK(!PosRoundCommitteeOf(parent));
+    BOOST_CHECK(PosRoundCommitteeOf(far.parent));
+    PosRoundCommitteesFlush(far.height, nullptr);
     PosRoundCommitteesResetForTesting();
 }
 

@@ -1382,8 +1382,8 @@ struct PosRoundCertContext {
     bool valve_eligible{false}; //!< the block may escape a stall (the caller has checked both Bitcoin conditions)
 };
 
-/** The committee a block was checked against at its parent's state: what an
- *  adoption of a quorum certificate for that block is checked against later
+/** The committee a parent's state leaves its children: what a certificate for
+ *  a child of that parent is checked against when the parent is not the tip
  *  (validation.cpp PosRecordRoundCommittee). */
 struct PosRoundCommitteeRecord {
     int height{0};
@@ -1394,12 +1394,22 @@ struct PosRoundCommitteeRecord {
     SERIALIZE_METHODS(PosRoundCommitteeRecord, obj) { READWRITE(obj.height, obj.parent, obj.quorum, obj.bls, obj.seats); }
 };
 
-/** Record, look up and forget the committee an escape-form block at a
- *  round-certificate height was connected with (persisted beside the block
- *  index in posroundcommittees.dat). Defined in validation.cpp. */
-void PosRecordRoundCommittee(const uint256& block, const PosRoundCommitteeRecord& record);
-std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& block);
-void PosForgetRoundCommittee(const uint256& block);
+/** The committee a parent's state leaves its children at a round-certificate
+ *  height, recorded by the parent's hash the first time a child is checked
+ *  against that state (connect, or the accept-time check of a tip child), and
+ *  saved with the block index's flush in posroundcommittees.dat. Every
+ *  certificate for a child of that parent, held or not, is judged by it when
+ *  the parent is not the tip. An entry goes once its children's height is
+ *  final here and the active chain's block at that height is not held with the
+ *  escape form, and always 1,440 heights below the newest. About 13 KB an entry
+ *  at 250 members: a few entries usually, about 19 MB at the 1,440 bound.
+ *  Defined in validation.cpp. */
+void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record);
+std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent);
+/** Prune (`escape_held_at(h)`: the active block at h is held with the escape
+ *  form) and save, if anything changed. Called with the block index's flush. */
+void PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at);
+size_t PosRoundCommitteesCount();
 void PosRoundCommitteesResetForTesting();
 /** A quorum certificate offered for a block held with the escape form, checked
  *  against the committee that block was connected with. Returns the seat
