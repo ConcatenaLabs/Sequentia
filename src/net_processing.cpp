@@ -1293,6 +1293,10 @@ namespace {
 //! signature on it.
 Mutex g_pos_known_connections_mutex;
 std::set<NodeId> g_pos_known_connections GUARDED_BY(g_pos_known_connections_mutex);
+//! Connections with no address demoted by a bad signature: they earn no
+//! standing again until they disconnect, as an address is barred for a day
+//! (KR188 H8), so each can cost the node at most one failure past the budget.
+std::set<NodeId> g_pos_demoted_connections GUARDED_BY(g_pos_known_connections_mutex);
 
 } // namespace
 
@@ -1366,6 +1370,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     {
         LOCK(g_pos_known_connections_mutex);
         g_pos_known_connections.erase(nodeid);
+        g_pos_demoted_connections.erase(nodeid);
     }
     LogPrint(BCLog::NET, "Cleared nodestate for peer=%d\n", nodeid);
 }
@@ -2731,6 +2736,7 @@ void PosNoteCommitteeAddress(const CNode& node)
     const std::optional<std::string> addr = PosAddressOf(node);
     if (!addr) {
         LOCK(g_pos_known_connections_mutex);
+        if (g_pos_demoted_connections.count(node.GetId())) return;
         if (g_pos_known_connections.size() < 4096) g_pos_known_connections.insert(node.GetId());
         return;
     }
@@ -2745,6 +2751,7 @@ void PosDemoteCommitteeAddress(const CNode& node)
     if (!addr) {
         LOCK(g_pos_known_connections_mutex);
         g_pos_known_connections.erase(node.GetId());
+        if (g_pos_demoted_connections.size() < 4096) g_pos_demoted_connections.insert(node.GetId());
         return;
     }
     LOCK(g_pos_committee_addrs_mutex);

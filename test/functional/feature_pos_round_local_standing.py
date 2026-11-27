@@ -13,6 +13,11 @@ then M. L sends one valid prevote, which earns its connection standing. Each
 stranger then sends one forged vote, spending the strangers' half of the
 verification budget. L's next valid vote is still verified and filed, and L
 stays; M, a local peer with no standing, sending another valid vote, is cut.
+
+Then (KR188 H8) a second local peer L2 earns standing with a valid precommit,
+is demoted by a forged vote, and files another valid precommit: a demoted
+connection earns nothing again until it disconnects, so when strangers spend
+their half once more, L2's next valid vote is cut like any stranger's.
 """
 
 import hashlib
@@ -164,49 +169,63 @@ class PosRoundLocalStandingTest(BitcoinTestFramework):
         h = self.nodes[4].getblockcount()
         parent = bytes.fromhex(self.nodes[4].getbestblockhash())[::-1]
 
-        def prevotes():
+        def votes(kind):
             out = {}
-            for p in relay_in.got.get("posprevote", []):
+            for p in relay_in.got.get(kind, []):
                 if int.from_bytes(p[0:4], "little") == h + 1 and p[4:36] == parent:
                     out.setdefault(p[72:74], p)  # one per member
             return list(out.values())
-        self.wait_until(lambda: len(prevotes()) >= 3, timeout=120)
-        v1, v2, v3 = prevotes()[:3]
-        self.log.info("Node 4 cut off at height %d; three members' prevotes for height %d recorded" % (h, h + 1))
+        self.wait_until(lambda: len(votes("posprevote")) >= 3 and len(votes("posprecommit")) >= 3, timeout=120)
+        v1, v2, v3 = votes("posprevote")[:3]
+        c1, c2, c3 = votes("posprecommit")[:3]
+        self.log.info("Node 4 cut off at height %d; three members' prevotes and precommits for height %d recorded" % (h, h + 1))
+        # Votes more than a round behind node 4's clock are dropped unread, so
+        # everything below happens within its first rounds at h + 1.
         strangers = [self.nodes[4].add_p2p_connection(PosRelay()) for _ in range(100)]
         L = self.nodes[4].add_p2p_connection(PosRelay())
         M = self.nodes[4].add_p2p_connection(PosRelay())
-        ids = {p["id"] for p in self.nodes[4].getpeerinfo()}
-        l_id, m_id = sorted(ids)[-2:]
+        L2 = self.nodes[4].add_p2p_connection(PosRelay())
+        l_id, m_id, l2_id = sorted(p["id"] for p in self.nodes[4].getpeerinfo())[-3:]
         L.send_message(RAW["posprevote"](v1))
         L.sync_with_ping()
+        # KR188 H8: L2 earns standing, is demoted by a bad signature, then files a valid vote again.
+        L2.send_message(RAW["posprevote"](v2))
+        L2.sync_with_ping()
+        L2.send_message(RAW["posprecommit"](c1[:40] + hashlib.sha256(b"bad L2").digest() + c1[72:74] + c2[74:]))
+        L2.sync_with_ping()
+        L2.send_message(RAW["posprecommit"](c2))
+        L2.sync_with_ping()
         logs = len(self.log_lines(4))
-        self.log.info("L filed a valid prevote; a hundred local strangers each send a forged vote")
-        for k, s in enumerate(strangers):
+        self.log.info("L filed a valid prevote; L2 earned standing, was demoted and filed again; a hundred local strangers each send a forged vote")
+        for k, st in enumerate(strangers):
             forged = v1[:40] + hashlib.sha256(b"forged %d" % k).digest() + v1[72:74] + v2[74:]
-            s.send_message(RAW["posprevote"](forged))
+            st.send_message(RAW["posprevote"](forged))
 
         def failures():
             return [line for line in self.log_lines(4)[logs:] if "round vote with a bad signature from peer=" in line]
         # Once node 4 has verified and refused all hundred, inside one second,
-        # L's and M's valid votes follow at once.
+        # the valid votes follow at once.
         deadline = time.time() + 30
         while len(failures()) < 100:
             assert time.time() < deadline, "the strangers' forged votes were not all refused"
             time.sleep(0.02)
-        L.send_message(RAW["posprevote"](v2))
+        L.send_message(RAW["posprecommit"](c1))
         M.send_message(RAW["posprevote"](v3))
+        L2.send_message(RAW["posprecommit"](c3))
         stamps = [line.split()[0] for line in failures()[:100]]
         self.log.info("The hundred failures were logged from %s to %s" % (stamps[0], stamps[-1]))
         M.wait_for_disconnect(timeout=30)
+        L2.wait_for_disconnect(timeout=30)
         L.sync_with_ping()
         assert L.is_connected, "L was cut"
         new = self.log_lines(4)[logs:]
         cut = sum(1 for line in new if "round vote with a bad signature from peer=" in line)
-        assert not any("from peer=%d," % l_id in line for line in new if "disconnecting" in line), "L was disconnected"
-        assert any("from peer=%d," % m_id in line for line in new if "disconnecting" in line), "M was not cut"
-        self.log.info("Strangers cut or refused: %d; M (no standing) cut; L (standing on its connection) kept, its vote verified" % cut)
-
+        disconnecting = [line for line in new if "disconnecting" in line]
+        assert not any("from peer=%d," % l_id in line for line in disconnecting), "L was disconnected"
+        assert any("from peer=%d," % m_id in line for line in disconnecting), "M was not cut"
+        assert any("from peer=%d," % l2_id in line for line in disconnecting), "L2 was not cut"
+        self.log.info("Strangers cut or refused: %d; M (no standing) cut; L (standing on its connection) kept, its vote verified; "
+                      "L2 (demoted, then valid again) cut with the strangers" % cut)
 
 if __name__ == '__main__':
     PosRoundLocalStandingTest().main()
