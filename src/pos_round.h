@@ -318,14 +318,14 @@ private:
  *  it). Round 0 runs a collection window from E, then a prevote step and a
  *  precommit step of s(0) each; round r >= 1 runs a propose step of 2·s(r)
  *  (round proposers send at its midpoint), then a prevote step and a precommit
- *  step of s(r); s(r) = min(s(0)·1.25^r, 120 s). Messages never move a round.
+ *  step of s(r); s(r) = min(s(0)·1.25^r, 20 s). Messages never move a round.
  *  Integer microseconds throughout, so every member computes the same edges. */
 struct PosRoundSchedule {
     int64_t origin_ms{0};       //!< E
     int64_t window_us{0};       //!< round 0's collection window
     int64_t step0_us{2360000};  //!< s(0)
 
-    static constexpr int64_t STEP_CAP_US = 120000000;
+    static constexpr int64_t STEP_CAP_US = 20000000; //!< 20 s: a local timing, not consensus
 
     enum class Step { BEFORE, PROPOSE, PREVOTE, PRECOMMIT };
     struct Position {
@@ -335,7 +335,7 @@ struct PosRoundSchedule {
         int64_t step_end_ms{0};
     };
 
-    /** s(r): min(s(0)·5^r / 4^r, 120 s), exact. */
+    /** s(r): min(s(0)·5^r / 4^r, 20 s), exact. */
     int64_t StepUs(uint32_t r) const;
     /** How long round r lasts: the window plus two steps for round 0, four steps after. */
     int64_t LengthUs(uint32_t r) const;

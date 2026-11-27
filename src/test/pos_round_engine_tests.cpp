@@ -9,6 +9,7 @@
 #include <pos.h>
 #include <pos_round.h>
 #include <pos_round_engine.h>
+#include <pos_round_voter.h>
 #include <pos_signing_record.h>
 #include <streams.h>
 #include <version.h>
@@ -1122,15 +1123,17 @@ BOOST_AUTO_TEST_CASE(round_schedule_arithmetic)
     BOOST_CHECK_EQUAL(s.StepUs(0), 2360000);
     BOOST_CHECK_EQUAL(s.StepUs(1), 2950000);
     BOOST_CHECK_EQUAL(s.StepUs(2), 3687500);
-    BOOST_CHECK_EQUAL(s.StepUs(17), 104805053); // 2.36 s · 1.25^17, floored to the microsecond
-    BOOST_CHECK_EQUAL(s.StepUs(18), PosRoundSchedule::STEP_CAP_US);
-    BOOST_CHECK_EQUAL(s.StepUs(1000), PosRoundSchedule::STEP_CAP_US);
+    BOOST_CHECK_EQUAL(s.StepUs(9), 17583370); // 2.36 s · 1.25^9, floored to the microsecond
+    BOOST_CHECK_EQUAL(s.StepUs(10), 20000000); // the cap: 20 s
+    BOOST_CHECK_EQUAL(PosRoundSchedule::STEP_CAP_US, 20000000);
+    BOOST_CHECK_EQUAL(s.StepUs(1000), 20000000);
     BOOST_CHECK_EQUAL(s.LengthUs(0), 6750000 + 2 * 2360000); // 11.47 s
     BOOST_CHECK_EQUAL(s.LengthUs(1), 4 * 2950000);
-    BOOST_CHECK_EQUAL(s.LengthUs(18), 480000000);
-    // Round 16 ends about 1,641.15 s after E; round 17 lasts about 419.2 s (§15, L-b).
-    BOOST_CHECK(std::llabs(s.StartUs(17) - 1641150000) < 100000);
-    BOOST_CHECK(std::llabs(s.LengthUs(17) - 419200000) < 100000);
+    BOOST_CHECK_EQUAL(s.LengthUs(9), 70333480);
+    BOOST_CHECK_EQUAL(s.LengthUs(10), 80000000); // capped rounds: 80 s
+    // Round 9 ends 315.937392 s after E; round 12 starts 475.937392 s after E.
+    BOOST_CHECK_EQUAL(s.StartUs(10), 315937392);
+    BOOST_CHECK_EQUAL(s.StartUs(12), 475937392);
     // Past the cap the start is arithmetic, and agrees with walking round by round.
     int64_t walk = 0;
     for (uint32_t r = 0; r < 40; ++r) {
@@ -1858,6 +1861,41 @@ BOOST_AUTO_TEST_CASE(round_reopen_waits_for_the_last_fetch)
     e.ForgetPeer(1);
     BOOST_CHECK_EQUAL(e.GetStats().fetches, 0u);
     BOOST_CHECK_EQUAL(e.GetStats().queries_pending, pending + 1);
+}
+
+// §8's entry rule. A member that saw the Bitcoin condition arrive while at the
+// height stops from the next boundary. One that entered with it already holding
+// votes in the first two rounds it joins: the round in progress if it entered
+// before that round's proposal edge (round 0: the window's end; round r >= 1:
+// the propose midpoint), else the next.
+BOOST_AUTO_TEST_CASE(round_escape_stop_from_entry)
+{
+    PosRoundSchedule s;
+    s.origin_ms = 1000000;
+    s.window_us = 6750000;
+    s.step0_us = 2360000;
+    // Arrived while at the height: from the boundary after the round it was seen in.
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000, false, 0), 1u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000, false, 7), 8u);
+    // Entered before E, or before round 0's window ends: joins rounds 0 and 1.
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 990000, true, 0), 2u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000, true, 0), 2u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1006749, true, 0), 2u);
+    // Between round 0's edge and its end: joins rounds 1 and 2.
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1006750, true, 0), 3u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1011469, true, 0), 3u);
+    // Round 1 (11.47 s to 23.27 s): its edge is the propose midpoint, 14.42 s.
+    BOOST_CHECK_EQUAL(s.NominateAtMs(1), 1014420);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1011470, true, 1), 3u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1014419, true, 1), 3u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1014420, true, 1), 4u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1023269, true, 1), 4u);
+    // A restart in the middle of a capped round (round 11, from 395.937 s; its
+    // edge, the propose step's midpoint, 20 s in): before the edge it joins 11
+    // and 12, after it 12 and 13.
+    BOOST_CHECK_EQUAL(s.NominateAtMs(11), 1000000 + 395937 + 20000);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000 + 395938 + 10000, true, 11), 13u);
+    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000 + 395938 + 30000, true, 11), 14u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

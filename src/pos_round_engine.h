@@ -213,6 +213,9 @@ public:
     std::optional<PosRoundSchedule::Position> ActingPosition() const;
     /** Note that the member acted (prevoted or precommitted) in `round`. */
     void NoteActed(uint32_t round);
+    /** When the engine attached the working parent (wall ms): the member's entry
+     *  into the height (a new tip, a restart). */
+    std::optional<int64_t> EnteredMs() const;
     /** The schedule of the working height. */
     std::optional<PosRoundSchedule> Schedule() const;
     /** Tallies and votes, for the voting logic, RPC and tests. */
@@ -282,6 +285,7 @@ private:
     std::optional<PosRoundCommitteeView> m_committee;
     std::optional<PosRoundSchedule> m_schedule;
     std::optional<uint32_t> m_highest_acted; //!< at the working (height, parent), in this run
+    std::optional<int64_t> m_entered_ms;     //!< when the working parent was attached
     std::unique_ptr<PosRoundBook> m_book;
     PosNominationBook m_noms;
     //! Nominations waiting for the verification budget.

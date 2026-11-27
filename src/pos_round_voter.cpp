@@ -88,9 +88,13 @@ std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& 
     return cert;
 }
 
-bool PosRoundStopped(std::optional<uint32_t> seen_in, uint32_t round)
+uint32_t PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms, bool held_at_entry, uint32_t round_seen)
 {
-    // Strictly after: seen in round s, the stop starts at round s + 1, so round
-    // 0 runs even for a member that sees the condition on entering the height.
-    return seen_in.has_value() && round > *seen_in;
+    if (!held_at_entry) return round_seen + 1; // strictly after the boundary it was seen in
+    const PosRoundSchedule::Position at = schedule.At(entered_ms);
+    if (at.step == PosRoundSchedule::Step::BEFORE) return 2; // before the origin: rounds 0 and 1
+    const uint32_t r = at.round;
+    const int64_t edge = r == 0 ? schedule.PrevoteStartMs(0) : schedule.NominateAtMs(r);
+    const uint32_t joined = entered_ms < edge ? r : r + 1;
+    return joined + 2; // the end of the second round it joins
 }

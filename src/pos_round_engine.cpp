@@ -72,6 +72,12 @@ void PosRoundEngine::NoteActed(uint32_t round)
     if (!m_highest_acted || round > *m_highest_acted) m_highest_acted = round;
 }
 
+std::optional<int64_t> PosRoundEngine::EnteredMs() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_entered_ms;
+}
+
 std::optional<PosRoundSchedule> PosRoundEngine::Schedule() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -186,6 +192,7 @@ void PosRoundEngine::FollowTip()
         // Rounds never go back, across a restart too: the floor is the highest
         // round the record holds a vote in at this (height, parent).
         m_highest_acted = m_env.RecordedRound(work->parent.height + 1, work->parent.hash);
+        m_entered_ms = m_env.NowMs();
     }
     // Every newly observed working parent is caught up on, whatever brought it:
     // a new height, a switch, a restart, a parent connected late.

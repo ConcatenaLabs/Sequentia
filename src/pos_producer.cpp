@@ -2105,26 +2105,43 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
 
     // The escape (§8). The Bitcoin condition on this member's view: its daemon's
     // tip 3 blocks and 600 s of median time past the parent's anchor. From the
-    // first round boundary strictly after it holds (round 0 always runs) the
-    // member sends no prevote, precommit or nomination at (h, p); while it does
-    // not hold, rounds resume at the next boundary.
+    // first round boundary strictly after it holds the member sends no prevote,
+    // precommit or nomination at (h, p); a member that entered the height with
+    // it already holding, from the end of the second round it joins
+    // (PosRoundEscapeStopFrom). While it does not hold, rounds resume at the
+    // next boundary.
     const auto hp = std::make_pair(height, parent);
     for (auto it = m_escape_seen.begin(); it != m_escape_seen.end();) it = it->first.first < height ? m_escape_seen.erase(it) : std::next(it);
     for (auto it = m_escape_resume.begin(); it != m_escape_resume.end();) it = it->first.first < height ? m_escape_resume.erase(it) : std::next(it);
+    for (auto it = m_escape_looked.begin(); it != m_escape_looked.end();) it = it->first.first < height ? m_escape_looked.erase(it) : std::next(it);
     bool condition = false;
-    {
-        const int daemon_height = MainchainKnownHeight();
-        const uint256 daemon_tip = MainchainLastTip();
-        if (g_con_bitcoin_anchor && daemon_height >= 0 && !daemon_tip.IsNull() &&
-            PosEscapingStallAllowed(tip->m_anchor_height, (uint32_t)daemon_height)) {
-            condition = CheckEscapingStallMtpGap(tip->m_anchor_hash, daemon_tip, height, /*record_unverified=*/false) ==
-                        EscapeStallTimeVerdict::ALLOWED;
-        }
+    const int daemon_height = MainchainKnownHeight();
+    const uint256 daemon_tip = MainchainLastTip();
+    const bool view_known = daemon_height >= 0 && !daemon_tip.IsNull();
+    if (g_con_bitcoin_anchor && view_known && PosEscapingStallAllowed(tip->m_anchor_height, (uint32_t)daemon_height)) {
+        condition = CheckEscapingStallMtpGap(tip->m_anchor_hash, daemon_tip, height, /*record_unverified=*/false) ==
+                    EscapeStallTimeVerdict::ALLOWED;
+    }
+    // Whether the condition already held when the member entered the height:
+    // its first look at this (h, p) since the engine attached the parent, taken
+    // once its Bitcoin view is known (after a restart the watcher's first poll
+    // comes after the first round step; a condition read as false before it is
+    // no reading). The rounds it joins still count from the entry itself.
+    const std::optional<int64_t> entered = e.EnteredMs();
+    const bool first_look = view_known && (!m_escape_looked.count(hp) || m_escape_looked.at(hp) != entered.value_or(0));
+    if (first_look) {
+        // An entry (a new tip, a restart, a return to p) counts afresh (§8);
+        // what was signed before binds through the record.
+        m_escape_looked[hp] = entered.value_or(0);
+        m_escape_seen.erase(hp);
+        m_escape_resume.erase(hp);
     }
     if (condition) {
         if (!m_escape_seen.count(hp)) {
-            m_escape_seen[hp] = r;
-            LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition holds in round %u; no vote from round %u\n", height, r, r + 1);
+            const uint32_t from = PosRoundEscapeStopFrom(*sched, entered.value_or(now), first_look, r);
+            m_escape_seen[hp] = from;
+            LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition holds in round %u (%s); no vote from round %u\n",
+                     height, r, first_look ? "held at entry" : "arrived", from);
         }
         m_escape_resume.erase(hp);
     } else if (auto it = m_escape_seen.find(hp); it != m_escape_seen.end()) {
@@ -2132,10 +2149,9 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         m_escape_seen.erase(it);
         LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition withdrawn in round %u; rounds resume at %u\n", height, r, r + 1);
     }
-    std::optional<uint32_t> seen_in;
-    if (auto it = m_escape_seen.find(hp); it != m_escape_seen.end()) seen_in = it->second;
-    const bool stopped = PosRoundStopped(seen_in, r) || (m_escape_resume.count(hp) && r < m_escape_resume.at(hp));
-    if (PosRoundStopped(seen_in, r)) {
+    const bool escaping = m_escape_seen.count(hp) && r >= m_escape_seen.at(hp);
+    const bool stopped = escaping || (m_escape_resume.count(hp) && r < m_escape_resume.at(hp));
+    if (escaping) {
         // The escape signature, at the boundary (before any vote of this
         // round) on the best-ranked valve-eligible proposal held, valid here
         // and stamped at most 5 s ahead; holding none, on the first one later.

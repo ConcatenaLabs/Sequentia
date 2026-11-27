@@ -61,11 +61,14 @@ std::optional<PosRoundCert> PosRoundAssemble(const PosRoundCommitteeView& view, 
 std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& view, const std::vector<PosVote>& valves,
                                                    const uint256& block, const std::vector<unsigned char>& leader_sig);
 
-/** Where a member stands with the escape at (h, p) (§8): it stops voting from
- *  the first round boundary strictly after the Bitcoin condition holds on its
- *  view (so round 0 always runs), and resumes at the next boundary while the
- *  condition does not hold. `seen_in` is the round the condition was first
- *  seen in (nullopt: not holding now). */
-bool PosRoundStopped(std::optional<uint32_t> seen_in, uint32_t round);
+/** The round from which a member sends no vote at (h, p) (§8). A member that
+ *  saw the Bitcoin condition arrive while it was at the height stops from the
+ *  first round boundary strictly after: the round after `round_seen`. A member
+ *  that ENTERED the height (the parent became its tip, or it started there)
+ *  with the condition already holding counts from the end of the second round
+ *  it JOINS: the round in progress at `entered_ms` if it entered before that
+ *  round's proposal edge (round 0: the window's end; round r >= 1: the propose
+ *  midpoint), else the next one. */
+uint32_t PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms, bool held_at_entry, uint32_t round_seen);
 
 #endif // BITCOIN_POS_ROUND_VOTER_H
