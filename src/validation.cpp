@@ -2939,8 +2939,9 @@ static std::set<int64_t> g_btcpay_early_live GUARDED_BY(g_btcpay_early_mutex){-1
 //! Per source, the wtxids it offered that were refused only for room in its own
 //! share, so that the same transaction offered again is dropped before anything
 //! is checked; the oldest goes first past BTCPAY_EARLY_NO_ROOM_PER_SOURCE.
-//! Forgotten whenever the source's share shrinks (an entry leaves, is trimmed or
-//! rewritten), when the Bitcoin view moves, and when the source disconnects.
+//! Forgotten for every source whenever any share shrinks (an entry leaves, is
+//! trimmed or rewritten), when the Bitcoin view moves, and, for one source, when
+//! it disconnects.
 struct BtcPayEarlyNoRoom {
     std::deque<uint256> order;
     std::set<uint256> wtxids;
@@ -3046,10 +3047,12 @@ static int64_t BtcPayEarlyExpiry()
 //! bound it belongs to.
 static void BtcPayEarlyAccount(const BtcPayEarly& e, int sign) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
 {
-    // Every change that can shrink a source's share (an entry leaving, trimmed,
-    // or rewritten with other followers) takes the entry out first: what the
-    // source was refused for room is forgotten, since it may fit now.
-    if (sign < 0) g_btcpay_early_no_room.erase(e.source);
+    // Every change that can shrink a share (an entry leaving, trimmed, or
+    // rewritten with other followers) takes the entry out first: what any source
+    // was refused for room is forgotten, since it may fit now. A follower's
+    // refusal is remembered under the peer that sent it while the share it hit is
+    // its claim's source's, so the whole memory goes; it costs one plan again.
+    if (sign < 0) g_btcpay_early_no_room.clear();
     const int64_t n = sign * (int64_t)(1 + e.deps.size());
     if (e.verified) {
         g_btcpay_early_count += n;

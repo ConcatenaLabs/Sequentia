@@ -508,8 +508,9 @@ void BtcPayEarlySetSources(int64_t connections);
  *  one yield first, and what it was refused for room is forgotten. */
 void BtcPayEarlyNoteSource(int64_t source, bool connected);
 /** Whether `source` offered exactly this transaction (`wtxid`) and was refused
- *  only for room in its own share, since then nothing changed for it: such an
- *  offer is dropped before anything is checked. */
+ *  only for room (in its own share, or a follower in its claim's source's share),
+ *  and no share has shrunk since: such an offer is dropped before anything is
+ *  checked. */
 bool BtcPayEarlyRefusedForRoom(int64_t source, const uint256& wtxid);
 /** Offer a transaction the mempool refused with btcpay-not-in-anchor-chain.
  *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit;

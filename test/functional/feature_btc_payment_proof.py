@@ -157,7 +157,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             "-mainchainrpchost=127.0.0.1", "-mainchainrpcport=%d" % self.btc_port,
             "-mainchainrpcuser=%s" % self.btc_user, "-mainchainrpcpassword=%s" % self.btc_pass,
             "-parentgenesisblockhash=%s" % self.btc_genesis, "-debug=mempool", "-debug=bench", "-txindex=1",
-        ] + (extra or [])
+        ] + (extra or []) + os.environ.get("BTCPAY_SEQ_ARGS", "").split()   # e.g. the testnet's block weight
 
     def setup_network(self, split=False):
         # Bitcoin Core on the ports of node index 11, so tests built on this one can run up to 11 nodes.

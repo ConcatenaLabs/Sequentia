@@ -35,7 +35,9 @@ from test_framework.util import assert_equal
 
 OP_TRUE_WSH = b"\x00\x20" + hashlib.sha256(b"\x51").digest()
 HELD_EARLY = -37
-SPACING = 12   # -posblockspacing once the committee runs: the quiet seconds in which a case is set up
+# -posblockspacing once the committee runs: the quiet seconds in which a case is set up. BTCPAY_POS_SPACING and
+# BTCPAY_POS_ARGS run it at other settings (the testnet's: 60, "-poswindowms=6750").
+SPACING = int(os.environ.get("BTCPAY_POS_SPACING", "12"))
 
 
 class BtcPaymentProposalTest(BtcPaymentProofPosTest):
@@ -58,7 +60,8 @@ class BtcPaymentProposalTest(BtcPaymentProofPosTest):
 
     def committee_args(self, i, spacing_from):
         return self.seq_args(["-posproducer", "-posproducerkey=%s" % self.stakers[i][0],
-                              "-posblockspacing=%d" % SPACING, "-posblockspacingheight=%d" % spacing_from])
+                              "-posblockspacing=%d" % SPACING, "-posblockspacingheight=%d" % spacing_from] +
+                             os.environ.get("BTCPAY_POS_ARGS", "").split())
 
     def start_committee(self):
         """From blocks made by RPC on node 0 to the gossip committee: each node produces with its own key."""
@@ -76,7 +79,8 @@ class BtcPaymentProposalTest(BtcPaymentProofPosTest):
         self.committee = True
         self.wait_height(spacing_from + 1)
 
-    def wait_height(self, h, timeout=180):
+    def wait_height(self, h, timeout=None):
+        timeout = timeout or max(180, 5 * SPACING)   # a few block spacings
         self.wait_until(lambda: all(n.getblockcount() >= h for n in self.nodes), timeout=timeout)
 
     def mine(self, n=1, node=None):

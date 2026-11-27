@@ -1017,9 +1017,10 @@ section 6.3) offers the early set every transaction the mempool refuses with
   itself (its size, its fee output, its source), so a refusal for room costs no
   check; it wakes the thread to read again, is not put in the filter of recent
   refusals, and is remembered for that source and that exact transaction (the
-  last 64 a source) until the source's share shrinks, the node's Bitcoin view
-  moves or the source disconnects, so the same transaction offered again by it
-  is dropped unchecked. The refusal is of the sender's share, not of the
+  last 64 a source) until any source's share shrinks (a follower's refusal is
+  remembered under the peer that sent it, while the share is its claim's
+  source's), the node's Bitcoin view moves or the source disconnects, so the
+  same transaction offered again by it is dropped unchecked. The refusal is of the sender's share, not of the
   transaction, so the node keeps the other peers' announcements of it and asks
   the next of them. Each offer is planned twice, before and after the check,
   each time reading every held entry and sorting those of its bound: about

@@ -93,6 +93,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
                 "follower_replacement_keeps_the_rank", "follower_bump_raises_the_fee", "room_refusal_costs_no_test",
                 "sybil_sources_leave_room", "sybil_sources_leave_room_for_an_outbound_peer",
                 "disconnected_sources_yield", "next_announcer_after_a_full_share", "reoffer_after_the_share_shrinks",
+                "follower_reoffered_by_another_peer",
                 "cached_scripts_decide_nothing", "template_right_without_the_script_cache",
                 "bad_amounts_refused_at_the_hold", "template_stands_behind_bad_amounts"]
             for name in cases:
@@ -1274,6 +1275,38 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         self.wait_held(2, fifth.hash, verified=False, timeout=20)
         self.results.append((self.current, "fifth refused for room, then held once the share shrank to two"))
         peer.peer_disconnect()
+        self.clear()
+
+    def follower_reoffered_by_another_peer(self):
+        """A follower from one peer is refused for room in another source's share (its claim's); that source then
+        replaces two of its followers with one, which shrinks the share, and the follower offered again by the first
+        peer is held: a shrink forgets every source's refusals, not only the shrinking source's."""
+        b2 = self.nodes[2]
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 0, "no unchecked entry left from before", 60)
+        lk, = self.locks(1)
+        bh = self.btc_rpc().getbestblockhash()
+        h = self.btc_rpc().getblockcount()
+        f = self.fake_claim(lk, bh, h + 1)
+        c1 = self.spend_op_true([(f, 0)], 600, outputs=3)
+        c2 = self.child_of(c1, 0, 300)
+        c3 = self.child_of(c2, 0, 300)
+        f5 = self.child_of(c1, 1, 200)
+        c2b = self.child_of(c1, 0, 3000)
+        source = b2.add_p2p_connection(P2PInterface())
+        other = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(source, f, c1, c2, c3)
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 4, "the claim's source holds its share")
+        self.send_p2p(other, f5)
+        assert self.debug_lines(b2, "%s not held to follow early claim %s: no room for it in the unchecked share of its "
+                                    "claim's source" % (f5.hash, f.hash)), "the follower was not refused for room"
+        self.send_p2p(source, c2b)
+        self.wait_for(lambda: self.held_map()[f.hash]["dependents"] == [c1.hash, c2b.hash], "c2 and c3 replaced by c2b")
+        self.send_p2p(other, f5)
+        self.wait_for(lambda: f5.hash in self.held_map().get(f.hash, {}).get("dependents", []),
+                      "the follower held from the other peer")
+        self.results.append((self.current, "refused for the claim's source's share; held from the same peer once it shrank"))
+        for peer in (source, other):
+            peer.peer_disconnect()
         self.clear()
 
     def cached_scripts_decide_nothing(self):
