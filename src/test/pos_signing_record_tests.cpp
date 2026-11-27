@@ -1361,4 +1361,81 @@ BOOST_FIXTURE_TEST_CASE(no_number_of_revivals_elsewhere_moves_a_block, TestingSe
     BOOST_CHECK(revivals(x) > revivals(a));
 }
 
+namespace {
+//! A round-bound entry for block `tag` at (height, parent `parent_tag`), anchored at `anchor_tag`.
+PosSigningEntry RoundVote(PosSignKind kind, int height, unsigned char parent_tag, unsigned char tag, unsigned char anchor_tag,
+                          uint32_t anchor_height, uint32_t round = 0)
+{
+    return PosSigningRoundEntryFor(kind, height, Hash32(parent_tag), round, Hash32(tag), anchor_height, Hash32(anchor_tag), CPubKey());
+}
+} // namespace
+
+// §12 across parents at one height: a precommit, and an escape signature, hold
+// their height as today's share does, for a vote on another parent: a query
+// and one silent round free it. On the vote's own parent the lock decides
+// (§7), so the check does not hold it there. A prevote binds nothing and only
+// a certified block refuses it.
+BOOST_AUTO_TEST_CASE(round_precommits_hold_their_height_across_parents)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 60, 0x51, 0x61, 0xa1, 500, 1)));
+    // Another parent at 60: a precommit and an escape signature wait one round.
+    const PosSigningEntry y = RoundVote(PosSignKind::PRECOMMIT, 60, 0x52, 0x62, 0xa1, 500, 0);
+    PosSignCheck c = PosSigningCheckNow(y, 10000);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x61));
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::ESCAPE_SIG, 60, 0x52, 0x62, 0xa1, 500), 10000 + round - 1).ok);
+    BOOST_CHECK(PosSigningCheckNow(y, 10000 + round).ok);
+    // The same parent: the lock's business, not the share-lock's.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 60, 0x51, 0x61, 0xa1, 500, 1)));
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 60, 0x51, 0x63, 0xa1, 500, 2), 10000).ok);
+    // A prevote on another parent: free.
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 60, 0x52, 0x62, 0xa1, 500, 0), 10000).ok);
+    // An escape signature binds like a precommit.
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 61, 0x61, 0x71, 0xa2, 503)));
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 61, 0x64, 0x72, 0xa2, 503, 0), 20000).ok);
+    // A certified block at 62 binds the height for good, on its own parent too,
+    // for a prevote as for a precommit.
+    Certify(0x81, 62, 0xa2, 503, PosCertRoute::CONNECTED, Hash32(0x71));
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 62, 0x71, 0x82, 0xa2, 503, 3), 30000).ok);
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 62, 0x71, 0x82, 0xa2, 503, 3), 30000 + 10 * round).ok);
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 62, 0x71, 0x81, 0xa2, 503, 3), 30000).ok); // the certified block itself
+}
+
+// §12, the second arm: what a member precommitted, escape-signed or (below
+// the round height) shared at H binds it at H + 1 on a parent that is a rival
+// of that block (PosSigningBoundAt), until it escapes; a block whose anchor
+// Bitcoin replaced binds nothing for a parent that cannot share its history.
+BOOST_AUTO_TEST_CASE(round_votes_bind_the_second_arm)
+{
+    AnchoredChain anchored;
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 70, 0x51, 0x61, 0xa1, 500, 2)));
+    // At 71 on parent P (0x62, a rival of 0x61 at 70): bound by 0x61.
+    const PosSigningEntry on_p = RoundVote(PosSignKind::PRECOMMIT, 71, 0x62, 0x62, 0xa1, 500);
+    std::optional<PosBoundBlock> b = PosSigningBoundAt(70, Hash32(0x62), on_p, 10000);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x61));
+    // On the signed block itself as parent: nothing binds.
+    BOOST_CHECK(!PosSigningBoundAt(70, Hash32(0x61), RoundVote(PosSignKind::PRECOMMIT, 71, 0x61, 0x61, 0xa1, 500), 10000));
+    // A prevote binds no arm.
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PREVOTE, 72, 0x51, 0x65, 0xa1, 500, 0)));
+    BOOST_CHECK(!PosSigningBoundAt(72, Hash32(0x66), RoundVote(PosSignKind::PRECOMMIT, 73, 0x66, 0x66, 0xa1, 500), 10000));
+    // Bitcoin replaces 0x61's anchor, and P's anchor is on another branch: free.
+    g_verdicts[Hash32(0xa1)] = PosAnchorStanding::GONE;
+    PosSigningParentMoved(499);
+    g_ancestors[{Hash32(0xa3), 500}] = Hash32(0xa9);
+    BOOST_CHECK(!PosSigningBoundAt(70, Hash32(0x62), RoundVote(PosSignKind::PRECOMMIT, 71, 0x62, 0x62, 0xa3, 501), 20000));
+    // A legacy share at the height below the round height binds the arm there.
+    Fresh();
+    g_verdicts.clear();
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 79, 0x91, 0xa4, 510)));
+    b = PosSigningBoundAt(79, Hash32(0x92), RoundVote(PosSignKind::PRECOMMIT, 80, 0x92, 0x92, 0xa4, 510), 30000);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x91));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

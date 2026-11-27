@@ -126,6 +126,16 @@ struct PosRoundStepOut {
     bool prevote_step{false};              //!< the prevote step ran
     std::optional<uint256> prevote_choice; //!< and what it chose
 };
+/** §12, the second arm, once the record has said what binds: `bound`, a block
+ *  this member precommitted, escape-signed or shared at the parent's height,
+ *  other than the parent, still binds (PosSigningBoundAt); `undecided`, Bitcoin
+ *  gives no verdict on its anchor. The member then neither votes, nor
+ *  escape-signs, nor leads at the parent's child until the parent is
+ *  quorum-certified and final here, or carries the escaping-stall evidence;
+ *  on a chain without anchoring, until today's grace of two rounds has passed.
+ *  While the anchor is undecided nothing releases it. */
+bool PosRoundArmHolds(bool bound, bool undecided, bool parent_final, bool anchored, bool escape_evidence, bool grace_passed);
+
 /** The member's round step (§5 to §8), whole: the lock with the polkas held and
  *  a nomination's attached polka, the prevote, the precommit, the nomination's
  *  choice, the escape signature and its binding, and which certificates are due

@@ -266,4 +266,20 @@ BOOST_AUTO_TEST_CASE(voter_step_assembly_due)
     BOOST_CHECK_EQUAL(out.actions[0].round, 1u);
 }
 
+// §12, the second arm's releases: nothing binds, nothing holds; a binding
+// block holds until the parent is final here or carries the escape evidence
+// (anchored), or today's grace passes (unanchored); an undecided anchor holds
+// whatever else is true.
+BOOST_AUTO_TEST_CASE(voter_second_arm_releases)
+{
+    BOOST_CHECK(!PosRoundArmHolds(false, false, false, true, false, false));
+    BOOST_CHECK(PosRoundArmHolds(true, false, false, true, false, false));
+    BOOST_CHECK(!PosRoundArmHolds(true, false, true, true, false, false));  // the parent final
+    BOOST_CHECK(!PosRoundArmHolds(true, false, false, true, true, false));  // its escape evidence
+    BOOST_CHECK(PosRoundArmHolds(true, false, false, true, false, true));   // anchored: the grace frees nothing
+    BOOST_CHECK(!PosRoundArmHolds(true, false, false, false, false, true)); // unanchored: the grace
+    BOOST_CHECK(PosRoundArmHolds(true, false, false, false, true, false));  // unanchored: no evidence to have
+    BOOST_CHECK(PosRoundArmHolds(true, true, true, true, true, true));      // undecided: nothing releases
+}
+
 BOOST_AUTO_TEST_SUITE_END()

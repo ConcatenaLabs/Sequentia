@@ -154,10 +154,14 @@ PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int he
  *  entry it is appended and synced (PosSigningRecordAppend) after the signature
  *  is made and before the message leaves: sign, append, sync, send.
  *
- *  These entries are recorded, loaded and retained like the others, but the
- *  share-lock does not hold their heights (PosSigningEntry::Locks is false for
- *  them): what they bind is the round engine's, through the lock
- *  (PosRoundLockAllows) and the rules across heights, none of which runs yet. */
+ *  These entries are recorded, loaded and retained like the others. A
+ *  precommit and an escape signature hold their height like a share (§12):
+ *  across parents at that height (the signing check, with its query and its
+ *  silent round) and for the second arm at the next height
+ *  (PosSigningBoundAt). Within one parent the lock (PosRoundLockAllows) and the
+ *  escape's binding decide instead, so the check skips a block on the vote's
+ *  own parent unless it is certified. A prevote and a stored proposal bind
+ *  nothing, and only a certified block refuses them. */
 PosSigningEntry PosSigningRoundEntryFor(PosSignKind kind, int height, const uint256& parent, uint32_t round,
                                         const uint256& block, uint32_t anchor_height, const uint256& anchor_hash,
                                         const CPubKey& key);

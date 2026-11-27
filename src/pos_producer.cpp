@@ -1351,6 +1351,8 @@ int64_t PosProducer::Step()
                 probe.kind = (uint8_t)PosSignKind::PROPOSAL;
                 probe.height = height;
                 const PosSignCheck check = PosSigningCheckNow(probe, GetTimeMillis());
+                // §12, the second arm: no lead at a round height either.
+                if (check.ok && round_height && RoundArmHolds(tip, GetTimeMillis())) start = false;
                 if (!check.ok) {
                     start = false;
                     if (m_proposal_refused_height != height) {
@@ -2075,6 +2077,37 @@ bool PosProducer::RoundBlockValid(const CBlock& block)
     return valid;
 }
 
+bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
+{
+    // The block this member signed (precommitted, escape-signed or, below the
+    // round height, shared) at the parent's height, other than the parent, that
+    // still binds: its anchor stands or is undecided, and it has not escaped. A
+    // block whose anchor Bitcoin replaced frees the member for a parent that
+    // cannot share a Bitcoin history with it (R1's tests), judged by the
+    // parent's anchor, which every block built on it extends.
+    const PosSigningEntry probe = PosSigningRoundEntryFor(PosSignKind::PRECOMMIT, tip->nHeight + 1, tip->GetBlockHash(), 0,
+                                                          tip->GetBlockHash(), tip->m_anchor_height, tip->m_anchor_hash, CPubKey());
+    const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(), probe, now_ms);
+    if (!rival) return false;
+    // The releases (PosRoundArmHolds): the parent final here; its escaping-stall
+    // evidence (its anchor three Bitcoin blocks and 600 s of median time past
+    // its own parent's); without anchoring, today's grace of two rounds.
+    const bool parent_final = !rival->undecided && PosIsImmediatelyFinal(m_chainman, tip);
+    const bool evidence = !rival->undecided && !parent_final && g_con_bitcoin_anchor && tip->pprev &&
+                          PosEscapingStallAllowed(tip->pprev->m_anchor_height, tip->m_anchor_height) &&
+                          CheckEscapingStallMtpGap(tip->pprev->m_anchor_hash, tip->m_anchor_hash, tip->nHeight,
+                                                   /*record_unverified=*/false) == EscapeStallTimeVerdict::ALLOWED;
+    const bool grace = now_ms - rival->grace_start_ms >= 2 * RoundMs();
+    if (!PosRoundArmHolds(true, rival->undecided, parent_final, g_con_bitcoin_anchor, evidence, grace)) return false;
+    const auto once = std::make_pair(tip->nHeight + 1, tip->GetBlockHash());
+    if (m_arm_logged != once) {
+        m_arm_logged = once;
+        LogPrintf("PoS rounds: height %d: this member signed %s, a rival of its parent %s; it neither votes nor leads here until that parent is final or carries the escape evidence%s\n",
+                  tip->nHeight + 1, rival->hash.GetHex(), tip->GetBlockHash().GetHex(), rival->undecided ? " (the signed block's anchor is undecided)" : "");
+    }
+    return true;
+}
+
 int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
 {
     PosRoundEngine& e = *m_round;
@@ -2224,8 +2257,12 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition holds, seen in round %u; no vote from round %u\n",
                  height, *seen_in, *stop_from);
     }
-    const bool escaping = stop_from && r >= *stop_from;
-    const bool stopped = escaping || (m_escape_resume.count(hp) && r < m_escape_resume.at(hp));
+    // §12, the second arm: a member that precommitted, escape-signed or shared
+    // a rival of this parent at its height neither votes, nor escape-signs, nor
+    // leads here until the parent is released (RoundArmHolds).
+    const bool arm = RoundArmHolds(tip, now);
+    const bool escaping = !arm && stop_from && r >= *stop_from;
+    const bool stopped = arm || escaping || (m_escape_resume.count(hp) && r < m_escape_resume.at(hp));
     // The step's decisions (§5 to §8) are PosRoundStepDecide's, whole; here
     // everything it reads is gathered, and what it decides is carried out.
     PosRoundStepIn in;

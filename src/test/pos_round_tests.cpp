@@ -37,6 +37,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1161,9 +1162,54 @@ BOOST_AUTO_TEST_CASE(round_record_round_trip)
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(9, Bytes(0xa1)), 0xffffffffu - 1);
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(10, Bytes(0xb1)), 0xffffffffu);
     BOOST_CHECK_EQUAL(loaded.back().round, 0xffffffffu);
-    // Round entries do not hold their height in the share-lock (the round
-    // engine's lock does, once it exists): nothing is held at height 8.
-    for (const PosSigningHeld& h : PosSigningHeldBlocks()) BOOST_CHECK(h.height != 8 && h.height != 9);
+    // A precommit and an escape signature hold their height like a share
+    // (§12: across parents and for the second arm); a prevote and a stored
+    // proposal do not.
+    std::set<uint256> at8, at9;
+    for (const PosSigningHeld& h : PosSigningHeldBlocks()) {
+        if (h.height == 8) at8.insert(h.hash);
+        if (h.height == 9) at9.insert(h.hash);
+    }
+    BOOST_CHECK(at8 == (std::set<uint256>{Bytes(0xa1), Bytes(0xa3)}));
+    BOOST_CHECK(at9 == (std::set<uint256>{Bytes(0xb1)}));
+    fs::remove(RecFile());
+    PosSigningRecordResetForTesting();
+}
+
+// §14: a legacy share for a block at the round-certificate height counts
+// nowhere; below it, it holds its height as today (and so binds the second
+// arm at the round height); a precommit at the round height holds its own.
+BOOST_AUTO_TEST_CASE(round_record_legacy_share_at_the_round_height)
+{
+    GlobalsGuard guard;
+    g_pos_bls = true;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 4;
+    g_pos_round_certs_genesis = uint256();
+    g_pos_round_certs_height = 8;
+    RecFresh();
+    PosSigningEntry share;
+    share.kind = (uint8_t)PosSignKind::SHARE;
+    share.parent_hash = Bytes(0x91);
+    share.anchor_height = 1007;
+    share.anchor_hash = Bytes(0x92);
+    share.time = 5;
+    share.height = 7;
+    share.block_hash = Bytes(0x97);
+    BOOST_REQUIRE(PosSigningRecordAppend(share));
+    share.height = 8;
+    share.block_hash = Bytes(0x98);
+    BOOST_REQUIRE(PosSigningRecordAppend(share));
+    BOOST_REQUIRE(PosSigningRecordAppend(RoundEntry(PosSignKind::PRECOMMIT, 8, 0x97, 0, 0x99)));
+    std::set<uint256> held;
+    for (const PosSigningHeld& h : PosSigningHeldBlocks()) held.insert(h.hash);
+    BOOST_CHECK(held == (std::set<uint256>{Bytes(0x97), Bytes(0x99)}));
+    // The same after a restart.
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(RecReload(error), error);
+    held.clear();
+    for (const PosSigningHeld& h : PosSigningHeldBlocks()) held.insert(h.hash);
+    BOOST_CHECK(held == (std::set<uint256>{Bytes(0x97), Bytes(0x99)}));
     fs::remove(RecFile());
     PosSigningRecordResetForTesting();
 }

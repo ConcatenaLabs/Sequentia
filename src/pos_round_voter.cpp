@@ -247,3 +247,11 @@ PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in)
     }
     return out;
 }
+
+bool PosRoundArmHolds(bool bound, bool undecided, bool parent_final, bool anchored, bool escape_evidence, bool grace_passed)
+{
+    if (!bound) return false;
+    if (undecided) return true;
+    if (parent_final) return false;
+    return anchored ? !escape_evidence : !grace_passed;
+}

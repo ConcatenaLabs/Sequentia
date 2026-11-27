@@ -297,6 +297,10 @@ private:
     std::map<std::pair<int, uint256>, int64_t> m_escape_answer;  //!< (h, p) -> the daemon's first answer after that entry (wall ms)
     std::set<std::pair<std::pair<int, uint256>, uint32_t>> m_escape_logged; //!< stops already logged
     std::tuple<int, uint32_t, uint256> m_nominate_logged;        //!< the round whose nomination was last logged
+    std::pair<int, uint256> m_arm_logged;                          //!< the (height, parent) the second arm was last logged at
+    //! §12, the second arm at a round height: whether this member must not
+    //! vote, escape-sign or lead at the tip's child.
+    bool RoundArmHolds(const CBlockIndex* tip, int64_t now_ms);
     std::map<std::pair<int, uint256>, uint32_t> m_escape_resume; //!< (h, p) -> round the rounds resume at, once withdrawn
     std::map<uint256, int> m_escape_assembled;                   //!< block -> seats of the escape certificate assembled here
     std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here

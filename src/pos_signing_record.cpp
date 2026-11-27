@@ -306,6 +306,9 @@ Held& HeldFor(const uint256& hash, int height, const uint256& parent, uint32_t a
 void HoldEntry(const PosSigningEntry& e, bool from_disk) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     if (!e.Locks()) return;
+    // A legacy share for a block at a round-certificate height counts nowhere
+    // (§14): the rounds alone certify there.
+    if (e.kind == (uint8_t)PosSignKind::SHARE && PosRoundCertsApply(g_genesis, e.height)) return;
     HeldFor(e.block_hash, e.height, e.parent_hash, e.anchor_height, e.anchor_hash, from_disk).signed_here = true;
 }
 
@@ -624,6 +627,14 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
     // height is decided, and a proposal there is a leader's signature on a
     // rival of a certified block.
     const bool proposal = entry.kind == (uint8_t)PosSignKind::PROPOSAL;
+    // A prevote and a leader's stored proposal bind nothing either (neither
+    // certifies anything), and are refused only by a certified block (§12).
+    const bool certified_only = proposal || entry.kind == (uint8_t)PosSignKind::PREVOTE ||
+                                entry.kind == (uint8_t)PosSignKind::STORED_PROPOSAL;
+    // A vote at (height, parent): within one parent the lock and the escape's
+    // binding decide (§7, §8), so only blocks on other parents, and certified
+    // blocks on any, are judged here, as today's share-lock judges them.
+    const bool round_vote = PosSigningRoundKind(entry.kind);
     const bool bare = entry.height < 0;
     // The check a producer runs before it has built its proposal names no
     // block: what it could conflict with is judged when the proposal is made.
@@ -659,7 +670,8 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, int tip_heig
                 already_signed = self != at->second.end() && self->second.signed_here;
                 for (const auto& [hash, h] : at->second) {
                     if (hash == entry.block_hash) continue;
-                    if (proposal && !h.certified) continue;
+                    if (certified_only && !h.certified) continue;
+                    if (round_vote && !h.certified && h.parent == entry.parent_hash) continue;
                     held.emplace_back(hash, h);
                 }
             }
@@ -867,9 +879,13 @@ std::mutex g_gate_mutex;
 bool PosSigningEntry::Locks() const
 {
     if (height < 0) return false;
+    // From the round-certificate height "signed" means precommitted,
+    // escape-signed or shared (§12): a precommit and an escape signature hold
+    // their height like a share, across parents and for the second arm.
     return kind == (uint8_t)PosSignKind::SHARE || kind == (uint8_t)PosSignKind::CERTIFIED ||
            kind == (uint8_t)PosSignKind::LEADER || kind == (uint8_t)PosSignKind::PARTIAL ||
-           kind == (uint8_t)PosSignKind::RECERTIFY;
+           kind == (uint8_t)PosSignKind::RECERTIFY || kind == (uint8_t)PosSignKind::PRECOMMIT ||
+           kind == (uint8_t)PosSignKind::ESCAPE_SIG;
 }
 
 bool PosSigningRoundKind(uint8_t kind)
