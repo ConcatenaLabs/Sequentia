@@ -135,9 +135,30 @@ class PosRoundActivationTest(BitcoinTestFramework):
             assert members[0].getblockheader(after[h])["poscertified"]
         self.log.info("Produced again from height %d on the new branch: shares below N, round votes from N; certified past N" % first)
 
+    def form_of(self, block_hash):
+        """A certificate's form from its solution: the 96-byte aggregate is its second push in today's
+        bitfield form, its third in the round forms (after the round, or the escape marker)."""
+        import feature_pos_round_second_certificate as sc
+        sol = sc.parse_header(bytes.fromhex(self.nodes[1].getblockheader(block_hash, False)))["solution"]
+        items, o = [], 0
+        while o < len(sol):
+            c = sol[o]
+            if 1 <= c <= 75:
+                items.append(sol[o + 1:o + 1 + c]); o += 1 + c
+            elif c == 0x4c:
+                items.append(sol[o + 2:o + 2 + sol[o + 1]]); o += 2 + sol[o + 1]
+            else:
+                items.append(bytes([c])); o += 1
+        agg = [k for k, it in enumerate(items) if len(it) == 96]
+        return "legacy" if agg and agg[0] == 1 else "round" if agg and agg[0] == 2 else "?"
+
     def check_records(self, blocks):
-        """Each member signed the blocks below N with shares only, and those from N with round votes only."""
-        round_kinds = {"prevote", "precommit", "escape", "storedproposal", "stored_proposal"}
+        """Each block below N carries today's certificate and was signed with shares only; each from N
+        carries a round form and was signed with round votes only. (The record drops a block's entries
+        once the index holds it certified, so the forms, not the entries, show that each was signed.)"""
+        round_kinds = {"prevote", "precommit", "escape", "storedproposal"}
+        for h, b in blocks.items():
+            assert_equal(self.form_of(b), "legacy" if h < N else "round")
         for n in self.nodes[1:]:
             kinds = {}
             for e in n.getsigningrecord()["entries"]:
@@ -148,15 +169,6 @@ class PosRoundActivationTest(BitcoinTestFramework):
                     assert not (k & round_kinds), (h, k)
                 else:
                     assert not (k & {"share"}), (h, k)
-            # Some member signed each block: below N with a share, from N with a precommit.
-        signed = {}
-        for n in self.nodes[1:]:
-            for e in n.getsigningrecord()["entries"]:
-                signed.setdefault(e["hash"], set()).add(e["kind"])
-        for h, b in blocks.items():
-            want = "share" if h < N else "precommit"
-            assert want in signed.get(b, set()), (h, b, signed.get(b))
-
 
 if __name__ == '__main__':
     PosRoundActivationTest().main()

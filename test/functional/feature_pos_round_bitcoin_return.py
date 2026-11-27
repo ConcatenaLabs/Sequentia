@@ -22,6 +22,7 @@ import time
 from test_framework.address import byte_to_base58
 from test_framework.key import ECKey
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.authproxy import JSONRPCException
 from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
 
 N = 3
@@ -143,11 +144,14 @@ class PosRoundBitcoinReturnTest(BitcoinTestFramework):
         assert parent.getbestblockhash() in a_branch and parent.getbestblockhash() != a_tip
 
         def back_on_a():
-            for n in members:
-                if n.getblockcount() < h or n.getblockhash(h - 1) != p:
-                    return False
-                if not self.on_branch(n, h, a_branch):
-                    return False
+            try:
+                for n in members:
+                    if n.getblockcount() < h or n.getblockhash(h - 1) != p:
+                        return False
+                    if not self.on_branch(n, h, a_branch):
+                        return False
+            except JSONRPCException:
+                return False  # the tip moved between two calls: the reorganization is under way
             return True
         self.wait_until(back_on_a, timeout=600)
         x = members[0].getblockhash(h)
@@ -158,10 +162,13 @@ class PosRoundBitcoinReturnTest(BitcoinTestFramework):
         assert w[1] != "86", w  # a quorum certificate, not the escape form
         for n in members:
             assert_equal(n.getblockhash(h), x)
-        signers = [n for n in precommitted if any(e["kind"] == "precommit" and e["hash"] == x for e in n.getsigningrecord()["entries"])]
-        self.log.info("Back on A: height %d is %s, quorum-certified on an anchor of A; %d of the %d members that precommitted %s at (h, p) precommitted it too"
-                      % (h, x[:16], len(signers), len(precommitted), y[:16]))
-        assert len(signers) >= 1
+        # X's certificate holds a quorum of the four seats, and every member that
+        # precommitted it was among those that precommitted Y: the record may
+        # have dropped X's entries by now (it keeps none for a block the index
+        # holds certified), so the certificate, not the record, shows it.
+        self.log.info("Back on A: height %d is %s, quorum-certified on an anchor of A, by a quorum of the members, all %d of which precommitted %s at (h, p)"
+                      % (h, x[:16], len(precommitted), y[:16]))
+        assert len(precommitted) == len(members), (len(precommitted), len(members))
 
 
 if __name__ == '__main__':

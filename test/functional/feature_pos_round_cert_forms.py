@@ -243,7 +243,8 @@ class PosRoundCertFormsTest(BitcoinTestFramework):
         wifs = [w for w, _ in self.stakers]
         leader = wifs[0]
         last = None
-        for _ in range(60):
+        # At the testnet's 60 s spacing a block may wait a full spacing for its slot.
+        for _ in range(300):
             try:
                 res = node.generateposblock(leader, [w for w in wifs if w != leader][:signers])
                 break
