@@ -42,12 +42,26 @@ std::optional<PosRoundBlock> PosRoundPrecommitChoice(const std::vector<PosRoundT
 /** One vote's way out: sign, record durably, then send. Nothing leaves if
  *  the gate refuses, the signature fails, or the record cannot be written. */
 struct PosRoundVoteSink {
+    PosVoteKind kind{PosVoteKind::PREVOTE};
     std::function<bool()> allowed;
     std::function<std::optional<std::vector<unsigned char>>()> sign;
     std::function<bool()> record;
+    //! Asked after the record, just before the send (KR188 H5, KR190 H1-H2):
+    //! the signing check may have waited on the daemon, and votes may have been
+    //! filed meanwhile. A vote recorded and found no longer due is not sent,
+    //! which is safe: a recorded vote binds as if sent.
+    std::function<bool()> still_due;
     std::function<void(const std::vector<unsigned char>& sig)> send;
+    //! After a send of a vote whose kind has a round (§4: rounds never go back).
+    std::function<void()> acted;
 };
 bool PosRoundSignRecordSend(const PosRoundVoteSink& sink);
+
+/** Whether an own vote of `kind`, decided in round `r`, may still leave at
+ *  `now_ms`: within its step (a prevote's, a precommit's; an escape signature
+ *  within round r), and an escape signature only while no polka of round r is
+ *  held (§8: a certifying round comes first). */
+bool PosRoundVoteStillDue(const PosRoundSchedule& schedule, PosVoteKind kind, uint32_t r, int64_t now_ms, bool polka_of_round);
 
 /** The quorum certificate of `round` for `block` from the precommits held:
  *  only that round's and that block's, each BLS key's canonical holder's bit
@@ -68,15 +82,20 @@ std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& 
  *  is the LATER of (a) the first round boundary strictly after the round
  *  `round_seen` in which it first saw the Bitcoin condition, and (b) the end
  *  of the second round it JOINS, joining counted from the later of its entry
- *  (`entered_ms`: the parent became its tip, or it started there) and
- *  `answer_ms`, its Bitcoin daemon's first answer after that entry. It joins
+ *  (`entered_ms`: the parent became its tip, or it started there) and the
+ *  arrival of its Bitcoin daemon's first answer to a query sent after that
+ *  entry (`answer`). It joins
  *  the round in progress if that moment is before the round's proposal edge
  *  (round 0: the window's end; round r >= 1: the propose midpoint), else the
  *  next. Without an answer after the entry (a tip cached from before it is no
  *  reading) there is no stop: a member whose daemon never answers never
  *  escape-signs. */
-std::optional<uint32_t> PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms,
-                                               std::optional<int64_t> answer_ms, std::optional<uint32_t> round_seen);
+struct PosDaemonAnswer {
+    int64_t asked_ms{0};   //!< when the query was sent: it is fresh at an entry only if sent after it
+    int64_t arrived_ms{0}; //!< when the answer came: the joined rounds count from it (§8)
+};
+std::optional<uint64_t> PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms,
+                                               std::optional<PosDaemonAnswer> answer, std::optional<uint32_t> round_seen);
 
 /** One of this node's members at (h, p), as its signing record has it (§4). */
 struct PosRoundStepMember {
@@ -126,8 +145,10 @@ struct PosRoundStepOut {
     bool prevote_step{false};              //!< the prevote step ran
     std::optional<uint256> prevote_choice; //!< and what it chose
 };
-/** `r + n`, saturating at the top round (a round past it does not exist). */
-uint32_t PosRoundAfter(uint32_t r, uint32_t n);
+/** The round `n` after `r`, in a wider type: past the top round it is a
+ *  round no clock reaches, so a stop or a resumption there never comes,
+ *  rather than wrapping or landing in round r itself (KR190 L4). */
+uint64_t PosRoundAfter(uint32_t r, uint32_t n);
 
 /** Whether a vote of this kind sets the round a member may never go below
  *  (§4: prevotes and precommits; an escape signature has no round). */

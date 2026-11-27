@@ -2191,6 +2191,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
                             now);
         const uint256 digest = v.Digest(genesis);
         PosRoundVoteSink sink;
+        sink.kind = kind;
         sink.allowed = [&] { return gate.Allowed(); };
         sink.sign = [&] { return BlsSignIn(v.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32)); };
         sink.record = [&] {
@@ -2198,13 +2199,23 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             LogPrintf("PoS rounds: not voting at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
             return false;
         };
+        sink.still_due = [&] {
+            // Read again here, after the check (which may have waited on the
+            // daemon) and the record: the edge, and for an escape signature
+            // a polka of this round filed meanwhile.
+            bool polka = false;
+            if (kind == PosVoteKind::VALVE) {
+                for (const PosVote& pv : e.Votes(r, PosVoteKind::PREVOTE)) polka |= e.Seats(r, PosVoteKind::PREVOTE, pv.block) >= quorum;
+            }
+            return PosRoundVoteStillDue(*sched, kind, r, GetTimeMillis(), polka);
+        };
         sink.send = [&](const std::vector<unsigned char>& sig) {
             v.sig = sig;
             e.OnVote(v, -1, true);
-            // §4: rounds never go back below a recorded prevote or precommit;
-            // an escape signature has no round (KR188 H9).
-            if (PosRoundVoteKindHasRound(kind)) e.NoteActed(r);
         };
+        // §4: rounds never go back below a recorded prevote or precommit; an
+        // escape signature has no round (KR188 H9; the sink decides by kind).
+        sink.acted = [&] { e.NoteActed(r); };
         if (!PosRoundSignRecordSend(sink)) return false;
         LogPrint(BCLog::VALIDATION, "PoS rounds: %s %s at height %d round %u\n",
                  kind == PosVoteKind::PREVOTE ? "prevote" : kind == PosVoteKind::PRECOMMIT ? "precommit" : "escape signature",
@@ -2224,9 +2235,8 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     // it votes as usual and gives none. While the condition does not hold,
     // rounds resume at the next boundary.
     const auto hp = std::make_pair(height, parent);
-    for (auto* m : {&m_escape_seen, &m_escape_resume}) {
-        for (auto it = m->begin(); it != m->end();) it = it->first.first < height ? m->erase(it) : std::next(it);
-    }
+    for (auto it = m_escape_seen.begin(); it != m_escape_seen.end();) it = it->first.first < height ? m_escape_seen.erase(it) : std::next(it);
+    for (auto it = m_escape_resume.begin(); it != m_escape_resume.end();) it = it->first.first < height ? m_escape_resume.erase(it) : std::next(it);
     for (auto it = m_escape_answer.begin(); it != m_escape_answer.end();) it = it->first.first < height ? m_escape_answer.erase(it) : std::next(it);
     for (auto it = m_escape_entry.begin(); it != m_escape_entry.end();) it = it->first.first < height ? m_escape_entry.erase(it) : std::next(it);
     for (auto it = m_escape_logged.begin(); it != m_escape_logged.end();) it = it->first.first < height ? m_escape_logged.erase(it) : std::next(it);
@@ -2238,11 +2248,11 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         m_escape_resume.erase(hp);
         m_escape_answer.erase(hp);
     }
-    const int64_t answer_ms = MainchainLastAnswerMs();
-    if (entered && !m_escape_answer.count(hp) && answer_ms > *entered) {
-        m_escape_answer[hp] = answer_ms;
-        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin daemon's first answer since entry, to a query sent %d ms after it\n",
-                 height, answer_ms - *entered);
+    const MainchainAnswer answer = MainchainLastAnswer();
+    if (entered && !m_escape_answer.count(hp) && answer.asked_ms > *entered) {
+        m_escape_answer[hp] = PosDaemonAnswer{answer.asked_ms, answer.arrived_ms};
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin daemon's first answer since entry, to a query sent %d ms after it, arrived %d ms after it\n",
+                 height, answer.asked_ms - *entered, answer.arrived_ms - *entered);
     }
     const bool fresh = m_escape_answer.count(hp) > 0;
     bool condition = false;
@@ -2260,16 +2270,16 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     } else if (auto it = m_escape_seen.find(hp); it != m_escape_seen.end()) {
         m_escape_resume[hp] = PosRoundAfter(r, 1); // withdrawn: rounds resume at the next boundary
         m_escape_seen.erase(it);
-        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition withdrawn in round %u; rounds resume at %u\n", height, r, r + 1);
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition withdrawn in round %u; rounds resume at the next boundary\n", height, r);
     }
     std::optional<uint32_t> seen_in;
     if (auto it = m_escape_seen.find(hp); it != m_escape_seen.end()) seen_in = it->second;
-    const std::optional<uint32_t> stop_from = entered ? PosRoundEscapeStopFrom(*sched, *entered, fresh ? std::optional<int64_t>{m_escape_answer.at(hp)} : std::nullopt, seen_in)
+    const std::optional<uint64_t> stop_from = entered ? PosRoundEscapeStopFrom(*sched, *entered, fresh ? std::optional<PosDaemonAnswer>{m_escape_answer.at(hp)} : std::nullopt, seen_in)
                                                       : std::nullopt;
     if (stop_from && !m_escape_logged.count({hp, *stop_from})) {
         m_escape_logged.insert({hp, *stop_from});
         LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition holds, seen in round %u; no vote from round %u\n",
-                 height, *seen_in, *stop_from);
+                 height, *seen_in, (unsigned long long)*stop_from);
     }
     // §12, the second arm: a member that precommitted, escape-signed or shared
     // a rival of this parent at its height neither votes, nor escape-signs, nor
@@ -2302,7 +2312,8 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
                            CheckEscapingStallMtpGap(tip->m_anchor_hash, b->m_anchor_hash, height, false) == EscapeStallTimeVerdict::ALLOWED;
         in.ranked.push_back(c);
     }
-    for (uint32_t pr = 0; pr <= r; ++pr) {
+    for (uint64_t pr64 = 0; pr64 <= r; ++pr64) { // wider: no wrap at the top round
+        const uint32_t pr = (uint32_t)pr64;
         for (const PosVote& v : e.Votes(pr, PosVoteKind::PREVOTE)) in.prevote_seats[{pr, v.block}] = e.Seats(pr, PosVoteKind::PREVOTE, v.block);
         for (const PosVote& v : e.Votes(pr, PosVoteKind::PRECOMMIT)) in.precommit_seats[{pr, v.block}] = e.Seats(pr, PosVoteKind::PRECOMMIT, v.block);
     }
@@ -2383,7 +2394,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         if (!body || !leader_sig_of(*body, leader_sig)) return;
         // Every precommit held at this height, any round: the assembler takes this round's.
         std::vector<PosVote> held;
-        for (uint32_t any = 0; any <= r; ++any) {
+        for (uint64_t any = 0; any <= r; ++any) {
             for (const PosVote& v : e.Votes(any, PosVoteKind::PRECOMMIT)) held.push_back(v);
         }
         const std::optional<PosRoundCert> assembled = PosRoundAssemble(*view, held, cr, b, leader_sig, quorum);

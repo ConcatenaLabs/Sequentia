@@ -24,6 +24,7 @@
 #include <key.h>
 #include <primitives/block.h>
 #include <pos_round_nominate.h>
+#include <pos_round_voter.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <serialize.h>
@@ -294,14 +295,14 @@ private:
     std::map<uint256, int64_t> m_round_assembly_tried;        //!< block -> when an assembly of it was last refused
     std::map<std::pair<int, uint256>, uint32_t> m_escape_seen;   //!< (h, p) -> the round the condition was first seen in
     std::map<std::pair<int, uint256>, int64_t> m_escape_entry;   //!< (h, p) -> the entry (wall ms) the state below belongs to
-    std::map<std::pair<int, uint256>, int64_t> m_escape_answer;  //!< (h, p) -> the daemon's first answer after that entry (wall ms)
-    std::set<std::pair<std::pair<int, uint256>, uint32_t>> m_escape_logged; //!< stops already logged
+    std::map<std::pair<int, uint256>, PosDaemonAnswer> m_escape_answer; //!< (h, p) -> the daemon's first answer to a query sent after that entry
+    std::set<std::pair<std::pair<int, uint256>, uint64_t>> m_escape_logged; //!< stops already logged
     std::tuple<int, uint32_t, uint256> m_nominate_logged;        //!< the round whose nomination was last logged
     std::pair<int, uint256> m_arm_logged;                          //!< the (height, parent) the second arm was last logged at
     //! §12, the second arm at a round height: whether this member must not
     //! vote, escape-sign or lead at the tip's child.
     bool RoundArmHolds(const CBlockIndex* tip, int64_t now_ms);
-    std::map<std::pair<int, uint256>, uint32_t> m_escape_resume; //!< (h, p) -> round the rounds resume at, once withdrawn
+    std::map<std::pair<int, uint256>, uint64_t> m_escape_resume; //!< (h, p) -> round the rounds resume at, once withdrawn (past the top: never)
     std::map<uint256, int> m_escape_assembled;                   //!< block -> seats of the escape certificate assembled here
     std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here
     std::tuple<int, uint32_t, int> m_round_logged{-1, 0, 0}; //!< the last (height, round, step) logged

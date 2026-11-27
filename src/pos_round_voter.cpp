@@ -40,7 +40,9 @@ bool PosRoundSignRecordSend(const PosRoundVoteSink& sink)
     const std::optional<std::vector<unsigned char>> sig = sink.sign();
     if (!sig) return false;
     if (!sink.record()) return false; // durable first: a vote never leaves unrecorded
+    if (sink.still_due && !sink.still_due()) return false; // recorded, not sent: safe
     sink.send(*sig);
+    if (sink.acted && PosRoundVoteKindHasRound(sink.kind)) sink.acted();
     return true;
 }
 
@@ -93,17 +95,17 @@ std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& 
     return cert;
 }
 
-std::optional<uint32_t> PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms,
-                                               std::optional<int64_t> answer_ms, std::optional<uint32_t> round_seen)
+std::optional<uint64_t> PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms,
+                                               std::optional<PosDaemonAnswer> answer, std::optional<uint32_t> round_seen)
 {
-    if (!answer_ms || *answer_ms <= entered_ms || !round_seen) return std::nullopt;
-    const int64_t from = *answer_ms; // later than the entry
-    uint32_t joined_stop = 2;        // before the origin: rounds 0 and 1
+    if (!answer || answer->asked_ms <= entered_ms || !round_seen) return std::nullopt;
+    const int64_t from = std::max(entered_ms, answer->arrived_ms);
+    uint64_t joined_stop = 2;        // before the origin: rounds 0 and 1
     const PosRoundSchedule::Position at = schedule.At(from);
     if (at.step != PosRoundSchedule::Step::BEFORE) {
         const uint32_t r = at.round;
         const int64_t edge = r == 0 ? schedule.PrevoteStartMs(0) : schedule.NominateAtMs(r);
-        joined_stop = PosRoundAfter(from < edge ? r : PosRoundAfter(r, 1), 2); // the end of the second round joined
+        joined_stop = (uint64_t)r + (from < edge ? 2 : 3); // the end of the second round joined
     }
     return std::max(PosRoundAfter(*round_seen, 1), joined_stop);
 }
@@ -264,9 +266,23 @@ bool PosRoundArmHolds(bool bound, bool undecided, bool parent_final, bool anchor
     return anchored ? !escape_evidence : !grace_passed;
 }
 
-uint32_t PosRoundAfter(uint32_t r, uint32_t n)
+uint64_t PosRoundAfter(uint32_t r, uint32_t n)
 {
-    return r > std::numeric_limits<uint32_t>::max() - n ? std::numeric_limits<uint32_t>::max() : r + n;
+    return (uint64_t)r + n;
+}
+
+bool PosRoundVoteStillDue(const PosRoundSchedule& schedule, PosVoteKind kind, uint32_t r, int64_t now_ms, bool polka_of_round)
+{
+    switch (kind) {
+    case PosVoteKind::PREVOTE: return schedule.MayPrevote(r, now_ms);
+    case PosVoteKind::PRECOMMIT: return schedule.MayPrecommit(r, now_ms);
+    case PosVoteKind::VALVE: {
+        if (polka_of_round) return false;
+        const PosRoundSchedule::Position at = schedule.At(now_ms);
+        return at.step != PosRoundSchedule::Step::BEFORE && at.round == r;
+    }
+    }
+    return false;
 }
 
 bool PosRoundVoteKindHasRound(PosVoteKind kind)

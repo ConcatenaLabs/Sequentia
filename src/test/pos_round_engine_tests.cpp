@@ -1876,9 +1876,11 @@ BOOST_AUTO_TEST_CASE(round_escape_stop_from_entry)
     s.window_us = 6750000;
     s.step0_us = 2360000;
     auto stop = [&](int64_t entered, std::optional<int64_t> answer, std::optional<uint32_t> seen) {
-        return PosRoundEscapeStopFrom(s, entered, answer, seen);
+        std::optional<PosDaemonAnswer> a;
+        if (answer) a = PosDaemonAnswer{*answer, *answer}; // asked and arrived at once
+        return PosRoundEscapeStopFrom(s, entered, a, seen);
     };
-    using O = std::optional<uint32_t>;
+    using O = std::optional<uint64_t>;
     // Entered long before; the condition arrives in round 7: the next boundary.
     BOOST_CHECK(stop(900000, 900500, 7u) == O(8u));
     BOOST_CHECK(stop(900000, 900500, 0u) == O(2u)); // seen in round 0, entered before E: rounds 0 and 1

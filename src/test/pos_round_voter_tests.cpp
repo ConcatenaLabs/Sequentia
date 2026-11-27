@@ -333,8 +333,9 @@ BOOST_AUTO_TEST_CASE(voter_round_floor_and_top_round)
     BOOST_CHECK(!PosRoundVoteKindHasRound(PosVoteKind::VALVE));
     const uint32_t top = std::numeric_limits<uint32_t>::max();
     BOOST_CHECK_EQUAL(PosRoundAfter(5, 2), 7u);
-    BOOST_CHECK_EQUAL(PosRoundAfter(top, 1), top);
-    BOOST_CHECK_EQUAL(PosRoundAfter(top - 1, 2), top);
+    // Past the top round: a round no clock reaches, never the top itself (KR190 L4).
+    BOOST_CHECK_EQUAL(PosRoundAfter(top, 1), (uint64_t)top + 1);
+    BOOST_CHECK(PosRoundAfter(top - 1, 2) > top);
     // A precommit in the top round binds every round after it there is.
     PosRoundStepIn in = StepAt(top, PosRoundSchedule::Step::PRECOMMIT);
     in.ranked = {Cand(0x10, 1, true, true)};
@@ -344,6 +345,72 @@ BOOST_AUTO_TEST_CASE(voter_round_floor_and_top_round)
     m.last_precommit = top;
     in.members = {m};
     BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::ESCAPE_SIG), 0u);
+}
+
+// KR190 H1-H2, RV138 L1: after the check and the record, the vote is asked
+// whether it is still due; a recorded vote that is not is never sent. Only a
+// kind with a round raises the round floor (KR188 H9).
+BOOST_AUTO_TEST_CASE(voter_sink_checks_again_before_sending)
+{
+    std::vector<std::string> trace;
+    PosRoundVoteSink sink;
+    sink.allowed = [&] { trace.push_back("check"); return true; };
+    sink.sign = [&] { trace.push_back("sign"); return std::optional<std::vector<unsigned char>>{std::vector<unsigned char>(96, 1)}; };
+    sink.record = [&] { trace.push_back("record"); return true; };
+    bool due = false;
+    sink.still_due = [&] { trace.push_back("due?"); return due; };
+    sink.send = [&](const std::vector<unsigned char>&) { trace.push_back("send"); };
+    sink.acted = [&] { trace.push_back("acted"); };
+    sink.kind = PosVoteKind::PRECOMMIT;
+    BOOST_CHECK(!PosRoundSignRecordSend(sink));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "record", "due?"})); // recorded, not sent
+    trace.clear();
+    due = true;
+    BOOST_CHECK(PosRoundSignRecordSend(sink));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "record", "due?", "send", "acted"}));
+    trace.clear();
+    sink.kind = PosVoteKind::VALVE;
+    BOOST_CHECK(PosRoundSignRecordSend(sink));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "record", "due?", "send"})); // no round floor
+}
+
+// What still_due asks of the producer's votes: the edge, read again, and for an
+// escape signature a polka of the round filed after the decision (KR190 H2).
+BOOST_AUTO_TEST_CASE(voter_vote_still_due)
+{
+    PosRoundSchedule s;
+    s.origin_ms = 1000000;
+    s.window_us = 6750000;
+    s.step0_us = 2360000;
+    BOOST_CHECK(PosRoundVoteStillDue(s, PosVoteKind::PREVOTE, 0, 1006750, false));
+    BOOST_CHECK(!PosRoundVoteStillDue(s, PosVoteKind::PREVOTE, 0, 1009110, false));   // the gate waited past the edge
+    BOOST_CHECK(PosRoundVoteStillDue(s, PosVoteKind::PRECOMMIT, 0, 1011469, false));
+    BOOST_CHECK(!PosRoundVoteStillDue(s, PosVoteKind::PRECOMMIT, 0, 1011470, false));
+    BOOST_CHECK(PosRoundVoteStillDue(s, PosVoteKind::VALVE, 0, 1011000, false));
+    BOOST_CHECK(!PosRoundVoteStillDue(s, PosVoteKind::VALVE, 0, 1011000, true));      // Q prevotes filed meanwhile
+    BOOST_CHECK(!PosRoundVoteStillDue(s, PosVoteKind::VALVE, 0, 1011470, false));
+}
+
+// RV138 L2 and KR188 H6 at the stop: freshness by the time the query was sent,
+// the joined rounds counted from the time its answer arrived.
+BOOST_AUTO_TEST_CASE(voter_escape_stop_two_stamps)
+{
+    PosRoundSchedule s;
+    s.origin_ms = 1000000;
+    s.window_us = 6750000;
+    s.step0_us = 2360000;
+    using O = std::optional<uint64_t>;
+    // Asked before the entry, arrived after it: no reading at that entry.
+    BOOST_CHECK(PosRoundEscapeStopFrom(s, 1012000, PosDaemonAnswer{1011900, 1012100}, 1u) == std::nullopt);
+    // Asked in round 1 before its edge (14.42 s), arrived after it: joined from the arrival, rounds 2 and 3.
+    BOOST_CHECK(PosRoundEscapeStopFrom(s, 1012000, PosDaemonAnswer{1013000, 1015000}, 1u) == O(4u));
+    // Arrived before the edge: rounds 1 and 2.
+    BOOST_CHECK(PosRoundEscapeStopFrom(s, 1012000, PosDaemonAnswer{1013000, 1014000}, 1u) == O(3u));
+    // Seen in the top round: the stop is past it, a round no clock reaches.
+    const uint32_t top = std::numeric_limits<uint32_t>::max();
+    const auto at_top = PosRoundEscapeStopFrom(s, 900000, PosDaemonAnswer{900500, 900600}, top);
+    BOOST_REQUIRE(at_top);
+    BOOST_CHECK(*at_top > top);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
