@@ -1115,6 +1115,9 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     if (nMaxConnections < nUserMaxConnections)
         InitWarning(strprintf(_("Reducing -maxconnections from %d to %d, because of system limitations."), nUserMaxConnections, nMaxConnections));
+    // SEQUENTIA: the early set's unchecked bound covers a share for every
+    // connection this node can have at once (doc/sequentia/bitcoin-payment-proof.md 6.4).
+    BtcPayEarlySetSources((int64_t)nMaxConnections + MAX_ADDNODE_CONNECTIONS + MAX_FEELER_CONNECTIONS);
 
     // ********************************************************* Step 3: parameter-to-internal-flags
     init::SetLoggingCategories(args);

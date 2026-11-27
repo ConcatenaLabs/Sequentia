@@ -1273,6 +1273,8 @@ void UpdateLastBlockAnnounceTime(NodeId node, int64_t time_in_seconds)
 void PeerManagerImpl::InitializeNode(const CNode *pnode)
 {
     NodeId nodeid = pnode->GetId();
+    // SEQUENTIA: a connected source of the early set's unchecked entries.
+    BtcPayEarlyNoteSource(nodeid, /*connected=*/true);
     {
         LOCK(cs_main);
         mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(pnode->IsInboundConn()));
@@ -1316,6 +1318,8 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     NodeId nodeid = node.GetId();
     // SEQUENTIA: a peer that leaves is no source of proposal bodies any more.
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->ForgetProposalPeer(nodeid);
+    // SEQUENTIA: its unchecked entries in the early set yield first from now on.
+    BtcPayEarlyNoteSource(nodeid, /*connected=*/false);
     int misbehavior{0};
     {
     LOCK(cs_main);
@@ -3619,6 +3623,17 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
+        // SEQUENTIA: this very transaction, from this peer, was refused only for
+        // room in the peer's share of the early set's unchecked entries, and
+        // nothing has changed for it since: dropped before anything is checked.
+        if (BtcPayEarlyRefusedForRoom(pfrom.GetId(), wtxid)) {
+            m_txrequest.ForgetTxHash(tx.GetHash());
+            m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s from peer=%d dropped: refused for room in its share before, and nothing has changed\n",
+                     tx.GetHash().ToString(), pfrom.GetId());
+            return;
+        }
+
         const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
         const TxValidationState& state = result.m_state;
 
@@ -3645,7 +3660,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             ProcessOrphanTx(peer->m_orphan_work_set);
         }
         else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
-                 BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), ptx) != BtcPayEarlyOutcome::NOT_EARLY)
+                 BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId()) !=
+                     BtcPayEarlyOutcome::NOT_EARLY)
         {
             // SEQUENTIA: it spends a claim held in the early set (doc/sequentia/
             // bitcoin-payment-proof.md 6.4) and is held to follow it.

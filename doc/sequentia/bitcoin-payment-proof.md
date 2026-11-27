@@ -993,24 +993,35 @@ section 6.3) offers the early set every transaction the mempool refuses with
   anchor, the top six at most: on the re-attach thread, and before a local
   submission, never under the chain lock or on the network thread. It judges
   from that reading. A target one block past the reading (the daemon has moved
-  since) is held *unchecked*: for at most 30 seconds, in a bound of its own (16
-  transactions, 400,000 bytes) that never displaces or counts against a checked
-  entry, the thread woken to read again, and relayed only once checked. A proof's
-  headers carry no proof of work the node checks, so an unchecked target can be
-  made up for nothing. So an unchecked entry never displaces a checked one, and
-  a checked proof of a transaction always replaces an unchecked proof of the
-  same transaction, whatever their weights. The unchecked bound is shared out
-  by source: a source is the connection a transaction came from, and the
-  node's own submissions are one source. A source holds at most 4 of the 16
-  transactions, so filling the bound takes four sources, and while it is full a
-  newcomer from a source that will then still hold fewer displaces the
-  lowest-ranked entry of the source holding most. Opening new connections
-  therefore gains an attacker nothing against an entry whose source holds no
-  more than the newcomer's. A newcomer refused for room among the unchecked
-  entries wakes the thread to read again and is not put in the filter of recent
-  refusals, so it is taken when offered again. Holding nothing unchecked would
-  refuse a peer's claim for the seconds its daemon trails the sender's, at every
-  Bitcoin block, and that claim is not offered again;
+  since) is held *unchecked*: for at most 30 seconds, in a bound of its own that
+  never displaces or counts against a checked entry, the thread woken to read
+  again, and relayed only once checked. A proof's headers carry no proof of work
+  the node checks, so an unchecked target can be made up for nothing. So an
+  unchecked entry never displaces a checked one, and a checked proof of a
+  transaction always replaces an unchecked proof of the same transaction,
+  whatever their weights. The unchecked bound is a share per source: a source is
+  the connection a transaction came from, and the node's own submissions are one
+  source. A source holds at most 4 transactions and 25,000 bytes (entry costs
+  included), and the bound is that share for every connection the node can have
+  at once, as its settings allow at start-up (`-maxconnections`, with the 8
+  manual and the feeler slots), and for its own submissions. So the bound is
+  never full while every source holding entries is connected, and a source is
+  refused only for its own share, whatever the number of identities, since each
+  needs one of the node's connection slots. Entries of a source that has
+  disconnected yield first, oldest first, so reconnecting gains an attacker
+  nothing. An attacker holding every inbound slot keeps out what arrives on them,
+  an inbound eclipse; the connections the node opens itself keep their share.
+  The memory this costs grows with the setting: at most 25,000 bytes for each
+  source, about 3.4 MB at the default 125 connections and about 31 MB at 1,250.
+  The room is planned before any check runs, from what the transaction says of
+  itself (its size, its fee output, its source), so a refusal for room costs no
+  check; it wakes the thread to read again, is not put in the filter of recent
+  refusals, and is remembered for that source and that exact transaction until
+  one of the source's entries leaves, the node's Bitcoin view moves or the
+  source disconnects, so the same transaction offered again by it is dropped
+  unchecked. Holding nothing unchecked would refuse a peer's claim for the
+  seconds its daemon trails the sender's, at every Bitcoin block, and that claim
+  is not offered again;
 - every check of the mempool passes, run as a test for a next block that
   records the target. Only the check of the proof's last link takes the target;
   nothing enters the mempool. Its scripts are then checked under the next
@@ -1031,11 +1042,12 @@ within the mempool's descendant limits (`-limitdescendantcount`,
 `-limitdescendantsize`), and travel and leave with their claim. A transaction
 already waiting as an orphan is offered again when its parent is held. A
 newcomer spending a coin a held follower spends replaces that follower, and
-everything held after it that depends on it, only when its fee covers theirs
-plus the incremental relay fee for itself, and the entry's rank with it is its
-rank before plus the incremental relay rate or more. A follower's bump must
-therefore raise its package's rank, not only its fee; only the owner of the
-claim's outputs can make followers. The caller's fee ceiling
+everything held after it that depends on it, as the mempool replaces (BIP125
+rules 3, 4 and 6): when its fee covers theirs plus the incremental relay fee for
+itself, its fee rate is above each of theirs, and the entry's rank with it does
+not fall. So a bump raises what an empty template collects, and never lowers
+what a full one does; only the owner of the claim's outputs can make followers.
+The caller's fee ceiling
 (`maxfeerate`) applies to a follower as to a claim. A claim that spends a coin a
 pooled transaction also spends (a refund it would replace) is held, but nothing
 is held with it, since the package test refuses conflicts.
@@ -1043,7 +1055,7 @@ is held with it, since the package test refuses conflicts.
 **How large, and for how long.** At most twice the claims of 160 virtual bytes
 one block carries (1,250 on a chain of 400,000-weight blocks), counting the
 transactions held with them, and twice a block's weight in serialized bytes,
-plus 256 bytes per entry; unchecked entries have the bound above, apart. An
+plus 256 bytes per entry; unchecked entries have their own bound, above. An
 entry's rank is the best fee per virtual byte of its claim with its first
 followers, any number of them, the claim alone included, so a follower never
 lowers its claim's standing. Every change is planned before it is made: with
@@ -1090,9 +1102,11 @@ same way. To leave without paying, its holder must spend
 the coin in a block anchored below the target first: one mined transaction for
 each entry for each Bitcoin block. An unchecked entry needs a coin and nothing
 else: its target can be made up, and it leaves after 30 seconds without being
-mined or its coin spent. What it takes is its source's share of the unchecked
-bound, at most 4 transactions, which a newcomer from a source holding fewer
-displaces while the bound is full; it never takes a checked entry's place. A checked entry can be displaced only by
+mined or its coin spent. What it takes is its source's own share of the
+unchecked bound, at most 4 transactions, which no other source needs; it never
+takes a checked entry's place. It costs one check of the mempool's when it is
+held: at most 4 a source per 30 seconds or per Bitcoin block, whichever is
+sooner. A checked entry can be displaced only by
 one that ranks higher; one displaced, or kept out of a full set, is mined from
 the mempool once its anchor is recorded, as it would be without the set, unless
 it reaches no node's mempool then (its submitter resends it then, as after any
@@ -1125,8 +1139,11 @@ exactly that anchor, at that height. Each candidate, the claim and the
 transactions held with it, is checked for this block outside the mempool. The
 early set is checked like the mempool: once on entry, and assembly re-checks
 what can change. Its scripts and its amounts are functions of the transaction
-and the coins its outpoints name, verified when it was held, and the scripts
-are found in the script cache. What is checked again is: its coins unspent and
+and the coins its outpoints name, and the amounts also of the height (the
+supervision rules apply from their activation height); they were verified when
+it was held, and the scripts are found in the script cache. An entry held below
+that height and taken above it is caught by the template's validity test, and
+the template is built again without early claims. What is checked again is: its coins unspent and
 not spent by the block so far, their maturity, its fee, its lock times, each
 record (a proof ends at an anchor the branch recorded or at this block's own;
 the coin anchor; a floor against the block 60 below), stake records and

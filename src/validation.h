@@ -498,6 +498,19 @@ enum class BtcPayEarlyOutcome {
 /** -btcpayearlynoholdcheck (tests only, refused on the named networks): the early
  *  set holds what it is offered without the mempool's checks. */
 bool BtcPayEarlyNoHoldCheck();
+/** The connections this node can have at once, as its settings allow
+ *  (-maxconnections with the manual and feeler slots) when the early set's
+ *  unchecked bound is fixed at start-up: four transactions and 25,000 bytes for
+ *  each, and for this node's own submissions. */
+static constexpr int64_t DEFAULT_BTCPAY_EARLY_SOURCES = 125 + 8 + 1 + 1;
+void BtcPayEarlySetSources(int64_t connections);
+/** A connection opened (connected) or closed: the unchecked entries of a closed
+ *  one yield first, and what it was refused for room is forgotten. */
+void BtcPayEarlyNoteSource(int64_t source, bool connected);
+/** Whether `source` offered exactly this transaction (`wtxid`) and was refused
+ *  only for room in its own share, since then nothing changed for it: such an
+ *  offer is dropped before anything is checked. */
+bool BtcPayEarlyRefusedForRoom(int64_t source, const uint256& wtxid);
 /** Offer a transaction the mempool refused with btcpay-not-in-anchor-chain.
  *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit;
  *  `source` is the connection it came from (its node id), -1 for this node. */
@@ -505,8 +518,10 @@ BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& tx, 
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 /** Offer a transaction the mempool refused for missing inputs, in case they are
  *  outputs of a held claim or of a transaction held to follow it.
- *  `max_fee_value` as for BtcPayEarlyOffer. */
-BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0)
+ *  `max_fee_value` as for BtcPayEarlyOffer; `offered_by`, the connection it came
+ *  from, so that a refusal for room is remembered for it. */
+BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0,
+                                         std::optional<int64_t> offered_by = std::nullopt)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 /** A held transaction, by txid or wtxid, with the fee value it is announced at
  *  (its entry's rank) and its vsize: only a checked one (for relay) unless

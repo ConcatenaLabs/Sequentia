@@ -2864,6 +2864,7 @@ struct BtcPayEarly {
     CTransactionRef tx;                     //!< the claim
     std::pair<uint32_t, uint256> target;    //!< the anchor its proofs end at
     int64_t held_at{0};
+    uint64_t seq{0};                        //!< the order entries were first held in
     //! Target seen on this node's Bitcoin best chain. An unchecked entry lives in
     //! a bound of its own and never displaces or counts against a checked one.
     bool verified{false};
@@ -2903,6 +2904,7 @@ static std::map<COutPoint, uint256> g_btcpay_early_spends GUARDED_BY(g_btcpay_ea
 //! Checked entries' transactions and bytes; unchecked entries' apart.
 static int64_t g_btcpay_early_bytes GUARDED_BY(g_btcpay_early_mutex) = 0;
 static size_t g_btcpay_early_count GUARDED_BY(g_btcpay_early_mutex) = 0;
+static uint64_t g_btcpay_early_seq GUARDED_BY(g_btcpay_early_mutex) = 0;
 static int64_t g_btcpay_early_unchecked_bytes GUARDED_BY(g_btcpay_early_mutex) = 0;
 static size_t g_btcpay_early_unchecked_count GUARDED_BY(g_btcpay_early_mutex) = 0;
 //! This node's Bitcoin best chain at the heights above the tip's anchor, as the
@@ -2919,13 +2921,64 @@ static constexpr int BTCPAY_EARLY_BTC_DEPTH = 6;
 //! How long an entry whose Bitcoin block the snapshot did not reach yet waits
 //! for the daemon to show it.
 static constexpr int64_t BTCPAY_EARLY_UNVERIFIED_SECONDS = 30;
-//! The unchecked entries' own bound, in transactions and serialized bytes.
-static constexpr size_t BTCPAY_EARLY_UNCHECKED_COUNT = 16;
-static constexpr int64_t BTCPAY_EARLY_UNCHECKED_BYTES = 400000;
-//! Each source's share of the unchecked bound, in transactions: filling the
-//! bound takes four sources, and while it is full a newcomer from a source
-//! holding less displaces an entry of the source holding most.
+//! Each source's share of the unchecked entries, in transactions and in
+//! serialized bytes with the entry costs.
 static constexpr int64_t BTCPAY_EARLY_UNCHECKED_SHARE = 4;
+static constexpr int64_t BTCPAY_EARLY_UNCHECKED_SHARE_BYTES = 25000;
+//! How many sources can hold unchecked entries at once: every connection this
+//! node can have (set at start-up from -maxconnections and the manual and feeler
+//! slots), and this node's own submissions. The unchecked bound is a share for
+//! each of them, so it is never full while every holder is connected: a source
+//! is refused only for its own share, whatever the number of identities, since
+//! each needs one of those slots. Entries of a source that has disconnected yield
+//! first. What an attacker holding every inbound slot keeps out is an inbound
+//! eclipse; outbound connections, which this node chooses, keep their share.
+static std::atomic<int64_t> g_btcpay_early_sources{DEFAULT_BTCPAY_EARLY_SOURCES};
+//! The sources connected now (the node ids), with -1, this node, always among them.
+static std::set<int64_t> g_btcpay_early_live GUARDED_BY(g_btcpay_early_mutex){-1};
+//! Per source, the wtxids it offered that were refused only for room in its own
+//! share, so that the same transaction offered again is dropped before anything
+//! is checked. Forgotten when one of the source's entries leaves, when the
+//! Bitcoin view moves, and when the source disconnects.
+static std::map<int64_t, std::set<uint256>> g_btcpay_early_no_room GUARDED_BY(g_btcpay_early_mutex);
+static constexpr size_t BTCPAY_EARLY_NO_ROOM_PER_SOURCE = 64;
+
+static std::pair<size_t, int64_t> BtcPayEarlyUncheckedCaps()
+{
+    const int64_t sources = std::max<int64_t>(1, g_btcpay_early_sources.load());
+    return {(size_t)(BTCPAY_EARLY_UNCHECKED_SHARE * sources), BTCPAY_EARLY_UNCHECKED_SHARE_BYTES * sources};
+}
+
+void BtcPayEarlySetSources(int64_t connections)
+{
+    g_btcpay_early_sources = std::max<int64_t>(0, connections) + 1;
+}
+
+void BtcPayEarlyNoteSource(int64_t source, bool connected)
+{
+    LOCK(g_btcpay_early_mutex);
+    if (connected) {
+        g_btcpay_early_live.insert(source);
+    } else if (source != -1) {
+        g_btcpay_early_live.erase(source);
+        g_btcpay_early_no_room.erase(source);
+    }
+}
+
+bool BtcPayEarlyRefusedForRoom(int64_t source, const uint256& wtxid)
+{
+    if (g_btcpay_early_size.load() == 0) return false;
+    LOCK(g_btcpay_early_mutex);
+    const auto it = g_btcpay_early_no_room.find(source);
+    return it != g_btcpay_early_no_room.end() && it->second.count(wtxid);
+}
+
+static void BtcPayEarlyRememberNoRoom(int64_t source, const uint256& wtxid) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
+{
+    std::set<uint256>& seen = g_btcpay_early_no_room[source];
+    if (seen.size() >= BTCPAY_EARLY_NO_ROOM_PER_SOURCE) seen.clear();
+    seen.insert(wtxid);
+}
 
 //! The Bitcoin daemon's best chain: its block count, and its block at a height.
 static bool BtcPayDaemonCall(const char* method, const UniValue& params, UniValue& result)
@@ -3021,6 +3074,7 @@ static void BtcPayEarlyRemove(const uint256& txid, const char* why) EXCLUSIVE_LO
         g_btcpay_early_by_hash.erase(d->GetWitnessHash());
     }
     BtcPayEarlyAccount(e, -1);
+    g_btcpay_early_no_room.erase(e.source); // its share has room again
     if (why) LogPrint(BCLog::MEMPOOL, "BtcPayment: early claim %s (%u dependent(s)) leaves the early set: %s\n",
                       txid.ToString(), (unsigned)e.deps.size(), why);
     g_btcpay_early.erase(it);
@@ -3063,28 +3117,29 @@ struct BtcPayEarlyJoin {
 //! Which entries of the newcomer's bound must go for the change to fit, in the
 //! order they go; nullopt when it does not fit and nothing may change. Checked
 //! entries go lowest rank first, and the newcomer goes when it ranks lowest
-//! (ties included). Unchecked entries are shared out by source: no source holds
-//! more than BTCPAY_EARLY_UNCHECKED_SHARE transactions, and while the bound is
-//! full the source holding most gives up its lowest-ranked entry, but only to a
-//! newcomer whose source will then still hold fewer. Changes nothing.
+//! (ties included). Unchecked entries are a share per source: no source holds
+//! more than BTCPAY_EARLY_UNCHECKED_SHARE transactions or
+//! BTCPAY_EARLY_UNCHECKED_SHARE_BYTES bytes, and the bound covers every source
+//! the node can have at once, so it fills only with entries of sources that have
+//! disconnected; those go first, oldest first. Changes nothing.
 static std::optional<std::vector<uint256>> BtcPayEarlyPlan(const BtcPayEarlyJoin& j)
     EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
 {
-    const auto [max_count, max_bytes] = j.checked ? BtcPayEarlyCaps()
-                                                  : std::make_pair(BTCPAY_EARLY_UNCHECKED_COUNT, BTCPAY_EARLY_UNCHECKED_BYTES);
+    const auto [max_count, max_bytes] = j.checked ? BtcPayEarlyCaps() : BtcPayEarlyUncheckedCaps();
     struct Other {
         uint256 key;
         double rank;
         int64_t count;
         int64_t bytes;
         int64_t source;
+        uint64_t seq;
     };
     std::vector<Other> others;
     int64_t count = j.count;
     int64_t bytes = j.bytes;
     for (const auto& [txid, e] : g_btcpay_early) {
         if (e.verified != j.checked || txid == j.key || j.leaving.count(txid)) continue;
-        others.push_back({txid, e.Rank(), (int64_t)(1 + e.deps.size()), e.bytes, e.source});
+        others.push_back({txid, e.Rank(), (int64_t)(1 + e.deps.size()), e.bytes, e.source, e.seq});
         count += 1 + (int64_t)e.deps.size();
         bytes += e.bytes;
     }
@@ -3102,27 +3157,27 @@ static std::optional<std::vector<uint256>> BtcPayEarlyPlan(const BtcPayEarlyJoin
         if (over()) return std::nullopt;
         return evict;
     }
-    std::map<int64_t, int64_t> held;
-    for (const Other& o : others) held[o.source] += o.count;
-    const int64_t mine = held[j.source] + j.count;
-    if (mine > BTCPAY_EARLY_UNCHECKED_SHARE) return std::nullopt;
-    std::vector<bool> gone(others.size(), false);
-    while (over()) {
-        std::optional<int64_t> victim;
-        for (const auto& [src, n] : held) {
-            if (src != j.source && n > mine && (!victim || n > held[*victim])) victim = src;
-        }
-        if (!victim) return std::nullopt; // no source holds more than the newcomer's will
-        for (size_t i = 0; i < others.size(); ++i) {
-            if (gone[i] || others[i].source != *victim) continue;
-            gone[i] = true;
-            evict.push_back(others[i].key);
-            count -= others[i].count;
-            bytes -= others[i].bytes;
-            held[*victim] -= others[i].count;
-            break;
-        }
+    int64_t mine_count = j.count;
+    int64_t mine_bytes = j.bytes;
+    for (const Other& o : others) {
+        if (o.source != j.source) continue;
+        mine_count += o.count;
+        mine_bytes += o.bytes;
     }
+    if (mine_count > BTCPAY_EARLY_UNCHECKED_SHARE || mine_bytes > BTCPAY_EARLY_UNCHECKED_SHARE_BYTES) return std::nullopt;
+    // Full only with entries of sources no longer connected: they go, oldest first.
+    std::vector<const Other*> yielding;
+    for (const Other& o : others) {
+        if (o.source != j.source && !g_btcpay_early_live.count(o.source)) yielding.push_back(&o);
+    }
+    std::sort(yielding.begin(), yielding.end(), [](const Other* a, const Other* b) { return a->seq < b->seq; });
+    for (const Other* o : yielding) {
+        if (!over()) break;
+        evict.push_back(o->key);
+        count -= o->count;
+        bytes -= o->bytes;
+    }
+    if (over()) return std::nullopt;
     return evict;
 }
 
@@ -3130,7 +3185,7 @@ static void BtcPayEarlyEvict(const std::vector<uint256>& evict, bool checked) EX
 {
     for (const uint256& k : evict) {
         BtcPayEarlyRemove(k, checked ? "dropped for a claim ranking higher"
-                                     : "dropped for an unchecked claim from a source holding fewer");
+                                     : "dropped for an unchecked claim: its source has disconnected");
     }
 }
 
@@ -3273,10 +3328,126 @@ void BtcPayEarlyReadBitcoin(ChainstateManager& chainman)
         snap.emplace((uint32_t)h, hash);
     }
     LOCK(g_btcpay_early_mutex);
+    g_btcpay_early_no_room.clear(); // what was refused for room may be checked now
     g_btcpay_btc_snapshot = std::move(snap);
     g_btcpay_btc_snapshot_count = count;
     g_btcpay_btc_snapshot_tip = top;
     g_btcpay_btc_snapshot_floor = tip_anchor;
+}
+
+//! What admitting `ptx` (a claim whose proofs end at `target`, `verified` when
+//! that block is on this node's Bitcoin best chain) would change, computed from
+//! the set as it is now and from what the transaction says of itself (its fee
+//! output, its size, its source), without any check of its inputs or scripts:
+//! the outcome if it is refused, or the entry to hold and what leaves for it.
+//! Called before the mempool's test, so that a refusal costs no test, and again
+//! under the same lock as the change, after the test, so that the change rests
+//! on the set as it then is.
+namespace {
+struct BtcPayEarlyAdmission {
+    std::optional<BtcPayEarlyOutcome> refused;
+    BtcPayEarly entry;
+    std::set<uint256> conflicts;
+    bool replaces_variant{false};
+    bool variant_was_verified{false};
+    std::vector<uint256> evict;
+};
+} // namespace
+
+static BtcPayEarlyAdmission BtcPayEarlyPrepare(const CTransactionRef& ptx, const std::pair<uint32_t, uint256>& target,
+                                               bool verified, int64_t source) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
+{
+    BtcPayEarlyAdmission a;
+    const uint256 txid = ptx->GetHash();
+    const auto held = g_btcpay_early.find(txid);
+    if (held != g_btcpay_early.end()) {
+        if (held->second.tx->GetWitnessHash() == ptx->GetWitnessHash()) {
+            a.refused = held->second.verified ? BtcPayEarlyOutcome::HELD : BtcPayEarlyOutcome::HELD_UNVERIFIED;
+            return a;
+        }
+        // Another proof of the same transaction. A checked one always replaces
+        // an unchecked one (an unchecked target costs nothing to make up) and an
+        // unchecked one never replaces a checked one; otherwise only a lighter
+        // one by a quarter replaces it (6.2), so a chain of replacements ends.
+        const bool checked_over_unchecked = verified && !held->second.verified;
+        if ((held->second.verified && !verified) ||
+            (!checked_over_unchecked && GetTransactionWeight(*ptx) * BTCPAY_LIGHTER_DEN >
+             GetTransactionWeight(*held->second.tx) * (BTCPAY_LIGHTER_DEN - BTCPAY_LIGHTER_NUM))) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: the variant held is not replaced by it\n", txid.ToString());
+            a.refused = BtcPayEarlyOutcome::NOT_EARLY;
+            return a;
+        }
+        a.replaces_variant = true;
+        a.variant_was_verified = held->second.verified;
+    }
+    const CAmount fee_value = BtcPayFeeValue(*ptx);
+    const int64_t vsize = std::max<int64_t>(1, BtcPayTxVsize(*ptx));
+    const double rate = (double)fee_value / (double)vsize;
+    // Held claims spending one of its coins: replaced only as the mempool
+    // replaces (BIP125 rules 3 and 4): a fee rate higher by the incremental
+    // relay rate than each, and a fee covering everything removed plus the
+    // incremental relay fee for itself. An unchecked newcomer never replaces a
+    // checked entry.
+    const double increment = (double)::incrementalRelayFee.GetFeePerK() / 1000.0;
+    for (const CTxIn& in : ptx->vin) {
+        const auto sp = g_btcpay_early_spends.find(in.prevout);
+        if (sp != g_btcpay_early_spends.end() && sp->second != txid) a.conflicts.insert(sp->second);
+    }
+    CAmount removed_fees = 0;
+    for (const uint256& c : a.conflicts) {
+        const auto it = g_btcpay_early.find(c);
+        if (it == g_btcpay_early.end()) continue;
+        if (it->second.verified && !verified) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: unchecked, it would replace %s, which is checked\n",
+                     txid.ToString(), c.ToString());
+            a.refused = BtcPayEarlyOutcome::NOT_EARLY;
+            return a;
+        }
+        if (rate < it->second.Rank() + increment) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: %s spends the same coin at %.3f per vB\n",
+                     txid.ToString(), c.ToString(), it->second.Rank());
+            a.refused = BtcPayEarlyOutcome::NOT_EARLY;
+            return a;
+        }
+        removed_fees += it->second.FeeValue();
+    }
+    if (!a.conflicts.empty() && fee_value < removed_fees + ::incrementalRelayFee.GetFee(vsize)) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its fee %d does not cover the %d of the claims it would replace\n",
+                 txid.ToString(), fee_value, removed_fees);
+        a.refused = BtcPayEarlyOutcome::NOT_EARLY;
+        return a;
+    }
+    // The entry as it would be held: a same-txid variant keeps the held one's
+    // dependents.
+    BtcPayEarly& e = a.entry;
+    if (held != g_btcpay_early.end()) {
+        e = held->second;
+        e.bytes -= BtcPayTxBytes(e.tx) + BTCPAY_PENDING_ENTRY_BYTES;
+    } else {
+        e.fees.assign(1, 0);
+        e.sizes.assign(1, 0);
+    }
+    e.tx = ptx;
+    e.target = target;
+    e.held_at = GetTime();
+    e.verified = verified;
+    e.source = source;
+    e.fees[0] = fee_value;
+    e.sizes[0] = vsize;
+    e.bytes += BtcPayTxBytes(ptx) + BTCPAY_PENDING_ENTRY_BYTES;
+    // Planned before anything changes: if it would not stay, nothing it would
+    // replace goes either.
+    BtcPayEarlyJoin join{txid, verified, e.Rank(), (int64_t)(1 + e.deps.size()), e.bytes, source, a.conflicts};
+    if (held != g_btcpay_early.end()) join.leaving.insert(txid);
+    std::optional<std::vector<uint256>> evict = BtcPayEarlyPlan(join);
+    if (!evict) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: %s\n", txid.ToString(), verified ?
+                 "the set is full of claims ranking higher" : "no room for it in the unchecked share of its source");
+        a.refused = verified ? BtcPayEarlyOutcome::NOT_EARLY : BtcPayEarlyOutcome::NO_ROOM;
+        return a;
+    }
+    a.evict = std::move(*evict);
+    return a;
 }
 
 BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& ptx, CAmount max_fee_value, int64_t source)
@@ -3288,42 +3459,43 @@ BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& ptx,
     const std::optional<std::pair<uint32_t, uint256>> target = BtcPayEarlyTarget(*ptx, tip);
     if (!target) return BtcPayEarlyOutcome::NOT_EARLY;
     const uint256 txid = ptx->GetHash();
-    bool verified = false;
-    {
-        LOCK(g_btcpay_early_mutex);
+    if (max_fee_value > 0 && BtcPayFeeValue(*ptx) > max_fee_value) return BtcPayEarlyOutcome::FEE_TOO_HIGH;
+    // Whether its Bitcoin block is checked, and what admitting it would change:
+    // decided again under the lock after the test (the tick may have checked a
+    // held variant, or the room may have moved, in between).
+    const auto checked_now = [&](bool& verified) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex) {
         const auto s = g_btcpay_btc_snapshot.find(target->first);
         if (s != g_btcpay_btc_snapshot.end() && s->second != target->second) {
             LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its proof ends at %s, not this node's Bitcoin block at height %u\n",
                      txid.ToString(), target->second.ToString(), target->first);
-            return BtcPayEarlyOutcome::NOT_EARLY;
+            return false;
         }
         verified = s != g_btcpay_btc_snapshot.end();
         // Not in the snapshot: held, unchecked, only when it is the block just
         // after the daemon's tip as last read (the daemon has moved since), in
-        // the unchecked entries' own bound and for BTCPAY_EARLY_UNVERIFIED_SECONDS
+        // the unchecked share of its source and for BTCPAY_EARLY_UNVERIFIED_SECONDS
         // at most. A target deeper than the snapshot cannot be the next block's
         // anchor: producers anchor at Bitcoin's tip.
         if (!verified && (g_btcpay_btc_snapshot_count < 0 || target->first != (uint32_t)g_btcpay_btc_snapshot_count + 1)) {
             LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its proof ends at height %u, which this node's Bitcoin view (to %d) cannot check\n",
                      txid.ToString(), target->first, g_btcpay_btc_snapshot_count);
-            return BtcPayEarlyOutcome::NOT_EARLY;
+            return false;
         }
-        if (auto held = g_btcpay_early.find(txid); held != g_btcpay_early.end()) {
-            if (held->second.tx->GetWitnessHash() == ptx->GetWitnessHash()) {
-                return held->second.verified ? BtcPayEarlyOutcome::HELD : BtcPayEarlyOutcome::HELD_UNVERIFIED;
+        return true;
+    };
+    {
+        LOCK(g_btcpay_early_mutex);
+        bool verified = false;
+        if (!checked_now(verified)) return BtcPayEarlyOutcome::NOT_EARLY;
+        // Planned before the test: a refusal for room or rank costs no test, and
+        // one for room is remembered for this source and this exact transaction.
+        BtcPayEarlyAdmission a = BtcPayEarlyPrepare(ptx, *target, verified, source);
+        if (a.refused) {
+            if (*a.refused == BtcPayEarlyOutcome::NO_ROOM) {
+                BtcPayEarlyRememberNoRoom(source, ptx->GetWitnessHash());
+                g_btcpay_attach_wake = true; // the daemon may show its block by now
             }
-            // Another proof of the same transaction. A checked one always
-            // replaces an unchecked one (an unchecked target costs nothing to
-            // make up) and an unchecked one never replaces a checked one;
-            // otherwise only a lighter one by a quarter replaces it (6.2), so a
-            // chain of replacements ends.
-            const bool checked_over_unchecked = verified && !held->second.verified;
-            if ((held->second.verified && !verified) ||
-                (!checked_over_unchecked && GetTransactionWeight(*ptx) * BTCPAY_LIGHTER_DEN >
-                 GetTransactionWeight(*held->second.tx) * (BTCPAY_LIGHTER_DEN - BTCPAY_LIGHTER_NUM))) {
-                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: the variant held is not replaced by it\n", txid.ToString());
-                return BtcPayEarlyOutcome::NOT_EARLY;
-            }
+            return *a.refused;
         }
     }
     std::string reason;
@@ -3331,84 +3503,29 @@ BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& ptx,
         LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: %s\n", txid.ToString(), reason);
         return BtcPayEarlyOutcome::NOT_EARLY;
     }
-    const CAmount fee_value = BtcPayFeeValue(*ptx);
-    if (max_fee_value > 0 && fee_value > max_fee_value) return BtcPayEarlyOutcome::FEE_TOO_HIGH;
-    const int64_t vsize = std::max<int64_t>(1, BtcPayTxVsize(*ptx));
-    const double rate = (double)fee_value / (double)vsize;
+    bool verified = false;
     {
         LOCK(g_btcpay_early_mutex);
-        // Held claims spending one of its coins: replaced only as the mempool
-        // replaces (BIP125 rules 3 and 4): a fee rate higher by the incremental
-        // relay rate than each, and a fee covering everything removed plus the
-        // incremental relay fee for itself. An unchecked newcomer never replaces
-        // a checked entry.
-        const double increment = (double)::incrementalRelayFee.GetFeePerK() / 1000.0;
-        std::set<uint256> conflicts;
-        for (const CTxIn& in : ptx->vin) {
-            const auto s = g_btcpay_early_spends.find(in.prevout);
-            if (s != g_btcpay_early_spends.end() && s->second != txid) conflicts.insert(s->second);
-        }
-        CAmount removed_fees = 0;
-        for (const uint256& c : conflicts) {
-            const auto it = g_btcpay_early.find(c);
-            if (it == g_btcpay_early.end()) continue;
-            if (it->second.verified && !verified) {
-                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: unchecked, it would replace %s, which is checked\n",
-                         txid.ToString(), c.ToString());
-                return BtcPayEarlyOutcome::NOT_EARLY;
+        if (!checked_now(verified)) return BtcPayEarlyOutcome::NOT_EARLY;
+        BtcPayEarlyAdmission a = BtcPayEarlyPrepare(ptx, *target, verified, source);
+        if (a.refused) {
+            if (*a.refused == BtcPayEarlyOutcome::NO_ROOM) {
+                BtcPayEarlyRememberNoRoom(source, ptx->GetWitnessHash());
+                g_btcpay_attach_wake = true; // the daemon may show its block by now
             }
-            if (rate < it->second.Rank() + increment) {
-                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: %s spends the same coin at %.3f per vB\n",
-                         txid.ToString(), c.ToString(), it->second.Rank());
-                return BtcPayEarlyOutcome::NOT_EARLY;
-            }
-            removed_fees += it->second.FeeValue();
+            return *a.refused;
         }
-        if (!conflicts.empty() && fee_value < removed_fees + ::incrementalRelayFee.GetFee(vsize)) {
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its fee %d does not cover the %d of the claims it would replace\n",
-                     txid.ToString(), fee_value, removed_fees);
-            return BtcPayEarlyOutcome::NOT_EARLY;
-        }
-        // The entry as it would be held: a same-txid variant keeps the held
-        // one's dependents.
-        BtcPayEarly e;
-        const auto held = g_btcpay_early.find(txid);
-        if (held != g_btcpay_early.end()) {
-            e = held->second;
-            e.bytes -= BtcPayTxBytes(e.tx) + BTCPAY_PENDING_ENTRY_BYTES;
-        } else {
-            e.fees.assign(1, 0);
-            e.sizes.assign(1, 0);
-        }
-        e.tx = ptx;
-        e.target = *target;
-        e.held_at = GetTime();
-        e.verified = verified;
-        e.source = source;
-        e.fees[0] = fee_value;
-        e.sizes[0] = vsize;
-        e.bytes += BtcPayTxBytes(ptx) + BTCPAY_PENDING_ENTRY_BYTES;
-        // Planned before anything changes: if it would not stay, nothing it
-        // would replace goes either.
-        BtcPayEarlyJoin join{txid, verified, e.Rank(), (int64_t)(1 + e.deps.size()), e.bytes, source, conflicts};
-        if (held != g_btcpay_early.end()) join.leaving.insert(txid);
-        const std::optional<std::vector<uint256>> evict = BtcPayEarlyPlan(join);
-        if (!evict) {
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: %s\n", txid.ToString(), verified ?
-                     "the set is full of claims ranking higher" : "no room for it among the unchecked entries of its source's share");
-            if (verified) return BtcPayEarlyOutcome::NOT_EARLY;
-            g_btcpay_attach_wake = true; // the daemon may show its block by now
-            return BtcPayEarlyOutcome::NO_ROOM;
-        }
-        for (const uint256& c : conflicts) BtcPayEarlyRemove(c, "replaced by a claim on the same coin paying more");
-        if (held != g_btcpay_early.end()) {
-            BtcPayEarlyRemove(txid, verified && !held->second.verified ? "replaced by a checked proof of the same transaction"
+        for (const uint256& c : a.conflicts) BtcPayEarlyRemove(c, "replaced by a claim on the same coin paying more");
+        if (a.replaces_variant) {
+            BtcPayEarlyRemove(txid, verified && !a.variant_was_verified ? "replaced by a checked proof of the same transaction"
                                                                         : "replaced by a lighter proof of the same transaction");
         }
-        BtcPayEarlyEvict(*evict, verified);
-        BtcPayEarlyIndex(txid, e);
-        BtcPayEarlyAccount(e, 1);
-        g_btcpay_early.emplace(txid, std::move(e));
+        BtcPayEarlyEvict(a.evict, verified);
+        const double rate = a.entry.Rank();
+        a.entry.seq = ++g_btcpay_early_seq;
+        BtcPayEarlyIndex(txid, a.entry);
+        BtcPayEarlyAccount(a.entry, 1);
+        g_btcpay_early.emplace(txid, std::move(a.entry));
         g_btcpay_early_size = g_btcpay_early.size();
         LogPrint(BCLog::MEMPOOL, "BtcPayment: %s held early for Bitcoin block %s at height %u (%s, %.3f per vB; %u held)\n",
                  txid.ToString(), target->second.ToString(), target->first, verified ? "on this node's Bitcoin best chain" :
@@ -3418,16 +3535,128 @@ BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& ptx,
     return verified ? BtcPayEarlyOutcome::HELD : BtcPayEarlyOutcome::HELD_UNVERIFIED;
 }
 
-BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& ptx, CAmount max_fee_value)
+//! What following held claim `root` (entry `e`) with `ptx` would change, from
+//! the set as it is now and from what `ptx` says of itself, without any check of
+//! its inputs or scripts. Called before the test and again, under the same lock
+//! as the change, after it.
+namespace {
+struct BtcPayEarlyFollow {
+    std::optional<BtcPayEarlyOutcome> refused;
+    std::vector<size_t> kept;      //!< indexes of the held dependents that stay
+    BtcPayEarly next;              //!< the entry as it would be held
+    std::vector<uint256> evict;
+};
+} // namespace
+
+static BtcPayEarlyFollow BtcPayEarlyPrepareFollower(const uint256& root, const BtcPayEarly& e, const CTransactionRef& ptx)
+    EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
+{
+    BtcPayEarlyFollow f;
+    const CAmount fee_value = BtcPayFeeValue(*ptx);
+    const int64_t vsize = std::max<int64_t>(1, BtcPayTxVsize(*ptx));
+    // A held dependent spending one of its coins, or a same-txid variant of
+    // it, is replaced with everything depending on it, as the mempool replaces
+    // (BIP125 rules 3, 4 and 6): the newcomer pays at least everything removed
+    // plus the incremental relay fee for its own size, and at a higher fee rate
+    // than each transaction it replaces.
+    std::set<COutPoint> spends;
+    for (const CTxIn& in : ptx->vin) spends.insert(in.prevout);
+    std::set<uint256> gone;
+    CAmount removed_fees = 0;
+    double removed_best_rate = 0;
+    for (size_t i = 0; i < e.deps.size(); ++i) {
+        const CTransaction& d = *e.deps[i];
+        bool out = d.GetHash() == ptx->GetHash();
+        for (const CTxIn& in : d.vin) {
+            if (spends.count(in.prevout) || gone.count(in.prevout.hash)) out = true;
+        }
+        if (out) {
+            gone.insert(d.GetHash());
+            removed_fees += e.fees[i + 1];
+            removed_best_rate = std::max(removed_best_rate, (double)e.fees[i + 1] / (double)std::max<int64_t>(1, e.sizes[i + 1]));
+        } else {
+            f.kept.push_back(i);
+        }
+    }
+    const int64_t max_count = gArgs.GetIntArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT) - 1;
+    const int64_t max_vsize = gArgs.GetIntArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT) * 1000;
+    int64_t kept_vsize = 0;
+    for (size_t i : f.kept) kept_vsize += e.sizes[i + 1];
+    if ((int64_t)f.kept.size() >= max_count || kept_vsize + vsize > max_vsize) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: past the descendant limits\n",
+                 ptx->GetHash().ToString(), root.ToString());
+        f.refused = BtcPayEarlyOutcome::NOT_EARLY;
+        return f;
+    }
+    if (!gone.empty() && fee_value < removed_fees + ::incrementalRelayFee.GetFee(vsize)) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: its fee does not cover the %d of the dependents it would replace\n",
+                 ptx->GetHash().ToString(), root.ToString(), removed_fees);
+        f.refused = BtcPayEarlyOutcome::NOT_EARLY;
+        return f;
+    }
+    if (!gone.empty() && (double)fee_value / (double)vsize <= removed_best_rate) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: its fee rate is not above that of each dependent it would replace\n",
+                 ptx->GetHash().ToString(), root.ToString());
+        f.refused = BtcPayEarlyOutcome::NOT_EARLY;
+        return f;
+    }
+    BtcPayEarly& next = f.next;
+    next = e;
+    next.deps.clear();
+    next.fees.assign(1, e.fees[0]);
+    next.sizes.assign(1, e.sizes[0]);
+    next.bytes = BtcPayTxBytes(e.tx) + BTCPAY_PENDING_ENTRY_BYTES;
+    for (size_t i : f.kept) {
+        next.deps.push_back(e.deps[i]);
+        next.fees.push_back(e.fees[i + 1]);
+        next.sizes.push_back(e.sizes[i + 1]);
+        next.bytes += BtcPayTxBytes(e.deps[i]) + BTCPAY_PENDING_ENTRY_BYTES;
+    }
+    next.deps.push_back(ptx);
+    next.fees.push_back(fee_value);
+    next.sizes.push_back(vsize);
+    next.bytes += BtcPayTxBytes(ptx) + BTCPAY_PENDING_ENTRY_BYTES;
+    // And the package's rank never falls, so no template that took the claim
+    // with its followers collects less: in an empty template the fee rules
+    // above, in a full one the rank, decide. A new follower that replaces
+    // nothing cannot lower the rank (the claim alone counts).
+    if (!gone.empty() && next.Rank() < e.Rank()) {
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: the package would rank %.3f per vB, below its %.3f\n",
+                 ptx->GetHash().ToString(), root.ToString(), next.Rank(), e.Rank());
+        f.refused = BtcPayEarlyOutcome::NOT_EARLY;
+        return f;
+    }
+    const BtcPayEarlyJoin join{root, e.verified, next.Rank(), (int64_t)(1 + next.deps.size()), next.bytes, e.source, {}};
+    std::optional<std::vector<uint256>> evict = BtcPayEarlyPlan(join);
+    if (!evict) {
+        // The follower goes, not its claim: the entry stays as it is.
+        LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: %s\n", ptx->GetHash().ToString(),
+                 root.ToString(), e.verified ? "the set is full of claims ranking higher" :
+                 "no room for it in the unchecked share of its claim's source");
+        f.refused = e.verified ? BtcPayEarlyOutcome::NOT_EARLY : BtcPayEarlyOutcome::NO_ROOM;
+        return f;
+    }
+    f.evict = std::move(*evict);
+    return f;
+}
+
+BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& ptx, CAmount max_fee_value,
+                                         std::optional<int64_t> offered_by)
 {
     AssertLockHeld(cs_main);
     if (!g_btcpay_early_enabled || !cs.GetMempool() || HasBtcPaymentRecords(*ptx)) return BtcPayEarlyOutcome::NOT_EARLY;
+    if (max_fee_value > 0 && BtcPayFeeValue(*ptx) > max_fee_value) return BtcPayEarlyOutcome::FEE_TOO_HIGH;
     std::vector<CTransactionRef> package;
-    std::vector<size_t> kept;      // indexes of the held dependents that stay
     std::vector<CTransactionRef> deps_seen;  // the entry's dependents as checked
     std::pair<uint32_t, uint256> target;
     uint256 root;
-    CAmount removed_fees = 0;
+    const auto refuse = [&](BtcPayEarlyOutcome o) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex) {
+        if (o == BtcPayEarlyOutcome::NO_ROOM) {
+            if (offered_by) BtcPayEarlyRememberNoRoom(*offered_by, ptx->GetWitnessHash());
+            g_btcpay_attach_wake = true;
+        }
+        return o;
+    };
     {
         LOCK(g_btcpay_early_mutex);
         if (const auto held = g_btcpay_early_by_hash.find(ptx->GetWitnessHash()); held != g_btcpay_early_by_hash.end()) {
@@ -3445,46 +3674,14 @@ BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef&
         if (!r) return BtcPayEarlyOutcome::NOT_EARLY;
         root = *r;
         const BtcPayEarly& e = g_btcpay_early.at(root);
-        // A held dependent spending one of its coins, or a same-txid variant of
-        // it, is replaced with everything depending on it, as the mempool
-        // replaces: only when the newcomer pays more in all.
-        std::set<COutPoint> spends;
-        for (const CTxIn& in : ptx->vin) spends.insert(in.prevout);
-        std::set<uint256> gone;
-        for (size_t i = 0; i < e.deps.size(); ++i) {
-            const CTransaction& d = *e.deps[i];
-            bool out = d.GetHash() == ptx->GetHash();
-            for (const CTxIn& in : d.vin) {
-                if (spends.count(in.prevout) || gone.count(in.prevout.hash)) out = true;
-            }
-            if (out) {
-                gone.insert(d.GetHash());
-                removed_fees += e.fees[i + 1];
-            } else {
-                kept.push_back(i);
-            }
-        }
-        const int64_t max_count = gArgs.GetIntArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT) - 1;
-        const int64_t max_vsize = gArgs.GetIntArg("-limitdescendantsize", DEFAULT_DESCENDANT_SIZE_LIMIT) * 1000;
-        int64_t kept_vsize = 0;
-        for (size_t i : kept) kept_vsize += e.sizes[i + 1];
-        if ((int64_t)kept.size() >= max_count || kept_vsize + BtcPayTxVsize(*ptx) > max_vsize) {
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: past the descendant limits\n",
-                     ptx->GetHash().ToString(), root.ToString());
-            return BtcPayEarlyOutcome::NOT_EARLY;
-        }
-        if (!gone.empty() && BtcPayFeeValue(*ptx) < removed_fees + ::incrementalRelayFee.GetFee(BtcPayTxVsize(*ptx))) {
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: its fee does not cover the %d of the dependents it would replace\n",
-                     ptx->GetHash().ToString(), root.ToString(), removed_fees);
-            return BtcPayEarlyOutcome::NOT_EARLY;
-        }
+        // Planned before the test: a refusal costs no test.
+        const BtcPayEarlyFollow f = BtcPayEarlyPrepareFollower(root, e, ptx);
+        if (f.refused) return refuse(*f.refused);
         package.push_back(e.tx);
-        for (size_t i : kept) package.push_back(e.deps[i]);
+        for (size_t i : f.kept) package.push_back(e.deps[i]);
         target = e.target;
         deps_seen = e.deps;
     }
-    const CAmount fee_value = BtcPayFeeValue(*ptx);
-    if (max_fee_value > 0 && fee_value > max_fee_value) return BtcPayEarlyOutcome::FEE_TOO_HIGH;
     package.push_back(ptx);
     std::string reason;
     if (!BtcPayEarlyTest(cs, package, target, reason)) {
@@ -3500,55 +3697,12 @@ BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef&
         if (it == g_btcpay_early.end() || it->second.tx != package.front() || it->second.deps != deps_seen) {
             return BtcPayEarlyOutcome::NOT_EARLY;
         }
-        BtcPayEarly& e = it->second;
-        // The entry as it would be held, planned before anything changes.
-        std::vector<CTransactionRef> deps;
-        std::vector<CAmount> fees{e.fees[0]};
-        std::vector<int64_t> sizes{e.sizes[0]};
-        int64_t bytes = BtcPayTxBytes(e.tx) + BTCPAY_PENDING_ENTRY_BYTES;
-        const std::set<size_t> keep_set(kept.begin(), kept.end());
-        for (size_t i = 0; i < e.deps.size(); ++i) {
-            if (!keep_set.count(i)) continue;
-            deps.push_back(e.deps[i]);
-            fees.push_back(e.fees[i + 1]);
-            sizes.push_back(e.sizes[i + 1]);
-            bytes += BtcPayTxBytes(e.deps[i]) + BTCPAY_PENDING_ENTRY_BYTES;
-        }
-        deps.push_back(ptx);
-        fees.push_back(fee_value);
-        sizes.push_back(std::max<int64_t>(1, BtcPayTxVsize(*ptx)));
-        bytes += BtcPayTxBytes(ptx) + BTCPAY_PENDING_ENTRY_BYTES;
-        BtcPayEarly next = e;
-        next.deps = std::move(deps);
-        next.fees = std::move(fees);
-        next.sizes = std::move(sizes);
-        next.bytes = bytes;
-        // A follower that replaces dependents keeps the package's standing: its
-        // rank must cover the old one plus the incremental relay rate, as a
-        // claim replacing claims must (the total fee is checked above). So a
-        // follower never lowers its claim's rank.
-        if (kept.size() < e.deps.size()) {
-            const double increment = (double)::incrementalRelayFee.GetFeePerK() / 1000.0;
-            if (next.Rank() < e.Rank() + increment) {
-                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: the package would rank %.3f per vB, not above its %.3f by the increment\n",
-                         ptx->GetHash().ToString(), root.ToString(), next.Rank(), e.Rank());
-                return BtcPayEarlyOutcome::NOT_EARLY;
-            }
-        }
-        const BtcPayEarlyJoin join{root, e.verified, next.Rank(), (int64_t)(1 + next.deps.size()), next.bytes, e.source, {}};
-        const std::optional<std::vector<uint256>> evict = BtcPayEarlyPlan(join);
-        if (!evict) {
-            // The follower goes, not its claim: the entry stays as it was.
-            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held to follow early claim %s: %s\n", ptx->GetHash().ToString(),
-                     root.ToString(), e.verified ? "the set is full of claims ranking higher" :
-                     "no room for it among the unchecked entries of its claim's source");
-            if (e.verified) return BtcPayEarlyOutcome::NOT_EARLY;
-            g_btcpay_attach_wake = true;
-            return BtcPayEarlyOutcome::NO_ROOM;
-        }
-        BtcPayEarlyEvict(*evict, e.verified);
+        BtcPayEarlyFollow f = BtcPayEarlyPrepareFollower(root, it->second, ptx);
+        if (f.refused) return refuse(*f.refused);
+        BtcPayEarlyEvict(f.evict, it->second.verified);
         it = g_btcpay_early.find(root); // eviction never takes the entry itself, but erases others
         BtcPayEarlyAccount(it->second, -1);
+        const std::set<size_t> keep_set(f.kept.begin(), f.kept.end());
         for (size_t i = 0; i < it->second.deps.size(); ++i) {
             if (keep_set.count(i)) continue;
             g_btcpay_early_by_hash.erase(it->second.deps[i]->GetHash());
@@ -3556,7 +3710,7 @@ BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef&
             LogPrint(BCLog::MEMPOOL, "BtcPayment: dependent %s of early claim %s replaced by %s\n",
                      it->second.deps[i]->GetHash().ToString(), root.ToString(), ptx->GetHash().ToString());
         }
-        it->second = std::move(next);
+        it->second = std::move(f.next);
         BtcPayEarlyAccount(it->second, 1);
         g_btcpay_early_by_hash[ptx->GetHash()] = root;
         g_btcpay_early_by_hash[ptx->GetWitnessHash()] = root;
@@ -3660,8 +3814,9 @@ BtcPayEarlyUse BtcPayEarlyUsage()
     const auto [c, b] = BtcPayEarlyCaps();
     u.max_count = c;
     u.max_bytes = b;
-    u.max_unchecked_count = BTCPAY_EARLY_UNCHECKED_COUNT;
-    u.max_unchecked_bytes = BTCPAY_EARLY_UNCHECKED_BYTES;
+    const auto [uc, ub] = BtcPayEarlyUncheckedCaps();
+    u.max_unchecked_count = uc;
+    u.max_unchecked_bytes = ub;
     u.bitcoin_view = g_btcpay_btc_snapshot_count;
     return u;
 }

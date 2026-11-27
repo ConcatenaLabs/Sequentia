@@ -71,7 +71,9 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
                 "checked_variant_replaces_unchecked", "tick_checks_after_a_follower_coin_left",
                 "replacement_kept_whole_at_the_count_cap", "replacement_kept_whole_at_the_byte_cap",
                 "replacing_several_kept_whole_at_the_byte_cap", "dependent_replacement_kept_whole_at_the_byte_cap",
-                "follower_replacement_keeps_the_rank", "unchecked_shared_by_source",
+                "follower_replacement_keeps_the_rank", "follower_bump_raises_the_fee", "room_refusal_costs_no_test",
+                "sybil_sources_leave_room", "sybil_sources_leave_room_for_an_outbound_peer",
+                "disconnected_sources_yield",
                 "cached_scripts_decide_nothing", "template_right_without_the_script_cache",
                 "bad_amounts_refused_at_the_hold", "template_stands_behind_bad_amounts"]
             for name in cases:
@@ -566,19 +568,39 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
             return
         self.wait_for(lambda: self.early(node)["bitcoin_view"] >= height, "node %d's Bitcoin view at %d" % (node, height))
 
-    def fake_claim(self, lock, prev_hash, height):
-        """A claim on `lock` whose proof is of a Bitcoin payment never mined, in a header nobody mined, at `height`."""
+    def prepay(self, locks):
+        """The Bitcoin payments fake_claim proves for `locks`, made ahead, with a Bitcoin block after every 20 (the
+        wallet's change chain stays under the mempool's limit)."""
+        b = self.btc_rpc()
+        paid = getattr(self, "_fake_paid", {})
+        self._fake_paid = paid
+        for i, lock in enumerate(locks):
+            pay_txid = self.pay(lock["addr"], lock["amount"])
+            paid[lock["txid"]] = (strip_btc_tx(bytes.fromhex(b.getrawtransaction(pay_txid, False))),
+                                  [o["n"] for o in b.getrawtransaction(pay_txid, True)["vout"]
+                                   if o["scriptPubKey"].get("address") == lock["addr"]][0])
+            if i % 20 == 19:
+                self.btc_mine(1)
+        self.btc_mine(1)
+
+    def fake_claim(self, lock, prev_hash, height, nonce=0):
+        """A claim on `lock` whose proof is of a Bitcoin payment never mined, in a header nobody mined, at `height`.
+        Claims of one lock differ in their witness only (`nonce` is the made-up header's nonce)."""
         self.wait_view(2, height - 1)
         b = self.btc_rpc()
-        pay_txid = self.pay(lock["addr"], lock["amount"])
-        pay = strip_btc_tx(bytes.fromhex(b.getrawtransaction(pay_txid, False)))
-        vout = [o["n"] for o in b.getrawtransaction(pay_txid, True)["vout"]
-                if o["scriptPubKey"].get("address") == lock["addr"]][0]
+        paid = getattr(self, "_fake_paid", {})
+        self._fake_paid = paid
+        if lock["txid"] not in paid:
+            pay_txid = self.pay(lock["addr"], lock["amount"])
+            paid[lock["txid"]] = (strip_btc_tx(bytes.fromhex(b.getrawtransaction(pay_txid, False))),
+                                  [o["n"] for o in b.getrawtransaction(pay_txid, True)["vout"]
+                                   if o["scriptPubKey"].get("address") == lock["addr"]][0])
+        pay, vout = paid[lock["txid"]]
         cb = b"made-up coinbase bytes, never parsed"
         d = lambda x: hashlib.sha256(hashlib.sha256(x).digest()).digest()
         leaves = [d(cb), d(pay)]
         header = (struct.pack("<i", 0x20000000) + bytes.fromhex(prev_hash)[::-1] + d(leaves[0] + leaves[1]) +
-                  struct.pack("<I", int(time.time())) + struct.pack("<I", 0x207fffff) + struct.pack("<I", 0))
+                  struct.pack("<I", 1700000000) + struct.pack("<I", 0x207fffff) + struct.pack("<I", nonce))
         rec = payment_record(height, lock["C"], header, hashlib.sha256(cb).digest(), 1, merkle_branch(leaves, 1),
                              merkle_branch(leaves, 0), pay)
         return self.claim(lock, rec, vout, fee=20000, out_spk=OP_TRUE_WSH)
@@ -976,9 +998,10 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         self.clear()
 
     def follower_replacement_keeps_the_rank(self):
-        """A follower replacing another must keep its package's rank (plus the increment), not only pay more in all:
-        a large low-rate follower may not displace a small high-rate one, or the package would lose its place in a
-        congested block. In the other order the small one cannot come back, since it pays less in all."""
+        """A follower replacing another must not lower its package's rank, and must beat the replaced one's fee rate,
+        not only pay more in all: a large low-rate follower may not displace a small high-rate one, or the package
+        would lose its place in a congested block. In the other order the small one cannot come back, since it pays
+        less in all."""
         b2 = self.nodes[2]
         self.clear()
         self.generatetoaddress(b2, 1, b2.getnewaddress(), sync_fun=self.no_op)
@@ -1026,53 +1049,149 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
             self.clear()
         self.results.append((self.current, rows))
 
-    def unchecked_shared_by_source(self):
-        """Four connections fill the unchecked bound (a made-up claim and three followers each); a fifth
-        transaction from one of them is refused for its share; an honest unchecked claim from another connection
-        displaces an entry of a source holding most; the attacker reconnects under four new connections with more
-        made-up claims, and the honest entry still stands, and is checked once its block is submitted."""
+    def follower_bump_raises_the_fee(self):
+        """A follower replaced by the same spend paying more (400 to 2,000 atoms, one size) is held: its claim alone
+        is the package's best prefix, so the rank does not fall, and the fee and fee rate rise (BIP125 rules 3, 4
+        and 6)."""
         b2 = self.nodes[2]
-        locks = self.locks(9)
+        lk, = self.locks(1)
+        (claim,), bh, h = self.early_claims([lk], [30000])
+        self.send_held(b2, claim)
+        f1 = self.child_of(claim, 0, 400)
+        self.send_held(b2, f1)
+        r0 = self.wait_held(2, claim.hash, deps=1)["rank"]
+        f2 = self.child_of(claim, 0, 2000)
+        assert f2.hash != f1.hash and f2.get_vsize() == f1.get_vsize()
+        self.send_held(b2, f2)
+        held = self.held_map()[claim.hash]
+        assert_equal(held["dependents"], [f2.hash])
+        assert held["rank"] >= r0, (held["rank"], r0)
+        self.results.append((self.current, "follower 400 -> 2,000 atoms (%d vB) held; rank %.2f -> %.2f" %
+                             (f2.get_vsize(), r0, held["rank"])))
+        self.clear()
+
+    def room_refusal_costs_no_test(self):
+        """One connection holds its share (4 made-up claims), then offers 300 witness variants of a fifth claim and
+        the last of them 300 times more. Each variant is refused for room before any check, and the repeats are
+        dropped unchecked, from the memory of what that connection was refused for room."""
+        b2 = self.nodes[2]
+        locks = self.locks(5)
         bh = self.btc_rpc().getbestblockhash()
         h = self.btc_rpc().getblockcount()
-        rounds = []
-        for r in range(2):
-            out = []
-            for lk in locks[4 * r:4 * r + 4]:
-                f = self.fake_claim(lk, bh, h + 1)
-                c1 = self.child_of(f, 0, 300)
-                c2 = self.child_of(c1, 0, 300)
-                c3 = self.child_of(c2, 0, 300)
-                out.append([f, c1, c2, c3])
-            rounds.append(out)
-        honest, blkhex = self.prebuilt_claim(locks[8], 5000)
-        extra = self.child_of(rounds[0][0][3], 0, 300)
-        peers = [b2.add_p2p_connection(P2PInterface()) for _ in range(4)]
-        for peer, txs in zip(peers, rounds[0]):
-            self.send_p2p(peer, *txs)
-        self.wait_for(lambda: self.early(2)["unchecked_count"] == 16, "the unchecked bound filled by four sources")
-        self.send_p2p(peers[0], extra)
-        assert self.debug_lines(b2, "no room for it among the unchecked entries"), "no share refusal"
-        honest_peer = b2.add_p2p_connection(P2PInterface())
-        self.send_p2p(honest_peer, honest)
-        self.wait_held(2, honest.hash, verified=False)
+        peer = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(peer, *[self.fake_claim(lk, bh, h + 1) for lk in locks[:4]])
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == 4, "the connection holds its share")
+        variants = [self.fake_claim(locks[4], bh, h + 1, nonce=1000 + k) for k in range(300)]
+        assert len({v.getwtxid() for v in variants}) == 300 and len({v.hash for v in variants}) == 1
+        room0 = len(self.debug_lines(b2, "no room for it in the unchecked share of its source"))
+        t0 = time.time()
+        for v in variants:
+            peer.send_message(msg_tx(v))
+        peer.sync_with_ping(timeout=600)
+        t_fresh = time.time() - t0
+        room = len(self.debug_lines(b2, "no room for it in the unchecked share of its source")) - room0
+        dropped0 = len(self.debug_lines(b2, "dropped: refused for room in its share before"))
+        t0 = time.time()
+        for _ in range(300):   # the latest: the memory keeps at most 64 a connection
+            peer.send_message(msg_tx(variants[-1]))
+        peer.sync_with_ping(timeout=600)
+        t_same = time.time() - t0
+        dropped = len(self.debug_lines(b2, "dropped: refused for room in its share before")) - dropped0
+        self.log.info("    300 variants beyond the share: %d refused for room, %.2f ms each; the same one 300 times: %d "
+                      "dropped unchecked, %.2f ms each", room, 1000 * t_fresh / 300, dropped, 1000 * t_same / 300)
+        assert_equal(room, 300)
+        assert_equal(dropped, 300)
+        lines = self.debug_lines(b2, "%s not held early: " % variants[-1].hash)
+        assert all("no room for it in the unchecked share of its source" in line for line in lines), "a test ran"
+        self.results.append((self.current, "300 variants refused for room at %.2f ms each; 300 repeats dropped at %.2f ms" %
+                             (1000 * t_fresh / 300, 1000 * t_same / 300)))
+        peer.peer_disconnect()
+        self.clear()
+
+    def sybil_sources(self, n, honest_outbound):
+        """n connections each hold one made-up unchecked claim (a target one past this node's Bitcoin view); an honest
+        claim of a payment in a Bitcoin block not yet submitted then arrives from one more connection (inbound, or one
+        this node opened). It is held at once, and the first block anchored at its Bitcoin block carries it."""
+        b2 = self.nodes[2]
+        locks = self.many_locks(n + 1)
+        self.prepay(locks[:n])
+        bh = self.btc_rpc().getbestblockhash()
+        h = self.btc_rpc().getblockcount()
+        fakes = [self.fake_claim(lk, bh, h + 1) for lk in locks[:n]]
+        honest, blkhex = self.prebuilt_claim(locks[n], 5000)
+        peers = [b2.add_p2p_connection(P2PInterface()) for _ in range(n)]
+        for peer, f in zip(peers, fakes):
+            peer.send_message(msg_tx(f))
         for peer in peers:
-            peer.peer_disconnect()
-        again = [b2.add_p2p_connection(P2PInterface()) for _ in range(4)]
-        for peer, txs in zip(again, rounds[1]):
-            self.send_p2p(peer, *txs)
-        e = self.early(2)
-        assert honest.hash in self.early_txids(2), e
-        assert e["unchecked_count"] <= 16, e
-        sources = {}
-        for c in e["claims"]:
-            sources[c["source"]] = sources.get(c["source"], 0) + 1 + len(c["dependents"])
-        self.log.info("    unchecked held by source after the reconnection: %s", sources)
-        self.btc_rpc().submitblock(blkhex)
+            peer.sync_with_ping()
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == n, "%d sources hold one made-up claim each" % n)
+        if honest_outbound:
+            hp = b2.add_outbound_p2p_connection(P2PInterface(), p2p_idx=1, connection_type="outbound-full-relay")
+        else:
+            hp = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(hp, honest)
+        self.wait_held(2, honest.hash, verified=False)
+        new_bh = self.btc_rpc().submitblock(blkhex) or self.btc_rpc().getbestblockhash()
         self.wait_held(2, honest.hash, verified=True)
-        self.results.append((self.current, "honest entry stood; held by source %s" % sources))
-        for peer in again + [honest_peer]:
+        self.wait_view(2, h + 1)
+        blk = self.generatetoaddress(b2, 1, b2.getnewaddress(), sync_fun=self.no_op)[0]
+        assert_equal(b2.getblockheader(blk)["anchorhash"], new_bh)
+        assert honest.hash in b2.getblock(blk)["tx"], "the honest claim is not in the first block anchored at its payment"
+        e = self.early(2)
+        self.sync_blocks()
+        self.results.append((self.current, "%d made-up sources; honest claim from an %s peer held and in the first block "
+                             "(unchecked bound %d)" % (n, "outbound" if honest_outbound else "inbound",
+                                                       e["maxunchecked_count"])))
+        for peer in peers + [hp]:
             peer.peer_disconnect()
+        self.clear()
+
+    def sybil_sources_leave_room(self):
+        self.sybil_sources(16, honest_outbound=False)
+
+    def sybil_sources_leave_room_for_an_outbound_peer(self):
+        self.sybil_sources(100, honest_outbound=True)
+
+    def disconnected_sources_yield(self):
+        """With -maxconnections=20 the unchecked bound is 4 x 30 transactions. Six rounds of five connections each
+        hold a made-up claim with three followers and then disconnect, filling the bound with entries of sources no
+        longer connected; a claim from a new connection is held, and the oldest of those entries goes."""
+        self.restart_buyer(["-maxconnections=20"])
+        b2 = self.nodes[2]
+        cap = self.early(2)["maxunchecked_count"]
+        assert_equal(cap, 4 * (20 + 8 + 1 + 1))
+        rounds = cap // 4
+        locks = self.many_locks(rounds + 1)
+        self.prepay(locks)
+        bh = self.btc_rpc().getbestblockhash()
+        h = self.btc_rpc().getblockcount()
+        sets = []
+        for lk in locks[:rounds]:
+            f = self.fake_claim(lk, bh, h + 1)
+            c1 = self.child_of(f, 0, 300)
+            c2 = self.child_of(c1, 0, 300)
+            c3 = self.child_of(c2, 0, 300)
+            sets.append([f, c1, c2, c3])
+        last = self.fake_claim(locks[rounds], bh, h + 1)
+        for r in range(0, rounds, 5):
+            peers = [b2.add_p2p_connection(P2PInterface()) for _ in range(5)]
+            for peer, txs in zip(peers, sets[r:r + 5]):
+                self.send_p2p(peer, *txs)
+            for peer in peers:
+                peer.peer_disconnect()
+            for peer in peers:
+                peer.wait_for_disconnect()
+        self.wait_for(lambda: self.early(2)["unchecked_count"] == cap, "the bound full of disconnected sources' entries")
+        oldest = sets[0][0].hash
+        newcomer = b2.add_p2p_connection(P2PInterface())
+        self.send_p2p(newcomer, last)
+        self.wait_held(2, last.hash, verified=False)
+        assert oldest not in self.early_txids(2)
+        assert self.debug_lines(b2, "%s (3 dependent(s)) leaves the early set: dropped for an unchecked claim: its source "
+                                    "has disconnected" % oldest), "the oldest entry did not yield"
+        self.results.append((self.current, "bound %d full of disconnected sources: the newcomer held, the oldest yielded" % cap))
+        newcomer.peer_disconnect()
+        self.restart_buyer()
         self.clear()
 
     def cached_scripts_decide_nothing(self):

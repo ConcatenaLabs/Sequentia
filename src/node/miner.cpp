@@ -1069,8 +1069,8 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
             TxValidationState state;
             std::set<std::pair<uint256, COutPoint>> pegins_spent;
             fee_map.clear();
-            // Checked like the mempool: once on entry, amounts and scripts included;
-            // here only what can change (TestBlockValidity checks everything again).
+            // Checked like the mempool: once on entry; here only what can change. Amounts
+            // also hang on the height (supervision); TestBlockValidity checks them again.
             if (!Consensus::CheckTxInputs(*tx, state, view, nHeight, fee_map, pegins_spent, nullptr, false,
                                           /*fScriptChecks=*/false, fedpegscripts)) {
                 return skip(state.ToString());
