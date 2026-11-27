@@ -88,6 +88,13 @@ bool PosRoundBook::MayVerify(int64_t peer, int64_t addr, bool known, int64_t now
     return true;
 }
 
+PosRoundBook::Budget PosRoundBook::Charge(int64_t peer, int64_t addr, bool known, int64_t now_ms)
+{
+    bool cut = false, spent = false;
+    if (MayVerify(peer, addr, known, now_ms, cut, spent)) return Budget::OK;
+    return cut ? Budget::CUT : Budget::SPENT;
+}
+
 void PosRoundBook::NoteFailure(int64_t peer, int64_t addr, int64_t now_ms)
 {
     m_failed.push_back(now_ms);

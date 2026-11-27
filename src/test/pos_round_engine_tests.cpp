@@ -11,6 +11,8 @@
 #include <pos_round_engine.h>
 #include <streams.h>
 #include <version.h>
+#include <vrf.h>
+#include <key.h>
 
 #include <test/util/setup_common.h>
 
@@ -429,6 +431,8 @@ struct FakeEnv final : public PosRoundEnv {
     std::optional<Parent> tip;
     std::map<uint256, PosRoundCommitteeView> committees;
     bool committee_missing{false};
+    uint256 seed;
+    std::map<CPubKey, uint64_t> stake;
     std::vector<int64_t> peers;
     mutable int work_reads{0};
     std::vector<std::pair<PosVote, int64_t>> sent;                  //!< broadcasts (vote, except)
@@ -447,6 +451,9 @@ struct FakeEnv final : public PosRoundEnv {
         if (!committee_missing) {
             if (auto it = committees.find(tip->hash); it != committees.end()) w.committee = it->second;
         }
+        w.seed = seed;
+        w.stake = stake;
+        for (const auto& [k, v] : stake) w.total_stake += v;
         return w;
     }
     std::vector<int64_t> Peers() const override { return peers; }
@@ -454,6 +461,10 @@ struct FakeEnv final : public PosRoundEnv {
     void SendVote(int64_t peer, const PosVote& v) override { votes_to.emplace_back(peer, v); }
     void AskRound(int64_t peer, const PosRoundQuery& q) override { asked.emplace_back(peer, q); }
     void Fetch(int64_t peer, const std::vector<uint256>& h) override { fetched.emplace_back(peer, h); }
+    std::vector<std::pair<PosNomination, int64_t>> noms_sent;
+    std::vector<std::pair<int64_t, PosNomination>> noms_to;
+    void BroadcastNomination(const PosNomination& n, int64_t except) override { noms_sent.emplace_back(n, except); }
+    void SendNomination(int64_t peer, const PosNomination& n) override { noms_to.emplace_back(peer, n); }
     void Attach(const uint256& parent, uint32_t height, const PosRoundCommitteeView& committee)
     {
         Parent p;
@@ -525,6 +536,16 @@ struct Net {
                     }
                 }
                 for (const auto& [to, v] : votes_to) nodes[to]->engine->OnVote(v, i, true);
+                auto noms_sent = std::move(e.noms_sent);
+                auto noms_to = std::move(e.noms_to);
+                e.noms_sent.clear(); e.noms_to.clear();
+                more |= !noms_sent.empty() || !noms_to.empty();
+                for (const auto& [n, except] : noms_sent) {
+                    for (const int64_t to : e.peers) {
+                        if (to != except && !nodes[to]->silent) nodes[to]->engine->OnNomination(n, i, true);
+                    }
+                }
+                for (const auto& [to, n] : noms_to) nodes[to]->engine->OnNomination(n, i, true);
             }
         }
     }
@@ -1177,6 +1198,125 @@ BOOST_AUTO_TEST_CASE(round_schedule_arithmetic)
     env.now = 1011470 + 6000; // round 1
     BOOST_CHECK(engine.OnVote(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0), 1, true) == V::DROP);
     BOOST_CHECK(engine.OnVote(f.Vote(PosVoteKind::PREVOTE, 2, H(0x81), 0), 1, true) == V::FILED);
+}
+
+// Nominations at the engine: only the working parent's current round, checked
+// in order with failures on the votes' budget; one per proposer per round, a
+// second different one voids it and is relayed once with the first; the member
+// takes the best one received before the propose step ended; a polka proof the
+// engine assembles from its prevotes is one a nomination may carry; catch-up
+// asks and serves kind 4.
+BOOST_AUTO_TEST_CASE(round_engine_nominations)
+{
+    Fixture f;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.peers = {3, 4};
+    env.seed = H(0x61);
+    auto key = [](unsigned char b) {
+        CKey k;
+        std::vector<unsigned char> sk(32, b);
+        k.Set(sk.begin(), sk.end(), true);
+        return k;
+    };
+    // Stakers: whole-stake keys, so each is a round proposer in most rounds.
+    std::vector<CKey> stakers;
+    for (unsigned char b = 0x31; b <= 0x3a; ++b) stakers.push_back(key(b));
+    auto score = [&](const CKey& k, uint32_t r) {
+        const std::vector<unsigned char> proof = *VrfProve(k, PosRoundVrfAlpha(env.seed, r));
+        return PosRoundProposerScore(*VrfProofToHash(proof), 1000, 1000 * stakers.size());
+    };
+    // A round R >= 2 with at least two eligible stakers.
+    uint32_t R = 2;
+    std::vector<CKey> eligible;
+    for (;; ++R) {
+        eligible.clear();
+        for (const CKey& k : stakers) {
+            if (PosRoundProposerEligible(score(k, R))) eligible.push_back(k);
+        }
+        if (eligible.size() >= 2) break;
+    }
+    for (const CKey& k : stakers) env.stake[k.GetPubKey()] = 1000;
+    // The clock in round R's propose step.
+    PosRoundSchedule sched;
+    sched.origin_ms = env.now;
+    sched.window_us = 6750000;
+    env.tip->origin_ms = env.now;
+    env.tip->window_ms = 6750;
+    env.now = sched.origin_ms + sched.StartUs(R) / 1000 + 10;
+    PosRoundEngine e(env);
+    e.FollowTip();
+    BOOST_REQUIRE_EQUAL(e.CurrentRound(f.height, f.parent), R);
+    auto nominate = [&](const CKey& k, uint32_t round, const uint256& block, int32_t vr,
+                        std::optional<std::pair<std::vector<unsigned char>, std::vector<unsigned char>>> proof = std::nullopt) {
+        PosNomination n;
+        n.height = f.height;
+        n.parent = f.parent;
+        n.round = round;
+        n.block = block;
+        n.vr = vr;
+        if (proof) {
+            n.polka_agg = proof->first;
+            n.polka_bitfield = proof->second;
+        }
+        n.staker = k.GetPubKey();
+        n.vrf_proof = *VrfProve(k, PosRoundVrfAlpha(env.seed, round));
+        BOOST_REQUIRE(k.Sign(n.Digest(f.genesis), n.sig));
+        return n;
+    };
+    const CKey& a = eligible[0];
+    const CKey& b = eligible[1];
+    const PosNomination na = nominate(a, R, H(0x81), -1);
+    BOOST_CHECK(e.OnNomination(na, 3, true) == V::FILED);
+    BOOST_REQUIRE_EQUAL(env.noms_sent.size(), 1u);
+    BOOST_CHECK_EQUAL(env.noms_sent[0].second, 3);
+    BOOST_CHECK(e.OnNomination(na, 4, true) == V::DUPLICATE);
+    // Another round, or another parent: dropped.
+    BOOST_CHECK(e.OnNomination(nominate(a, R + 1, H(0x81), -1), 3, true) == V::DROP);
+    // A bad signature: from a known peer it costs points, from a stranger the connection.
+    PosNomination bad = nominate(b, R, H(0x82), -1);
+    bad.sig = nominate(b, R, H(0x83), -1).sig;
+    BOOST_CHECK(e.OnNomination(bad, 3, true) == V::BAD_SIGNATURE);
+    BOOST_CHECK(e.OnNomination(bad, 9, false) == V::DISCONNECT);
+    BOOST_CHECK_EQUAL(e.FailedLastSecond(), 2u);
+    // The member's choice: the better ranked of a and b.
+    const PosNomination nb = nominate(b, R, H(0x82), -1);
+    BOOST_CHECK(e.OnNomination(nb, 4, true) == V::FILED);
+    const bool a_first = PosRoundRanksBefore(score(a, R), a.GetPubKey(), score(b, R), b.GetPubKey());
+    BOOST_CHECK(e.BestNomination(R)->block == (a_first ? H(0x81) : H(0x82)));
+    // The better one nominates again, differently: void; the pair relayed once.
+    const CKey& better = a_first ? a : b;
+    const size_t sent = env.noms_sent.size();
+    BOOST_CHECK(e.OnNomination(nominate(better, R, H(0x85), -1), 3, true) == V::EVIDENCE);
+    BOOST_CHECK_EQUAL(env.noms_sent.size(), sent + 2);
+    BOOST_CHECK(e.BestNomination(R)->block == (a_first ? H(0x82) : H(0x81)));
+    // Received after the propose step ended: it does not count.
+    env.now = sched.origin_ms + sched.StartUs(R) / 1000 + 2 * sched.StepUs(R) / 1000 + 1;
+    for (size_t i = 2; i < eligible.size(); ++i) e.OnNomination(nominate(eligible[i], R, H(0x90 + i), -1), 3, true);
+    BOOST_CHECK(e.BestNomination(R)->block == (a_first ? H(0x82) : H(0x81)));
+    // Catch-up: kind 4 is answered with the nominations held, and served.
+    const auto inv = e.AnswerQuery(PosRoundQuery{f.height, f.parent, R, 4}, 7);
+    BOOST_REQUIRE(inv);
+    BOOST_CHECK(inv->hashes.size() >= 3u);
+    e.Serve({na.Id()}, 7);
+    BOOST_REQUIRE_EQUAL(env.noms_to.size(), 1u);
+    BOOST_CHECK(env.noms_to[0].first == 7 && env.noms_to[0].second.Id() == na.Id());
+    // A polka of round R - 1 (members 0 and 1, six seats) filed as prevotes: its
+    // proof, assembled by the engine, carries a nomination that another engine
+    // checks and files.
+    for (uint16_t m : {0, 1}) BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, R - 1, H(0x88), m), 3, true) == V::FILED);
+    BOOST_CHECK(!e.PolkaProof(R - 1, H(0x89)));
+    const auto proof = e.PolkaProof(R - 1, H(0x88));
+    BOOST_REQUIRE(proof);
+    env.now = sched.origin_ms + sched.StartUs(R) / 1000 + 10;
+    FakeEnv env2 = env;
+    PosRoundEngine e2(env2);
+    e2.FollowTip();
+    const CKey& other = a_first ? b : a;
+    BOOST_CHECK(e2.OnNomination(nominate(other, R, H(0x88), (int32_t)(R - 1), proof), 3, true) == V::FILED);
+    // A proof one seat short is refused, and spends a verification.
+    const auto short_proof = std::make_pair(proof->first, std::vector<unsigned char>{0x02});
+    BOOST_CHECK(e2.OnNomination(nominate(better, R, H(0x88), (int32_t)(R - 1), short_proof), 3, true) == V::BAD_SIGNATURE);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

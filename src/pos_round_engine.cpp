@@ -21,6 +21,13 @@ size_t WireSize(const PosVote& v)
     ss << v;
     return ss.size();
 }
+
+size_t NominationSize(const PosNomination& n)
+{
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+    ss << n;
+    return ss.size();
+}
 } // namespace
 
 PosRoundEngine::PosRoundEngine(PosRoundEnv& env) : m_env(env)
@@ -97,16 +104,15 @@ void PosRoundEngine::BuildQueriesLocked()
         m_pending.push_back(Pending{PosRoundQuery{h, m_parent->hash, round, (uint8_t)kind}, false});
     };
     // In order of worth: what this round needs, escape signatures (every one
-    // is filed at round 0), then the round before. Nominations (kind 4) join
-    // after the escape signatures and after the round before's precommits once
-    // nominations are kept; until then no node serves them, and asking would
-    // spend a peer's one inventory per window on an empty answer.
+    // is filed at round 0), the nominations, then the round before.
     add(r, PosRoundMsgKind::PREVOTE);
     add(r, PosRoundMsgKind::PRECOMMIT);
     add(0, PosRoundMsgKind::VALVE);
+    if (r > 0) add(r, PosRoundMsgKind::NOMINATE);
     if (r > 0) {
         add(r - 1, PosRoundMsgKind::PREVOTE);
         add(r - 1, PosRoundMsgKind::PRECOMMIT);
+        if (r > 1) add(r - 1, PosRoundMsgKind::NOMINATE);
     }
 }
 
@@ -134,6 +140,8 @@ void PosRoundEngine::FollowTip()
         // No height scheduled at the tip's child (a reorganization below the
         // round-certificate height, or none yet): nothing held, asked or served.
         if (m_parent) m_book->Clear();
+        m_noms.Clear();
+        m_work.reset();
         m_parent.reset();
         m_committee.reset();
         m_schedule.reset();
@@ -147,11 +155,14 @@ void PosRoundEngine::FollowTip()
     const std::optional<PosRoundEnv::Parent> old = m_parent;
     m_parent = work->parent;
     m_committee = work->committee;
+    m_work = work;
     if (new_parent) {
         // The book holds one parent per height, the active one: the votes for
         // the old one go (evidence too), and every lower height.
         if (old) m_book->DropParent(old->height + 1, old->hash);
         m_book->PruneBelow(work->parent.height + 1);
+        if (old) m_noms.DropParent(old->height + 1, old->hash);
+        m_noms.PruneBelow(work->parent.height + 1);
         // A query not answered was not counted by its peer (a node counts only
         // what it answers): its window is free for the new parent's queries.
         for (const auto& [peer, asked] : m_queries) m_last_asked.erase(peer);
@@ -206,11 +217,14 @@ std::optional<PosRoundInventory> PosRoundEngine::AnswerQuery(const PosRoundQuery
     // working (height, parent), and a kind this node keeps.
     if (!WorkingLocked()) return std::nullopt;
     if (query.height != m_parent->height + 1 || query.parent != m_parent->hash) return std::nullopt;
-    if (query.kind < 1 || query.kind > 3) return std::nullopt;
+    if (query.kind < 1 || query.kind > 4) return std::nullopt;
+    if (query.kind == (uint8_t)PosRoundMsgKind::NOMINATE && query.round == 0) return std::nullopt; // round 0 has none
     if (!m_serve.TakeInventory(peer, m_env.SteadyMs())) return std::nullopt;
     PosRoundInventory inv;
     inv.query = query;
-    inv.hashes = m_book->Inventory(query.height, query.parent, query.round, (PosVoteKind)query.kind);
+    inv.hashes = query.kind == (uint8_t)PosRoundMsgKind::NOMINATE
+                     ? m_noms.Inventory(query.height, query.parent, query.round)
+                     : m_book->Inventory(query.height, query.parent, query.round, (PosVoteKind)query.kind);
     return inv;
 }
 
@@ -230,7 +244,7 @@ bool PosRoundEngine::OnInventory(const PosRoundInventory& inventory, int64_t pee
         const int64_t now = m_env.SteadyMs();
         for (const uint256& h : inventory.hashes) {
             if (want.size() >= POS_ROUND_MAX_HASHES) break;
-            if (m_book->ById(h)) continue;
+            if (m_book->ById(h) || m_noms.ById(h)) continue;
             if (m_fetches.count(h)) continue; // being fetched already
             if (m_fetches.size() >= FETCHES_TOTAL) break;
             std::set<uint256>& mine = m_fetches_by_peer[peer];
@@ -250,22 +264,124 @@ bool PosRoundEngine::OnInventory(const PosRoundInventory& inventory, int64_t pee
 
 std::vector<PosVote> PosRoundEngine::Serve(const std::vector<uint256>& hashes, int64_t peer)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<PosVote> out;
-    if (!WorkingLocked()) return out;
-    std::vector<uint256> later;
-    const int64_t now = m_env.SteadyMs();
-    for (const uint256& h : hashes) {
-        const std::optional<PosVote> v = m_book->ById(h);
-        if (!v) continue; // not held: no answer
-        if (later.empty() && m_serve.TakeMessage(peer, WireSize(*v), now)) {
-            out.push_back(*v);
-        } else {
-            later.push_back(h); // beyond the caps: kept, oldest first
+    std::vector<PosNomination> noms;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!WorkingLocked()) return out;
+        std::vector<uint256> later;
+        const int64_t now = m_env.SteadyMs();
+        for (const uint256& h : hashes) {
+            const std::optional<PosVote> v = m_book->ById(h);
+            const std::optional<PosNomination> n = v ? std::nullopt : m_noms.ById(h);
+            if (!v && !n) continue; // not held: no answer
+            const size_t bytes = v ? WireSize(*v) : NominationSize(*n); // a nomination at its full size
+            if (later.empty() && m_serve.TakeMessage(peer, bytes, now)) {
+                if (v) out.push_back(*v); else noms.push_back(*n);
+            } else {
+                later.push_back(h); // beyond the caps: kept, oldest first
+            }
         }
+        if (!later.empty()) m_serve.Defer(peer, later);
     }
-    if (!later.empty()) m_serve.Defer(peer, later);
+    for (const PosNomination& n : noms) m_env.SendNomination(peer, n);
     return out;
+}
+
+PosRoundBook::Verdict PosRoundEngine::OnNomination(const PosNomination& nom, int64_t peer, bool known, int64_t addr)
+{
+    using V = PosRoundBook::Verdict;
+    std::vector<std::pair<PosNomination, int64_t>> relay;
+    V verdict = V::DROP;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (auto it = m_fetches.find(nom.Id()); it != m_fetches.end()) EraseFetchLocked(it);
+        if (!WorkingLocked() || !m_work) return V::DROP;
+        // The working parent, and only its current round.
+        if (nom.height != m_parent->height + 1 || nom.parent != m_parent->hash) return V::DROP;
+        if (nom.round != CurrentRoundLocked(nom.height, nom.parent)) return V::DROP;
+        // A nomination already held, the same signed content: no verification.
+        if (m_noms.ById(nom.Id())) return V::DUPLICATE;
+        const int64_t now = m_env.SteadyMs();
+        switch (m_book->Charge(peer, addr, known, now)) {
+        case PosRoundBook::Budget::CUT: return V::DISCONNECT;
+        case PosRoundBook::Budget::SPENT: return V::DROP; // a nomination does not wait: it counts only in its round
+        case PosRoundBook::Budget::OK: break;
+        }
+        PosNominationContext ctx;
+        ctx.genesis = m_env.Genesis();
+        ctx.seed = m_work->seed;
+        ctx.total_weight = m_work->total_stake;
+        const std::map<CPubKey, uint64_t>& stake = m_work->stake;
+        ctx.weight = [&stake](const CPubKey& k) {
+            const auto it = stake.find(k);
+            return it == stake.end() ? (uint64_t)0 : it->second;
+        };
+        ctx.committee = &*m_committee;
+        int total = 0;
+        for (const int seats : m_committee->seats) total += seats;
+        ctx.quorum = total / 2 + 1 + (total & 1);
+        const PosNominationCheck check = PosCheckNomination(nom, ctx);
+        if (!check.ok) {
+            // A shape is the sender's fault without a verification; a failed one spends the budget.
+            const bool shape = check.reason == "bad-posnominate-round-zero" || check.reason == "bad-posnominate-vr" ||
+                               check.reason == "bad-posnominate-polka-shape" || check.reason == "bad-posnominate-staker" ||
+                               check.reason == "bad-posnominate-vrf-shape" || check.reason == "bad-posnominate-sig-noncanonical";
+            if (shape) return V::PENALIZE;
+            // Not a staker or not eligible is checkable by anyone: as malformed.
+            if (check.reason == "bad-posnominate-not-staker" || check.reason == "bad-posnominate-not-eligible") return V::PENALIZE;
+            m_book->Failed(peer, addr, now);
+            return known ? V::BAD_SIGNATURE : V::DISCONNECT;
+        }
+        switch (m_noms.Admit(nom, check.score, m_env.NowMs())) {
+        case PosNominationBook::Verdict::DUPLICATE: return V::DUPLICATE;
+        case PosNominationBook::Verdict::FILED:
+            verdict = V::FILED;
+            relay.emplace_back(nom, peer);
+            break;
+        case PosNominationBook::Verdict::EVIDENCE:
+            verdict = V::EVIDENCE;
+            if (const std::optional<PosNomination> first = m_noms.FirstOf(nom)) relay.emplace_back(*first, peer);
+            relay.emplace_back(nom, peer);
+            break;
+        }
+        if (peer >= 0) m_last_valid[peer] = now;
+    }
+    for (const auto& [n, except] : relay) m_env.BroadcastNomination(n, except);
+    return verdict;
+}
+
+std::optional<PosNomination> PosRoundEngine::BestNomination(uint32_t round) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!WorkingLocked() || !m_schedule) return std::nullopt;
+    const PosRoundSchedule sched = *m_schedule;
+    return m_noms.Best(m_parent->height + 1, m_parent->hash, round,
+                       [&](int64_t received_ms) { return sched.NominationCounts(round, received_ms); });
+}
+
+std::optional<std::pair<std::vector<unsigned char>, std::vector<unsigned char>>> PosRoundEngine::PolkaProof(uint32_t round, const uint256& block) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!WorkingLocked()) return std::nullopt;
+    const uint32_t h = m_parent->height + 1;
+    std::vector<std::vector<unsigned char>> sigs;
+    std::vector<unsigned char> bitfield((m_committee->bls.size() + 7) / 8, 0);
+    int seats = 0, total = 0;
+    for (const int s : m_committee->seats) total += s;
+    for (const PosVote& v : m_book->Votes(h, m_parent->hash, round, PosVoteKind::PREVOTE)) {
+        if (v.block != block || v.member >= m_committee->bls.size()) continue;
+        // The bit of the key's canonical holder, never the index the vote came with.
+        const std::optional<size_t> holder = m_committee->CanonicalHolder(m_committee->bls[v.member]);
+        if (!holder) continue;
+        bitfield[*holder / 8] |= (unsigned char)(1 << (*holder % 8));
+        seats += m_committee->seats[*holder];
+        sigs.push_back(v.sig);
+    }
+    if (seats < total / 2 + 1 + (total & 1) || sigs.empty()) return std::nullopt;
+    const std::optional<std::vector<unsigned char>> agg = BlsAggregate(sigs);
+    if (!agg) return std::nullopt;
+    return std::make_pair(*agg, bitfield);
 }
 
 void PosRoundEngine::Tick()
@@ -275,6 +391,7 @@ void PosRoundEngine::Tick()
     std::map<int64_t, std::vector<uint256>> fetches;
     std::vector<std::pair<PosVote, int64_t>> relay;
     std::vector<std::pair<int64_t, PosVote>> serves;
+    std::vector<std::pair<int64_t, PosNomination>> serve_noms;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         const int64_t now = m_env.SteadyMs();
@@ -365,18 +482,23 @@ void PosRoundEngine::Tick()
 
         // Fetches the serving caps held back.
         const auto due = m_serve.DrainDeferred(now, [this](const uint256& h) -> std::optional<size_t> {
-            const std::optional<PosVote> v = m_book->ById(h);
-            if (!v) return std::nullopt;
-            return WireSize(*v);
+            if (const std::optional<PosVote> v = m_book->ById(h)) return WireSize(*v);
+            if (const std::optional<PosNomination> n = m_noms.ById(h)) return NominationSize(*n);
+            return std::nullopt;
         });
         for (const auto& [peer, h] : due) {
-            if (const std::optional<PosVote> v = m_book->ById(h)) serves.emplace_back(peer, *v);
+            if (const std::optional<PosVote> v = m_book->ById(h)) {
+                serves.emplace_back(peer, *v);
+            } else if (const std::optional<PosNomination> n = m_noms.ById(h)) {
+                serve_noms.emplace_back(peer, *n);
+            }
         }
     }
     for (const auto& [peer, query] : asks) m_env.AskRound(peer, query);
     for (const auto& [peer, hashes] : fetches) m_env.Fetch(peer, hashes);
     for (const auto& [vote, except] : relay) m_env.Broadcast(vote, except);
     for (const auto& [peer, vote] : serves) m_env.SendVote(peer, vote);
+    for (const auto& [peer, nom] : serve_noms) m_env.SendNomination(peer, nom);
 }
 
 std::vector<PosRoundBook::Verdict> PosRoundEngine::TakeOutcomes(int64_t peer)

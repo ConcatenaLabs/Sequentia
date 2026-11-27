@@ -183,6 +183,13 @@ public:
     std::vector<std::pair<Waiting, Verdict>> DrainWaiting(int64_t now_ms, const std::function<bool(int64_t)>& recent);
     size_t WaitingCount() const { return m_waiting_total; }
 
+    /** The same failed-verification budget, for a message the book does not
+     *  file (a nomination): whether a verification may be spent for `peer`. */
+    enum class Budget { OK, CUT, SPENT };
+    Budget Charge(int64_t peer, int64_t addr, bool known, int64_t now_ms);
+    /** A verification `Charge` allowed has failed. */
+    void Failed(int64_t peer, int64_t addr, int64_t now_ms) { NoteFailure(peer, addr, now_ms); }
+
     /** The seats behind `block` among the filed votes of (height, parent, round,
      *  kind), each BLS key counting its canonical holder's seats once. */
     int Seats(uint32_t height, const uint256& parent, uint32_t round, PosVoteKind kind, const uint256& block) const;

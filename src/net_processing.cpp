@@ -4516,6 +4516,18 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
+    if (msg_type == NetMsgType::POSNOMINATE) {
+        PosNomination nom;
+        if (!PosDecodeWhole(vRecv, nom)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed round nomination");
+            return;
+        }
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod) return;
+        PosApplyRoundVerdict(pfrom, prod->RoundEngine().OnNomination(nom, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom)));
+        return;
+    }
+
     if (msg_type == NetMsgType::GETPOSROUND) {
         PosRoundQuery query;
         if (!PosDecodeWhole(vRecv, query)) {

@@ -35,6 +35,7 @@
 #define BITCOIN_POS_ROUND_ENGINE_H
 
 #include <pos_round.h>
+#include <pos_round_nominate.h>
 
 #include <cstdint>
 #include <deque>
@@ -104,6 +105,11 @@ public:
     struct Work {
         Parent parent;
         std::optional<PosRoundCommitteeView> committee;
+        //! For round proposers: the slot seed of the parent's child, and every
+        //! registered staker's weight at the parent's state.
+        uint256 seed;
+        std::map<CPubKey, uint64_t> stake;
+        uint64_t total_stake{0};
     };
     //! nullopt where the round-bound forms are not the rule at the tip's child.
     virtual std::optional<Work> ActiveWork() const = 0;
@@ -118,6 +124,9 @@ public:
     virtual void AskRound(int64_t peer, const PosRoundQuery& query) = 0;
     //! getposmsgs to one peer.
     virtual void Fetch(int64_t peer, const std::vector<uint256>& hashes) = 0;
+    //! A nomination to every peer but `except`, or to one peer.
+    virtual void BroadcastNomination(const PosNomination& nom, int64_t except) = 0;
+    virtual void SendNomination(int64_t peer, const PosNomination& nom) = 0;
 };
 
 /** The round engine. Thread-safe: every public method takes its lock, and
@@ -138,6 +147,20 @@ public:
      *  fetched and its round is older than the direct window. QUEUED votes are
      *  admitted later by Tick, their verdicts kept for TakeOutcomes. */
     PosRoundBook::Verdict OnVote(const PosVote& vote, int64_t peer, bool known, int64_t addr = -1);
+
+    /** A nomination from `peer` (§6, §13): only for the working parent's
+     *  current round; checked in order (round VRF and eligibility, polka proof,
+     *  leader signature), a failed check spending the same budget as votes;
+     *  one per proposer per round is filed and relayed, a second different one
+     *  voids the proposer and is relayed once with the first as evidence. */
+    PosRoundBook::Verdict OnNomination(const PosNomination& nom, int64_t peer, bool known, int64_t addr = -1);
+    /** The nomination a member takes in `round`: the best-ranked, not void,
+     *  received before the round's propose step ended. */
+    std::optional<PosNomination> BestNomination(uint32_t round) const;
+    /** The proof of a polka this node holds: the aggregate of the filed
+     *  prevotes of (round, block) and their canonical holders' bitfield, when
+     *  they hold Q seats. */
+    std::optional<std::pair<std::vector<unsigned char>, std::vector<unsigned char>>> PolkaProof(uint32_t round, const uint256& block) const;
 
     /** The answer to getposround: nullopt when no height is scheduled, when the
      *  query is not for the working (height, parent), or when `peer` asks too
@@ -238,6 +261,8 @@ private:
     std::optional<PosRoundSchedule> m_schedule;
     std::optional<uint32_t> m_highest_acted; //!< at the working (height, parent), in this run
     std::unique_ptr<PosRoundBook> m_book;
+    PosNominationBook m_noms;
+    std::optional<PosRoundEnv::Work> m_work; //!< seed and stake of the working parent
     PosRoundServeBudget m_serve;
     int64_t m_last_tick{-1};
 

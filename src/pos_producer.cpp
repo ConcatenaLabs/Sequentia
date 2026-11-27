@@ -728,6 +728,14 @@ public:
         view.seats = seats.seats;
         for (const CPubKey& m : seats.members) view.bls.push_back(reg.GetBls(m));
         w.committee = std::move(view);
+        // Round proposers: every eligible stake at the parent's state, and the
+        // slot seed of its child.
+        w.seed = PosSeedForChild(tip);
+        for (const auto& [key, weight] : reg.Weights()) {
+            if (!PosIsEligibleStake(weight)) continue;
+            w.stake.emplace(key, weight);
+            w.total_stake += weight;
+        }
         return w;
     }
 
@@ -766,6 +774,24 @@ public:
         if (!m_connman) return;
         m_connman->ForNode(peer, [&](CNode* pnode) {
             m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::GETPOSROUND, query));
+            return true;
+        });
+    }
+
+    void BroadcastNomination(const PosNomination& nom, int64_t except) override
+    {
+        if (!m_connman) return;
+        m_connman->ForEachNode([&](CNode* pnode) {
+            if (pnode->GetId() == except) return;
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSNOMINATE, nom));
+        });
+    }
+
+    void SendNomination(int64_t peer, const PosNomination& nom) override
+    {
+        if (!m_connman) return;
+        m_connman->ForNode(peer, [&](CNode* pnode) {
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSNOMINATE, nom));
             return true;
         });
     }
