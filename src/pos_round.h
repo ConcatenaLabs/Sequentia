@@ -165,6 +165,7 @@ public:
         //! answer listed it (height, parent, round, kind), opened again if the
         //! vote is discarded unverified.
         std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin;
+        int64_t at{0}; //!< when it was queued
     };
 
     struct View {
@@ -183,7 +184,7 @@ public:
      *  `now_ms` is a steady clock's. `addr` names the peer's address (-1:
      *  none), whose failures count against one share across its connections. */
     Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr = -1,
-                  std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin = std::nullopt);
+                  std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin = std::nullopt, bool recent = false);
     /** The waiting votes discarded unverified since the last call (evicted for
      *  another's place, or gone with their peer), for their fetch's query. */
     std::vector<Waiting> TakeDiscarded();
@@ -250,13 +251,16 @@ private:
     };
     //! Whether a verification may be spent for `peer` now; sets `cut` when the
     //! peer must be disconnected rather than served.
-    bool MayVerify(int64_t peer, int64_t addr, bool known, int64_t now_ms, bool& cut, bool& spent);
+    //! `recent`: the peer sent a valid message in the last minute; its vote is
+    //! verified without waiting for either half of the node's budget (a failure
+    //! costs it that and its address's standing).
+    bool MayVerify(int64_t peer, int64_t addr, bool known, int64_t now_ms, bool& cut, bool& spent, bool recent = false);
     void NoteFailure(int64_t peer, int64_t addr, bool known, int64_t now_ms);
     //! The queue's key for a waiting vote: its address, or its connection when it has none.
     static int64_t QueueKey(int64_t peer, int64_t addr) { return addr >= 0 ? addr : -(peer + 2); }
     bool GlobalSpent(int64_t now_ms);
     //! Steps 1 to 6; `spent` reports that the node's budget stopped it.
-    Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent);
+    Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent, bool recent = false);
 
     View m_view;
     std::map<Slot, Filed> m_filed;

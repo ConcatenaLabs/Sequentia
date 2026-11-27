@@ -1754,4 +1754,110 @@ BOOST_AUTO_TEST_CASE(round_quorum_at_one_seat)
     BOOST_CHECK(e.PolkaProof(0, H(0x81)).has_value());
 }
 
+// G6 (RV130 q1c): a peer with a valid message in the last minute is verified
+// without waiting for either half of the budget, which strangers and known
+// addresses together have spent; its first failure ends that.
+BOOST_AUTO_TEST_CASE(round_recent_peer_is_not_starved)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    PosRoundEngine e(env);
+    e.FollowTip();
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PRECOMMIT, 0, H(0x81), 0), 7, true, 70) == V::FILED); // peer 7: valid now
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 0).sig;
+    for (int64_t p = 0; p < 300; ++p) e.OnVote(forged, 100000 + p, false);           // strangers: their half
+    for (int64_t a = 0; a < 100; ++a) e.OnVote(forged, 200000 + a, true, 3000 + a);  // 100 known addresses, once each
+    BOOST_CHECK_EQUAL(e.FailedLastSecond(), 200u);
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 8, true, 80) == V::QUEUED); // not recent: waits
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 2), 7, true, 70) == V::FILED);  // recent: at once
+    // A failure from the recent peer: counted, and its bypass is over.
+    PosVote bad = f.Vote(PosVoteKind::PREVOTE, 0, H(0x83), 3);
+    bad.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x84), 3).sig;
+    BOOST_CHECK(e.OnVote(bad, 7, true, 70) == V::BAD_SIGNATURE);
+    BOOST_CHECK(e.OnVote(f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 4), 7, true, 70) == V::QUEUED);
+}
+
+// G10 (RV130 L3): on a tie for the longest queue, the place is taken from the
+// address whose newest entry is newest, not from one that has been waiting.
+BOOST_AUTO_TEST_CASE(round_queue_tie_evicts_the_newest)
+{
+    Fixture f;
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 3, H(0x82), 0).sig;
+    int64_t t = 9900000;
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { f.book.Admit(v, peer, true, false, t, addr); });
+    auto junk = [&](uint64_t i) {
+        PosVote v = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 4);
+        v.block = ArithToUint256(arith_uint256(i + 1));
+        return v;
+    };
+    uint64_t n = 0;
+    // Sixteen addresses with a full share each, the first filled first.
+    for (int64_t a = 0; a < 16; ++a) {
+        for (size_t i = 0; i < PosRoundBook::WAITING_PER_PEER; ++i) f.book.Admit(junk(n++), 700 + a, true, false, t + a, 500 + a);
+    }
+    BOOST_REQUIRE_EQUAL(f.book.WaitingCount(), 4096u);
+    f.book.TakeDiscarded();
+    BOOST_CHECK(f.book.Admit(f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 1), 9, true, false, t + 100, 999) == V::QUEUED);
+    const auto evicted = f.book.TakeDiscarded();
+    BOOST_REQUIRE_EQUAL(evicted.size(), 1u);
+    BOOST_CHECK_EQUAL(evicted[0].addr, 515); // the last filled, newest entries
+}
+
+// G3: a query opens again only once none of its fetches remains: one fetched
+// vote of an answer discarded while the rest of that answer is still being
+// fetched does not reopen it.
+BOOST_AUTO_TEST_CASE(round_reopen_waits_for_the_last_fetch)
+{
+    Fixture f;
+    f.current = 0;
+    FakeEnv env;
+    env.Attach(f.parent, f.height, f.committee);
+    env.peers = {1};
+    PosRoundEngine e(env);
+    e.FollowTip();
+    e.Tick();
+    BOOST_REQUIRE_EQUAL(env.asked.size(), 1u);
+    const PosRoundQuery q = env.asked[0].second;
+    PosRoundInventory inv;
+    inv.query = q;
+    const PosVote real = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1);
+    inv.hashes.push_back(real.Id());
+    for (uint64_t i = 0; i < 100; ++i) inv.hashes.push_back(ArithToUint256(arith_uint256(5000 + i)));
+    BOOST_REQUIRE(e.OnInventory(inv, 1));
+    const size_t pending = e.GetStats().queries_pending;
+    // The budget spent by known peers; the real vote, fetched, queues; peer 1 leaves.
+    PosVote forged = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0);
+    forged.sig = f.Vote(PosVoteKind::PREVOTE, 0, H(0x82), 0).sig;
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { e.OnVote(v, peer, true, addr); });
+    // Peer 1's address queues 255 other votes, then the real one, last.
+    auto junk = [&](uint64_t i) {
+        PosVote v = f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 4);
+        v.block = ArithToUint256(arith_uint256(i + 1));
+        return v;
+    };
+    uint64_t n = 0;
+    for (int i = 0; i < 255; ++i) e.OnVote(junk(n++), 1, true, 11);
+    BOOST_CHECK(e.OnVote(real, 1, true, 11) == V::QUEUED);
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, 100u);
+    // The queue filled with shorter queues of other addresses.
+    for (int64_t a = 0; a < 15; ++a) {
+        for (int i = 0; i < 255; ++i) e.OnVote(junk(n++), 40 + a, true, 400 + a);
+    }
+    for (int i = 0; e.GetStats().waiting < 4096 && i < 100; ++i) e.OnVote(junk(n++), 60, true, 600);
+    BOOST_REQUIRE_EQUAL(e.GetStats().waiting, 4096u);
+    // A newcomer takes the longest address's last place: the real fetched
+    // vote. Its answer's 100 other fetches still live: the query stays shut.
+    BOOST_CHECK(e.OnVote(junk(n++), 70, true, 700) == V::QUEUED);
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, 100u);
+    BOOST_CHECK_EQUAL(e.GetStats().queries_pending, pending);
+    // Once those are given up too (peer 1 leaves), the query opens again.
+    e.ForgetPeer(1);
+    BOOST_CHECK_EQUAL(e.GetStats().fetches, 0u);
+    BOOST_CHECK_EQUAL(e.GetStats().queries_pending, pending + 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
