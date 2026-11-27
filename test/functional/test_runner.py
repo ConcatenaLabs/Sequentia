@@ -321,6 +321,7 @@ BASE_SCRIPTS = [
     'feature_pos_round_stamp_ahead.py',
     'feature_pos_round_forged_first.py',
     'feature_pos_round_withdrawn_pair.py',
+    'feature_pos_round_relabel_pair.py',
     'feature_pos_template_poison.py',
     'feature_pos_hardening.py',
     'feature_pos_committee_seats.py',

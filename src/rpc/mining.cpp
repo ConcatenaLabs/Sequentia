@@ -1988,6 +1988,52 @@ static RPCHelpMan musigpartialsign()
     };
 }
 
+static RPCHelpMan getposcommittee()
+{
+    return RPCHelpMan{"getposcommittee",
+        "\nThe public committee of the active tip's child: its members in their committee order (the order of a\n"
+        "certificate's bitfield), each with its seats and its registered BLS key, as the stake state the tip\n"
+        "leaves elects them.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::NUM, "height", "the height the committee signs"},
+                {RPCResult::Type::NUM, "seats", "the committee's seats in all"},
+                {RPCResult::Type::ARR, "members", "in committee order", {
+                    {RPCResult::Type::OBJ, "", "", {
+                        {RPCResult::Type::STR_HEX, "pubkey", "the member's staking key"},
+                        {RPCResult::Type::NUM, "seats", "its seats"},
+                        {RPCResult::Type::STR_HEX, "bls", "its registered BLS public key"},
+                    }},
+                }},
+            }},
+        RPCExamples{HelpExampleCli("getposcommittee", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            if (!g_con_pos || !g_pos_public_committee) throw JSONRPCError(RPC_MISC_ERROR, "Not a public proof-of-stake committee");
+            ChainstateManager& chainman = EnsureAnyChainman(request.context);
+            // The registry mirrors the tip and changes under cs_main: one state.
+            LOCK(cs_main);
+            const CBlockIndex* tip = chainman.ActiveChain().Tip();
+            if (!tip) throw JSONRPCError(RPC_MISC_ERROR, "No tip");
+            const StakeRegistry& reg = StakeRegistry::GetInstance();
+            const PosCommitteeSeats committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), tip->nHeight + 1);
+            UniValue members(UniValue::VARR);
+            for (size_t i = 0; i < committee.members.size(); ++i) {
+                UniValue m(UniValue::VOBJ);
+                m.pushKV("pubkey", HexStr(committee.members[i]));
+                m.pushKV("seats", i < committee.seats.size() ? committee.seats[i] : 0);
+                m.pushKV("bls", HexStr(reg.GetBls(committee.members[i])));
+                members.push_back(m);
+            }
+            UniValue out(UniValue::VOBJ);
+            out.pushKV("height", tip->nHeight + 1);
+            out.pushKV("seats", committee.total);
+            out.pushKV("members", members);
+            return out;
+        },
+    };
+}
+
 static RPCHelpMan getposround()
 {
     return RPCHelpMan{"getposround",
@@ -3064,6 +3110,7 @@ static const CRPCCommand commands[] =
     { "hidden",              &generateblock,           },
     { "hidden",              &getsigningrecord,        },
     { "mining",              &getposround,             },
+    { "mining",              &getposcommittee,         },
 
     { "util",                &estimatesmartfee,        },
 

@@ -317,7 +317,9 @@ class PosRoundSecondCertificateTest(BitcoinTestFramework):
             self.generatetoaddress(self.nodes[0], 1, addr, sync_fun=self.no_op)
         self.add_nodes(7, [self.base_args(i) for i in range(1, 8)], chain=[chain] * 7)
         self.start_node(1, extra_args=self.base_args(1) + ["-staker=%s:1" % pub for _, pub in self.stakers])
-        self.specs = ["-staker=%s:1%s" % (pub, self.nodes[1].getblsregistration(wif)["spec"]) for wif, pub in self.stakers]
+        bls = [self.nodes[1].getblsregistration(wif)["spec"] for wif, _ in self.stakers]
+        self.specs = ["-staker=%s:%d%s" % (pub, self.weight_of(k + 1), bls[self.bls_of(k + 1) - 1])
+                      for k, (_, pub) in enumerate(self.stakers)]
         self.stop_node(1)
         shutil.rmtree(os.path.join(self.nodes[1].datadir, chain))
         for i in MEMBERS:
@@ -335,6 +337,14 @@ class PosRoundSecondCertificateTest(BitcoinTestFramework):
             self.nodes[x].addnode("127.0.0.1:%d" % port, "onetry")
             port += 1
         self.wait_until(lambda: all(len(self.nodes[i].getpeerinfo()) == 5 for i in MEMBERS), timeout=40)
+
+    def weight_of(self, i):
+        """Member i's stake weight (its seats follow from it)."""
+        return 1
+
+    def bls_of(self, i):
+        """The member whose BLS registration member i's stake carries (itself by default)."""
+        return i
 
     def member_args(self, i):
         return self.base_args(i) + ["-posproducer=1", "-posproducerkey=%s" % self.stakers[i - 1][0]]
