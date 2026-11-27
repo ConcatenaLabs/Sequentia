@@ -4,6 +4,10 @@
 
 #include <pos_round_voter.h>
 
+#include <pos_round_nominate.h>
+
+#include <algorithm>
+
 #include <bls.h>
 
 bool PosRoundMayCastPrevote(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate,
@@ -88,13 +92,158 @@ std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& 
     return cert;
 }
 
-uint32_t PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms, bool held_at_entry, uint32_t round_seen)
+std::optional<uint32_t> PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms,
+                                               std::optional<int64_t> answer_ms, std::optional<uint32_t> round_seen)
 {
-    if (!held_at_entry) return round_seen + 1; // strictly after the boundary it was seen in
-    const PosRoundSchedule::Position at = schedule.At(entered_ms);
-    if (at.step == PosRoundSchedule::Step::BEFORE) return 2; // before the origin: rounds 0 and 1
-    const uint32_t r = at.round;
-    const int64_t edge = r == 0 ? schedule.PrevoteStartMs(0) : schedule.NominateAtMs(r);
-    const uint32_t joined = entered_ms < edge ? r : r + 1;
-    return joined + 2; // the end of the second round it joins
+    if (!answer_ms || *answer_ms <= entered_ms || !round_seen) return std::nullopt;
+    const int64_t from = *answer_ms; // later than the entry
+    uint32_t joined_stop = 2;        // before the origin: rounds 0 and 1
+    const PosRoundSchedule::Position at = schedule.At(from);
+    if (at.step != PosRoundSchedule::Step::BEFORE) {
+        const uint32_t r = at.round;
+        const int64_t edge = r == 0 ? schedule.PrevoteStartMs(0) : schedule.NominateAtMs(r);
+        joined_stop = (from < edge ? r : r + 1) + 2; // the end of the second round joined
+    }
+    return std::max(*round_seen + 1, joined_stop);
+}
+
+PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in)
+{
+    using A = PosRoundStepAction;
+    using St = PosRoundSchedule::Step;
+    PosRoundStepOut out;
+    const uint32_t r = in.round;
+    auto held = [&](const uint256& hash) -> const PosRoundStepCandidate* {
+        for (const PosRoundStepCandidate& c : in.ranked) {
+            if (c.block.block == hash) return &c;
+        }
+        return nullptr;
+    };
+    auto at_round = [](const PosRoundStepCandidate& c, uint32_t round) {
+        PosRoundBlock b = c.block;
+        b.round = round;
+        return b;
+    };
+    // The polkas held at (h, p), every round so far, for blocks whose bodies are held.
+    std::vector<PosRoundBlock> polkas;
+    for (const auto& [rb, seats] : in.prevote_seats) {
+        if (rb.first > r || seats < in.quorum) continue;
+        if (const PosRoundStepCandidate* c = held(rb.second)) polkas.push_back(at_round(*c, rb.first));
+    }
+    // §6: a nomination's attached polka justifies, for this round's prevote and
+    // precommit alike (one lock state).
+    std::optional<PosRoundBlock> nominated_polka;
+    if (r >= 1 && in.nomination && in.nomination->second >= 0) {
+        if (const PosRoundStepCandidate* c = held(in.nomination->first)) nominated_polka = at_round(*c, (uint32_t)in.nomination->second);
+    }
+    auto lock_of = [&](const PosRoundStepMember& m) {
+        PosLockState st = m.lock;
+        st.polkas = polkas;
+        if (nominated_polka) st.polkas.push_back(*nominated_polka);
+        return st;
+    };
+
+    // The escape signature (§8): at the stop, on the best-ranked valve-eligible
+    // proposal held, valid here and stamped at most 5 s ahead, by each member
+    // that has given none and is not bound by a precommit of the last round.
+    std::set<uint256> escape_blocks = in.escape_blocks;
+    if (in.escaping) {
+        const PosRoundStepCandidate* valve = nullptr;
+        for (const PosRoundStepCandidate& c : in.ranked) {
+            if (c.valve_eligible && c.valid && PosRoundStampInBound(c.stamp_s, in.now_ms)) {
+                valve = &c;
+                break;
+            }
+        }
+        if (valve) {
+            for (size_t i = 0; i < in.members.size(); ++i) {
+                const PosRoundStepMember& m = in.members[i];
+                if (m.escape_signed) continue;
+                if (m.last_precommit && r < *m.last_precommit + 2) continue; // bound until one silent round has passed
+                out.actions.push_back(A{A::Kind::ESCAPE_SIG, i, valve->block.block, 0, -1});
+                escape_blocks.insert(valve->block.block);
+            }
+        }
+    }
+    // Escape assembly, by any node holding escape signatures and the body.
+    for (const uint256& b : escape_blocks) {
+        if (held(b)) out.actions.push_back(A{A::Kind::ASSEMBLE_ESCAPE, 0, b, 0, -1});
+    }
+    // Quorum assembly: Q seats' precommits of one round for one block held.
+    for (const auto& [rb, seats] : in.precommit_seats) {
+        if (rb.first > r || seats < in.quorum || !held(rb.second)) continue;
+        out.actions.push_back(A{A::Kind::ASSEMBLE, 0, rb.second, rb.first, -1});
+    }
+    // The nomination (r >= 1, from the propose midpoint): the polka blocks
+    // valid here, then the best valid block held, as §6 chooses among them.
+    if (!in.stopped && r >= 1 && in.step == St::PROPOSE && in.nominate_due) {
+        std::vector<PosNomineeCandidate> polka_blocks;
+        for (const PosRoundBlock& pb : polkas) {
+            const PosRoundStepCandidate* c = held(pb.block);
+            PosNomineeCandidate n;
+            n.block = pb;
+            n.from_polka = true;
+            n.valid_on_view = c->valid;
+            n.stamp_s = c->stamp_s;
+            polka_blocks.push_back(n);
+        }
+        std::optional<PosNomineeCandidate> own;
+        for (const PosRoundStepCandidate& c : in.ranked) {
+            if (!c.valid) continue;
+            PosNomineeCandidate n;
+            n.block = at_round(c, 0);
+            n.valid_on_view = true;
+            n.stamp_s = c.stamp_s;
+            own = n;
+            break;
+        }
+        if (const auto chosen = PosChooseNominee(PosNomineeCandidates(polka_blocks, own, in.now_ms), polkas, in.relate)) {
+            out.actions.push_back(A{A::Kind::NOMINATE, 0, chosen->block.block, r, chosen->from_polka ? (int32_t)chosen->block.round : -1});
+        }
+    }
+    // The prevote: round 0, the first held proposal valid and in time; round
+    // r >= 1, the best nomination's block if valid and in time. Each member
+    // casts it if the lock allows and no vote of the round is recorded.
+    if (!in.stopped && in.step == St::PREVOTE) {
+        out.prevote_step = true;
+        const PosRoundStepCandidate* choice = nullptr;
+        if (r == 0) {
+            for (const PosRoundStepCandidate& c : in.ranked) {
+                if (PosRoundStampInBound(c.stamp_s, in.now_ms) && c.valid) {
+                    choice = &c;
+                    break;
+                }
+            }
+        } else if (in.nomination) {
+            const PosRoundStepCandidate* c = held(in.nomination->first);
+            if (c && PosRoundStampInBound(c->stamp_s, in.now_ms) && c->valid) choice = c;
+        }
+        if (choice) {
+            out.prevote_choice = choice->block.block;
+            for (size_t i = 0; i < in.members.size(); ++i) {
+                const PosRoundStepMember& m = in.members[i];
+                if (!PosRoundMayCastPrevote(lock_of(m), at_round(*choice, r), r, in.relate, m.prevoted, m.precommitted)) continue;
+                out.actions.push_back(A{A::Kind::PREVOTE, i, choice->block.block, r, -1});
+            }
+        }
+    }
+    // The precommit: on a polka of this round for a block valid here and
+    // allowed by the lock.
+    if (!in.stopped && in.step == St::PRECOMMIT) {
+        std::vector<PosRoundTally> tallies;
+        for (const auto& [rb, seats] : in.prevote_seats) {
+            if (rb.first != r) continue;
+            if (const PosRoundStepCandidate* c = held(rb.second)) tallies.push_back(PosRoundTally{at_round(*c, r), seats});
+        }
+        const auto valid = [&](const uint256& h) {
+            const PosRoundStepCandidate* c = held(h);
+            return c && c->valid;
+        };
+        for (size_t i = 0; i < in.members.size(); ++i) {
+            const PosRoundStepMember& m = in.members[i];
+            const std::optional<PosRoundBlock> pick = PosRoundPrecommitChoice(tallies, r, in.quorum, lock_of(m), in.relate, valid, m.precommitted);
+            if (pick) out.actions.push_back(A{A::Kind::PRECOMMIT, i, pick->block, r, -1});
+        }
+    }
+    return out;
 }

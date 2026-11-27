@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <string>
 #include <thread>
 #include <utility>
@@ -291,8 +292,11 @@ private:
     std::map<std::tuple<uint256, uint256, uint256>, bool> m_round_valid; //!< (tip, block, Bitcoin tip seen) -> valid
     std::set<uint256> m_round_assembled;                      //!< blocks this node assembled a certificate for
     std::map<uint256, int64_t> m_round_assembly_tried;        //!< block -> when an assembly of it was last refused
-    std::map<std::pair<int, uint256>, uint32_t> m_escape_seen;   //!< (h, p) -> the round the member stops voting from
-    std::map<std::pair<int, uint256>, int64_t> m_escape_looked;  //!< (h, p) -> the entry this node last looked at the condition in
+    std::map<std::pair<int, uint256>, uint32_t> m_escape_seen;   //!< (h, p) -> the round the condition was first seen in
+    std::map<std::pair<int, uint256>, int64_t> m_escape_entry;   //!< (h, p) -> the entry (wall ms) the state below belongs to
+    std::map<std::pair<int, uint256>, int64_t> m_escape_answer;  //!< (h, p) -> the daemon's first answer after that entry (wall ms)
+    std::set<std::pair<std::pair<int, uint256>, uint32_t>> m_escape_logged; //!< stops already logged
+    std::tuple<int, uint32_t, uint256> m_nominate_logged;        //!< the round whose nomination was last logged
     std::map<std::pair<int, uint256>, uint32_t> m_escape_resume; //!< (h, p) -> round the rounds resume at, once withdrawn
     std::map<uint256, int> m_escape_assembled;                   //!< block -> seats of the escape certificate assembled here
     std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here

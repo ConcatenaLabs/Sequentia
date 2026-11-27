@@ -19,7 +19,9 @@
 #include <pos_signing_record.h>
 
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 /** Whether a member may cast its prevote for `v` in round `r`. */
@@ -61,14 +63,73 @@ std::optional<PosRoundCert> PosRoundAssemble(const PosRoundCommitteeView& view, 
 std::optional<PosRoundCert> PosRoundAssembleEscape(const PosRoundCommitteeView& view, const std::vector<PosVote>& valves,
                                                    const uint256& block, const std::vector<unsigned char>& leader_sig);
 
-/** The round from which a member sends no vote at (h, p) (§8). A member that
- *  saw the Bitcoin condition arrive while it was at the height stops from the
- *  first round boundary strictly after: the round after `round_seen`. A member
- *  that ENTERED the height (the parent became its tip, or it started there)
- *  with the condition already holding counts from the end of the second round
- *  it JOINS: the round in progress at `entered_ms` if it entered before that
- *  round's proposal edge (round 0: the window's end; round r >= 1: the propose
- *  midpoint), else the next one. */
-uint32_t PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms, bool held_at_entry, uint32_t round_seen);
+/** The round from which a member sends no vote at (h, p) and gives its escape
+ *  signature (§8, A.47), or nullopt: it votes as usual and gives none. The stop
+ *  is the LATER of (a) the first round boundary strictly after the round
+ *  `round_seen` in which it first saw the Bitcoin condition, and (b) the end
+ *  of the second round it JOINS, joining counted from the later of its entry
+ *  (`entered_ms`: the parent became its tip, or it started there) and
+ *  `answer_ms`, its Bitcoin daemon's first answer after that entry. It joins
+ *  the round in progress if that moment is before the round's proposal edge
+ *  (round 0: the window's end; round r >= 1: the propose midpoint), else the
+ *  next. Without an answer after the entry (a tip cached from before it is no
+ *  reading) there is no stop: a member whose daemon never answers never
+ *  escape-signs. */
+std::optional<uint32_t> PosRoundEscapeStopFrom(const PosRoundSchedule& schedule, int64_t entered_ms,
+                                               std::optional<int64_t> answer_ms, std::optional<uint32_t> round_seen);
+
+/** One of this node's members at (h, p), as its signing record has it (§4). */
+struct PosRoundStepMember {
+    PosLockState lock;                      //!< the record's lock state; the step adds the polkas held
+    bool prevoted{false};                   //!< a prevote recorded in this round
+    bool precommitted{false};               //!< a precommit recorded in this round
+    bool escape_signed{false};              //!< an escape signature recorded at (h, p)
+    std::optional<uint32_t> last_precommit; //!< the highest round a precommit is recorded in
+};
+/** A proposal this node holds at (h, p), body and all, in the election order. */
+struct PosRoundStepCandidate {
+    PosRoundBlock block;        //!< its hash and anchor (round 0)
+    int64_t stamp_s{0};
+    bool valid{false};          //!< valid on this node's view
+    bool valve_eligible{false}; //!< its anchor meets the Bitcoin condition against the parent's (§8)
+};
+/** Everything one step of the member's rounds reads, gathered up front. */
+struct PosRoundStepIn {
+    uint32_t round{0};
+    PosRoundSchedule::Step step{PosRoundSchedule::Step::BEFORE};
+    int64_t now_ms{0};
+    int quorum{0};
+    bool stopped{false};      //!< §8: no prevote, precommit or nomination
+    bool escaping{false};     //!< §8: the escape signature is due
+    bool nominate_due{false}; //!< the propose midpoint has passed and this node has not nominated in the round
+    std::vector<PosRoundStepCandidate> ranked;
+    std::map<std::pair<uint32_t, uint256>, int> prevote_seats;   //!< (round, block) -> seats, every round so far
+    std::map<std::pair<uint32_t, uint256>, int> precommit_seats; //!< likewise
+    std::set<uint256> escape_blocks;                             //!< blocks with escape signatures held
+    std::optional<std::pair<uint256, int32_t>> nomination;       //!< this round's best nomination: (block, vr)
+    std::vector<PosRoundStepMember> members;                     //!< this node's members, in its own order
+    PosAnchorRelate relate;
+};
+/** What the step does, in this order: escape signatures, escape assembly,
+ *  quorum assembly, the nomination, prevotes, precommits. `who` indexes
+ *  PosRoundStepIn::members. */
+struct PosRoundStepAction {
+    enum class Kind { ESCAPE_SIG, ASSEMBLE_ESCAPE, ASSEMBLE, NOMINATE, PREVOTE, PRECOMMIT };
+    Kind kind{Kind::PREVOTE};
+    size_t who{0};
+    uint256 block;
+    uint32_t round{0}; //!< ASSEMBLE: the precommits' round
+    int32_t vr{-1};    //!< NOMINATE: the polka round it carries, or -1
+};
+struct PosRoundStepOut {
+    std::vector<PosRoundStepAction> actions;
+    bool prevote_step{false};              //!< the prevote step ran
+    std::optional<uint256> prevote_choice; //!< and what it chose
+};
+/** The member's round step (§5 to §8), whole: the lock with the polkas held and
+ *  a nomination's attached polka, the prevote, the precommit, the nomination's
+ *  choice, the escape signature and its binding, and which certificates are due
+ *  for assembly. Pure: the producer gathers its input and carries out the actions. */
+PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in);
 
 #endif // BITCOIN_POS_ROUND_VOTER_H

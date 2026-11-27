@@ -183,6 +183,10 @@ int MainchainKnownHeight();
 /** The parent chain's tip as the anchor watcher last saw it (null before its
  *  first poll): what a judgement made against Bitcoin's view is keyed by. */
 uint256 MainchainLastTip();
+/** SEQUENTIA: when the parent daemon last answered the anchor watcher's poll
+ *  for its tip (wall ms; 0: not since start-up). MainchainLastTip is that
+ *  answer's tip; a tip cached from before an entry is no reading at it. */
+int64_t MainchainLastAnswerMs();
 
 /** A block whose anchor the daemon could not yet vouch for (NOT_FOUND, STALE or
  *  NO_CONNECTION) is rejected without being remembered, so that it can be taken

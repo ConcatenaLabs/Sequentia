@@ -158,6 +158,7 @@ constexpr size_t ANCHOR_OK_CACHE_MAX = 1u << 20;
 std::set<uint256> g_anchor_invalidated GUARDED_BY(g_anchor_mutex);
 //! Last seen parent chain tip.
 uint256 g_last_mainchain_tip GUARDED_BY(g_anchor_mutex);
+int64_t g_last_mainchain_answer_ms GUARDED_BY(g_anchor_mutex){0};
 //! Median-time-past of parent-chain blocks, keyed by block hash. A block's MTP
 //! is a pure function of the hash (its own and its ancestors' timestamps), so
 //! entries are immutable and the cache is never invalidated — only size-capped.
@@ -607,6 +608,12 @@ uint256 MainchainLastTip()
 {
     LOCK(g_anchor_mutex);
     return g_last_mainchain_tip;
+}
+
+int64_t MainchainLastAnswerMs()
+{
+    LOCK(g_anchor_mutex);
+    return g_last_mainchain_answer_ms;
 }
 
 int MainchainKnownHeight()
@@ -1607,6 +1614,8 @@ void AnchorWatchTask(ChainstateManager& chainman)
         // ask it rather than trust a snapshot saying it is behind or unreachable.
         WITH_LOCK(g_anchor_mutex, g_mainchain_sync_checked = 0);
     }
+    // The daemon answered, and g_last_mainchain_tip is that answer's tip.
+    WITH_LOCK(g_anchor_mutex, g_last_mainchain_answer_ms = GetTimeMillis());
     RefetchDeferredBlocks(best);
 
     // PoS checkpoints (paper §11): scan new parent blocks for committed

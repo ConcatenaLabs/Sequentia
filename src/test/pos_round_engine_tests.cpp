@@ -1865,39 +1865,57 @@ BOOST_AUTO_TEST_CASE(round_reopen_waits_for_the_last_fetch)
     BOOST_CHECK_EQUAL(e.GetStats().queries_pending, pending + 1);
 }
 
-// §8's entry rule. A member that saw the Bitcoin condition arrive while at the
-// height stops from the next boundary. One that entered with it already holding
-// votes in the first two rounds it joins: the round in progress if it entered
-// before that round's proposal edge (round 0: the window's end; round r >= 1:
-// the propose midpoint), else the next.
+// §8's stop (A.47): the later of the boundary after the round the condition
+// was first seen in and the end of the second round joined, joining counted
+// from the daemon's first answer after the entry; no answer after the entry,
+// no stop and no escape signature.
 BOOST_AUTO_TEST_CASE(round_escape_stop_from_entry)
 {
     PosRoundSchedule s;
     s.origin_ms = 1000000;
     s.window_us = 6750000;
     s.step0_us = 2360000;
-    // Arrived while at the height: from the boundary after the round it was seen in.
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000, false, 0), 1u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000, false, 7), 8u);
-    // Entered before E, or before round 0's window ends: joins rounds 0 and 1.
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 990000, true, 0), 2u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000, true, 0), 2u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1006749, true, 0), 2u);
-    // Between round 0's edge and its end: joins rounds 1 and 2.
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1006750, true, 0), 3u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1011469, true, 0), 3u);
+    auto stop = [&](int64_t entered, std::optional<int64_t> answer, std::optional<uint32_t> seen) {
+        return PosRoundEscapeStopFrom(s, entered, answer, seen);
+    };
+    using O = std::optional<uint32_t>;
+    // Entered long before; the condition arrives in round 7: the next boundary.
+    BOOST_CHECK(stop(900000, 900500, 7u) == O(8u));
+    BOOST_CHECK(stop(900000, 900500, 0u) == O(2u)); // seen in round 0, entered before E: rounds 0 and 1
+    // Not seen: no stop.
+    BOOST_CHECK(stop(900000, 900500, std::nullopt) == std::nullopt);
+    // The daemon has not answered since the entry (a tip cached from before
+    // it, or never): no stop, whatever the cached view says.
+    BOOST_CHECK(stop(1000000, std::nullopt, 0u) == std::nullopt);
+    BOOST_CHECK(stop(1000000, 999000, 0u) == std::nullopt);  // an answer from before the entry
+    BOOST_CHECK(stop(1000000, 1000000, 0u) == std::nullopt); // not after it
+    // Joining from the answer: before round 0's edge, rounds 0 and 1; between
+    // the edge and the round's end, rounds 1 and 2.
+    BOOST_CHECK(stop(990000, 1000000, 0u) == O(2u));
+    BOOST_CHECK(stop(990000, 1006749, 0u) == O(2u));
+    BOOST_CHECK(stop(990000, 1006750, 0u) == O(3u));
+    BOOST_CHECK(stop(990000, 1011469, 0u) == O(3u));
     // Round 1 (11.47 s to 23.27 s): its edge is the propose midpoint, 14.42 s.
     BOOST_CHECK_EQUAL(s.NominateAtMs(1), 1014420);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1011470, true, 1), 3u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1014419, true, 1), 3u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1014420, true, 1), 4u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1023269, true, 1), 4u);
-    // A restart in the middle of a capped round (round 11, from 395.937 s; its
-    // edge, the propose step's midpoint, 20 s in): before the edge it joins 11
-    // and 12, after it 12 and 13.
+    BOOST_CHECK(stop(1011000, 1014419, 1u) == O(3u));
+    BOOST_CHECK(stop(1011000, 1014420, 1u) == O(4u));
+    // A restart with a stale cached view: entered in round 1 before its edge;
+    // the first fresh answer, at 1014000, still says no; the condition is seen
+    // in round 2 once corrected. Two joined rounds from the answer: 1 and 2.
+    BOOST_CHECK(stop(1012000, 1014000, 2u) == O(3u));
+    // ... and had the correction come in round 4, past the joined rounds: the
+    // next boundary after it.
+    BOOST_CHECK(stop(1012000, 1014000, 4u) == O(5u));
+    // A daemon first answering 300 s after an entry in round 1: 301.47 s from E
+    // is in round 9 (245.6 s to 315.9 s, edge 263.2 s), past its edge, so the
+    // member joins rounds 10 and 11, though the condition was seen in round 9.
+    BOOST_CHECK(s.At(1000000 + 301470).round == 9u);
+    BOOST_CHECK(stop(1001470, 1001470 + 300000, 9u) == O(12u));
+    // A restart in the middle of capped round 11 (from 395.937 s; its edge,
+    // the propose midpoint, 20 s in), the daemon answering at once.
     BOOST_CHECK_EQUAL(s.NominateAtMs(11), 1000000 + 395937 + 20000);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000 + 395938 + 10000, true, 11), 13u);
-    BOOST_CHECK_EQUAL(PosRoundEscapeStopFrom(s, 1000000 + 395938 + 30000, true, 11), 14u);
+    BOOST_CHECK(stop(1000000 + 395938 + 9000, 1000000 + 395938 + 10000, 11u) == O(13u));
+    BOOST_CHECK(stop(1000000 + 395938 + 29000, 1000000 + 395938 + 30000, 11u) == O(14u));
 }
 
 // G2: every sender of a vote that names a block is a source of its body: a

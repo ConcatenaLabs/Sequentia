@@ -131,4 +131,139 @@ BOOST_AUTO_TEST_CASE(voter_assembles_one_round)
     BOOST_CHECK(!PosRoundAssemble(view, held, 1, block, {0x30}, 6)); // round 1 holds 3 seats
 }
 
+// G8: the round step driven whole (PosRoundStepDecide), with what the
+// producer gathers. Each case pins a composition the functions alone do not:
+// the lock the producer feeds the prevote and the precommit, the nomination's
+// polka, the stop, and the escape signature's binding.
+namespace {
+using SA = PosRoundStepAction;
+PosRoundStepCandidate Cand(unsigned char block, unsigned char branch, bool valid = true, bool valve = false)
+{
+    PosRoundStepCandidate c;
+    c.block = B(block, branch, 0);
+    c.stamp_s = 1000;
+    c.valid = valid;
+    c.valve_eligible = valve;
+    return c;
+}
+PosRoundStepIn StepAt(uint32_t round, PosRoundSchedule::Step step)
+{
+    PosRoundStepIn in;
+    in.round = round;
+    in.step = step;
+    in.now_ms = 1000000; // the candidates' stamps are in bound
+    in.quorum = 3;
+    in.relate = PosAnchorRelate(Relate);
+    return in;
+}
+size_t Count(const PosRoundStepOut& out, SA::Kind k)
+{
+    size_t n = 0;
+    for (const SA& a : out.actions) n += a.kind == k;
+    return n;
+}
+} // namespace
+
+// RV130 M6: a member that precommitted X in round 1 is offered Y in round 3 by
+// a nomination with no polka: its recorded precommit locks it, so no prevote;
+// with its lock passed over (the producer feeding an empty lock state), it
+// would prevote Y. The other member, with nothing recorded, prevotes Y.
+BOOST_AUTO_TEST_CASE(voter_step_prevote_takes_the_recorded_lock)
+{
+    PosRoundStepIn in = StepAt(3, PosRoundSchedule::Step::PREVOTE);
+    in.ranked = {Cand(0x10, 1), Cand(0x20, 1)};
+    in.nomination = std::make_pair(H(0x20), -1);
+    PosRoundStepMember locked;
+    locked.lock.precommits.push_back(B(0x10, 1, 1));
+    locked.last_precommit = 1;
+    in.members = {locked, PosRoundStepMember{}};
+    const PosRoundStepOut out = PosRoundStepDecide(in);
+    BOOST_CHECK(out.prevote_choice == H(0x20));
+    BOOST_REQUIRE_EQUAL(Count(out, SA::Kind::PREVOTE), 1u);
+    BOOST_CHECK_EQUAL(out.actions.back().who, 1u);
+    // A polka of round 2 for Y held: the lock is released, both prevote Y.
+    in.prevote_seats[{2, H(0x20)}] = 3;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PREVOTE), 2u);
+    // A prevote already recorded in round 3: none from that member.
+    in.members[1].prevoted = true;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PREVOTE), 1u);
+}
+
+// RV130 C5 (G5): the nomination of round 3 carries Y's polka of round 2, which
+// this member did not see. Y holds Q prevotes of round 3: the member, locked
+// on X from round 1, precommits Y, its justification the nomination's polka.
+// Without that polka in the precommit's lock state it would not.
+BOOST_AUTO_TEST_CASE(voter_step_precommit_takes_the_nominated_polka)
+{
+    PosRoundStepIn in = StepAt(3, PosRoundSchedule::Step::PRECOMMIT);
+    in.ranked = {Cand(0x10, 1), Cand(0x20, 1)};
+    in.prevote_seats[{1, H(0x10)}] = 3; // X's polka of round 1
+    in.prevote_seats[{3, H(0x20)}] = 4; // Y's of round 3
+    PosRoundStepMember locked;
+    locked.lock.precommits.push_back(B(0x10, 1, 1));
+    locked.last_precommit = 1;
+    in.members = {locked};
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u); // no nomination: locked
+    in.nomination = std::make_pair(H(0x20), 2);
+    const PosRoundStepOut out = PosRoundStepDecide(in);
+    BOOST_REQUIRE_EQUAL(Count(out, SA::Kind::PRECOMMIT), 1u);
+    BOOST_CHECK(out.actions.back().block == H(0x20));
+    // A precommit already recorded in round 3: none.
+    in.members[0].precommitted = true;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u);
+}
+
+// §8: once stopped, no prevote, precommit or nomination. At the stop, each
+// free member gives one escape signature on the best-ranked valve-eligible
+// proposal valid here and in time; a member that precommitted in the last
+// round is bound and gives none; one that has given one gives no other. The
+// escape form is then due for assembly.
+BOOST_AUTO_TEST_CASE(voter_step_stop_and_escape_signature)
+{
+    PosRoundStepIn in = StepAt(5, PosRoundSchedule::Step::PREVOTE);
+    in.ranked = {Cand(0x10, 1), Cand(0x20, 1, /*valid=*/false, /*valve=*/true), Cand(0x30, 1, true, true)};
+    in.nomination = std::make_pair(H(0x10), -1);
+    in.stopped = true;
+    in.escaping = true;
+    PosRoundStepMember bound;
+    bound.lock.precommits.push_back(B(0x10, 1, 4));
+    bound.last_precommit = 4; // round 4: bound in round 5
+    PosRoundStepMember given;
+    given.escape_signed = true;
+    in.members = {PosRoundStepMember{}, bound, given};
+    PosRoundStepOut out = PosRoundStepDecide(in);
+    BOOST_CHECK_EQUAL(Count(out, SA::Kind::PREVOTE), 0u);
+    BOOST_CHECK(!out.prevote_step);
+    BOOST_REQUIRE_EQUAL(Count(out, SA::Kind::ESCAPE_SIG), 1u);
+    BOOST_CHECK_EQUAL(out.actions[0].who, 0u);
+    BOOST_CHECK(out.actions[0].block == H(0x30)); // the first valve-eligible one valid here
+    BOOST_REQUIRE_EQUAL(Count(out, SA::Kind::ASSEMBLE_ESCAPE), 1u);
+    BOOST_CHECK(out.actions[1].block == H(0x30));
+    // One silent round later (round 6), the bound member is free.
+    in.round = 6;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::ESCAPE_SIG), 2u);
+    // Stopped in a nomination's propose step: no nomination.
+    in.step = PosRoundSchedule::Step::PROPOSE;
+    in.nominate_due = true;
+    in.escaping = false;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::NOMINATE), 0u);
+    in.stopped = false;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::NOMINATE), 1u);
+}
+
+// Assembly: Q seats' precommits of one round for a block whose body is held,
+// in any round so far; not below Q, not without the body.
+BOOST_AUTO_TEST_CASE(voter_step_assembly_due)
+{
+    PosRoundStepIn in = StepAt(2, PosRoundSchedule::Step::PROPOSE);
+    in.ranked = {Cand(0x10, 1)};
+    in.precommit_seats[{1, H(0x10)}] = 3;
+    in.precommit_seats[{2, H(0x10)}] = 2;
+    in.precommit_seats[{2, H(0x40)}] = 4; // no body
+    const PosRoundStepOut out = PosRoundStepDecide(in);
+    BOOST_REQUIRE_EQUAL(Count(out, SA::Kind::ASSEMBLE), 1u);
+    BOOST_CHECK(out.actions[0].block == H(0x10));
+    BOOST_CHECK_EQUAL(out.actions[0].round, 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -128,7 +128,8 @@ class PosRoundQuorumReturnTest(BitcoinTestFramework):
         for i in members:
             with open(self.nodes[i].debug_log_path, encoding="utf-8") as f:
                 log = f.read()
-            assert "(held at entry)" in log, i
+            # Joining counted from its daemon's first answer since it came back.
+            assert "the Bitcoin daemon's first answer since entry" in log and "no vote from round" in log, i
             if "escape signature on" in log:
                 escaped.append(i)
         self.log.info("Height %d certified in rounds on all four (members that escape-signed first: %s)" % (h, escaped or "none"))
