@@ -2156,6 +2156,23 @@ std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t no
     return rival;
 }
 
+PosRoundOwnVoteParts PosRoundGateParts(PosSigningGate& gate, int height, uint32_t round, PosVoteKind kind)
+{
+    PosRoundOwnVoteParts parts;
+    parts.allowed = [&gate] { return gate.Allowed(); };
+    parts.record = [&gate, height] {
+        if (gate.Record()) return true;
+        LogPrintf("PoS rounds: not voting at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
+        return false;
+    };
+    parts.withhold = [&gate, height, round, kind] {
+        LogPrint(BCLog::VALIDATION, "PoS rounds: %s at height %d round %u recorded and withheld (not sent)\n",
+                 kind == PosVoteKind::PREVOTE ? "prevote" : kind == PosVoteKind::PRECOMMIT ? "precommit" : "escape signature", height, round);
+        if (!gate.Withhold()) LogPrintf("PoS rounds: the withheld mark at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
+    };
+    return parts;
+}
+
 bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
 {
     const std::optional<PosBoundBlock> rival = PosRoundArmRival(
@@ -2194,7 +2211,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             ++it;
             continue;
         }
-        e.OnVote(it->second, -1, true);
+        e.OnOwnVote(it->second);
         it = m_late_votes.erase(it);
     }
 
@@ -2255,19 +2272,8 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
                             now);
         const uint256 digest = v.Digest(genesis);
         // The sink, built from the engine's tallies and the schedule (RV141 M1).
-        PosRoundOwnVoteParts parts;
-        parts.allowed = [&] { return gate.Allowed(); };
+        PosRoundOwnVoteParts parts = PosRoundGateParts(gate, height, r, kind);
         parts.sign = [&] { return BlsSignIn(v.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32)); };
-        parts.record = [&] {
-            if (gate.Record()) return true;
-            LogPrintf("PoS rounds: not voting at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
-            return false;
-        };
-        parts.withhold = [&] {
-            LogPrint(BCLog::VALIDATION, "PoS rounds: %s at height %d round %u recorded and withheld (no longer due)\n",
-                     kind == PosVoteKind::PREVOTE ? "prevote" : kind == PosVoteKind::PRECOMMIT ? "precommit" : "escape signature", height, r);
-            if (!gate.Withhold()) LogPrintf("PoS rounds: the withheld mark at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
-        };
         parts.clock = [] { return GetTimeMillis(); };
         if (kind == PosVoteKind::PREVOTE && m_test_late_prevote_ms > 0) {
             parts.divert = [&](const PosVote& vote) {

@@ -2088,4 +2088,85 @@ BOOST_AUTO_TEST_CASE(round_own_escape_qth_prevote_at_the_seam)
     BOOST_CHECK_EQUAL(p.Escapes(), 1u);
 }
 
+// KR197 H1 (RV145 L1), KR197's sequence: the budget spent, Q - 1 prevotes
+// held, an own escape signature, the Qth prevote, then Tick. An own vote is
+// verified and filed at once, never queued: the escape is filed and relayed
+// before the polka, and the drain relays it no second time.
+BOOST_AUTO_TEST_CASE(round_own_escape_with_the_budget_spent)
+{
+    OwnVote o;
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 7, true) == V::FILED); // 5 seats
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 0), 7, true) == V::FILED); // 6: Q - 1
+    PosVote forged = o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x83), 4);
+    forged.sig = o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x84), 4).sig;
+    SpendBudget(forged, [&](const PosVote& v, int64_t peer, int64_t addr) { o.e->OnVote(v, peer, true, addr); });
+    // Spent: a peer's vote now waits.
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PRECOMMIT, 0, H(0x81), 4), 9, true) == V::QUEUED);
+    const auto escapes_sent = [&] {
+        size_t n = 0;
+        for (const auto& [v, except] : o.env.sent) n += v.kind == PosVoteKind::VALVE;
+        return n;
+    };
+    PosVote esc = o.Unsigned(PosVoteKind::VALVE, H(0x82), 3);
+    o.now = 1011000;
+    BOOST_CHECK(PosRoundSignRecordSend(PosRoundOwnVoteSink(*o.e, o.s, esc, 0, 7, o.Parts(esc))));
+    BOOST_CHECK(o.trace == (std::vector<std::string>{"check", "sign", "record"}));
+    BOOST_CHECK_EQUAL(o.Escapes(), 1u);   // filed at once, not queued
+    BOOST_CHECK_EQUAL(escapes_sent(), 1u); // and relayed, before any polka
+    // The Qth prevote (member 2, two seats), then the drain.
+    o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 2), 8, true);
+    o.env.steady += 1100;
+    o.e->Tick();
+    BOOST_CHECK(o.e->PolkaHeld(o.f.height, o.f.parent, 0, 7));
+    BOOST_CHECK_EQUAL(escapes_sent(), 1u); // nothing of this node's left beside the polka
+}
+
+// KR197 H1: an own vote is reported sent only when filed or already held.
+// One the book drops (no committee for its parent), or a second own vote in a
+// filed slot (evidence), leaves nothing and is marked withheld.
+BOOST_AUTO_TEST_CASE(round_own_vote_sent_only_when_filed)
+{
+    OwnVote o;
+    o.now = 1007000;
+    PosVote stranger = o.Unsigned(PosVoteKind::PREVOTE, H(0x81), 3);
+    stranger.parent = H(0x47); // a parent this node holds no committee for
+    BOOST_CHECK(!PosRoundSignRecordSend(PosRoundOwnVoteSink(*o.e, o.s, stranger, 0, 7, o.Parts(stranger))));
+    BOOST_CHECK(o.trace == (std::vector<std::string>{"check", "sign", "record", "withheld"}));
+    BOOST_CHECK(o.env.sent.empty());
+    o.trace.clear();
+    o.now = 1011000;
+    PosVote a = o.Unsigned(PosVoteKind::VALVE, H(0x82), 3);
+    BOOST_CHECK(PosRoundSignRecordSend(PosRoundOwnVoteSink(*o.e, o.s, a, 0, 7, o.Parts(a))));
+    const size_t sent = o.env.sent.size();
+    o.trace.clear();
+    PosVote b = o.Unsigned(PosVoteKind::VALVE, H(0x85), 3); // the same slot, another block
+    BOOST_CHECK(!PosRoundSignRecordSend(PosRoundOwnVoteSink(*o.e, o.s, b, 0, 7, o.Parts(b))));
+    BOOST_CHECK(o.trace == (std::vector<std::string>{"check", "sign", "record", "withheld"}));
+    BOOST_CHECK_EQUAL(o.env.sent.size(), sent); // not relayed, nor the pair
+    o.trace.clear();
+    // The same vote again is already held: sent.
+    PosVote a2 = o.Unsigned(PosVoteKind::VALVE, H(0x82), 3);
+    BOOST_CHECK(PosRoundSignRecordSend(PosRoundOwnVoteSink(*o.e, o.s, a2, 0, 7, o.Parts(a2))));
+}
+
+// RV145 L1: the working parent moves while an escape at (h, p) is signed. The
+// polka check reads the escape's own (h, p); the book holds a committee only
+// for the working parent, so the escape at p is dropped, and a dropped own vote
+// is reported not sent (and so marked withheld) rather than sent.
+BOOST_AUTO_TEST_CASE(round_own_escape_after_the_tip_moved)
+{
+    OwnVote o;
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 1), 7, true) == V::FILED);
+    BOOST_CHECK(o.e->OnVote(o.f.Vote(PosVoteKind::PREVOTE, 0, H(0x81), 2), 7, true) == V::FILED); // 7: a polka at (h, p)
+    PosVote esc = o.f.Vote(PosVoteKind::VALVE, 0, H(0x82), 3);
+    // The working parent moves to another block at the same height.
+    o.env.Attach(H(0x42), o.f.height, o.f.committee);
+    o.e->FollowTip();
+    BOOST_REQUIRE(o.e->Working() && o.e->Working()->second == H(0x42));
+    BOOST_CHECK(!o.e->PolkaHeld(o.f.height, H(0x42), 0, 7));
+    const size_t sent = o.env.sent.size();
+    BOOST_CHECK(!o.e->OnOwnEscape(esc, 0, 7));
+    BOOST_CHECK_EQUAL(o.env.sent.size(), sent);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

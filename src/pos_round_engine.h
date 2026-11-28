@@ -161,8 +161,12 @@ public:
      *  `round` is held (§8), the check and the filing under one lock. False:
      *  a polka was there, and nothing was filed or sent. */
     bool OnOwnEscape(const PosVote& vote, uint32_t round, int quorum);
-    //! Whether some block holds `quorum` prevote seats in `round` (a polka).
-    bool PolkaHeld(uint32_t round, int quorum) const;
+    /** This node's own prevote or precommit, verified and filed at once, never
+     *  queued (KR197 H1). True only when it is filed (and relayed) or was
+     *  already held; false: nothing left. */
+    bool OnOwnVote(const PosVote& vote);
+    //! Whether some block holds `quorum` prevote seats in `round` at (height, parent) (a polka).
+    bool PolkaHeld(uint32_t height, const uint256& parent, uint32_t round, int quorum) const;
     //! The highest round this node has acted in at the working parent (§4).
     std::optional<uint32_t> HighestActed() const;
 
@@ -300,9 +304,10 @@ private:
     std::optional<PosRoundSchedule> m_schedule;
     std::optional<uint32_t> m_highest_acted; //!< at the working (height, parent), in this run
     std::optional<int64_t> m_entered_ms;     //!< when the working parent was attached
-    bool PolkaHeldLocked(uint32_t round, int quorum) const;
+    bool PolkaHeldLocked(uint32_t height, const uint256& parent, uint32_t round, int quorum) const;
     PosRoundBook::Verdict OnVoteLocked(const PosVote& vote, int64_t peer, bool known, int64_t addr,
-                                       std::vector<std::pair<PosVote, int64_t>>& relay, bool& source);
+                                       std::vector<std::pair<PosVote, int64_t>>& relay, bool& source, bool own = false);
+    bool OwnLocked(const PosVote& vote, std::vector<std::pair<PosVote, int64_t>>& relay);
     std::unique_ptr<PosRoundBook> m_book;
     PosNominationBook m_noms;
     //! Nominations waiting for the verification budget.

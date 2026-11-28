@@ -184,7 +184,8 @@ public:
      *  `now_ms` is a steady clock's. `addr` names the peer's address (-1:
      *  none), whose failures count against one share across its connections. */
     Verdict Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr = -1,
-                  std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin = std::nullopt, bool recent = false);
+                  std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin = std::nullopt, bool recent = false,
+                  bool own = false);
     /** The waiting votes discarded unverified since the last call (evicted for
      *  another's place, or gone with their peer), for their fetch's query. */
     std::vector<Waiting> TakeDiscarded();
@@ -260,7 +261,10 @@ private:
     static int64_t QueueKey(int64_t peer, int64_t addr) { return addr >= 0 ? addr : -(peer + 2); }
     bool GlobalSpent(int64_t now_ms);
     //! Steps 1 to 6; `spent` reports that the node's budget stopped it.
-    Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent, bool recent = false);
+    //! `own`: this node's own vote (KR197 H1), verified at once and never
+    //! queued: the verification budget is for what others send.
+    Verdict AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent, bool recent = false,
+                       bool own = false);
 
     View m_view;
     std::map<Slot, Filed> m_filed;

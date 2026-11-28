@@ -23,6 +23,7 @@
 
 #include <key.h>
 #include <primitives/block.h>
+#include <pos_round_engine.h>
 #include <pos_round_nominate.h>
 #include <pos_round_voter.h>
 #include <primitives/transaction.h>
@@ -185,6 +186,11 @@ class ProducerRoundEnv;
  *  the arm's releases holds; nullopt when the member may vote and lead.
  *  `parent_final`: the parent is immediately final here; `evidence`: it
  *  carries the escaping-stall evidence (both asked only when they decide). */
+/** The record parts of an own vote's sink from its signing gate (RV145 L2:
+ *  one function a case can drive): the check is the gate's, the record its
+ *  append, and a vote recorded but not sent gets the gate's withheld mark. */
+PosRoundOwnVoteParts PosRoundGateParts(PosSigningGate& gate, int height, uint32_t round, PosVoteKind kind);
+
 std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t now_ms, int64_t round_ms, bool anchoring,
                                               const std::function<bool()>& parent_final, const std::function<bool()>& evidence);
 

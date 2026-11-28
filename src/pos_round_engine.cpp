@@ -221,27 +221,50 @@ bool PosRoundEngine::OnOwnEscape(const PosVote& vote, uint32_t round, int quorum
         // §8 (KR193 H1): no escape signature while a polka of the current round
         // is held. Checked and filed under one lock, so no prevote admitted from
         // the network can complete a polka between the two.
-        if (PolkaHeldLocked(round, quorum)) return false;
-        bool source = false;
-        OnVoteLocked(vote, -1, true, -1, relay, source);
+        // At the escape's own (height, parent): the tip may have moved while
+        // it was signed (RV145 L1).
+        if (PolkaHeldLocked(vote.height, vote.parent, round, quorum)) return false;
+        if (!OwnLocked(vote, relay)) return false;
     }
     for (const auto& [vote_out, except] : relay) m_env.Broadcast(vote_out, except);
     return true;
 }
 
-bool PosRoundEngine::PolkaHeldLocked(uint32_t round, int quorum) const
+bool PosRoundEngine::OnOwnVote(const PosVote& vote)
 {
-    if (!m_parent) return false;
-    for (const PosVote& pv : m_book->Votes(m_parent->height + 1, m_parent->hash, round, PosVoteKind::PREVOTE)) {
-        if (m_book->Seats(m_parent->height + 1, m_parent->hash, round, PosVoteKind::PREVOTE, pv.block) >= quorum) return true;
+    std::vector<std::pair<PosVote, int64_t>> relay;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!OwnLocked(vote, relay)) return false;
+    }
+    for (const auto& [vote_out, except] : relay) m_env.Broadcast(vote_out, except);
+    return true;
+}
+
+bool PosRoundEngine::OwnLocked(const PosVote& vote, std::vector<std::pair<PosVote, int64_t>>& relay)
+{
+    // Filed inline, never queued for the budget (KR197 H1): a queued own vote
+    // would leave later, at a drain that checks no edge and no polka. Sent
+    // only when filed, or already held; anything else (dropped, a second vote
+    // in its slot) leaves nothing, as both callers broadcast `relay` only on
+    // true (a duplicate fills none), and the sink marks the record withheld.
+    bool source = false;
+    const PosRoundBook::Verdict v = OnVoteLocked(vote, -1, true, -1, relay, source, /*own=*/true);
+    return v == PosRoundBook::Verdict::FILED || v == PosRoundBook::Verdict::DUPLICATE;
+}
+
+bool PosRoundEngine::PolkaHeldLocked(uint32_t height, const uint256& parent, uint32_t round, int quorum) const
+{
+    for (const PosVote& pv : m_book->Votes(height, parent, round, PosVoteKind::PREVOTE)) {
+        if (m_book->Seats(height, parent, round, PosVoteKind::PREVOTE, pv.block) >= quorum) return true;
     }
     return false;
 }
 
-bool PosRoundEngine::PolkaHeld(uint32_t round, int quorum) const
+bool PosRoundEngine::PolkaHeld(uint32_t height, const uint256& parent, uint32_t round, int quorum) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return PolkaHeldLocked(round, quorum);
+    return PolkaHeldLocked(height, parent, round, quorum);
 }
 
 std::optional<uint32_t> PosRoundEngine::HighestActed() const
@@ -260,10 +283,10 @@ PosRoundVoteSink PosRoundOwnVoteSink(PosRoundEngine& engine, const PosRoundSched
     sink.record = parts.record;
     sink.withhold = parts.withhold;
     const PosVoteKind kind = vote.kind;
-    sink.still_due = [&engine, schedule, kind, round, quorum, clock = parts.clock] {
+    sink.still_due = [&engine, &vote, schedule, kind, round, quorum, clock = parts.clock] {
         // The edge, read again; for an escape signature, a polka of this
-        // round filed meanwhile (KR190 H2).
-        const bool polka = kind == PosVoteKind::VALVE && engine.PolkaHeld(round, quorum);
+        // round at its own (height, parent) filed meanwhile (KR190 H2).
+        const bool polka = kind == PosVoteKind::VALVE && engine.PolkaHeld(vote.height, vote.parent, round, quorum);
         return PosRoundVoteStillDue(schedule, kind, round, clock(), polka);
     };
     sink.send = [&engine, &vote, round, quorum, divert = parts.divert](const std::vector<unsigned char>& sig) {
@@ -273,8 +296,7 @@ PosRoundVoteSink PosRoundOwnVoteSink(PosRoundEngine& engine, const PosRoundSched
         // under the engine's lock: no prevote admitted from the network can
         // complete a polka between them (KR193 H1).
         if (vote.kind == PosVoteKind::VALVE) return engine.OnOwnEscape(vote, round, quorum);
-        engine.OnVote(vote, -1, true);
-        return true;
+        return engine.OnOwnVote(vote);
     };
     // §4: rounds never go back below a recorded prevote or precommit; an
     // escape signature has no round (KR188 H9; the sink calls it by kind).
@@ -283,7 +305,7 @@ PosRoundVoteSink PosRoundOwnVoteSink(PosRoundEngine& engine, const PosRoundSched
 }
 
 PosRoundBook::Verdict PosRoundEngine::OnVoteLocked(const PosVote& vote, int64_t peer, bool known, int64_t addr,
-                                                   std::vector<std::pair<PosVote, int64_t>>& relay, bool& source)
+                                                   std::vector<std::pair<PosVote, int64_t>>& relay, bool& source, bool own)
 {
     PosRoundBook::Verdict v;
     const int64_t now = m_env.SteadyMs();
@@ -299,7 +321,7 @@ PosRoundBook::Verdict PosRoundEngine::OnVoteLocked(const PosVote& vote, int64_t 
     }
     const auto lv = m_last_valid.find(peer);
     const bool recent = peer >= 0 && lv != m_last_valid.end() && now - lv->second <= BYPASS_MS;
-    v = m_book->Admit(vote, peer, known, fetched, now, addr, origin, recent);
+    v = m_book->Admit(vote, peer, known, fetched, now, addr, origin, recent, own);
     // A failure from a recent peer ends its bypass (its address is demoted
     // by the network layer on BAD_SIGNATURE).
     if (recent && (v == PosRoundBook::Verdict::BAD_SIGNATURE || v == PosRoundBook::Verdict::DISCONNECT)) m_last_valid.erase(peer);

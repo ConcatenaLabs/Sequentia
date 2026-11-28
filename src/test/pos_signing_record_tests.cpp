@@ -1616,4 +1616,20 @@ BOOST_AUTO_TEST_CASE(round_withheld_mark)
     BOOST_CHECK_EQUAL(marks, 1u);
 }
 
+// RV145 L2: the producer's record parts (PosRoundGateParts): the gate's check
+// and append, and a recorded vote not sent gets the gate's withheld mark.
+BOOST_AUTO_TEST_CASE(round_gate_parts_mark_a_withheld_vote)
+{
+    AnchoredChain anchored;
+    Fresh();
+    PosSigningGate gate(RoundVote(PosSignKind::PRECOMMIT, 150, 0x51, 0x61, 0xa1, 500, 1), 10000);
+    PosRoundOwnVoteParts parts = PosRoundGateParts(gate, 150, 1, PosVoteKind::PRECOMMIT);
+    BOOST_CHECK(parts.allowed());
+    BOOST_CHECK(parts.record());
+    BOOST_CHECK(PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 150, Hash32(0x51), 1));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 150, Hash32(0x51), 1, Hash32(0x61)));
+    parts.withhold();
+    BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 150, Hash32(0x51), 1, Hash32(0x61)));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

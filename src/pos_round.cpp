@@ -139,10 +139,11 @@ std::vector<PosRoundBook::Waiting> PosRoundBook::TakeDiscarded()
 }
 
 PosRoundBook::Verdict PosRoundBook::Admit(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr,
-                                          std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin, bool recent)
+                                          std::optional<std::tuple<uint32_t, uint256, uint32_t, uint8_t>> origin, bool recent,
+                                          bool own)
 {
     bool spent = false;
-    const Verdict v = AdmitInner(vote, peer, known, fetched, now_ms, addr, spent, recent);
+    const Verdict v = AdmitInner(vote, peer, known, fetched, now_ms, addr, spent, recent, own);
     if (!spent) return v;
     // A known peer's vote waits for the budget, within the bounds: per
     // connection, and per address across its connections.
@@ -215,7 +216,8 @@ std::vector<std::pair<PosRoundBook::Waiting, PosRoundBook::Verdict>> PosRoundBoo
     return out;
 }
 
-PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent, bool recent)
+PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer, bool known, bool fetched, int64_t now_ms, int64_t addr, bool& spent, bool recent,
+                                               bool own)
 {
     spent = false;
     // 1. Structure and size.
@@ -244,7 +246,7 @@ PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer
     if (filed != m_filed.end()) {
         if (filed->second.vote.SameSigned(vote)) return Verdict::DUPLICATE;
         if (m_evidence.count(slot)) return Verdict::DUPLICATE; // one pair, relayed once
-        if (!MayVerify(peer, addr, known, now_ms, cut, spent, recent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+        if (!own && !MayVerify(peer, addr, known, now_ms, cut, spent, recent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
         if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
             NoteFailure(peer, addr, known, now_ms);
             return known ? Verdict::BAD_SIGNATURE : Verdict::DISCONNECT;
@@ -254,8 +256,8 @@ PosRoundBook::Verdict PosRoundBook::AdmitInner(const PosVote& vote, int64_t peer
         m_evidence_by_id.emplace(id, slot);
         return Verdict::EVIDENCE;
     }
-    // 6. Verify, then file.
-    if (!MayVerify(peer, addr, known, now_ms, cut, spent, recent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
+    // 6. Verify, then file (an own vote at once, whatever the budget).
+    if (!own && !MayVerify(peer, addr, known, now_ms, cut, spent, recent)) return cut ? Verdict::DISCONNECT : Verdict::DROP;
     if (!BlsVerifyIn(vote.Domain(), key, msg, vote.sig)) {
         NoteFailure(peer, addr, known, now_ms);
         return known ? Verdict::BAD_SIGNATURE : Verdict::DISCONNECT;
