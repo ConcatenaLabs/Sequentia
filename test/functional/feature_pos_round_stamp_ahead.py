@@ -18,7 +18,6 @@ when they propose), within consensus's two-hour limit. Eight heights.
     ahead of its clock, so such a block is never certified, and each height
     starts on time.
 """
-import re
 import time
 
 import feature_pos_round_second_certificate as sc
@@ -38,14 +37,11 @@ class PosRoundStampAheadTest(sc.PosRoundSecondCertificateTest):
         return args + (["-posbyzantinestampfloor=%d" % AHEAD] if i in (5, 6) else [])
 
     def proposed_ahead(self, heights):
-        """The heights at which member 5 or 6 gossiped a proposal stamped AHEAD s past the floor."""
-        out = set()
-        for i in (5, 6):
-            with open(self.nodes[i].debug_log_path, encoding="utf-8") as f:
-                for m in re.finditer(r"BYZANTINE stamping proposal at height (\d+)", f.read()):
-                    if int(m.group(1)) in heights:
-                        out.add(int(m.group(1)))
-        return out
+        """The heights at which a proposal stamped at least AHEAD - 30 s past the clock crossed the tap
+        (KR197 L3: what left a node, not what its log said it was about to send)."""
+        with self.tap.lock:
+            seen = list(self.tap.proposal_seen.values())
+        return {h for h, stamp, when in seen if h in heights and stamp - when >= AHEAD - 30}
 
     def run_test(self):
         m1 = self.nodes[1]

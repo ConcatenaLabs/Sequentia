@@ -83,7 +83,7 @@ def push(b):
 
 
 def parse_header(h):
-    out = {"height": struct.unpack_from("<I", h, 72)[0]}
+    out = {"height": struct.unpack_from("<I", h, 72)[0], "time": struct.unpack_from("<I", h, 68)[0]}
     n, o = read_compact(h, 112)
     out["challenge"] = h[o:o + n]
     o += n
@@ -156,6 +156,7 @@ class Tap:
         self.release = False
         self.sigs = {}          # block hash -> {signer: payload}
         self.proposals = {}     # block hash -> (height, unsigned header, leader sig, body)
+        self.proposal_seen = {}  # block hash -> (height, stamp, when the tap first saw it cross)
         self.held = 0
 
     def proposal(self, payload, is_compact):
@@ -173,6 +174,10 @@ class Tap:
         sig = sol[1:1 + sol[0]] if sol and sol[0] < 76 else b""
         with self.lock:
             self.proposals.setdefault(block_hash, (h["height"], payload[:unsigned_end], sig, body))
+            self.proposal_seen.setdefault(block_hash, (h["height"], h["time"], time.time()))
+
+    def frame(self, cmd, payload):
+        """Every frame the tap forwards (for a test that counts what crossed)."""
 
     def signature(self, payload):
         """True when the frame goes on."""
@@ -280,6 +285,7 @@ class Link:
                     cmd = frame[4:16].rstrip(b"\0")
                     payload = frame[24:]
                     go = True
+                    self.tap.frame(cmd, payload)
                     if cmd == b"posproposal":
                         self.tap.proposal(payload, False)
                     elif cmd == b"poscmpctprop":

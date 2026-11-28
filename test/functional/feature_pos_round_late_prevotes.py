@@ -50,6 +50,7 @@ class PosRoundLatePrevotesTest(sc.PosRoundSecondCertificateTest):
         b = m1.getblockhash(h)
         w = m1.getblock(b)["signblock_witness_asm"].split()
         self.log.info("  height %d: %s %.0f s after the condition (escape form: %s)" % (h, b[:16], took, w[1] == "86"))
+        assert sc.certificate_round(m1.getblockheader(b, False)) == "escape", "height %d was not an escape block" % h
         assert took <= 220, "the escape took %.0f s" % took
         for link in self.links:
             link.close()

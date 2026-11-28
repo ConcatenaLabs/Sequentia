@@ -14,16 +14,36 @@ heights is certified in round 0 or 1, on time. Today's engine has no rounds to
 skip, so this run has no legacy side.
 """
 import re
+import struct
 import time
 
 import feature_pos_round_second_certificate as sc
 
 HEIGHTS = 6
+FLOOD = 20
+
+
+class FloodCountingTap(sc.Tap):
+    """Counts, per height, the rounds of the prevotes that crossed it."""
+
+    def __init__(self, rounds):
+        super().__init__(rounds)
+        self.prevote_rounds = {}  # height -> {round}
+
+    def frame(self, cmd, payload):
+        if cmd == b"posprevote" and len(payload) >= 40:
+            height, = struct.unpack_from("<I", payload, 0)
+            rnd, = struct.unpack_from("<I", payload, 36)
+            with self.lock:
+                self.prevote_rounds.setdefault(height, set()).add(rnd)
 
 
 class PosRoundFutureFloodTest(sc.PosRoundSecondCertificateTest):
     def set_test_params(self):
         super().set_test_params()
+
+    def make_tap(self, rounds):
+        return FloodCountingTap(rounds)
 
     def weight_of(self, i):
         return 2 if i == 6 else 1
@@ -46,9 +66,15 @@ class PosRoundFutureFloodTest(sc.PosRoundSecondCertificateTest):
                     rounds.setdefault(int(m.group(2)), int(m.group(3)))
         self.log.info("Heights %d-%d certified in %.0f s; certificate rounds: %s"
                       % (start + 1, start + HEIGHTS, took, {h: rounds.get(h) for h in range(start + 1, start + HEIGHTS + 1)}))
+        with self.tap.lock:
+            crossed = {h: sorted(r for r in self.tap.prevote_rounds.get(h, set()) if r >= 2) for h in range(start + 1, start + HEIGHTS + 1)}
+        self.log.info("Prevotes for rounds 2 and later that crossed the tap, per height: %s" % {h: len(r) for h, r in crossed.items()})
         for h in range(start + 1, start + HEIGHTS + 1):
             assert m1.getblockheader(m1.getblockhash(h))["poscertified"], h
             assert rounds.get(h) is not None and rounds[h] <= 1, (h, rounds.get(h))
+            # Every height certified in round 0 or 1, so a prevote of round 2
+            # or later is the flood's: at least FLOOD rounds of it went out.
+            assert len(crossed[h]) >= FLOOD, "the flood did not cross at height %d: rounds %s" % (h, crossed[h])
         self.log.info("Every height certified in round 0 or 1 under the flood")
         for link in self.links:
             link.close()

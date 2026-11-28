@@ -66,7 +66,8 @@ class PosRoundEscapeFarPairTest(sc.PosRoundSecondCertificateTest):
         ahead = hdr["time"] - now
         self.log.info("  the escape block %s at %d: stamped %+.0f s from the clock when it connected (certified %s)"
                       % (esc[:16], h, ahead, hdr["poscertified"]))
-        assert ahead <= 30, "an escape block stamped %.0f s ahead connected at height %d" % (ahead, h)
+        assert sc.certificate_round(m1.getblockheader(esc, False)) == "escape", "height %d did not escape" % h
+        assert ahead <= 5, "an escape block stamped %.0f s ahead connected at height %d" % (ahead, h)
         self.log.info("The escape block at %d is stamped on time" % h)
         for link in self.links:
             link.close()
