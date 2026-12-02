@@ -27,11 +27,9 @@
  * descriptor for, so the generic signing path never sees it, and signmessage is
  * ECDSA over a prefixed string rather than BIP340 over a taproot sighash.
  *
- * The important difference from signsupervisionhash is that this one does not
- * take the server's word for what it is signing. A supervision sighash is a bare
- * tagged hash with no transaction behind it, so that RPC can only sign the 32
- * bytes it is handed. Here there IS a transaction, so the node recomputes the
- * sighash from it and refuses unless the two agree -- which means a signature
+ * Like signsupervisionhash, this one does not take anybody's word for what it is
+ * signing. There IS a transaction here, so the node recomputes the sighash from
+ * it and refuses unless the two agree -- which means a signature
  * made here can authorise nothing but the exact transaction the caller passed
  * in, whatever the server claimed about it. It further checks, through the
  * control block, that the input really is an output committing to a leaf this
@@ -247,7 +245,7 @@ RPCHelpMan signopenamptransfer()
 
             // The point of the whole RPC: the server's word is checked, not taken.
             // The bytes are compared in the order the server hands them out (HexStr,
-            // not GetHex), which is the convention signsupervisionhash uses too.
+            // not GetHex), which is the convention the supervision RPCs use too.
             if (!std::equal(claimed.begin(), claimed.end(), sighash.begin())) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
                     "input %d: the policy server asked for sighash %s but this transaction's is %s. "

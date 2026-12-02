@@ -56,6 +56,9 @@ class PosTemplatePoisonTest(BitcoinTestFramework):
             "-con_pos=1",
             # Records here are funded from OP_TRUE coins, which the audit hardening
             # rejects (feature_pos_hardening covers it); this test is about other rules.
+            # Registers a staker with a hand-built output and no authorization, the
+            # form below -posstakeauthheight (feature_pos_stake_bls_auth covers the rule).
+            "-posstakeauthheight=0",
             "-poshardeningheight=0", "-posvrf=1", "-posbls=1", "-pospubliccommittee=1", "-poscommitteesize=4",
             "-posslotinterval=1", "-con_max_block_sig_size=8000", "-posunbonding=%d" % UNBONDING,
             "-pospayoutnotice=%d" % NOTICE,

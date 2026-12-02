@@ -236,6 +236,23 @@ static const uint32_t DEFAULT_POS_PAYOUT_NOTICE = 2880; // ~1 day at 30s slots
 /** Basis-point denominator for a LOTTERY operator commission. */
 static const uint32_t POS_COMMISSION_DENOM = 10000;
 
+//! A staker's registering outputs: creation height -> (BLS key, output count).
+using PosBlsByHeight = std::map<int, std::pair<std::vector<unsigned char>, uint32_t>>;
+
+//! How many blocks a stake statement the wallet signs stays valid, counted from
+//! the next block: long enough to outlast an ordinary wait in the mempool, and
+//! no longer than that needs. A chain stall does not use it up, since it counts
+//! blocks. -posauthexpiry overrides it.
+static const int DEFAULT_POS_AUTH_EXPIRY_BLOCKS = 144;
+//! The window of a statement signed for a transaction another party assembles
+//! (getblsauthorization, getrecordauthorization): such a statement may be bound
+//! to a coin its signer does not control, so nothing it does later voids it, and
+//! it stays valid until this runs out, even after a later registration. Enough
+//! for the transaction to be broadcast and a few blocks to be missed, and no more.
+static const int DEFAULT_POS_THIRD_PARTY_AUTH_EXPIRY_BLOCKS = 12;
+//! The longest window a node will sign for on request.
+static const int MAX_POS_AUTH_EXPIRY_BLOCKS = 10080;
+
 class StakeRegistry
 {
 private:
@@ -254,14 +271,16 @@ private:
     //! last staking output is spent), so it is reorg-safe by construction. The
     //! config layer takes precedence when both are present.
     std::map<CPubKey, std::vector<unsigned char>> m_bls GUARDED_BY(m_mutex);
-    std::map<CPubKey, std::vector<unsigned char>> m_bls_utxo GUARDED_BY(m_mutex);
-    //! How many unspent staking outputs of each staker carry its BLS key. The
-    //! key stays registered while any of them exists: a staker may hold
-    //! BLS-less outputs beside registered ones (the registration is added by
-    //! funding one more output), and losing the registered output to a spend
-    //! or a reorg must drop the key even though weight remains, exactly as a
-    //! restart's rebuild from the UTXO set would.
-    std::map<CPubKey, uint32_t> m_bls_utxo_outputs GUARDED_BY(m_mutex);
+    //! Each staker's unspent registering outputs, by creation height: the key
+    //! they carry and how many there are. The key in force is the one at the
+    //! greatest height, so a newer authorized registration replaces an older
+    //! one while both are unspent. One block holds one key per staker (a
+    //! consensus rule), so a height has one key and the choice is a pure
+    //! function of the UTXO set. A staker may hold BLS-less outputs beside
+    //! registered ones, and losing the registered output to a spend or a reorg
+    //! drops its entry even though weight remains, exactly as a restart's
+    //! rebuild from the UTXO set would.
+    std::map<CPubKey, PosBlsByHeight> m_bls_utxo GUARDED_BY(m_mutex);
     //! SEQUENTIA delegation: controller pubkey -> the signer that produces blocks
     //! with the controller's weight. Derived from unspent delegation-record
     //! outputs (BuildDelegationScript), so it is a pure function of the UTXO set,
@@ -370,7 +389,6 @@ public:
         m_utxo.clear();
         m_bls.clear();
         m_bls_utxo.clear();
-        m_bls_utxo_outputs.clear();
         m_deleg_utxo.clear();
         m_payout_utxo.clear();
         m_utxo_tranches.clear();
@@ -392,15 +410,39 @@ public:
         TouchElectionLocked();
         m_bls[pubkey] = bls_pubkey;
     }
-    //! A staker's registered BLS public key (config layer preferred, else UTXO
-    //! layer), or an empty vector if none.
+    //! A staker's registered BLS public key (config layer preferred, else its
+    //! newest registering output), or an empty vector if none. This holds at
+    //! every height: below pos_stake_auth_height a block may not give a staker
+    //! a second key (bad-stake-bls-conflict), so there the newest key is the
+    //! only one, exactly as a node without the rule resolves it.
     std::vector<unsigned char> GetBls(const CPubKey& pubkey) const
     {
         LOCK(m_mutex);
         auto it = m_bls.find(pubkey);
         if (it != m_bls.end()) return it->second;
         auto it2 = m_bls_utxo.find(pubkey);
-        return it2 == m_bls_utxo.end() ? std::vector<unsigned char>() : it2->second;
+        return it2 == m_bls_utxo.end() ? std::vector<unsigned char>() : it2->second.rbegin()->second.first;
+    }
+    //! The staker's configured BLS key, or an empty vector. A configured key is
+    //! the operator's and no output replaces it.
+    std::vector<unsigned char> GetConfigBls(const CPubKey& pubkey) const
+    {
+        LOCK(m_mutex);
+        auto it = m_bls.find(pubkey);
+        return it == m_bls.end() ? std::vector<unsigned char>() : it->second;
+    }
+    //! The UTXO-layer key that would be in force if `spent` (creation height ->
+    //! number of registering outputs) were spent; empty if none would remain.
+    std::vector<unsigned char> GetBlsWithout(const CPubKey& pubkey, const std::map<int, uint32_t>& spent) const
+    {
+        LOCK(m_mutex);
+        auto it = m_bls_utxo.find(pubkey);
+        if (it == m_bls_utxo.end()) return {};
+        for (auto h = it->second.rbegin(); h != it->second.rend(); ++h) {
+            auto s = spent.find(h->first);
+            if (s == spent.end() || s->second < h->second.second) return h->second.first;
+        }
+        return {};
     }
     bool HasBls(const CPubKey& pubkey) const
     {
@@ -416,17 +458,16 @@ public:
                       std::map<CPubKey, std::map<int, uint64_t>>&& utxo_tranches = {},
                       std::map<CPubKey, int>&& deleg_height = {},
                       std::map<CPubKey, std::map<COutPoint, PosPotRef>>&& pot_utxo = {},
-                      std::map<CPubKey, uint32_t>&& bls_utxo_outputs = {})
+                      std::map<CPubKey, PosBlsByHeight>&& bls_by_height = {})
     {
         LOCK(m_mutex);
         TouchElectionLocked();
         m_utxo = std::move(utxo);
-        m_bls_utxo = std::move(bls_utxo);
-        // A caller that supplies registrations without counting the outputs
-        // behind them (the unit tests) means one output each.
-        m_bls_utxo_outputs = std::move(bls_utxo_outputs);
-        if (m_bls_utxo_outputs.empty()) {
-            for (const auto& e : m_bls_utxo) m_bls_utxo_outputs[e.first] = 1;
+        m_bls_utxo = std::move(bls_by_height);
+        // A caller that supplies keys without the outputs behind them (the unit
+        // tests) means one output each, of the genesis era.
+        if (m_bls_utxo.empty()) {
+            for (const auto& e : bls_utxo) m_bls_utxo[e.first][0] = {e.second, 1};
         }
         m_deleg_utxo = std::move(deleg_utxo);
         m_payout_utxo = std::move(payout_utxo);
@@ -441,8 +482,9 @@ public:
         }
     }
     //! A staking output entered the UTXO set. A non-empty bls_pubkey registers
-    //! (or re-affirms) the staker's UTXO-layer committee BLS key; ConnectBlock
-    //! has verified its PoP and that it does not conflict with an existing key.
+    //! (or re-affirms) the staker's UTXO-layer committee BLS key at this height;
+    //! ConnectBlock has verified its PoP and, where the rule is active, its
+    //! authorization by the staking key.
     void AddUtxoStake(const CPubKey& pubkey, uint64_t amount,
                       const std::vector<unsigned char>& bls_pubkey = {}, int height = 0)
     {
@@ -451,15 +493,16 @@ public:
         m_utxo[pubkey] += amount;
         m_utxo_tranches[pubkey][height] += amount;
         if (!bls_pubkey.empty()) {
-            m_bls_utxo[pubkey] = bls_pubkey;
-            ++m_bls_utxo_outputs[pubkey];
+            auto& entry = m_bls_utxo[pubkey][height];
+            entry.first = bls_pubkey;
+            ++entry.second;
         }
     }
     //! A staking output left the UTXO set (spent, or its creation reverted).
-    //! `carried_bls` says whether that output registered the staker's BLS key:
-    //! the key stays while any registered output remains and goes with the last
-    //! one, so the registry keeps matching a rebuild from the UTXO set. It also
-    //! goes when the staker's last output of any kind is gone.
+    //! `carried_bls` says whether that output registered a BLS key, at creation
+    //! height `height`: its entry goes with the last output of that height, so
+    //! the registry keeps matching a rebuild from the UTXO set. Every entry goes
+    //! when the staker's last output of any kind is gone.
     void SubUtxoStake(const CPubKey& pubkey, uint64_t amount, int height = 0, bool carried_bls = false)
     {
         LOCK(m_mutex);
@@ -486,16 +529,16 @@ public:
             if (tit->second.empty()) m_utxo_tranches.erase(tit);
         }
         if (carried_bls) {
-            auto cit = m_bls_utxo_outputs.find(pubkey);
-            if (cit != m_bls_utxo_outputs.end() && --cit->second == 0) {
-                m_bls_utxo_outputs.erase(cit);
-                m_bls_utxo.erase(pubkey);
+            auto cit = m_bls_utxo.find(pubkey);
+            if (cit != m_bls_utxo.end()) {
+                auto hit = cit->second.find(height);
+                if (hit != cit->second.end() && --hit->second.second == 0) cit->second.erase(hit);
+                if (cit->second.empty()) m_bls_utxo.erase(cit);
             }
         }
         if (it->second == 0) {
             m_utxo.erase(it);
             m_bls_utxo.erase(pubkey);
-            m_bls_utxo_outputs.erase(pubkey);
         }
     }
 
@@ -1449,8 +1492,8 @@ std::optional<std::pair<CPubKey, CPubKey>> ParseDelegationScript(const CScript& 
  *  output, or a delegation or payout record it controls. From
  *  pos_hardening_height a delegation record may only be created by a
  *  transaction that spends such a coin of its controller, and a payout record
- *  by one that spends such a coin of its signer: both records direct what the
- *  key's stake earns or decides, and anyone could otherwise create them. */
+ *  by one that spends such a coin of its signer. From pos_stake_auth_height the
+ *  record also needs the key's own statement (PosRecordAuthHash). */
 bool PosTxSpendsKey(const CPubKey& key, const std::vector<Coin>& spent);
 
 /** The (controller, signer) a txout registers, or nullopt if it is not a
@@ -1490,6 +1533,109 @@ std::optional<std::pair<CPubKey, uint32_t>> ParseStakeScript(const CScript& scri
  *  library and rejects a block whose new staking output has an invalid PoP. */
 std::optional<std::pair<std::vector<unsigned char>, std::vector<unsigned char>>>
 ParseStakeBlsRegistration(const CScript& script);
+
+/** A key's signed statement, as carried in an authorization output: the last
+ *  block height it is valid in, and its BIP340 signature. */
+struct PosAuthStatement {
+    uint32_t expiry{0};
+    std::vector<unsigned char> sig;
+};
+//! A transaction's statements of one kind, by the output each names.
+using PosAuthMap = std::map<uint32_t, PosAuthStatement>;
+
+//! Why a statement does or does not authorize an output at a height.
+enum class PosAuthCheck { VALID, INVALID, EXPIRED };
+
+/** The staking key's authorization of a BLS registration, carried beside the
+ *  staking output in the same transaction (the staking script and its spend
+ *  path do not change):
+ *      OP_RETURN <"SEQBLS"> <stake_vout> <expiry_height> <BIP340 signature(64)>
+ *  From Consensus::Params::pos_stake_auth_height every registering output needs
+ *  exactly one, naming its index, in a block at or below its expiry height. */
+CScript BuildStakeAuthScript(uint32_t stake_vout, uint32_t expiry, const std::vector<unsigned char>& sig);
+
+/** The statement of a canonical authorization output with the output it names,
+ *  or nullopt. */
+std::optional<std::pair<uint32_t, PosAuthStatement>> ParseStakeAuthScript(const CScript& script);
+
+/** What the staking key signs: a tagged hash of the chain's genesis hash, the
+ *  SHA256 of the registering output's whole script, the outpoint of the
+ *  transaction's first input and the expiry height. The script holds the
+ *  staking key, the BLS key and its proof, the unbonding delay and any vesting
+ *  lock, so the output it authorizes is exactly the one the key named, lock and
+ *  delay included. The outpoint can be spent once, so an authorization serves
+ *  one transaction; the expiry bounds when one that was never mined can first
+ *  be mined, since its signer may not control that outpoint; the genesis hash
+ *  keeps it on its own chain; the tag keeps it apart from every transaction
+ *  signature. It is a statement about one output, separate from any signature
+ *  on the transaction. */
+uint256 PosStakeAuthHash(const uint256& genesis_hash, const CScript& stake_script, const COutPoint& first_input,
+                         uint32_t expiry);
+
+/** Sign PosStakeAuthHash with the staking key. */
+bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const CScript& stake_script,
+                      const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig);
+
+/** The authorization outputs of `tx` by the output each names, or nullopt if
+ *  two name the same output. */
+std::optional<PosAuthMap> PosStakeAuths(const CTransaction& tx);
+
+/** Whether the registering output `stake_vout` of `tx` is authorized by its
+ *  staking key in a block at `height`. A coinbase never is: it has no outpoint
+ *  to bind to. EXPIRED is reported only for a statement whose signature holds. */
+PosAuthCheck PosVerifyStakeAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t stake_vout,
+                                const ParsedStake& stake, const uint256& genesis_hash, int height);
+
+/** The authorizing key's statement for a delegation or payout record, carried
+ *  beside the record in the same transaction:
+ *      OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <BIP340 signature(64)>
+ *  From Consensus::Params::pos_stake_auth_height every record a transaction
+ *  creates needs exactly one, by the record's controller (delegation) or signer
+ *  (payout), in a block at or below its expiry height, and must be an explicit
+ *  output, so that its key can always spend it. */
+CScript BuildRecordAuthScript(uint32_t record_vout, uint32_t expiry, const std::vector<unsigned char>& sig);
+
+/** The statement of a canonical record authorization with the output it names,
+ *  or nullopt. */
+std::optional<std::pair<uint32_t, PosAuthStatement>> ParseRecordAuthScript(const CScript& script);
+
+/** What the record's key signs: a tagged hash of the chain's genesis hash, the
+ *  SHA256 of the record's whole script (so everything the record says), the
+ *  outpoint of the transaction's first input, which can be spent once, and the
+ *  expiry height. It is a statement about one record, separate from any
+ *  signature on the transaction. */
+uint256 PosRecordAuthHash(const uint256& genesis_hash, const CScript& record, const COutPoint& first_input,
+                          uint32_t expiry);
+
+/** Sign PosRecordAuthHash with the record's key. */
+bool PosSignRecordAuth(const CKey& key, const uint256& genesis_hash, const CScript& record,
+                       const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig);
+
+/** The record authorizations of `tx` by the output each names, or nullopt if
+ *  two name the same output. */
+std::optional<PosAuthMap> PosRecordAuths(const CTransaction& tx);
+
+/** Whether output `record_vout` of `tx` carries `key`'s statement for a block at
+ *  `height`. A coinbase never does: it has no outpoint to bind to. EXPIRED is
+ *  reported only for a statement whose signature holds. */
+PosAuthCheck PosVerifyRecordAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t record_vout,
+                                 const CPubKey& key, const uint256& genesis_hash, int height);
+
+/** Carry the stake statements of `old_tx` into its unsigned replacement `mtx`,
+ *  for a block at `next_height`. Takes no key, so it never signs: every
+ *  statement keeps its signature and expiry, and only the output index, which is
+ *  outside the signed message, follows its output. It needs the statement to
+ *  verify and be unexpired, the same first input (moved back to the front if the
+ *  rebuild shuffled it), and the same output, with outputs that are equal told
+ *  apart by their order. Returns why it cannot, leaving `mtx` as it was. */
+std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CMutableTransaction& mtx,
+                                                  const uint256& genesis_hash, int next_height);
+
+/** Whether `tx` creates a registration or record whose own statement has expired
+ *  by `height`, so it cannot be mined unless the chain reorganizes back below the
+ *  statement's expiry height. A statement naming anything else is an inert data
+ *  output and does not count. */
+bool PosTxAuthExpired(const CTransaction& tx, int height, const Consensus::Params& params);
 
 /** The wall-clock lock duration (seconds) a staking CSV value enforces:
  *  time-based CSV in 512-second units, height-based CSV times the slot
