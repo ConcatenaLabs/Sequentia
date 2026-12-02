@@ -341,6 +341,10 @@ void IdleStakeTests::thirdCountsTheStakeBeingAdded()
     // 300 + 30 of 1,030 is under a third; 300 + 51 of 1,051 is over it.
     QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 30, false).pools.size(), 1);
     QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 51, false).pools.size(), 0);
+    // 300 + 40 is a third of 1,020 or more only if the stake is left out of the
+    // total; counted in once, 340 of 1,040 is under it.
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 40, false).pools.size(), 1);
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 40, true).pools.size(), 0);
     // And the stake changes nothing for a small pool.
     const UniValue small = Parse(Board(PoolJson(POOL_2, 100, SPLIT5, 4), 1000));
     QCOMPARE((int)IdleStake::PoolsToOffer(small, {}, 10, 200, true).pools.size(), 1);
