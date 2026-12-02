@@ -130,6 +130,7 @@ BITCOIN_QT_H = \
   qt/coincontroldialog.h \
   qt/coincontroltreewidget.h \
   qt/collapsiblesection.h \
+  qt/idlestake.h \
   qt/createwalletdialog.h \
   qt/csvmodelwriter.h \
   qt/editaddressdialog.h \
@@ -252,6 +253,7 @@ BITCOIN_QT_BASE_CPP = \
   qt/bitcoinunits.cpp \
   qt/clientmodel.cpp \
   qt/collapsiblesection.cpp \
+  qt/idlestake.cpp \
   qt/csvmodelwriter.cpp \
   qt/guiutil.cpp \
   qt/initexecutor.cpp \

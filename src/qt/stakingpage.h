@@ -7,6 +7,8 @@
 
 #include <QWidget>
 
+#include <qt/idlestake.h>
+
 #include <univalue.h>
 
 #include <map>
@@ -316,6 +318,42 @@ private:
     bool m_refresh_pending{false};   //!< a deferred refresh is already queued
     int m_last_refresh_blocks{-1};   //!< tip height at the last completed refresh
     qint64 m_last_refresh_ms{0};     //!< wall-clock ms of the last completed refresh
+
+    // --- The idle-stake question (Sequentia #446) ---
+    //! A stake this wallet can sign for, that counts, and that nothing produces
+    //! blocks with, earns nothing: the page asks its owner once what to do with
+    //! it, when the page opens and once at start-up. It never acts without a
+    //! click, and remembers only an answer that completed or "Not now"
+    //! (IdleStake::Remember, per wallet and per staker key).
+    //! The node is synced and the wallet is not rescanning: only then is a
+    //! reading of the stake state worth asking from.
+    bool canReadStakeState() const;
+    //! Read the four answers the rules need, fresh, and apply IdleStake::FindIdle.
+    //! `ok` is false when any read failed: then nothing is asked.
+    IdleStake::Reading readIdleStakes();
+    //! Ask about every idle stake not answered before, one question each.
+    void askAboutIdleStakes();
+    //! The question about one stake; `index` of `count` when several are asked.
+    void askAboutIdleStake(const IdleStake::Stake& stake, int index, int count);
+    //! The start-up question: once per start, as soon as the state can be read.
+    void tryStartupIdleQuestion();
+    //! Re-read the one stake at the moment an answer is clicked. Returns false
+    //! (with the reason in `why`) when it is no longer idle or cannot be read.
+    bool stillIdle(const std::string& pubkey, IdleStake::Stake& fresh, QString& why);
+    //! The three answers. Each asks one confirmation, then uses the page's own
+    //! RPC for it. True only when the action went out; `msg` says what happened.
+    bool idleDelegate(const IdleStake::Stake& stake, const std::string& signer, QString& msg);
+    bool idleSignYourself(const IdleStake::Stake& stake, QString& msg);
+    bool idleWithdraw(const IdleStake::Stake& stake, QString& msg);
+    //! The pools the question may offer, read fresh.
+    std::vector<IdleStake::Pool> poolsToOffer(bool& ok);
+    //! What setting this stake up to sign adds to it: the smallest output that relays.
+    int64_t signRegistrationAtoms(const std::string& pubkey) const;
+    QString describePayout(const IdleStake::Pool& pool) const;
+    QString walletName() const;
+    bool m_idle_asking{false};        //!< a question is on screen
+    bool m_startup_ask_pending{false};//!< the start-up question has not been asked yet
+    std::set<std::string> m_idle_keys;//!< idle stakes at the last refresh, for the pool card's line
 };
 
 #endif // BITCOIN_QT_STAKINGPAGE_H
