@@ -328,3 +328,51 @@ void IdleStakeTests::lockLengthReadsInBitcoinBlocks()
     QCOMPARE(IdleStake::ApproxWait(144, true), QStringLiteral("about 24 hours"));
     QCOMPARE(IdleStake::ApproxWait(5, false), QStringLiteral("about 5 minutes"));
 }
+
+void IdleStakeTests::thirdCountsTheStakeBeingAdded()
+{
+    // A pool at 300 of 1,000: under a third alone; with a stake of 60 already in
+    // the network's total it would hold 360 of 1,000, over a third.
+    const UniValue board = Parse(Board(PoolJson(POOL_1, 300, SPLIT5, 4), 1000));
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10).pools.size(), 1);
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 30, true).pools.size(), 1);     // 330 of 1,000
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 34, true).pools.size(), 0);     // 334 of 1,000
+    // A stake the total does not count yet (below the minimum) joins the total too:
+    // 300 + 30 of 1,030 is under a third; 300 + 51 of 1,051 is over it.
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 30, false).pools.size(), 1);
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {}, 10, 51, false).pools.size(), 0);
+    // And the stake changes nothing for a small pool.
+    const UniValue small = Parse(Board(PoolJson(POOL_2, 100, SPLIT5, 4), 1000));
+    QCOMPARE((int)IdleStake::PoolsToOffer(small, {}, 10, 200, true).pools.size(), 1);
+}
+
+void IdleStakeTests::durationsReadInDaysOrWeeks()
+{
+    // The testnet's minimum time lock: 2,532 units of 512 seconds.
+    QCOMPARE(IdleStake::ApproxDuration(2532LL * 512), QStringLiteral("about 15 days"));
+    // Its minimum height lock lasts 43,200 one-minute blocks.
+    QCOMPARE(IdleStake::ApproxDuration(43200LL * 60), QStringLiteral("about 30 days"));
+    QCOMPARE(IdleStake::ApproxDuration(14LL * 86400), QStringLiteral("about two weeks"));
+    QCOMPARE(IdleStake::ApproxDuration(2LL * 3600), QStringLiteral("about 2 hours"));
+}
+
+void IdleStakeTests::seatNobodySignsWithIsFound()
+{
+    // A key with a signing key in force and enough stake, not among the
+    // producer's keys: settled (not idle), and unstarted.
+    const auto r = Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K, BLS) + "}", "[]", true,
+                        true, {});
+    QCOMPARE((int)r.idle.size(), 0);
+    QCOMPARE((int)r.unstarted.size(), 1);
+    // Produced with: not unstarted.
+    QCOMPARE((int)Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K, BLS) + "}", "[]", true,
+                       true, {KEY_A}).unstarted.size(), 0);
+    // Below the minimum: it could not sign anyway.
+    const int64_t small = 1000LL * 100000000LL;
+    QCOMPARE((int)Find("[" + Utxo(KEY_A, "1000", true) + "]", "{" + Controller(KEY_A, small, BLS) + "}").unstarted.size(), 0);
+    // Delegated: the pool signs.
+    QCOMPARE((int)Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K, BLS, true) + "}").unstarted.size(), 0);
+    // Off the public committee there is no such seat.
+    QCOMPARE((int)Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K, BLS) + "}", "[]", true,
+                       false, {}).unstarted.size(), 0);
+}

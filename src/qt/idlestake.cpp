@@ -96,6 +96,8 @@ Reading FindIdle(const UniValue& stake_utxos, const UniValue& controllers, const
         // producer holds the key (elsewhere).
         if (public_committee ? !c["blspubkey"].getValStr().empty() : producing.count(pubkey) > 0) {
             reading.settled.insert(pubkey);
+            const bool eligible = min_stake == 0 || (uint64_t)weight >= min_stake;
+            if (public_committee && eligible && !producing.count(pubkey)) reading.unstarted.insert(pubkey);
             continue;
         }
         Stake s;
@@ -113,7 +115,8 @@ Reading FindIdle(const UniValue& stake_utxos, const UniValue& controllers, const
     return reading;
 }
 
-Offer PoolsToOffer(const UniValue& listpools, const std::set<std::string>& exclude, size_t max)
+Offer PoolsToOffer(const UniValue& listpools, const std::set<std::string>& exclude, size_t max,
+                   int64_t stake, bool stake_counted)
 {
     Offer offer;
     if (!listpools.isObject() || !listpools["pools"].isArray()) return offer;
@@ -141,8 +144,10 @@ Offer PoolsToOffer(const UniValue& listpools, const std::set<std::string>& exclu
         if (commission < 0 || commission >= 10000) continue;
         const int64_t weight = p["weight"].isNum() ? p["weight"].get_int64() : 0;
         const double share = p["network_share"].isNum() ? p["network_share"].get_real() : 0.0;
-        // A third or more of all stake: never suggest adding to it.
-        if (network > 0 ? 3 * weight >= network : share * 3.0 >= 1.0) continue;
+        // A third or more of all stake once this stake is added: never suggest it.
+        const int64_t added = std::max<int64_t>(stake, 0);
+        const int64_t network_after = network + (stake_counted ? 0 : added);
+        if (network > 0 ? 3 * (weight + added) >= network_after : share * 3.0 >= 1.0) continue;
         Pool pool;
         pool.signer = signer;
         pool.weight = weight;
@@ -228,8 +233,14 @@ QString Count(int64_t count)
 QString ApproxWait(int64_t count, bool parent_blocks)
 {
     // Bitcoin blocks come every ten minutes on average; this chain's every minute.
-    const double days = (double)count * (parent_blocks ? 600.0 : 60.0) / 86400.0;
-    if (days >= 6.5) {
+    return ApproxDuration(count * (parent_blocks ? 600 : 60));
+}
+
+QString ApproxDuration(int64_t seconds)
+{
+    const double days = (double)seconds / 86400.0;
+    // Whole weeks read as weeks; anything else as days.
+    if (days >= 6.5 && std::fabs(days - 7.0 * std::lround(days / 7.0)) <= 0.5) {
         const int weeks = std::max(1, (int)std::lround(days / 7.0));
         switch (weeks) {
         case 1: return Tr("about one week");

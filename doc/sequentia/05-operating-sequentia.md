@@ -644,7 +644,19 @@ registration from that key and includes it, and its result says
 `committee_ready`. `startstaking` hands the key to the node's producer in the
 same process, so nothing is exported, and the node remembers it across
 restarts. The Staking tab of the desktop wallet is these two calls with
-buttons. The steps below are the same thing done by hand, for a key that lives
+buttons: its Stake button first confirms the amount, how long the stake stays
+locked and the network fee.
+
+The lock is a relative one, in either of two forms. `registerstake` defaults
+to the height form (`csv_blocks`), which the node judges as its block count
+times the slot interval (`-posslotinterval`); where blocks come further apart
+than that it lasts longer in time. On the testnet, with 30-second slots and
+60-second blocks, the minimum height lock (43,200 blocks) lasts about 30 days.
+The time form (`csv_seconds`) lasts what it names, rounded up to 512-second
+units: the minimum, `registerstake <pubkey> <amount> null 1296000` on the
+testnet, lasts about 15 days. The desktop wallet bonds a new stake with the
+time form at the chain's minimum. Stakes of either form count, are listed and
+are withdrawn the same way. The steps below are the same thing done by hand, for a key that lives
 outside a wallet.
 
 **Becoming a staker, by hand.**
@@ -852,18 +864,23 @@ The question offers three answers and "Not now":
   suggests, smallest first, only a pool that is producing blocks, whose payout
   policy in force pays its members on the chain (split or lottery) and keeps
   less than all of it, that has announced no change of that policy, and that
-  holds less than a third of all stake. Any other pool can still be chosen on
-  the Staking pool card.
+  would hold less than a third of all stake with this stake added. Any other
+  pool can still be chosen on the Staking pool card. Leaving a pool returns
+  what the membership holds, less a network fee, and needs no one's
+  permission.
 - **Sign with it yourself**, for a stake at or above the minimum stake: this
   computer then has to stay on and connected. On a public-committee chain the
   wallet first adds the smallest amount that relays to the stake with its
   signing key (`registerstake <stake key> <amount>`); elsewhere nothing is sent.
   Then it starts block production for the key (`startstaking`). "Start
   producing blocks" is shown whenever a stake of the wallet could sign but does
-  not, also while the node already produces with another key; on a
+  not, also while the node already produces with another key, and whenever a
+  key has a signing key in force that this node does not sign with. On a
   public-committee chain it sets up each such stake behind its own
   confirmation, and a stake whose confirmation is cancelled is left out while
-  the others start.
+  the others start. The wallet stays unlocked from the set-up to the start, so
+  the action ends with this computer signing; if starting fails after the set-up
+  was sent, the wallet says so, and the same button starts it.
 - **Withdraw it**, when its lock has passed: `withdrawstake <stake key>
   <amount>`, for the amount the confirmation names. The question says how long
   the coins then stay locked before they can be claimed: on the testnet,

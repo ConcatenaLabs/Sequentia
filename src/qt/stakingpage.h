@@ -5,6 +5,7 @@
 #ifndef BITCOIN_QT_STAKINGPAGE_H
 #define BITCOIN_QT_STAKINGPAGE_H
 
+#include <QPointer>
 #include <QWidget>
 
 #include <qt/idlestake.h>
@@ -141,7 +142,9 @@ private Q_SLOTS:
     void onPayoutPresetChanged();
 
 private:
-    WalletModel* m_wallet_model{nullptr};
+    //! Guarded: the wallet model is deleted at shutdown (and when the wallet is
+    //! closed) while this page can still receive a timer or a posted reading.
+    QPointer<WalletModel> m_wallet_model;
     const PlatformStyle* m_platform_style;
 
     QLabel* m_producer_status{nullptr};
@@ -337,8 +340,9 @@ public:
     };
     //! The reads the rules need, through the node's RPC: safe on any thread.
     static IdleRead ReadIdle(interfaces::Node& node, const std::string& uri);
-    //! Wait for every reading still running; called once shutdown is requested,
-    //! after which no new reading starts.
+    //! Called once shutdown is requested: no new reading starts, every reading
+    //! still running is waited for, and any idle-stake question or confirmation
+    //! on screen closes, so nothing touches a wallet after it is gone.
     static void WaitForIdleReads();
 private:
     //! The node is synced: only then is a reading of the stake state worth asking from.
@@ -368,7 +372,8 @@ private:
     //! elsewhere it only starts production. `start` false leaves production to the caller.
     bool idleSignYourself(const IdleStake::Stake& stake, QString& msg, bool start = true);
     bool idleWithdraw(const IdleStake::Stake& stake, QString& msg);
-    IdleStake::Offer poolsToOffer(bool& ok);
+    //! The pools to suggest for this stake (it counts in the one-third line).
+    IdleStake::Offer poolsToOffer(bool& ok, const IdleStake::Stake& stake);
     int64_t signRegistrationAtoms(const std::string& pubkey) const;
     QString describePayout(const IdleStake::Pool& pool) const;
     QString lockedUntil(const IdleStake::Stake& stake) const;
@@ -381,6 +386,9 @@ private:
     std::set<std::string> m_idle_keys; //!< idle stakes at the last reading
     uint64_t m_idle_weight{0};         //!< their weight
     bool m_idle_startable{false};      //!< one of them could sign alone
+    bool m_unstarted{false};           //!< a key has a signing key in force but this node does not produce with it
+    //! Nothing more may touch the wallet: it is gone, or the node is shutting down.
+    bool stopping() const;
     bool m_enable_default{false};      //!< "Start producing blocks" shown because production is off
     int m_wallet_count{1};
     uint64_t m_own_weight{0}, m_lent_weight{0};

@@ -50,6 +50,10 @@ struct Reading {
     //! This wallet's keys that are delegated or sign: a "Not now" given while
     //! one was idle no longer applies once it is.
     std::set<std::string> settled;
+    //! On a public-committee chain: keys of this wallet with a signing key in
+    //! force and enough stake to sign that this node does not produce with. A
+    //! seat nobody signs with: "Start producing blocks" starts them.
+    std::set<std::string> unstarted;
 };
 
 /**
@@ -59,7 +63,7 @@ struct Reading {
  * @param delegations      listdelegations (wallet)
  * @param private_keys     getwalletinfo private_keys_enabled: a watch-only wallet signs nothing
  * @param public_committee the chain needs a committee signing key to certify a block
- * @param producing        keys the node's producer signs with (used off the public committee)
+ * @param producing        keys the node's producer signs with
  * @param min_stake        the chain's minimum stake in atoms (0: none)
  */
 Reading FindIdle(const UniValue& stake_utxos, const UniValue& controllers, const UniValue& delegations,
@@ -90,13 +94,18 @@ struct Offer {
  *    terms is not suggested on the terms it is leaving);
  *  - it keeps less than all of what it earns (commission below 100%);
  *  - it is producing blocks (at least one in the window) and is eligible;
- *  - it holds less than a third of all stake: the question never moves weight
- *    toward a share that lets one signer hold up the committee.
+ *  - it would hold less than a third of all stake with this stake added: the
+ *    question never moves weight toward a share that lets one signer hold up
+ *    the committee. `stake` is the stake being delegated; `stake_counted` says
+ *    whether the network's total already counts it (an eligible stake that
+ *    signs for itself is counted; one below the minimum is not), so that it is
+ *    added to the total exactly once.
  * Smallest weight first, so the question does not steer weight onto the
  * largest signer; ties by key. At most `max`. `exclude` holds keys never to
  * suggest (this wallet's own).
  */
-Offer PoolsToOffer(const UniValue& listpools, const std::set<std::string>& exclude, size_t max);
+Offer PoolsToOffer(const UniValue& listpools, const std::set<std::string>& exclude, size_t max,
+                   int64_t stake = 0, bool stake_counted = true);
 
 //! The settings key under which an answer about one stake key of one wallet on
 //! one chain is kept. `chain` is the chain's genesis hash, so two chains that
@@ -125,6 +134,8 @@ std::vector<Stake> ToAsk(const Reading& reading, const QString& chain, const QSt
 //! "about two weeks" for `count` blocks: Bitcoin blocks (ten minutes) when
 //! `parent_blocks`, otherwise this chain's (one minute).
 QString ApproxWait(int64_t count, bool parent_blocks);
+//! The same words for a time in seconds: "about 15 days", "about two weeks".
+QString ApproxDuration(int64_t seconds);
 //! "2,016 Bitcoin blocks (about two weeks)": the lock a withdrawal waits out.
 QString LockLength(int64_t count, bool parent_blocks);
 //! A count with thousands separators, the way the question writes numbers.

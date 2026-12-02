@@ -339,7 +339,12 @@ RPCHelpMan registerstake()
                 "registration is derived from the key and included automatically. A registration carries the\n"
                 "staker key's own authorization, so only a wallet that holds the key can make one; it replaces\n"
                 "the key an older output of this staker carries. The call fails, and nothing is sent, if the\n"
-                "node refuses the transaction.\n",
+                "node refuses the transaction.\n"
+                "A height-based lock (csv_blocks, the default) is judged as its block count times the slot\n"
+                "interval (-posslotinterval). Where blocks come further apart than that it lasts longer in time:\n"
+                "on a chain with 60-second blocks and 30-second slots, the testnet's, it lasts twice as long as\n"
+                "the time it is judged by. A time-based lock (csv_seconds) lasts the time it names, rounded up\n"
+                "to 512-second units; the chain's minimum in that form is the shortest lock that counts.\n",
                 {
                     {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The staker public key (hex)."},
                     {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount of Sequence (SEQ) to stake: at or above the chain's minimum stake, or any amount that relays when the key already commands eligible weight and this output registers its BLS key."},

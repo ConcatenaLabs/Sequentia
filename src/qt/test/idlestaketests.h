@@ -30,6 +30,9 @@ private Q_SLOTS:
     void notNowIsForTheSameStakeOnly();
     void answersAreKeptPerChain();
     void lockLengthReadsInBitcoinBlocks();
+    void thirdCountsTheStakeBeingAdded();
+    void durationsReadInDaysOrWeeks();
+    void seatNobodySignsWithIsFound();
 };
 
 #endif // BITCOIN_QT_TEST_IDLESTAKETESTS_H
