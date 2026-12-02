@@ -11,6 +11,7 @@
 
 #include <univalue.h>
 
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -18,6 +19,9 @@
 
 class CollapsibleSection;
 class WalletModel;
+namespace interfaces {
+class Node;
+} // namespace interfaces
 class PlatformStyle;
 
 QT_BEGIN_NAMESPACE
@@ -321,39 +325,68 @@ private:
 
     // --- The idle-stake question (Sequentia #446) ---
     //! A stake this wallet can sign for, that counts, and that nothing produces
-    //! blocks with, earns nothing: the page asks its owner once what to do with
-    //! it, when the page opens and once at start-up. It never acts without a
-    //! click, and remembers only an answer that completed or "Not now"
-    //! (IdleStake::Remember, per wallet and per staker key).
-    //! The node is synced and the wallet is not rescanning: only then is a
-    //! reading of the stake state worth asking from.
+    //! blocks with, earns nothing: the page asks its owner what to do with it,
+    //! once at start-up and once when the page opens. It never acts without a
+    //! click; "Not now" is kept for the stake it was given about
+    //! (IdleStake::Remember, per chain, wallet and stake).
+public:
+    //! One reading of the stake state, made off the GUI thread.
+    struct IdleRead {
+        IdleStake::Reading reading;
+        int wallets{1};          //!< wallets loaded on this node
+    };
+    //! The reads the rules need, through the node's RPC: safe on any thread.
+    static IdleRead ReadIdle(interfaces::Node& node, const std::string& uri);
+    //! Wait for every reading still running; called once shutdown is requested,
+    //! after which no new reading starts.
+    static void WaitForIdleReads();
+private:
+    //! The node is synced: only then is a reading of the stake state worth asking from.
     bool canReadStakeState() const;
-    //! Read the four answers the rules need, fresh, and apply IdleStake::FindIdle.
-    //! `ok` is false when any read failed: then nothing is asked.
+    //! A reading on the GUI thread, at a click.
     IdleStake::Reading readIdleStakes();
-    //! Ask about every idle stake not answered before, one question each.
+    //! A reading on a pool thread, handed to `done` on the GUI thread. The
+    //! reads take the node's wallet list lock, which a wallet being loaded holds
+    //! while it waits for the GUI thread, so they never run on it unprompted.
+    void readIdleStakesAsync(std::function<void(const IdleRead&)> done);
+    void applyIdleReading(const IdleRead& r);
+    void updateEnableButton();
+    void renderMyStake();
+    void renderDelegationStatus();
+    //! Ask about every idle stake not answered, one question each.
     void askAboutIdleStakes();
-    //! The question about one stake; `index` of `count` when several are asked.
-    void askAboutIdleStake(const IdleStake::Stake& stake, int index, int count);
+    void askAboutIdleStake(const IdleStake::Stake& stake, int index, int count, int wallets);
     //! The start-up question: once per start, as soon as the state can be read.
     void tryStartupIdleQuestion();
-    //! Re-read the one stake at the moment an answer is clicked. Returns false
-    //! (with the reason in `why`) when it is no longer idle or cannot be read.
+    //! Re-read the one stake. False (with the reason in `why`) when it is no
+    //! longer idle or cannot be read.
     bool stillIdle(const std::string& pubkey, IdleStake::Stake& fresh, QString& why);
-    //! The three answers. Each asks one confirmation, then uses the page's own
-    //! RPC for it. True only when the action went out; `msg` says what happened.
+    //! The three answers. Each asks one confirmation, reads the stake again at
+    //! Yes, and uses the page's own RPC for it. True only when the action went out.
     bool idleDelegate(const IdleStake::Stake& stake, const std::string& signer, QString& msg);
-    bool idleSignYourself(const IdleStake::Stake& stake, QString& msg);
+    //! On a public-committee chain this adds the stake's signing key first;
+    //! elsewhere it only starts production. `start` false leaves production to the caller.
+    bool idleSignYourself(const IdleStake::Stake& stake, QString& msg, bool start = true);
     bool idleWithdraw(const IdleStake::Stake& stake, QString& msg);
-    //! The pools the question may offer, read fresh.
-    std::vector<IdleStake::Pool> poolsToOffer(bool& ok);
-    //! What setting this stake up to sign adds to it: the smallest output that relays.
+    IdleStake::Offer poolsToOffer(bool& ok);
     int64_t signRegistrationAtoms(const std::string& pubkey) const;
     QString describePayout(const IdleStake::Pool& pool) const;
+    QString lockedUntil(const IdleStake::Stake& stake) const;
     QString walletName() const;
-    bool m_idle_asking{false};        //!< a question is on screen
-    bool m_startup_ask_pending{false};//!< the start-up question has not been asked yet
-    std::set<std::string> m_idle_keys;//!< idle stakes at the last refresh, for the pool card's line
+    QString walletLabel() const;
+    //! The chain's genesis hash: what the answers are kept under.
+    static QString chainId();
+    bool m_idle_asking{false};         //!< a reading or a question is under way
+    bool m_startup_ask_pending{false}; //!< the start-up question has not been asked yet
+    std::set<std::string> m_idle_keys; //!< idle stakes at the last reading
+    uint64_t m_idle_weight{0};         //!< their weight
+    bool m_idle_startable{false};      //!< one of them could sign alone
+    bool m_enable_default{false};      //!< "Start producing blocks" shown because production is off
+    int m_wallet_count{1};
+    uint64_t m_own_weight{0}, m_lent_weight{0};
+    int m_lent_pools{0};
+    bool m_deleg_none{false};          //!< the wallet stakes and delegates nothing
+    QString m_deleg_status_text;
 };
 
 #endif // BITCOIN_QT_STAKINGPAGE_H

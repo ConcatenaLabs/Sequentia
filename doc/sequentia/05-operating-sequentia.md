@@ -833,36 +833,51 @@ cooperation, no permission, no lock and no notice period. The weight counts for
 the controller again the moment the reclaim confirms. This does **not** unstake;
 the staked coins were never moved. Use `withdrawstake` for that.
 
-**A stake that earns nothing.** On a public-committee chain a stake earns only
-while something signs blocks with it: its key has a committee signing key in
-force (`getstakerinfo true true` shows a `blspubkey`), or its weight is
-delegated. A stake bonded by `delegatestake` with an amount carries no signing
-key, so taking it back from its pool leaves it counting as stake and earning
-nothing. The desktop wallet's Staking tab asks the owner of such a stake what to
-do with it: once at start-up and once on opening the tab, as soon as the node is
-synced and the wallet can read the stake's state, and never from a state it could
-not read. A stake that is delegated, whose key signs, that is being withdrawn,
-that has a transaction of its own still waiting to confirm, or that the wallet
-only watches is never asked about. The question offers three answers and
-"Not now":
+**A stake that earns nothing.** A stake earns only while something signs
+blocks with it. On a public-committee chain that means its key has a committee
+signing key in force (`getstakerinfo true true` shows a `blspubkey`) or its
+weight is delegated; elsewhere, that this node's producer holds its key or its
+weight is delegated. A stake bonded by `delegatestake` with an amount carries no
+signing key, so taking it back from its pool leaves it counting as stake and
+earning nothing. The desktop wallet's Staking tab asks the owner of such a stake
+what to do with it: once at start-up and once on opening the tab, as soon as the
+node is synced and the wallet can read the stake's state, and never from a state
+it could not read. With more than one wallet open, the question names the wallet
+it is about, and its answers act on that wallet only. A stake that is delegated,
+whose key signs, that is being withdrawn, that has a transaction of its own
+still waiting to confirm, or that the wallet only watches is never asked about.
+The question offers three answers and "Not now":
 
-- **Delegate it**, to a pool that is producing blocks under a payout policy in
-  force that shares with its delegators (split or lottery), smallest first.
-  This is `delegatestake <signer> null <stake key>`.
+- **Delegate it**: `delegatestake <signer> null <stake key>`. The question
+  suggests, smallest first, only a pool that is producing blocks, whose payout
+  policy in force pays its members on the chain (split or lottery) and keeps
+  less than all of it, that has announced no change of that policy, and that
+  holds less than a third of all stake. Any other pool can still be chosen on
+  the Staking pool card.
 - **Sign with it yourself**, for a stake at or above the minimum stake: this
-  computer then has to stay on and connected. The wallet adds the smallest
-  amount that relays to the stake with its signing key (`registerstake <stake
-  key> <amount>`) and starts block production for the key (`startstaking`).
-  "Start producing blocks" does the same for any of the wallet's stakes that
-  has no signing key.
-- **Withdraw it**, when its lock has passed: `withdrawstake <stake key>`. The
-  question says how long the coins then stay locked before they can be claimed.
+  computer then has to stay on and connected. On a public-committee chain the
+  wallet first adds the smallest amount that relays to the stake with its
+  signing key (`registerstake <stake key> <amount>`); elsewhere nothing is sent.
+  Then it starts block production for the key (`startstaking`). "Start
+  producing blocks" is shown whenever a stake of the wallet could sign but does
+  not, also while the node already produces with another key; on a
+  public-committee chain it sets up each such stake behind its own
+  confirmation, and a stake whose confirmation is cancelled is left out while
+  the others start.
+- **Withdraw it**, when its lock has passed: `withdrawstake <stake key>
+  <amount>`, for the amount the confirmation names. The question says how long
+  the coins then stay locked before they can be claimed: on the testnet,
+  2,016 Bitcoin blocks, about two weeks.
 
-Each answer reads the stake's state again when it is clicked and completes with
-one confirmation. Nothing happens without that click, and nothing is scheduled
-for later. The wallet remembers an answer that completed, and "Not now", per
-wallet and per stake key, in the desktop wallet's settings for that network; a
-cancelled or failed answer is not remembered, so the question comes back.
+Each answer completes with one confirmation, and the stake's state is read again
+at that confirmation: an answer whose stake changed meanwhile sends nothing.
+Nothing happens without the click, and nothing is scheduled for later. "Not now"
+is remembered for the stake it was given about, per chain, wallet and stake, in
+the desktop wallet's settings; it no longer applies once that stake is delegated
+or signs, or once the key is staked again. An answer that completed is not
+needed again for the same stake: if that stake is idle later (its delegation
+ended, say), it is asked about once more. A cancelled or failed answer is not
+remembered, so the question comes back.
 
 **What a pool is trusted for.** Blocks pay their fees to whoever produced them,
 so a pool's honesty about the *reward* is the only thing at stake. An operator

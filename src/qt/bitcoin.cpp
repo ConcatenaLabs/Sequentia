@@ -38,6 +38,7 @@
 #ifdef ENABLE_WALLET
 #include <qt/walletcontroller.h>
 #include <qt/walletmodel.h>
+#include <qt/stakingpage.h>
 #endif // ENABLE_WALLET
 
 #include <boost/signals2/connection.hpp>
@@ -358,6 +359,11 @@ void BitcoinApplication::requestShutdown()
     // Request node shutdown, which can interrupt long operations, like
     // rescanning a wallet.
     node().startShutdown();
+#ifdef ENABLE_WALLET
+    // The staking page reads the stake state through RPCs on a pool thread;
+    // none may still be running when the node starts tearing down.
+    StakingPage::WaitForIdleReads();
+#endif // ENABLE_WALLET
     // Unsetting the client model can cause the current thread to wait for node
     // to complete an operation, like wait for a RPC execution to complete.
     window->setClientModel(nullptr);

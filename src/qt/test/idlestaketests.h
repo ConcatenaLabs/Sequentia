@@ -24,7 +24,12 @@ private Q_SLOTS:
     void smallStakeCannotSignAlone();
     void twoIdleStakesAreTwoQuestions();
     void poolsOffered();
+    void poolsWithChangingOrPoorTermsAreNotSuggested();
+    void largePoolsAreNotSuggested();
     void answersAreKeptPerWalletAndStake();
+    void notNowIsForTheSameStakeOnly();
+    void answersAreKeptPerChain();
+    void lockLengthReadsInBitcoinBlocks();
 };
 
 #endif // BITCOIN_QT_TEST_IDLESTAKETESTS_H

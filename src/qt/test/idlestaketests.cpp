@@ -22,6 +22,8 @@ const std::string POOL_2 = "0222222222222222222222222222222222222222222222222222
 const std::string POOL_3 = "023333333333333333333333333333333333333333333333333333333333333333";
 const std::string BLS = std::string(96, 'c');
 const uint64_t MIN_STAKE = 40000ULL * 100000000ULL;   // the testnet's 40,000 SEQ
+const QString CHAIN = QStringLiteral("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+const QString OTHER_CHAIN = QStringLiteral("a771da8e52ee6ad581ed1e9a99825e5b3b7992225534eaa2ae23244fe26ab1c1");
 
 UniValue Parse(const std::string& json)
 {
@@ -34,7 +36,7 @@ UniValue Parse(const std::string& json)
 std::string Utxo(const std::string& key, const std::string& amount, bool withdrawable, bool confirmed = true,
                  bool withdrawing = false)
 {
-    return "{\"txid\":\"00\",\"vout\":0,\"amount\":" + amount + ",\"pubkey\":\"" + key + "\",\"confirmed\":" +
+    return "{\"txid\":\"" + key.substr(2, 8) + amount + "\",\"vout\":0,\"amount\":" + amount + ",\"pubkey\":\"" + key + "\",\"confirmed\":" +
            (confirmed ? "true" : "false") + ",\"withdrawing\":" + (withdrawing ? "true" : "false") +
            ",\"withdrawable\":" + (withdrawable ? "true" : "false") +
            (withdrawable ? "" : ",\"spendable_height\":120") + ",\"status\":\"unlocks at height 120\"}";
@@ -73,7 +75,7 @@ void IdleStakeTests::idleStakeIsFound()
     const auto l = Find("[" + Utxo(KEY_A, "50000", false) + "]", "{" + Controller(KEY_A, W50K) + "}");
     QCOMPARE((int)l.idle.size(), 1);
     QCOMPARE(l.idle[0].locked, W50K);
-    QCOMPARE(QString::fromStdString(l.idle[0].unlock_status), QStringLiteral("unlocks at height 120"));
+    QCOMPARE(l.idle[0].unlock_height, (int64_t)120);
     // Not counting as stake (the registry credits nothing): not asked.
     QCOMPARE((int)Find("[" + Utxo(KEY_A, "50000", true) + "]", "{}").idle.size(), 0);
     QCOMPARE((int)Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, 0) + "}").idle.size(), 0);
@@ -144,7 +146,7 @@ void IdleStakeTests::unreadableStateAsksNothing()
     QVERIFY(!d.ok);
     QCOMPARE((int)d.idle.size(), 0);
     // And nothing is asked from a reading that failed.
-    QCOMPARE((int)IdleStake::ToAsk(c, QStringLiteral("w")).size(), 0);
+    QCOMPARE((int)IdleStake::ToAsk(c, CHAIN, QStringLiteral("w")).size(), 0);
 }
 
 void IdleStakeTests::smallStakeCannotSignAlone()
@@ -168,38 +170,85 @@ void IdleStakeTests::twoIdleStakesAreTwoQuestions()
     QCOMPARE(one.idle[0].locked, 25000LL * 100000000LL);
 }
 
+namespace {
+std::string PoolJson(const std::string& signer, int64_t weight, const std::string& policy, int produced,
+                     bool eligible = true, const std::string& pending = "[]")
+{
+    return "{\"signer\":\"" + signer + "\",\"declared\":true,\"weight\":" + std::to_string(weight) +
+           ",\"network_share\":0.1,\"eligible\":" + (eligible ? "true" : "false") + ",\"blocks_produced\":" +
+           std::to_string(produced) + ",\"blocks_expected\":3.5,\"policy_pending\":" + pending + policy + "}";
+}
+const std::string SPLIT5 = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"split\",\"commission_bp\":500}";
+const std::string LOTTERY1 = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"lottery\",\"commission_bp\":100}";
+const std::string DIRECT = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"direct\",\"payout_script\":\"51\"}";
+const std::string SPLIT100 = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"split\",\"commission_bp\":10000}";
+const std::string CHANGE = "[{\"activation\":900,\"blocks_away\":800,\"mode\":\"direct\",\"payout_script\":\"51\"}]";
+std::string Board(const std::string& pools, int64_t network = 100000)
+{
+    return "{\"network_weight\":" + std::to_string(network) + ",\"pools\":[" + pools + "]}";
+}
+const std::string P4 = "024444444444444444444444444444444444444444444444444444444444444444";
+const std::string P5 = "025555555555555555555555555555555555555555555555555555555555555555";
+const std::string P6 = "026666666666666666666666666666666666666666666666666666666666666666";
+const std::string P7 = "027777777777777777777777777777777777777777777777777777777777777777";
+} // namespace
+
 void IdleStakeTests::poolsOffered()
 {
-    const auto pool = [](const std::string& signer, int64_t weight, const std::string& policy, int produced,
-                         bool eligible = true) {
-        return "{\"signer\":\"" + signer + "\",\"declared\":true,\"weight\":" + std::to_string(weight) +
-               ",\"network_share\":0.1,\"eligible\":" + (eligible ? "true" : "false") + ",\"blocks_produced\":" +
-               std::to_string(produced) + ",\"blocks_expected\":3.5" + policy + "}";
-    };
-    const std::string split = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"split\",\"commission_bp\":500}";
-    const std::string lottery = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"lottery\",\"commission_bp\":100}";
-    const std::string direct = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"direct\",\"payout_script\":\"51\"}";
-    const std::string pending = ",\"policy_pending\":[{\"activation\":900,\"blocks_away\":800,\"mode\":\"split\",\"commission_bp\":0}]";
-    const UniValue board = Parse("{\"pools\":[" +
-        pool(POOL_3, 900, split, 5) + "," +          // largest
-        pool(POOL_2, 300, lottery, 2) + "," +        // middle
-        pool(POOL_1, 600, split, 4) + "," +
-        pool(KEY_A, 100, split, 9) + "," +           // this wallet's own key
-        pool("024444444444444444444444444444444444444444444444444444444444444444", 50, pending, 7) + "," +   // only announced
-        pool("025555555555555555555555555555555555555555555555555555555555555555", 60, split, 0) + "," +     // produced nothing
-        pool("026666666666666666666666666666666666666666666666666666666666666666", 70, split, 3, false) + "," + // cannot produce
-        pool("027777777777777777777777777777777777777777777777777777777777777777", 80, direct, 6) +          // promises nothing
-        "]}");
+    const UniValue board = Parse(Board(
+        PoolJson(POOL_3, 900, SPLIT5, 5) + "," +          // largest
+        PoolJson(POOL_2, 300, LOTTERY1, 2) + "," +        // middle
+        PoolJson(POOL_1, 600, SPLIT5, 4) + "," +
+        PoolJson(KEY_A, 100, SPLIT5, 9) + "," +           // this wallet's own key
+        PoolJson(P4, 50, "", 7) + "," +                   // nothing in force (only announced)
+        PoolJson(P5, 60, SPLIT5, 0) + "," +               // produced nothing
+        PoolJson(P6, 70, SPLIT5, 3, false) + "," +        // cannot produce
+        PoolJson(P7, 80, DIRECT, 6)));                    // promises its members nothing
     const auto offered = IdleStake::PoolsToOffer(board, {KEY_A}, 10);
-    QCOMPARE((int)offered.size(), 3);
+    QCOMPARE((int)offered.pools.size(), 3);
     // Smallest first.
-    QCOMPARE(QString::fromStdString(offered[0].signer), QString::fromStdString(POOL_2));
-    QCOMPARE(QString::fromStdString(offered[1].signer), QString::fromStdString(POOL_1));
-    QCOMPARE(QString::fromStdString(offered[2].signer), QString::fromStdString(POOL_3));
-    QCOMPARE(QString::fromStdString(offered[0].mode), QStringLiteral("lottery"));
-    QCOMPARE(offered[1].commission_bp, (int64_t)500);
-    QCOMPARE((int)IdleStake::PoolsToOffer(board, {KEY_A}, 2).size(), 2);
-    QCOMPARE((int)IdleStake::PoolsToOffer(Parse("{}"), {}, 10).size(), 0);
+    QCOMPARE(QString::fromStdString(offered.pools[0].signer), QString::fromStdString(POOL_2));
+    QCOMPARE(QString::fromStdString(offered.pools[1].signer), QString::fromStdString(POOL_1));
+    QCOMPARE(QString::fromStdString(offered.pools[2].signer), QString::fromStdString(POOL_3));
+    QCOMPARE(QString::fromStdString(offered.pools[0].mode), QStringLiteral("lottery"));
+    QCOMPARE(offered.pools[1].commission_bp, (int64_t)500);
+    // Pools making blocks: suggested or not, and never this wallet's own.
+    QCOMPARE(offered.making_blocks, 5);
+    QCOMPARE((int)IdleStake::PoolsToOffer(board, {KEY_A}, 2).pools.size(), 2);
+    QCOMPARE((int)IdleStake::PoolsToOffer(Parse("{}"), {}, 10).pools.size(), 0);
+    // Equal weight: by key.
+    const auto tie = IdleStake::PoolsToOffer(Parse(Board(PoolJson(POOL_2, 300, SPLIT5, 1) + "," +
+                                                         PoolJson(POOL_1, 300, SPLIT5, 1))), {}, 10);
+    QCOMPARE(QString::fromStdString(tie.pools[0].signer), QString::fromStdString(POOL_1));
+}
+
+void IdleStakeTests::poolsWithChangingOrPoorTermsAreNotSuggested()
+{
+    // An announced change of terms, even to the same mode, takes a pool out.
+    const auto changing = IdleStake::PoolsToOffer(Parse(Board(PoolJson(POOL_1, 100, SPLIT5, 4, true, CHANGE) + "," +
+                                                              PoolJson(POOL_2, 200, SPLIT5, 4))), {}, 10);
+    QCOMPARE((int)changing.pools.size(), 1);
+    QCOMPARE(QString::fromStdString(changing.pools[0].signer), QString::fromStdString(POOL_2));
+    QCOMPARE(changing.making_blocks, 2);
+    // A pool that keeps everything is not suggested.
+    const auto greedy = IdleStake::PoolsToOffer(Parse(Board(PoolJson(POOL_1, 100, SPLIT100, 4))), {}, 10);
+    QCOMPARE((int)greedy.pools.size(), 0);
+    QCOMPARE(greedy.making_blocks, 1);
+    // A pool's listing without the pending list is not trusted to have none.
+    const auto unknown = IdleStake::PoolsToOffer(Parse("{\"network_weight\":1000,\"pools\":[{\"signer\":\"" + POOL_1 +
+        "\",\"weight\":100,\"eligible\":true,\"blocks_produced\":3" + SPLIT5 + "}]}"), {}, 10);
+    QCOMPARE((int)unknown.pools.size(), 0);
+}
+
+void IdleStakeTests::largePoolsAreNotSuggested()
+{
+    // A third of all stake or more: never suggested. Just under: suggested.
+    const auto at_third = IdleStake::PoolsToOffer(Parse(Board(PoolJson(POOL_1, 300, SPLIT5, 4) + "," +
+                                                              PoolJson(POOL_2, 100, SPLIT5, 4), 900)), {}, 10);
+    QCOMPARE((int)at_third.pools.size(), 1);
+    QCOMPARE(QString::fromStdString(at_third.pools[0].signer), QString::fromStdString(POOL_2));
+    const auto under = IdleStake::PoolsToOffer(Parse(Board(PoolJson(POOL_1, 299, SPLIT5, 4), 900)), {}, 10);
+    QCOMPARE((int)under.pools.size(), 1);
 }
 
 void IdleStakeTests::answersAreKeptPerWalletAndStake()
@@ -208,20 +257,74 @@ void IdleStakeTests::answersAreKeptPerWalletAndStake()
     settings.remove(QStringLiteral("staking/idleStakeAnswer"));
     const auto two = Find("[" + Utxo(KEY_A, "50000", true) + "," + Utxo(KEY_B, "60000", true) + "]",
                           "{" + Controller(KEY_A, W50K) + "," + Controller(KEY_B, 60000LL * 100000000LL) + "}");
-    QCOMPARE((int)IdleStake::ToAsk(two, QStringLiteral("alpha")).size(), 2);
-    IdleStake::Remember(QStringLiteral("alpha"), KEY_A, IdleStake::Answer::NotNow);
+    QCOMPARE((int)IdleStake::ToAsk(two, CHAIN, QStringLiteral("alpha")).size(), 2);
+    IdleStake::Remember(CHAIN, QStringLiteral("alpha"), two.idle[0], IdleStake::Answer::NotNow);
     // That stake of that wallet only.
-    const auto left = IdleStake::ToAsk(two, QStringLiteral("alpha"));
+    const auto left = IdleStake::ToAsk(two, CHAIN, QStringLiteral("alpha"));
     QCOMPARE((int)left.size(), 1);
-    QCOMPARE(QString::fromStdString(left[0].pubkey), QString::fromStdString(KEY_B));
-    QCOMPARE((int)IdleStake::ToAsk(two, QStringLiteral("beta")).size(), 2);
-    // Names that QSettings would read as groups, and the unnamed wallet, stay apart.
-    QVERIFY(IdleStake::MemoryKey(QStringLiteral("a/b"), KEY_A) != IdleStake::MemoryKey(QStringLiteral("a"), "b/" + KEY_A));
-    QVERIFY(IdleStake::MemoryKey(QString(), KEY_A) != IdleStake::MemoryKey(QStringLiteral("alpha"), KEY_A));
-    IdleStake::Remember(QStringLiteral("a/b"), KEY_B, IdleStake::Answer::Delegated);
-    QVERIFY(IdleStake::Answered(QStringLiteral("a/b"), KEY_B));
-    QVERIFY(!IdleStake::Answered(QStringLiteral("a"), KEY_B));
-    QCOMPARE(settings.value(IdleStake::MemoryKey(QStringLiteral("a/b"), KEY_B)).toString(), QStringLiteral("delegated"));
+    QCOMPARE(QString::fromStdString(left[0].pubkey), QString::fromStdString(two.idle[1].pubkey));
+    QCOMPARE((int)IdleStake::ToAsk(two, CHAIN, QStringLiteral("beta")).size(), 2);
+    // Names that QSettings would read as groups, the unnamed wallet and a wallet
+    // named like its stand-in all stay apart.
+    QVERIFY(IdleStake::MemoryKey(CHAIN, QStringLiteral("a/b"), KEY_A) != IdleStake::MemoryKey(CHAIN, QStringLiteral("a"), "b/" + KEY_A));
+    QVERIFY(IdleStake::MemoryKey(CHAIN, QString(), KEY_A) != IdleStake::MemoryKey(CHAIN, QStringLiteral("alpha"), KEY_A));
+    QVERIFY(IdleStake::MemoryKey(CHAIN, QString(), KEY_A) != IdleStake::MemoryKey(CHAIN, QStringLiteral("~default"), KEY_A));
+    IdleStake::Remember(CHAIN, QString(), two.idle[1], IdleStake::Answer::NotNow);
+    QVERIFY(IdleStake::Answered(CHAIN, QString(), two.idle[1]));
+    QVERIFY(!IdleStake::Answered(CHAIN, QStringLiteral("~default"), two.idle[1]));
     settings.remove(QStringLiteral("staking/idleStakeAnswer"));
-    QCOMPARE((int)IdleStake::ToAsk(two, QStringLiteral("alpha")).size(), 2);
+    QCOMPARE((int)IdleStake::ToAsk(two, CHAIN, QStringLiteral("alpha")).size(), 2);
+}
+
+void IdleStakeTests::notNowIsForTheSameStakeOnly()
+{
+    QSettings settings;
+    settings.remove(QStringLiteral("staking/idleStakeAnswer"));
+    const QString w = QStringLiteral("alpha");
+    const auto first = Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K) + "}");
+    IdleStake::Remember(CHAIN, w, first.idle[0], IdleStake::Answer::NotNow);
+    QCOMPARE((int)IdleStake::ToAsk(first, CHAIN, w).size(), 0);
+    // The same key staked again: other outputs, asked again.
+    const auto restaked = Find("[" + Utxo(KEY_A, "50000", true) + "," + Utxo(KEY_A, "45000", true) + "]",
+                               "{" + Controller(KEY_A, 95000LL * 100000000LL) + "}");
+    QCOMPARE((int)IdleStake::ToAsk(restaked, CHAIN, w).size(), 1);
+    // A completed answer does not keep the question away: the same stake idle
+    // again means what it did has ended.
+    IdleStake::Remember(CHAIN, w, first.idle[0], IdleStake::Answer::Delegated);
+    QCOMPARE((int)IdleStake::ToAsk(first, CHAIN, w).size(), 1);
+    // "Not now", then the stake is delegated: the delegation ends, it is asked again.
+    IdleStake::Remember(CHAIN, w, first.idle[0], IdleStake::Answer::NotNow);
+    const auto delegated = Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K, "", true) + "}");
+    QCOMPARE((int)delegated.settled.size(), 1);
+    QCOMPARE((int)IdleStake::ToAsk(delegated, CHAIN, w).size(), 0);
+    QCOMPARE((int)IdleStake::ToAsk(first, CHAIN, w).size(), 1);
+    // A signing key in force settles it too.
+    IdleStake::Remember(CHAIN, w, first.idle[0], IdleStake::Answer::NotNow);
+    const auto signing = Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K, BLS) + "}");
+    IdleStake::ToAsk(signing, CHAIN, w);
+    QCOMPARE((int)IdleStake::ToAsk(first, CHAIN, w).size(), 1);
+    settings.remove(QStringLiteral("staking/idleStakeAnswer"));
+}
+
+void IdleStakeTests::answersAreKeptPerChain()
+{
+    QSettings settings;
+    settings.remove(QStringLiteral("staking/idleStakeAnswer"));
+    const auto r = Find("[" + Utxo(KEY_A, "50000", true) + "]", "{" + Controller(KEY_A, W50K) + "}");
+    IdleStake::Remember(CHAIN, QStringLiteral("alpha"), r.idle[0], IdleStake::Answer::NotNow);
+    QCOMPARE((int)IdleStake::ToAsk(r, CHAIN, QStringLiteral("alpha")).size(), 0);
+    QCOMPARE((int)IdleStake::ToAsk(r, OTHER_CHAIN, QStringLiteral("alpha")).size(), 1);
+    settings.remove(QStringLiteral("staking/idleStakeAnswer"));
+}
+
+void IdleStakeTests::lockLengthReadsInBitcoinBlocks()
+{
+    // The testnet's unbonding depth: 2,016 Bitcoin blocks.
+    QCOMPARE(IdleStake::LockLength(2016, true), QStringLiteral("2,016 Bitcoin blocks (about two weeks)"));
+    QCOMPARE(IdleStake::ApproxWait(2016, true), QStringLiteral("about two weeks"));
+    // An unanchored chain counts its own one-minute blocks.
+    QCOMPARE(IdleStake::LockLength(2016, false), QStringLiteral("2,016 blocks (about 34 hours)"));
+    QCOMPARE(IdleStake::ApproxWait(1008, true), QStringLiteral("about one week"));
+    QCOMPARE(IdleStake::ApproxWait(144, true), QStringLiteral("about 24 hours"));
+    QCOMPARE(IdleStake::ApproxWait(5, false), QStringLiteral("about 5 minutes"));
 }
