@@ -233,6 +233,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "getstakerinfo", 0, "verbose"},
     { "getstakerinfo", 1, "bycontroller"},
     { "delegatestake", 1, "amount"},
+    { "delegatestake", 3, "csv_seconds"},
     { "announcepayout", 2, "activation"},
     { "announcepayout", 4, "commission_bp"},
     { "announcepayout", 5, "amount"},

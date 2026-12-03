@@ -2486,6 +2486,7 @@ RPCHelpMan delegatestake()
                     {"signer", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The public key that will produce blocks with this stake's weight (hex). Pool operators publish theirs; the pool board lists them."},
                     {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "SEQ to bond and lend, in one transaction. No minimum: delegated weight counts toward the pool's total, not your own. Omit to lend stake this wallet has already bonded."},
                     {"controller", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The staker public key to bond to, or whose already-bonded weight to lend (hex). Defaults to a fresh key when `amount` is given, and to this wallet's staker key when it has exactly one."},
+                    {"csv_seconds", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "With `amount`: bond it with a time-based unbonding lock of this many seconds (rounded up to 512-second units, at least the chain's minimum; see registerstake) instead of the default height-based lock of the chain's minimum in blocks. A height lock is judged as its blocks times the slot interval, so where blocks come further apart than that, as on the testnet, it lasts longer in time; a time lock lasts what it names."},
                 },
                 RPCResult{RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::STR_HEX, "txid", "the transaction that funded (or re-pointed) the record"},
@@ -2525,6 +2526,9 @@ RPCHelpMan delegatestake()
     if (!request.params[1].isNull()) {
         stake_amount = AmountFromValue(request.params[1], true);
         if (*stake_amount <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "amount must be positive");
+    }
+    if (!request.params[3].isNull() && !stake_amount) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "csv_seconds applies only to the stake that `amount` bonds; lending stake already bonded keeps its own lock");
     }
 
     CPubKey controller;
@@ -2656,9 +2660,18 @@ RPCHelpMan delegatestake()
             // resolved (PosIsEligibleStake over registry.Weights()), so a small
             // holding pooled behind an eligible signer counts in full. Refusing
             // it here would deny delegation to exactly the people it is for.
-            const uint32_t csv = (uint32_t)g_pos_unbonding_period;
+            uint32_t csv = (uint32_t)g_pos_unbonding_period;
+            if (!request.params[3].isNull()) {
+                const int64_t secs = request.params[3].get_int64();
+                const int64_t units = (secs + (1 << CTxIn::SEQUENCE_LOCKTIME_GRANULARITY) - 1) >> CTxIn::SEQUENCE_LOCKTIME_GRANULARITY;
+                if (units < 1 || units > (int64_t)CTxIn::SEQUENCE_LOCKTIME_MASK) throw JSONRPCError(RPC_INVALID_PARAMETER, "csv_seconds out of range");
+                csv = CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG | (uint32_t)units;
+            }
             const auto lock = PosStakeLockSeconds(csv);
             const int64_t required = PosRequiredUnbondingSeconds();
+            if (!request.params[3].isNull() && (!lock || *lock < required)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("the unbonding lock (%d s) is below the chain's minimum (%d s); it would not count as stake", lock ? *lock : 0, required));
+            }
             if (!lock || *lock < required) {
                 throw JSONRPCError(RPC_MISC_ERROR, strprintf(
                     "this chain's default unbonding delay (%d blocks) does not meet its own minimum (%d s); "

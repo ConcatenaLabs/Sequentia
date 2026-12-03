@@ -654,9 +654,17 @@ than that it lasts longer in time. On the testnet, with 30-second slots and
 60-second blocks, the minimum height lock (43,200 blocks) lasts about 30 days.
 The time form (`csv_seconds`) lasts what it names, rounded up to 512-second
 units: the minimum, `registerstake <pubkey> <amount> null 1296000` on the
-testnet, lasts about 15 days. The desktop wallet bonds a new stake with the
-time form at the chain's minimum. Stakes of either form count, are listed and
-are withdrawn the same way. The steps below are the same thing done by hand, for a key that lives
+testnet, lasts about 15 days. The desktop wallet bonds every new stake with the
+time form at the chain's minimum: its Stake button, delegating with an amount,
+and setting a stake up to sign. Stakes of either form count, are listed and
+are withdrawn the same way.
+
+On the desktop wallet's Staking tab, Yes does exactly what its confirmation
+showed. Each confirmation is built from what the wallet reads, and at Yes the
+same things are read again: if anything the confirmation showed has changed,
+nothing is sent and the confirmation is shown again with what is true now.
+What is sent carries the exact amounts shown: the amount staked, the amount
+withdrawn, the stake delegated, the memberships left and the amounts claimed. The steps below are the same thing done by hand, for a key that lives
 outside a wallet.
 
 **Becoming a staker, by hand.**
@@ -814,7 +822,15 @@ You therefore do not bond first and delegate second. One call does both:
 ```
 sequentia-cli delegatestake "<signer pubkey>" 150   # bond 150 SEQ and lend it
 sequentia-cli delegatestake "<signer pubkey>"       # lend stake already bonded
+sequentia-cli delegatestake "<signer pubkey>" 150 null 1296000   # bond with the testnet's minimum time lock
 ```
+
+Bonding with an amount uses the height form of the lock unless `csv_seconds`
+names a time lock (at least the chain's minimum). On the desktop wallet the
+Staking pool card's Delegate with an amount bonds with the minimum time lock,
+and its confirmation names the amount bonded, how long it stays locked, the
+fees, and that it sends two transactions: a small payment to the new stake's
+own key, then the stake and its record together.
 
 The stake and the record go in one transaction, so the weight counts for the
 pool from the block that confirms it. In a wallet it is one action on the Staking
@@ -886,8 +902,10 @@ The question offers three answers and "Not now":
   the coins then stay locked before they can be claimed: on the testnet,
   2,016 Bitcoin blocks, about two weeks.
 
-Each answer completes with one confirmation, and the stake's state is read again
-at that confirmation: an answer whose stake changed meanwhile sends nothing.
+Each answer completes with one confirmation. At Yes the stake, and for
+Delegate the pool judged with that stake, are read again: if the confirmation
+they give is not the one shown, nothing is sent and it is shown again. A pool
+that no longer qualifies with the stake as it is now is refused.
 Nothing happens without the click, and nothing is scheduled for later. "Not now"
 is remembered for the stake it was given about, per chain, wallet and stake, in
 the desktop wallet's settings; it no longer applies once that stake is delegated

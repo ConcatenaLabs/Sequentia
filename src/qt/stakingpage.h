@@ -341,8 +341,10 @@ public:
     //! The reads the rules need, through the node's RPC: safe on any thread.
     static IdleRead ReadIdle(interfaces::Node& node, const std::string& uri);
     //! Called once shutdown is requested: no new reading starts, every reading
-    //! still running is waited for, and any idle-stake question or confirmation
-    //! on screen closes, so nothing touches a wallet after it is gone.
+    //! still running is waited for (with no time limit, serving this thread's
+    //! queued calls meanwhile and logging while it waits), and any idle-stake
+    //! question or confirmation on screen closes, so nothing touches a wallet
+    //! after it is gone.
     static void WaitForIdleReads();
 private:
     //! The node is synced: only then is a reading of the stake state worth asking from.
@@ -386,6 +388,13 @@ private:
     std::set<std::string> m_idle_keys; //!< idle stakes at the last reading
     uint64_t m_idle_weight{0};         //!< their weight
     bool m_idle_startable{false};      //!< one of them could sign alone
+    bool m_unloading{false};           //!< the wallet is being closed: ask nothing, close what is open
+    //! A yes/cancel question over this page that closes by itself when the page
+    //! is stopping (shutdown, or its wallet being closed).
+    int confirmBox(const QString& title, const QString& text);
+    //! After a window over this page closed because its wallet is being closed:
+    //! give the main window focus, which lets the wallet be released.
+    void handBackFocusIfUnloading();
     bool m_unstarted{false};           //!< a key has a signing key in force but this node does not produce with it
     //! Nothing more may touch the wallet: it is gone, or the node is shutting down.
     bool stopping() const;
