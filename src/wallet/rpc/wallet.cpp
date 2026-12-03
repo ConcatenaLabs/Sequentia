@@ -645,6 +645,9 @@ RPCHelpMan undelegatestake();
 RPCHelpMan reclaimstakerecord();
 RPCHelpMan listdelegations();
 RPCHelpMan announcepayout();
+RPCHelpMan buildonly();
+RPCHelpMan sendbuilt();
+RPCHelpMan dropbuilt();
 RPCHelpMan claimpoolrewards();
 RPCHelpMan liststakingrewards();
 RPCHelpMan getrewardautoconvert();
@@ -775,6 +778,9 @@ static const CRPCCommand commands[] =
     { "wallet",             &reclaimstakerecord,             },
     { "wallet",             &listdelegations,                },
     { "wallet",             &announcepayout,                 },
+    { "wallet",             &buildonly,                      },
+    { "wallet",             &sendbuilt,                      },
+    { "wallet",             &dropbuilt,                      },
     { "wallet",             &claimpoolrewards,               },
     { "wallet",             &liststakingrewards,             },
     { "wallet",             &getrewardautoconvert,           },

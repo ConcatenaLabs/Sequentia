@@ -7,6 +7,7 @@
 #include <qt/idlestake.h>
 
 #include <univalue.h>
+#include <util/string.h>
 
 #include <QSettings>
 
@@ -45,7 +46,7 @@ std::string Utxo(const std::string& key, const std::string& amount, bool withdra
 //! One getstakerinfo(verbose, bycontroller) entry.
 std::string Controller(const std::string& key, int64_t weight, const std::string& bls = "", bool delegated = false)
 {
-    return "\"" + key + "\":{\"weight\":" + std::to_string(weight) + ",\"blspubkey\":\"" + bls +
+    return "\"" + key + "\":{\"weight\":" + ToString(weight) + ",\"blspubkey\":\"" + bls +
            "\",\"delegated\":" + (delegated ? "true,\"signer\":\"" + POOL_1 + "\"" : "false") + "}";
 }
 
@@ -174,9 +175,9 @@ namespace {
 std::string PoolJson(const std::string& signer, int64_t weight, const std::string& policy, int produced,
                      bool eligible = true, const std::string& pending = "[]")
 {
-    return "{\"signer\":\"" + signer + "\",\"declared\":true,\"weight\":" + std::to_string(weight) +
+    return "{\"signer\":\"" + signer + "\",\"declared\":true,\"weight\":" + ToString(weight) +
            ",\"network_share\":0.1,\"eligible\":" + (eligible ? "true" : "false") + ",\"blocks_produced\":" +
-           std::to_string(produced) + ",\"blocks_expected\":3.5,\"policy_pending\":" + pending + policy + "}";
+           ToString(produced) + ",\"blocks_expected\":3.5,\"policy_pending\":" + pending + policy + "}";
 }
 const std::string SPLIT5 = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"split\",\"commission_bp\":500}";
 const std::string LOTTERY1 = ",\"policy_in_force\":{\"activation\":10,\"mode\":\"lottery\",\"commission_bp\":100}";
@@ -185,7 +186,7 @@ const std::string SPLIT100 = ",\"policy_in_force\":{\"activation\":10,\"mode\":\
 const std::string CHANGE = "[{\"activation\":900,\"blocks_away\":800,\"mode\":\"direct\",\"payout_script\":\"51\"}]";
 std::string Board(const std::string& pools, int64_t network = 100000)
 {
-    return "{\"network_weight\":" + std::to_string(network) + ",\"pools\":[" + pools + "]}";
+    return "{\"network_weight\":" + ToString(network) + ",\"pools\":[" + pools + "]}";
 }
 const std::string P4 = "024444444444444444444444444444444444444444444444444444444444444444";
 const std::string P5 = "025555555555555555555555555555555555555555555555555555555555555555";

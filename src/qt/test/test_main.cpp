@@ -11,6 +11,7 @@
 #include <qt/bitcoin.h>
 #include <qt/test/apptests.h>
 #include <qt/test/idlestaketests.h>
+#include <qt/test/stakingsteptests.h>
 #include <qt/test/optiontests.h>
 #include <qt/test/rpcnestedtests.h>
 #include <qt/test/shutdowntests.h>
@@ -98,6 +99,10 @@ int main(int argc, char* argv[])
     }
     IdleStakeTests idle_stake_tests;
     if (QTest::qExec(&idle_stake_tests) != 0) {
+        fInvalid = true;
+    }
+    StakingStepTests staking_step_tests;
+    if (QTest::qExec(&staking_step_tests) != 0) {
         fInvalid = true;
     }
     URITests test1;

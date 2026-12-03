@@ -280,6 +280,8 @@ BASE_SCRIPTS = [
     'feature_pos_split_maturity.py',
     'feature_pos_maturity_reorg.py',
     'feature_pos_withdrawstake.py',
+    'feature_pos_build_only.py',
+    'feature_pos_csv_seconds.py',
     'feature_pos_unbonding.py',
     'feature_pos_unbonding_mempool.py',
     'feature_pos_unbonding_producers.py',

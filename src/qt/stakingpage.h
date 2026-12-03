@@ -9,6 +9,7 @@
 #include <QWidget>
 
 #include <qt/idlestake.h>
+#include <qt/stakingstep.h>
 
 #include <univalue.h>
 
@@ -316,6 +317,34 @@ private:
     bool enableProduction(const QStringList& pubkeys, QString& err, int* keys = nullptr);
     //! The registered staker public keys this wallet controls.
     QStringList walletStakerPubkeys();
+
+    // --- Every action that sends: built once, shown from what was built, sent as built ---
+    //! Run `command` to build only (buildonly). False, with the wallet's reason
+    //! in `err`, when nothing was built.
+    bool buildStep(const std::string& command, const UniValue& args, StakingStep::Built& built, QString& err);
+    //! Let a built step go (dropbuilt): its coins are free again.
+    void dropStep(const StakingStep::Built& built);
+    enum class StepResult { SENT, CANCELLED, FAILED };
+    //! The one way the page sends. `build` builds the step; `render` writes its
+    //! confirmation from the build alone (empty: it cannot, and nothing is
+    //! sent); `at_yes`, when given, is the one fact read again at Yes. Yes sends
+    //! the built transactions byte for byte (sendbuilt); Cancel, closing the
+    //! window, closing the wallet and shutdown let them go. If the node refuses
+    //! the step because something it spends is gone, nothing was sent, and the
+    //! person is offered to start again, which builds afresh and asks again.
+    //! The wallet must already be unlocked, and stay so, for the whole call.
+    StepResult runStep(const QString& title,
+                       const std::function<bool(StakingStep::Built&, QString&)>& build,
+                       const std::function<QString(const StakingStep::Built&)>& render,
+                       const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,
+                       StakingStep::Built& sent, QString& err);
+    //! The words a confirmation needs beside the build; `name_wallet` names it.
+    StakingStep::Words words(bool name_wallet) const;
+    //! Whether `signer` stays under a third of all stake once it is lent all
+    //! the stake key `controller` holds now, plus `bonding` bonded by the step.
+    //! Read as it is now: a record lends whatever its key holds. False, with the
+    //! reason in `why`, when it would not, or when it cannot be read.
+    bool poolUnderAThird(const std::string& signer, const std::string& controller, int64_t bonding, QString& why);
 
     //! Kick a refresh onto the next event-loop turn so the tab switch paints
     //! first, never blocking the switch on the registry/chain RPC cascade. When

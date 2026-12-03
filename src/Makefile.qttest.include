@@ -8,6 +8,7 @@ TESTS += qt/test/test_sequentia-qt
 TEST_QT_MOC_CPP = \
   qt/test/moc_apptests.cpp \
   qt/test/moc_idlestaketests.cpp \
+  qt/test/moc_stakingsteptests.cpp \
   qt/test/moc_optiontests.cpp \
   qt/test/moc_rpcnestedtests.cpp \
   qt/test/moc_shutdowntests.cpp \
@@ -23,6 +24,7 @@ TEST_QT_H = \
   qt/test/addressbooktests.h \
   qt/test/apptests.h \
   qt/test/idlestaketests.h \
+  qt/test/stakingsteptests.h \
   qt/test/optiontests.h \
   qt/test/rpcnestedtests.h \
   qt/test/shutdowntests.h \
@@ -37,6 +39,7 @@ qt_test_test_sequentia_qt_SOURCES = \
   init/bitcoin-qt.cpp \
   qt/test/apptests.cpp \
   qt/test/idlestaketests.cpp \
+  qt/test/stakingsteptests.cpp \
   qt/test/optiontests.cpp \
   qt/test/rpcnestedtests.cpp \
   qt/test/shutdowntests.cpp \

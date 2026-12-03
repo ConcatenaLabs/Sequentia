@@ -21,6 +21,8 @@
 #include <wallet/fees.h>
 #include <wallet/receive.h>
 #include <wallet/spend.h>
+
+#include <thread>
 #include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
@@ -153,12 +155,13 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
         if (mi != wallet->mapWallet.end()) {
             assert(input.prevout.n < mi->second.tx->vout.size());
             txouts.emplace_back(mi->second.tx->vout[input.prevout.n]);
-        } else if (coin_control) {
-            CTxOut txout;
-            if (!coin_control->GetExternalOutput(input.prevout, txout)) {
-                return TxSize{-1, -1};
-            }
+        } else if (CTxOut txout; coin_control && coin_control->GetExternalOutput(input.prevout, txout)) {
             txouts.emplace_back(txout);
+        } else if (const auto held = wallet->m_held_transactions.find(input.prevout.hash);
+                   held != wallet->m_held_transactions.end() && input.prevout.n < held->second.tx->vout.size()) {
+            // SEQUENTIA: an output of a transaction built earlier in the same
+            // build, held unsent (buildonly).
+            txouts.emplace_back(held->second.tx->vout[input.prevout.n]);
         } else {
             return TxSize{-1, -1};
         }
@@ -196,6 +199,76 @@ void AvailableCoins(const CWallet& wallet, std::vector<COutput> &vCoins, const C
     const int min_depth = {coinControl ? coinControl->m_min_depth : DEFAULT_MIN_DEPTH};
     const int max_depth = {coinControl ? coinControl->m_max_depth : DEFAULT_MAX_DEPTH};
     const bool only_safe = {coinControl ? !coinControl->m_include_unsafe_inputs : true};
+
+    // The coins of one transaction; true once enough are found.
+    const auto outputs = [&](const uint256& txid, const CWalletTx& wtx, int nDepth, bool safeTx) -> bool {
+        for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
+            // Only consider selected coins if add_inputs is false
+            if (coinControl && !coinControl->m_add_inputs && !coinControl->IsSelected(COutPoint(txid, i))) {
+                continue;
+            }
+
+            // SEQUENTIA: see CCoinControl::m_only_explicit_inputs. The wallet can
+            // unblind its own outputs, so the amount below is known here -- but it
+            // is not known to a transaction that carries no blinding, which is why
+            // the test is on the output as it stands on chain rather than on what
+            // the wallet can work out about it.
+            if (coinControl && coinControl->m_only_explicit_inputs &&
+                !(wtx.tx->vout[i].nValue.IsExplicit() && wtx.tx->vout[i].nAsset.IsExplicit())) {
+                continue;
+            }
+
+            CAmount outValue = wtx.GetOutputValueOut(wallet, i);
+            CAsset asset = wtx.GetOutputAsset(wallet, i);
+            if (asset_filter && asset != *asset_filter) {
+                continue;
+            }
+            if (outValue < nMinimumAmount || (asset == Params().GetConsensus().pegged_asset && outValue > nMaximumAmount)) {
+                continue;
+            }
+
+            if (coinControl && coinControl->HasSelected() && !coinControl->fAllowOtherInputs && !coinControl->IsSelected(COutPoint(txid, i)))
+                continue;
+
+            if (wallet.IsLockedCoin(txid, i))
+                continue;
+
+            if (wallet.IsSpent(txid, i))
+                continue;
+
+            isminetype mine = wallet.IsMine(wtx.tx->vout[i]);
+
+            if (mine == ISMINE_NO) {
+                continue;
+            }
+
+            if (!allow_used_addresses && wallet.IsSpentKey(txid, i)) {
+                continue;
+            }
+
+            std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(wtx.tx->vout[i].scriptPubKey);
+
+            bool solvable = provider ? IsSolvable(*provider, wtx.tx->vout[i].scriptPubKey) : false;
+            bool spendable = ((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable));
+
+            vCoins.push_back(COutput(wallet, wtx, i, nDepth, spendable, solvable, safeTx, (coinControl && coinControl->fAllowWatchOnly)));
+
+            // Checks the sum amount of all UTXO's.
+            if (nMinimumSumAmount != MAX_MONEY) {
+                nTotal += outValue;
+
+                if (nTotal >= nMinimumSumAmount) {
+                    return true;
+                }
+            }
+
+            // Checks the maximum number of UTXO's.
+            if (nMaximumCount > 0 && vCoins.size() >= nMaximumCount) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     std::set<uint256> trusted_parents;
     for (const auto& entry : wallet.mapWallet)
@@ -256,70 +329,17 @@ void AvailableCoins(const CWallet& wallet, std::vector<COutput> &vCoins, const C
             continue;
         }
 
-        for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
-            // Only consider selected coins if add_inputs is false
-            if (coinControl && !coinControl->m_add_inputs && !coinControl->IsSelected(COutPoint(entry.first, i))) {
-                continue;
-            }
+        if (outputs(wtxid, wtx, nDepth, safeTx)) return;
+    }
 
-            // SEQUENTIA: see CCoinControl::m_only_explicit_inputs. The wallet can
-            // unblind its own outputs, so the amount below is known here -- but it
-            // is not known to a transaction that carries no blinding, which is why
-            // the test is on the output as it stands on chain rather than on what
-            // the wallet can work out about it.
-            if (coinControl && coinControl->m_only_explicit_inputs &&
-                !(wtx.tx->vout[i].nValue.IsExplicit() && wtx.tx->vout[i].nAsset.IsExplicit())) {
-                continue;
-            }
-
-            CAmount outValue = wtx.GetOutputValueOut(wallet, i);
-            CAsset asset = wtx.GetOutputAsset(wallet, i);
-            if (asset_filter && asset != *asset_filter) {
-                continue;
-            }
-            if (outValue < nMinimumAmount || (asset == Params().GetConsensus().pegged_asset && outValue > nMaximumAmount)) {
-                continue;
-            }
-
-            if (coinControl && coinControl->HasSelected() && !coinControl->fAllowOtherInputs && !coinControl->IsSelected(COutPoint(entry.first, i)))
-                continue;
-
-            if (wallet.IsLockedCoin(entry.first, i))
-                continue;
-
-            if (wallet.IsSpent(wtxid, i))
-                continue;
-
-            isminetype mine = wallet.IsMine(wtx.tx->vout[i]);
-
-            if (mine == ISMINE_NO) {
-                continue;
-            }
-
-            if (!allow_used_addresses && wallet.IsSpentKey(wtxid, i)) {
-                continue;
-            }
-
-            std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(wtx.tx->vout[i].scriptPubKey);
-
-            bool solvable = provider ? IsSolvable(*provider, wtx.tx->vout[i].scriptPubKey) : false;
-            bool spendable = ((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable));
-
-            vCoins.push_back(COutput(wallet, wtx, i, nDepth, spendable, solvable, safeTx, (coinControl && coinControl->fAllowWatchOnly)));
-
-            // Checks the sum amount of all UTXO's.
-            if (nMinimumSumAmount != MAX_MONEY) {
-                nTotal += outValue;
-
-                if (nTotal >= nMinimumSumAmount) {
-                    return;
-                }
-            }
-
-            // Checks the maximum number of UTXO's.
-            if (nMaximumCount > 0 && vCoins.size() >= nMaximumCount) {
-                return;
-            }
+    // SEQUENTIA: while a command builds without sending (buildonly), what it
+    // built before is held rather than in the wallet. Its outputs to this wallet
+    // are offered as the wallet offers those of a transaction of its own that
+    // it has sent: unconfirmed, and safe to spend.
+    if (wallet.m_building_step != 0 && wallet.m_building_thread == std::this_thread::get_id() && min_depth <= 0) {
+        for (const auto& [txid, held] : wallet.m_held_transactions) {
+            if (held.step != wallet.m_building_step || !held.wtx) continue;
+            if (outputs(txid, *held.wtx, 0, /*safeTx=*/true)) return;
         }
     }
 }

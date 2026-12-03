@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Sequentia developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""The staking commands build without sending: buildonly, sendbuilt, dropbuilt.
+
+buildonly runs a staking command as it runs when it sends, and holds what it
+would send instead, signed, with the coins it spends locked. For every command
+it serves, this checks:
+ - the answer describes each transaction: its bytes, what each input spends and
+   each output makes;
+ - nothing reaches the mempool until sendbuilt, which sends exactly the bytes
+   built (the mempool holds the same witness transaction id);
+ - what is built is what the plain command sends: byte for byte where the
+   command chooses no coins and signs no statement (withdrawstake,
+   bumpwithdrawstakefee, claimunbonded, undelegatestake), and output for output
+   otherwise (registerstake, delegatestake, announcepayout), whose coin choice
+   and statement signatures are randomised each time;
+ - sending has the command's effect;
+ - sendbuilt refuses bytes it did not build, a build given in part or out of
+   order, and a build whose coin is gone, sending nothing; dropbuilt, an error
+   while building, and unloading the wallet all release the locked coins.
+"""
+
+from decimal import Decimal
+import time
+
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.key import ECKey
+from test_framework.address import byte_to_base58
+from test_framework.messages import tx_from_hex
+
+UNBONDING = 5
+DEPTH = 3
+COIN = 100_000_000
+
+
+def make_staker():
+    k = ECKey()
+    k.generate(compressed=True)
+    wif = byte_to_base58(k.get_bytes() + b'\x01', 239)
+    return wif, k.get_pubkey().get_bytes().hex()
+
+
+class PosBuildOnlyTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 1
+        self.setup_clean_chain = True
+        self.a_wif, self.a_pub = make_staker()
+        self.extra_args = [[
+            "-con_pos=1", "-posvrf=1", "-posunbonding=%d" % UNBONDING, "-posslotinterval=1",
+            "-posunbondheight=1", "-posunbonddepth=%d" % DEPTH, "-pospayoutnotice=10",
+            "-signblockscript=51", "-initialfreecoins=1000000000000", "-anyonecanspendaremine=1",
+            "-con_blocksubsidy=0", "-con_connect_genesis_outputs=1",
+            "-staker=%s:%d" % (self.a_pub, COIN), "-validatepegin=0", "-txindex=1",
+        ]]
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def mine(self, n=1):
+        # Each block takes a later slot: the clock moves with them, so no block
+        # is ahead of the node's time.
+        for _ in range(n):
+            for attempt in range(10):
+                tip_time = self.nodes[0].getblockheader(self.nodes[0].getbestblockhash())["time"]
+                self.clock = max(getattr(self, "clock", 0), int(time.time()), tip_time) + 2 + 2 * attempt
+                self.nodes[0].setmocktime(self.clock)
+                try:
+                    self.nodes[0].generateposblock(self.a_wif)
+                    break
+                except Exception as e:
+                    # Its slot has not opened yet at this time: a later one.
+                    if attempt == 9 or ("time-too-new" not in str(e) and "slot" not in str(e)):
+                        raise
+
+    # --- helpers ---------------------------------------------------------
+    def build(self, command, args):
+        built = self.w.buildonly(command, args)
+        txs = built["transactions"]
+        assert len(txs) >= 1
+        mempool = set(self.n.getrawmempool())
+        for t in txs:
+            assert t["txid"] not in mempool, "a built transaction reached the mempool"
+            dec = self.n.decoderawtransaction(t["hex"])
+            assert_equal(dec["txid"], t["txid"])
+            assert_equal(dec["hash"], t["wtxid"])
+            assert_equal(len(t["outputs"]), len(dec["vout"]))
+            assert_equal(len(t["inputs"]), len(dec["vin"]))
+            fees = [o for o in t["outputs"] if o["kind"] == "fee"]
+            assert_equal(sum(Decimal(str(o["amount"])) for o in fees), Decimal(str(t["fee"])))
+        return built
+
+    def locked(self):
+        return {(c["txid"], c["vout"]) for c in self.w.listlockunspent()}
+
+    def send(self, built):
+        hexes = [t["hex"] for t in built["transactions"]]
+        sent = self.w.sendbuilt(hexes)["sent"]
+        assert_equal(sent, [t["txid"] for t in built["transactions"]])
+        for t in built["transactions"]:
+            # The mempool holds the very bytes built: same witness id, same hex.
+            assert_equal(self.n.getmempoolentry(t["txid"])["wtxid"], t["wtxid"])
+            assert_equal(self.n.getrawtransaction(t["txid"]), t["hex"])
+        assert_equal(self.locked(), set())
+        return sent
+
+    def drop(self, built):
+        assert self.locked(), "a build holds its coins"
+        self.w.dropbuilt([built["transactions"][0]["txid"]])
+        assert_equal(self.locked(), set())
+
+    def outputs_of(self, built, kind):
+        return [o for t in built["transactions"] for o in t["outputs"] if o["kind"] == kind]
+
+    def same_bytes_as_plain(self, command, args):
+        """Build, drop, run the plain command from the same state: the same bytes."""
+        built = self.build(command, args)
+        self.drop(built)
+        plain = getattr(self.w, command)(*args)
+        assert_equal(len(built["transactions"]), 1)
+        assert_equal(self.n.getrawtransaction(plain["txid"]), built["transactions"][0]["hex"])
+        return built, plain
+
+    # --- the test --------------------------------------------------------
+    def run_test(self):
+        self.n = self.nodes[0]
+        self.w = self.n.get_wallet_rpc(self.default_wallet_name)
+        w = self.w
+        self.mine(1)
+
+        self.log.info("Only the staking commands are built")
+        assert_raises_rpc_error(-8, "buildonly builds only these commands", w.buildonly, "sendtoaddress",
+                                [w.getnewaddress(), 1])
+
+        self.log.info("registerstake: built, held, sent as built, with its effect")
+        k1 = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        built = self.build("registerstake", [k1, 100])
+        assert_equal(len(built["transactions"]), 1)
+        stake = self.outputs_of(built, "stake")
+        assert_equal(len(stake), 1)
+        assert_equal(stake[0]["pubkey"], k1)
+        assert_equal(Decimal(str(stake[0]["amount"])), Decimal(100))
+        assert_equal(stake[0]["lock_blocks"], UNBONDING)
+        assert_equal(built["result"]["txid"], built["transactions"][0]["txid"])
+        assert self.locked(), "the coins it spends are held"
+        spent = {(i["txid"], i["vout"]) for i in built["transactions"][0]["inputs"]}
+        assert spent <= self.locked()
+        self.send(built)
+        self.mine(1)
+        assert_equal(self.n.getstakerinfo()[k1], 100 * COIN)
+        self.log.info("... output for output what the plain command sends")
+        plain = w.registerstake(k1, 100)
+        plain_tx = self.n.getrawtransaction(plain["txid"], True)
+        built_tx = self.n.decoderawtransaction(built["transactions"][0]["hex"])
+        stake_spk = [o["scriptPubKey"]["hex"] for o in built_tx["vout"] if o.get("value") == Decimal(100)]
+        assert_equal(stake_spk, [o["scriptPubKey"]["hex"] for o in plain_tx["vout"] if o.get("value") == Decimal(100)])
+        assert_equal(len(plain_tx["vout"]), len(built_tx["vout"]))
+        self.mine(1)
+
+        self.log.info("sendbuilt refuses bytes it did not build, and a dropped build")
+        built = self.build("registerstake", [k1, 100])
+        raw = built["transactions"][0]["hex"]
+        other = tx_from_hex(raw)
+        other.nLockTime += 1               # the same transaction, one field changed
+        changed = other.serialize().hex()
+        assert changed != raw
+        mempool = self.n.getrawmempool()
+        assert_raises_rpc_error(-8, "not one this wallet built", w.sendbuilt, [changed])
+        # The same transaction id, other bytes: only a witness signature changed.
+        other = tx_from_hex(raw)
+        signed = [i for i, wit in enumerate(other.wit.vtxinwit) if wit.scriptWitness.stack]
+        assert signed, "no witness input to change"
+        sig = other.wit.vtxinwit[signed[0]].scriptWitness.stack[0]
+        other.wit.vtxinwit[signed[0]].scriptWitness.stack[0] = sig[:-1] + bytes([sig[-1] ^ 0x02])
+        assert_equal(other.rehash(), built["transactions"][0]["txid"])
+        assert other.serialize().hex() != raw
+        assert_raises_rpc_error(-8, "not one this wallet built", w.sendbuilt, [other.serialize().hex()])
+        self.drop(built)
+        assert_raises_rpc_error(-8, "not one this wallet built", w.sendbuilt, [raw])
+        assert_equal(self.n.getrawmempool(), mempool)
+
+        self.log.info("An error while building holds nothing")
+        assert_raises_rpc_error(-4, None, w.buildonly, "withdrawstake", [k1, 1000000])
+        assert_equal(self.locked(), set())
+
+        self.log.info("Unloading the wallet lets a build go")
+        built = self.build("registerstake", [k1, 100])
+        assert self.locked()
+        w.unloadwallet()
+        self.n.loadwallet(self.default_wallet_name)
+        assert_equal(self.locked(), set())
+        assert_raises_rpc_error(-8, "not one this wallet built", w.sendbuilt, [built["transactions"][0]["hex"]])
+
+        self.log.info("delegatestake with an amount: two transactions, both built and signed before either is sent")
+        pool_wif, pool = make_staker()
+        built = self.build("delegatestake", [pool, 150, None, 600])
+        txs = built["transactions"]
+        assert_equal(len(txs), 2)
+        assert any(i["built_here"] and i["txid"] == txs[0]["txid"] for i in txs[1]["inputs"])
+        assert_equal(sorted(o["kind"] for o in txs[1]["outputs"] if o["kind"] != "address"),
+                     ["delegation", "fee", "stake", "statement"])
+        assert_equal(self.outputs_of(built, "stake")[0]["lock_seconds"], 1024)
+        assert_equal(self.outputs_of(built, "delegation")[0]["signer"], pool)
+        controller = built["result"]["controller"]
+        assert_equal(self.outputs_of(built, "delegation")[0]["controller"], controller)
+        hexes = [t["hex"] for t in txs]
+        mempool = self.n.getrawmempool()
+        assert_raises_rpc_error(-8, "not in the order they were built", w.sendbuilt, hexes[::-1])
+        assert_raises_rpc_error(-8, "all of them are sent together or none", w.sendbuilt, hexes[1:])
+        assert_equal(self.n.getrawmempool(), mempool)
+        self.send(built)
+        self.mine(1)
+        assert_equal(self.n.getdelegationinfo()[controller], pool)
+        assert_equal(self.n.getstakerinfo()[pool], 150 * COIN)
+        self.log.info("... output for output what the plain command sends")
+        pool2_wif, pool2 = make_staker()
+        plain = w.delegatestake(pool2, 150, None, 600)
+        plain_rec = self.n.getrawtransaction(plain["txid"], True)
+        assert "authorization_txid" in plain
+        assert_equal(len(plain_rec["vout"]), len(txs[1]["outputs"]))
+        assert_equal(Decimal(str(plain["record_amount"])), Decimal(str(self.outputs_of(built, "delegation")[0]["amount"])))
+        self.mine(1)
+
+        self.log.info("announcepayout: the record as built")
+        built = self.build("announcepayout", ["lottery", k1, None, None, 250])
+        rec = self.outputs_of(built, "payout_record")
+        assert_equal(len(rec), 1)
+        assert_equal(rec[0]["signer"], k1)
+        assert_equal(rec[0]["mode"], "lottery")
+        assert_equal(rec[0]["commission_bp"], 250)
+        assert_equal(rec[0]["activation"], built["result"]["activation"])
+        self.send(built)
+        self.mine(1)
+        pending = [p for p in self.n.listpools()["pools"] if p["signer"] == k1]
+        assert_equal(len(pending), 1)
+        assert_equal(pending[0]["policy_pending"][0]["commission_bp"], 250)
+
+        self.log.info("withdrawstake: a part, the remainder time-locked; byte for byte what the plain command sends")
+        k2 = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        w.registerstake(k2, 100)
+        self.mine(UNBONDING + 1)
+        built, plain = self.same_bytes_as_plain("withdrawstake", [k2, 40, None, None, 1])
+        outs = built["transactions"][0]["outputs"]
+        unbond = [o for o in outs if o["kind"] == "unbonding"]
+        rest = [o for o in outs if o["kind"] == "stake"]
+        assert_equal(len(unbond), 1)
+        assert_equal(rest[0]["lock_seconds"], 512)
+        assert_equal(Decimal(str(rest[0]["amount"])), Decimal(60))
+        assert_equal(built["transactions"][0]["inputs"][0]["kind"], "stake")
+
+        self.log.info("bumpwithdrawstakefee: byte for byte; then built and sent")
+        _, bumped = self.same_bytes_as_plain("bumpwithdrawstakefee", [])
+        assert plain["txid"] not in self.n.getrawmempool()
+        built = self.build("bumpwithdrawstakefee", [])
+        assert_equal(built["result"]["replaced_txid"], bumped["txid"])
+        self.send(built)
+        assert bumped["txid"] not in self.n.getrawmempool()
+        self.mine(1)
+
+        self.log.info("claimunbonded: byte for byte; a coin gone sends nothing")
+        self.mine(DEPTH)
+        home = w.getnewaddress()
+        built = self.build("claimunbonded", [home])
+        claimed = [i for i in built["transactions"][0]["inputs"] if i["kind"] == "unbonding"]
+        assert_equal(len(claimed), 1)
+        self.drop(built)
+        built = self.build("claimunbonded", [home])
+        # The same coins, claimed elsewhere while the build is held.
+        other = w.claimunbonded(w.getnewaddress())
+        assert_raises_rpc_error(-26, "nothing was sent", w.sendbuilt, [built["transactions"][0]["hex"]])
+        assert_equal(self.locked(), set())
+        assert built["transactions"][0]["txid"] not in self.n.getrawmempool()
+        assert other["txid"] in self.n.getrawmempool()
+        self.mine(1)
+        k3 = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        w.registerstake(k3, 100)
+        self.mine(UNBONDING + 1)
+        w.withdrawstake(k3)
+        self.mine(DEPTH + 1)
+        self.same_bytes_as_plain("claimunbonded", [home])
+        self.mine(1)
+
+        self.log.info("undelegatestake: byte for byte; every membership it leaves is in the build")
+        built = self.build("undelegatestake", [None, home])
+        left = [i for i in built["transactions"][0]["inputs"] if i["kind"] == "delegation"]
+        assert_equal(sorted(i["signer"] for i in left), sorted([pool, pool2]))
+        self.drop(built)
+        plain = w.undelegatestake(None, home)
+        assert_equal(self.n.getrawtransaction(plain["txid"]), built["transactions"][0]["hex"])
+        self.mine(1)
+        assert controller not in self.n.getdelegationinfo()
+
+
+if __name__ == '__main__':
+    PosBuildOnlyTest().main()

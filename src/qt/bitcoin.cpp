@@ -359,6 +359,9 @@ void BitcoinApplication::requestShutdown()
     // Request node shutdown, which can interrupt long operations, like
     // rescanning a wallet.
     node().startShutdown();
+    // The poll would ask for shutdown again from the wait below, which serves
+    // this thread's events: it stops first.
+    pollShutdownTimer->stop();
 #ifdef ENABLE_WALLET
     // The staking page reads the stake state through RPCs on a pool thread;
     // none may still be running when the node starts tearing down.
@@ -367,7 +370,6 @@ void BitcoinApplication::requestShutdown()
     // Unsetting the client model can cause the current thread to wait for node
     // to complete an operation, like wait for a RPC execution to complete.
     window->setClientModel(nullptr);
-    pollShutdownTimer->stop();
 
 #ifdef ENABLE_WALLET
     // Delete wallet controller here manually, instead of relying on Qt object

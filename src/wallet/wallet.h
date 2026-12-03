@@ -40,6 +40,7 @@
 #include <stdexcept>
 #include <stdint.h>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -510,6 +511,34 @@ public:
      * that hasn't confirmed yet. We wouldn't consider the Coin spent already,
      * but also shouldn't try to use it again. */
     std::set<COutPoint> setLockedCoins GUARDED_BY(cs_wallet);
+
+    /** SEQUENTIA: a transaction a wallet command built and signed when asked to
+     * build only (the buildonly RPC), held unsent until sendbuilt sends exactly
+     * it, or dropbuilt drops it. Held in memory only: unloading the wallet drops
+     * it. The coins it spends are locked (in memory) while it is held. */
+    struct HeldTransaction {
+        //! How the command sends it: the same steps, taken at sendbuilt.
+        enum class Send {
+            COMMIT,                //!< recorded in the wallet, which sends it
+            BROADCAST,             //!< handed to the node only
+            BROADCAST_THEN_COMMIT, //!< handed to the node, then recorded
+            RECORD_THEN_BROADCAST, //!< recorded first (it pays nothing the wallet recognises), then handed to the node
+        };
+        CTransactionRef tx;
+        Send send{Send::COMMIT};
+        mapValue_t map_value;
+        std::shared_ptr<BlindDetails> blind_details;
+        std::shared_ptr<CWalletTx> wtx;  //!< as the wallet would hold it, for the build's later transactions
+        std::vector<COutPoint> locked;   //!< coins this hold locked, unlocked when it ends
+        uint64_t step{0};                //!< the build it belongs to
+        size_t position{0};              //!< its place in that build: the order it is sent in
+    };
+    std::map<uint256, HeldTransaction> m_held_transactions GUARDED_BY(cs_wallet);
+    uint64_t m_next_held_step GUARDED_BY(cs_wallet){1};
+    //! The build running now (0: none). Its held outputs to this wallet are
+    //! offered to coin selection, as those of a transaction it had sent.
+    uint64_t m_building_step GUARDED_BY(cs_wallet){0};
+    std::thread::id m_building_thread GUARDED_BY(cs_wallet); //!< the thread it runs on: only it sees them
 
     /** Registered interfaces::Chain::Notifications handler. */
     std::unique_ptr<interfaces::Handler> m_chain_notifications_handler;

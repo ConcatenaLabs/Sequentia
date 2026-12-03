@@ -28,6 +28,8 @@
 #include <util/strencodings.h>
 
 #include <QAction>
+#include <QTimer>
+#include <QApplication>
 #include <QActionGroup>
 #include <QFileDialog>
 #include <QHBoxLayout>
@@ -320,10 +322,33 @@ void WalletView::unlockWallet()
         // child. Should the view be deleted while it runs, a dialog on the
         // stack would be deleted twice: so it lives on the heap, and is deleted
         // here only if it still exists.
+        const QPointer<WalletView> self(this);
+        const QPointer<WalletModel> wm(walletModel);
         const QPointer<AskPassphraseDialog> dlg = new AskPassphraseDialog(AskPassphraseDialog::Unlock, this);
         dlg->setModel(walletModel);
+        // Closing the wallet, or shutting down, answers the dialog for the
+        // person: its event loop would otherwise hold both up until they do.
+        bool unloading = false;
+        connect(walletModel, &WalletModel::unload, dlg, [dlg, &unloading] {
+            unloading = true;
+            if (dlg) dlg->reject();
+        });
+        QTimer closer;
+        connect(&closer, &QTimer::timeout, dlg, [wm, dlg] {
+            if (dlg && (!wm || wm->node().shutdownRequested())) dlg->reject();
+        });
+        closer.start(250);
         dlg->exec();
         delete dlg;
+        // The wallet is released on the first focus change with no window
+        // open over it (WalletController), and a dialog closing does not always
+        // move focus: hand it back to the main window.
+        if (unloading && self) {
+            QPointer<QWidget> top(self->window());
+            QTimer::singleShot(0, top, [top] {
+                if (top && !QApplication::activeModalWidget()) top->activateWindow();
+            });
+        }
     }
 }
 
