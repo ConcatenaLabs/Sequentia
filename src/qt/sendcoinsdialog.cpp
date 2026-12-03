@@ -244,6 +244,8 @@ void SendCoinsDialog::setModel(WalletModel *_model)
     if (_model) {
         m_btc_fee_hint_model_conn = connect(_model, &QObject::destroyed, this, &SendCoinsDialog::joinBtcFeeHint);
     }
+    // The size timer reads the model: it stops when the model goes.
+    if (_model && m_size_timer) connect(_model, &QObject::destroyed, m_size_timer, &QTimer::stop);
 
     if(_model && _model->getOptionsModel())
     {

@@ -5,6 +5,7 @@
 #ifndef BITCOIN_QT_SUPERVISIONPAGE_H
 #define BITCOIN_QT_SUPERVISIONPAGE_H
 
+#include <QPointer>
 #include <QHash>
 #include <QSet>
 #include <QString>
@@ -109,7 +110,9 @@ private:
         int vout{0};
     };
 
-    WalletModel* m_wallet_model{nullptr};
+    //! Guarded: a timer or deferred call can run after shutdown has deleted
+    //! the wallet's model and before this page is gone.
+    QPointer<WalletModel> m_wallet_model;
     const PlatformStyle* m_platform_style;
 
     //! Which asset a record pays its fee in and at what rate. The same widget the

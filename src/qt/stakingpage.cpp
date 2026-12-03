@@ -1642,16 +1642,30 @@ bool StakingPage::poolUnderAThird(const std::string& signer, const std::string& 
     return false;
 }
 
-StakingPage::StepResult StakingPage::runStep(const QString& title,
+StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::UnlockContext& unlock,
                                              const std::function<bool(StakingStep::Built&, QString&)>& build,
                                              const std::function<QString(const StakingStep::Built&)>& render,
                                              const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,
                                              StakingStep::Built& sent, QString& err)
 {
+    bool relocked = false;
     for (;;) {
         if (stopping()) { err.clear(); return StepResult::CANCELLED; }
+        // Building anew signs again: the passphrase is asked for again.
+        if (relocked) {
+            unlock = m_wallet_model->requestUnlock();
+            if (!unlock.isValid()) {
+                err = tr("the wallet is still locked");
+                return stopping() ? StepResult::CANCELLED : StepResult::FAILED;
+            }
+        }
         StakingStep::Built built;
-        if (!build(built, err)) {
+        const bool built_ok = build(built, err);
+        // Signed and held: sending needs no key, so the wallet is locked again
+        // while the confirmation is open.
+        unlock.relockNow();
+        relocked = true;
+        if (!built_ok) {
             dropStep(built);
             return stopping() ? StepResult::CANCELLED : StepResult::FAILED;
         }
@@ -1750,7 +1764,7 @@ void StakingPage::onStake()
     rsparams.push_back(required);                    // csv_seconds: the chain's minimum
     StakingStep::Built done;
     const StepResult step = runStep(
-        tr("Stake now?"),
+        tr("Stake now?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("registerstake", rsparams, b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::StakeText(b, words(false)); },
         {}, done, err);
@@ -1908,7 +1922,7 @@ void StakingPage::onClaimUnbonded()
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Claim unbonded stake?"),
+        tr("Claim unbonded stake?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("claimunbonded", UniValue(UniValue::VARR), b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::ClaimText(b, words(false)); },
         {}, done, err);
@@ -2130,7 +2144,7 @@ void StakingPage::onUnstakeBump()
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Speed up the withdrawal?"),
+        tr("Speed up the withdrawal?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("bumpwithdrawstakefee", UniValue(UniValue::VARR), b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::SpeedUpText(b, words(false)); },
         {}, done, err);
@@ -2188,7 +2202,7 @@ void StakingPage::onUnstake()
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Withdraw stake?"),
+        tr("Withdraw stake?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("withdrawstake", params, b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::WithdrawText(b, words(false)); },
         {}, done, err);
@@ -2235,6 +2249,14 @@ void StakingPage::onUnstake()
 
 bool StakingPage::enableProduction(const QStringList& pubkeys, QString& err, int* keys)
 {
+    // Handing a key to the producer needs the key: an encrypted wallet asks for
+    // its passphrase here, and is locked again as soon as the producer holds it.
+    if (!m_wallet_model) { err = tr("No wallet loaded."); return false; }
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!unlock.isValid()) {
+        err = tr("the wallet stayed locked, so this computer could not take the key");
+        return false;
+    }
     UniValue params(UniValue::VARR);
     if (!pubkeys.isEmpty()) {
         UniValue arr(UniValue::VARR);
@@ -2402,7 +2424,7 @@ void StakingPage::onDelegate()
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Delegate to this pool?"),
+        tr("Delegate to this pool?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("delegatestake", params, b, e) && third(b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(false), QString()); },
         third, done, err);
@@ -2448,7 +2470,7 @@ void StakingPage::onUndelegate()
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Leave this pool?"),
+        tr("Leave this pool?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("undelegatestake", UniValue(UniValue::VARR), b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::LeaveText(b, words(false)); },
         {}, done, err);
@@ -2741,7 +2763,7 @@ void StakingPage::onAnnouncePayout()
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Announce this payout policy?"),
+        tr("Announce this payout policy?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("announcepayout", params, b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::AnnounceText(b, words(false)); },
         {}, done, err);
@@ -2779,15 +2801,9 @@ void StakingPage::onEnableProduction()
         if (m_enable_button) m_enable_button->setEnabled(true);
         return;
     }
-    // One action: a stake is set up to sign and this computer signs with it, or
-    // nothing is sent. Starting production needs the wallet unlocked as much as
-    // the set-up does, so it stays unlocked until both are done.
-    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
-    if (!unlock.isValid()) {
-        setStatus(tr("Nothing was done: the wallet is still locked."), true);
-        if (m_enable_button) m_enable_button->setEnabled(true);
-        return;
-    }
+    // A stake is set up to sign and this computer signs with it. The wallet is
+    // unlocked only while it signs: each set-up asks for the passphrase when it
+    // is built, and starting production asks for it once more at the end.
     QStringList set_up;
     // On a public-committee chain a stake that nothing signs with needs this
     // computer set up as its signer first, or the blocks it leads can never be
@@ -3207,7 +3223,7 @@ bool StakingPage::idleDelegate(const IdleStake::Stake& stake, const std::string&
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Delegate this stake?"),
+        tr("Delegate this stake?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("delegatestake", params, b, e) && suggested(b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(true), terms); },
         third, done, err);
@@ -3245,13 +3261,15 @@ bool StakingPage::idleSignYourself(const IdleStake::Stake& stake, QString& msg, 
     // Elsewhere signing with it is block production on this computer, and
     // nothing is sent.
     const bool register_key = g_pos_public_committee;
-    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
-    if (!unlock.isValid()) {
-        msg = tr("Nothing was done: the wallet is still locked.");
-        return false;
-    }
     QString done_text, reg_txid;
     if (register_key) {
+        // The key signs the set-up when it is built; starting production asks
+        // for it again below.
+        WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+        if (!unlock.isValid()) {
+            msg = tr("Nothing was done: the wallet is still locked.");
+            return false;
+        }
         UniValue params(UniValue::VARR);
         params.push_back(stake.pubkey);
         params.push_back(ValueFromAmount(signRegistrationAtoms(stake.pubkey)));
@@ -3260,7 +3278,7 @@ bool StakingPage::idleSignYourself(const IdleStake::Stake& stake, QString& msg, 
         StakingStep::Built done;
         QString err;
         const StepResult step = runStep(
-            tr("Sign blocks with this stake on this computer?"),
+            tr("Sign blocks with this stake on this computer?"), unlock,
             [&](StakingStep::Built& b, QString& e) { return buildStep("registerstake", params, b, e); },
             [&](const StakingStep::Built& b) { return StakingStep::SignText(b, words(true)); },
             {}, done, err);
@@ -3328,7 +3346,7 @@ bool StakingPage::idleWithdraw(const IdleStake::Stake& stake, QString& msg)
     StakingStep::Built done;
     QString err;
     const StepResult step = runStep(
-        tr("Withdraw this stake?"),
+        tr("Withdraw this stake?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("withdrawstake", params, b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::WithdrawText(b, words(true)); },
         {}, done, err);

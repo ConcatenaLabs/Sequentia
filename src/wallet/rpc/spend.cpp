@@ -4071,6 +4071,8 @@ RPCHelpMan buildonly()
                 "sendbuilt sends exactly those transactions, taking the steps the command would have taken with\n"
                 "them; nothing is chosen again. dropbuilt lets them go and unlocks their coins; so does unloading\n"
                 "the wallet. A wallet that is locked must be unlocked first, as for the command itself.\n"
+                "The answer holds signed transactions: whoever has it can send them, and dropping the build does\n"
+                "not change that.\n"
                 "Commands: " + names + ".\n",
                 {
                     {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "The command to build."},
@@ -4161,8 +4163,9 @@ RPCHelpMan sendbuilt()
     return RPCHelpMan{"sendbuilt",
                 "\nSend transactions buildonly built and this wallet holds: exactly these bytes, in the order they were\n"
                 "built, each the way the command that built it sends it. Every transaction of the build must be\n"
-                "given, unchanged. Before anything is sent, the node judges the first transaction, and every coin\n"
-                "the others spend from outside the build is checked to be there: if one is gone, nothing is sent.\n"
+                "given, unchanged. One the network or this wallet already has counts as sent. Before anything is\n"
+                "sent, every statement must still hold in the next block, every coin spent from outside the build\n"
+                "must be unspent, and the node must take the first transaction: if not, nothing is sent.\n"
                 "A later transaction spends an earlier one, so it can be judged only once that one is in the\n"
                 "mempool; should the node refuse it then, the error names what was sent. Either way the build is\n"
                 "let go, its coins unlocked.\n",
@@ -4219,34 +4222,91 @@ RPCHelpMan sendbuilt()
         }
     }
 
-    // Before anything is sent: the first is judged by the node, and every coin
-    // the others bring from outside the build must still be there.
+    // Before anything is sent, the whole build is judged: a transaction the
+    // network or the wallet already has (sent by another route) counts as sent;
+    // otherwise every statement must still hold in the next block, every coin
+    // from outside the build must still be unspent, and the node must take the
+    // first transaction not yet sent. Any of these failing sends nothing, so a
+    // payment never goes out alone behind a record that would be refused.
     std::set<uint256> in_build;
     for (const CTransactionRef& tx : txs) in_build.insert(tx->GetHash());
     const auto refuse_all = [&](const std::string& why) {
         ReleaseSteps(*pwallet, {step});
         return JSONRPCError(RPC_VERIFY_REJECTED, strprintf("nothing was sent: %s", why));
     };
-    if (const auto refusal = pwallet->chain().checkMempoolAccept(txs[0])) {
-        throw refuse_all(strprintf("the node refused transaction %s (%s); a coin it spends may be gone", txs[0]->GetHash().GetHex(), refusal->reason));
+    const int next_height = pwallet->GetLastBlockHeight() + 1;
+    std::vector<bool> known(txs.size(), false);
+    for (size_t i = 0; i < txs.size(); ++i) {
+        const uint256& txid = txs[i]->GetHash();
+        if (const CWalletTx* wtx = pwallet->GetWalletTx(txid)) {
+            if (wtx->InMempool() || pwallet->GetTxDepthInMainChain(*wtx) > 0) {
+                known[i] = true;
+                continue;
+            }
+            throw refuse_all(strprintf("transaction %s is already in this wallet, abandoned or replaced", txid.GetHex()));
+        }
+        known[i] = pwallet->chain().isInMempool(txid);
     }
-    for (size_t i = 1; i < txs.size(); ++i) {
+    for (size_t i = 0; i < txs.size(); ++i) {
+        if (known[i]) continue;
+        if (PosTxAuthExpired(*txs[i], next_height, Params().GetConsensus())) {
+            throw refuse_all(strprintf("the statement transaction %s carries has expired: the next block, %d, is past it",
+                                       txs[i]->GetHash().GetHex(), next_height));
+        }
         std::map<COutPoint, Coin> coins;
         for (const CTxIn& in : txs[i]->vin) {
             if (!in_build.count(in.prevout.hash)) coins[in.prevout];
         }
         pwallet->chain().findCoins(coins);
+        // A replacement spends the coins of the transaction it replaces: that one
+        // does not count. Nor does one the mempool no longer holds.
+        const auto replaces = pwallet->m_held_transactions.at(txs[i]->GetHash()).map_value.count("replaces_txid")
+            ? uint256S(pwallet->m_held_transactions.at(txs[i]->GetHash()).map_value.at("replaces_txid")) : uint256();
+        const auto spent_elsewhere = [&](const COutPoint& op) {
+            for (const auto& [spender_id, spender] : pwallet->mapWallet) {
+                if (spender_id == replaces) continue;
+                const bool spends = std::any_of(spender.tx->vin.begin(), spender.tx->vin.end(),
+                                                [&](const CTxIn& in) { return in.prevout == op; });
+                if (!spends) continue;
+                const int depth = pwallet->GetTxDepthInMainChain(spender);
+                if (depth > 0 || (depth == 0 && spender.InMempool())) return true;
+            }
+            return false;
+        };
         for (const auto& [op, coin] : coins) {
-            if (coin.IsSpent() || pwallet->IsSpent(op.hash, op.n)) {
-                throw refuse_all(strprintf("coin %s:%d, which transaction %s spends, is gone", op.hash.GetHex(), op.n, txs[i]->GetHash().GetHex()));
+            if (coin.IsSpent() || spent_elsewhere(op)) {
+                throw refuse_all(strprintf("coin %s:%d, which transaction %s spends, has been spent by another transaction",
+                                           op.hash.GetHex(), op.n, txs[i]->GetHash().GetHex()));
             }
         }
+    }
+    for (size_t i = 0; i < txs.size(); ++i) {
+        if (known[i]) continue;
+        if (const auto refusal = pwallet->chain().checkMempoolAccept(txs[i])) {
+            throw refuse_all(strprintf("the node refused transaction %s (%s)", txs[i]->GetHash().GetHex(), refusal->reason));
+        }
+        break;   // a later one is judged once those before it are in the mempool
     }
 
     UniValue sent(UniValue::VARR);
     for (size_t i = 0; i < txs.size(); ++i) {
         const CTransactionRef& tx = txs[i];
         const CWallet::HeldTransaction held = pwallet->m_held_transactions.at(tx->GetHash());
+        if (known[i]) {
+            // Already sent by another route: the wallet records it if it has not
+            // seen it (an unbonding or a record pays nothing it would pick up).
+            ReleaseHeld(*pwallet, tx->GetHash());
+            if (!pwallet->GetWalletTx(tx->GetHash())) {
+                pwallet->AddToWallet(tx, TxStateInMempool{}, [&](CWalletTx& wtx, bool /*new_tx*/) {
+                    if (wtx.mapValue.empty()) wtx.mapValue = held.map_value;
+                    wtx.fTimeReceivedIsTxTime = true;
+                    wtx.fFromMe = true;
+                    return true;
+                });
+            }
+            sent.push_back(tx->GetHash().GetHex());
+            continue;
+        }
         try {
             if (i > 0) {
                 if (const auto refusal = pwallet->chain().checkMempoolAccept(tx)) {
@@ -4303,7 +4363,9 @@ RPCHelpMan dropbuilt()
 {
     return RPCHelpMan{"dropbuilt",
                 "\nLet go of a build buildonly made, unsent: forget its transactions and unlock the coins they spend.\n"
-                "Naming any one transaction of a build drops the whole build.\n",
+                "Naming any one transaction of a build drops the whole build.\n"
+                "It cannot take back the signed bytes buildonly returned: they stay a valid transaction until a coin\n"
+                "they spend is spent, or the statement they carry expires, and only whoever called buildonly holds them.\n",
                 {
                     {"txids", RPCArg::Type::ARR, RPCArg::Optional::NO, "Transaction ids from the build.",
                         {

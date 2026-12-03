@@ -365,6 +365,9 @@ void TransactionView::setModel(WalletModel *_model)
         asset_name_refresh->setInterval(3000);
         connect(asset_name_refresh, &QTimer::timeout, this, &TransactionView::refreshAssetFilterNames);
         asset_name_refresh->start();
+        // Neither timer outlives the model it reads.
+        connect(_model, &QObject::destroyed, asset_refresh, &QTimer::stop);
+        connect(_model, &QObject::destroyed, asset_name_refresh, &QTimer::stop);
         // Newly inserted payments carry their fee child nested; keep it expanded.
         connect(transactionProxyModel, &QAbstractItemModel::rowsInserted, this,
                 [this](const QModelIndex& parent, int first, int last) {

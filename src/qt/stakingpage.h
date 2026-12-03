@@ -10,6 +10,7 @@
 
 #include <qt/idlestake.h>
 #include <qt/stakingstep.h>
+#include <qt/walletmodel.h>
 
 #include <univalue.h>
 
@@ -332,8 +333,10 @@ private:
     //! window, closing the wallet and shutdown let them go. If the node refuses
     //! the step because something it spends is gone, nothing was sent, and the
     //! person is offered to start again, which builds afresh and asks again.
-    //! The wallet must already be unlocked, and stay so, for the whole call.
-    StepResult runStep(const QString& title,
+    //! `unlock` is the caller's unlock, taken before the build: the wallet is
+    //! locked again as soon as the step is held, since sending needs no key, and
+    //! unlocked again (asking for the passphrase) only to build anew.
+    StepResult runStep(const QString& title, WalletModel::UnlockContext& unlock,
                        const std::function<bool(StakingStep::Built&, QString&)>& build,
                        const std::function<QString(const StakingStep::Built&)>& render,
                        const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,

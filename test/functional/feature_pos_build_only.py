@@ -33,6 +33,7 @@ from test_framework.messages import tx_from_hex
 
 UNBONDING = 5
 DEPTH = 3
+AUTH_EXPIRY = 6   # blocks a statement signed now holds for
 COIN = 100_000_000
 
 
@@ -54,6 +55,7 @@ class PosBuildOnlyTest(BitcoinTestFramework):
             "-signblockscript=51", "-initialfreecoins=1000000000000", "-anyonecanspendaremine=1",
             "-con_blocksubsidy=0", "-con_connect_genesis_outputs=1",
             "-staker=%s:%d" % (self.a_pub, COIN), "-validatepegin=0", "-txindex=1",
+            "-posauthexpiry=%d" % AUTH_EXPIRY,
         ]]
 
     def skip_test_if_missing_module(self):
@@ -269,7 +271,7 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         built = self.build("claimunbonded", [home])
         # The same coins, claimed elsewhere while the build is held.
         other = w.claimunbonded(w.getnewaddress())
-        assert_raises_rpc_error(-26, "nothing was sent", w.sendbuilt, [built["transactions"][0]["hex"]])
+        assert_raises_rpc_error(-26, "has been spent by another transaction", w.sendbuilt, [built["transactions"][0]["hex"]])
         assert_equal(self.locked(), set())
         assert built["transactions"][0]["txid"] not in self.n.getrawmempool()
         assert other["txid"] in self.n.getrawmempool()
@@ -291,6 +293,72 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         assert_equal(self.n.getrawtransaction(plain["txid"]), built["transactions"][0]["hex"])
         self.mine(1)
         assert controller not in self.n.getdelegationinfo()
+
+        self.log.info("Sent by another route: the same bytes broadcast first count as sent")
+        k4 = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        built = self.build("registerstake", [k4, 100])
+        self.n.sendrawtransaction(built["transactions"][0]["hex"])
+        assert_equal(w.sendbuilt([built["transactions"][0]["hex"]])["sent"], [built["transactions"][0]["txid"]])
+        assert_equal(self.locked(), set())
+        self.mine(UNBONDING + 1)
+        # An unbonding pays nothing the wallet picks up by itself: sendbuilt records it.
+        built = self.build("withdrawstake", [k4])
+        txid = built["transactions"][0]["txid"]
+        self.n.sendrawtransaction(built["transactions"][0]["hex"])
+        assert_equal(w.sendbuilt([built["transactions"][0]["hex"]])["sent"], [txid])
+        assert txid in [u["txid"] for u in w.listunbonding()["outputs"]]
+        assert_equal(self.locked(), set())
+        self.mine(1)
+
+        # A record moved to another pool pays nothing the wallet recognises, so the
+        # wallet does not pick it up from the mempool: sendbuilt records it, as in it.
+        controller = w.delegatestake(make_staker()[1], 10)["controller"]
+        self.mine(1)
+        built = self.build("delegatestake", [make_staker()[1], None, controller])
+        txid = built["transactions"][-1]["txid"]
+        self.n.sendrawtransaction(built["transactions"][-1]["hex"])
+        assert_raises_rpc_error(-5, None, w.gettransaction, txid)
+        assert_equal(w.sendbuilt([t["hex"] for t in built["transactions"]])["sent"], [txid])
+        # Recorded as what it is, in the mempool: not something to abandon.
+        assert_raises_rpc_error(-5, "not eligible for abandonment", w.abandontransaction, txid)
+        assert_equal(self.locked(), set())
+        self.mine(1)
+
+        self.log.info("A statement checked against the tip: one block before its expiry, at it, after it")
+        # Coins enough for three builds held at once (each may lock two).
+        for _ in range(8):
+            w.sendtoaddress(address=w.getnewaddress(), amount=200, fee_asset_label="bitcoin")
+        self.mine(1)
+        tip = self.n.getblockcount()
+        builds = [self.build("delegatestake", [make_staker()[1], 10, None, 600]) for _ in range(3)]
+        expiry = tip + AUTH_EXPIRY          # the last block a record's statement may be in
+        self.mine(expiry - 1 - self.n.getblockcount())
+        assert_equal(self.n.getblockcount(), expiry - 1)
+        assert_equal(len(w.sendbuilt([t["hex"] for t in builds[0]["transactions"]])["sent"]), 2)
+        self.mine(1)
+        for b, tip_now in ((builds[1], expiry), (builds[2], expiry + 1)):
+            assert_equal(self.n.getblockcount(), tip_now)
+            mempool = self.n.getrawmempool()
+            assert_raises_rpc_error(-26, "has expired", w.sendbuilt, [t["hex"] for t in b["transactions"]])
+            assert_equal(self.n.getrawmempool(), mempool)   # not the payment alone either
+            for t in b["transactions"]:
+                assert_raises_rpc_error(-5, None, w.gettransaction, t["txid"])
+            self.mine(1)
+        assert_equal(self.locked(), set())
+
+        self.log.info("A coin spent elsewhere and confirmed: nothing is sent, and nothing is left in the wallet")
+        k5 = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        built = self.build("registerstake", [k5, 100])
+        held = [{"txid": i["txid"], "vout": i["vout"]} for i in built["transactions"][0]["inputs"]]
+        w.lockunspent(True, held)
+        balance = w.getbalances()["mine"]["trusted"]["bitcoin"]
+        w.sendtoaddress(address=w.getnewaddress(), amount=balance, subtractfeefromamount=True)
+        self.mine(1)
+        assert_raises_rpc_error(-26, "has been spent by another transaction", w.sendbuilt,
+                                [built["transactions"][0]["hex"]])
+        assert_raises_rpc_error(-5, None, w.gettransaction, built["transactions"][0]["txid"])
+        assert not [t for t in w.listtransactions("*", 1000) if t.get("abandoned")]
+        assert_equal(self.locked(), set())
 
 
 if __name__ == '__main__':
