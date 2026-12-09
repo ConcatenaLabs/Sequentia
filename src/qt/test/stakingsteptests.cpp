@@ -304,3 +304,98 @@ void StakingStepTests::aThirdWithTheStakeAdded()
     QVERIFY(StakingStep::UnderAThird(30, 100, 4, false));
     QVERIFY(!StakingStep::UnderAThird(0, 0, 0, true));
 }
+
+void StakingStepTests::refusalsHaveTheirOwnFollowUp()
+{
+    using StakingStep::Refusal;
+    const QString expired = QStringLiteral("the statement in transaction 11 has expired: the next block, 9, is past it");
+    const QString close = QStringLiteral("the statement in transaction 11 holds for fewer than 6 more blocks, too close to its expiry to send");
+    const QString coin = QStringLiteral("coin 77:1, which transaction 11 spends, has been spent by another transaction");
+    const QString fee = QStringLiteral("the node refused transaction 11 (min relay fee not met)");
+    const QString other = QStringLiteral("the node refused transaction 11 (something new)");
+    QCOMPARE(StakingStep::KindOf(expired), Refusal::EXPIRED);
+    QCOMPARE(StakingStep::KindOf(close), Refusal::EXPIRED);
+    QCOMPARE(StakingStep::KindOf(QStringLiteral("the node refused it (bad-record-auth-expired: …)")), Refusal::EXPIRED);
+    QCOMPARE(StakingStep::KindOf(coin), Refusal::COIN_GONE);
+    QCOMPARE(StakingStep::KindOf(QStringLiteral("the node refused transaction 11 (txn-mempool-conflict)")), Refusal::COIN_GONE);
+    QCOMPARE(StakingStep::KindOf(fee), Refusal::FEE_RULES);
+    QCOMPARE(StakingStep::KindOf(other), Refusal::OTHER);
+    // Each follow-up names its own cause, and only that one.
+    for (const QString& r : {expired, close}) {
+        const QString t = StakingStep::StartAgainText(r);
+        QVERIFY(t.contains(QStringLiteral("statement it carries")));
+        QVERIFY(!t.contains(QStringLiteral("coin it spends")));
+    }
+    QVERIFY(StakingStep::StartAgainText(coin).contains(QStringLiteral("A coin it spends was spent by another transaction")));
+    QVERIFY(!StakingStep::StartAgainText(coin).contains(QStringLiteral("statement")));
+    QVERIFY(StakingStep::StartAgainText(fee).contains(QStringLiteral("fee rules changed")));
+    const QString t = StakingStep::StartAgainText(other);
+    QVERIFY(!t.contains(QStringLiteral("coin it spends")) && !t.contains(QStringLiteral("statement it carries")) &&
+            !t.contains(QStringLiteral("fee rules")));
+    QVERIFY(t.contains(QStringLiteral("Start again?")));
+}
+
+void StakingStepTests::halfSentSaysWhatWentOut()
+{
+    const std::string pay = Tx(TX_1, "01", "0.00002", In(PREV_1, 0, "5", "address", ",\"address\":\"tb1qcoin\",\"mine\":true"),
+                               Out(0, "0.00000028", "address", ",\"address\":\"tb1qkey\",\"mine\":true,\"pubkey\":\"" + KEY_A + "\"") + "," +
+                               Out(1, "4.99997", "address", ",\"address\":\"tb1qchange\",\"mine\":true,\"change\":true") + "," + Out(2, "0.00002", "fee"));
+    const std::string rec = Tx(TX_2, "02", "0.00005", In(TX_1, 0, "0.00000028", "address", ",\"address\":\"tb1qkey\",\"mine\":true", true),
+                               StakeOut(0, "150", "\"lock_seconds\":1296000", false) + "," +
+                               Out(1, "0.0007", "delegation", ",\"controller\":\"" + KEY_A + "\",\"signer\":\"" + POOL_1 + "\"") + "," +
+                               Out(2, "0.00005", "fee"));
+    const StakingStep::Built b = Build("{}", pay + "," + rec);
+    const QString t = StakingStep::PartialText(b, 1, QStringLiteral("bad-record-auth-expired"), QStringLiteral("press it again."), W());
+    QVERIFY(t.contains(QStringLiteral("Sent (1 of 2)")));
+    QVERIFY(t.contains(A(28)) && t.contains(Q(KEY_A)) && t.contains(QStringLiteral("tb1qkey")));
+    QVERIFY(!t.contains(QStringLiteral("tb1qchange")));
+    QVERIFY(t.contains(QStringLiteral("Not sent (2 of 2)")));
+    QVERIFY(t.contains(A(150 * COIN_)) && t.contains(QStringLiteral("membership record")) && t.contains(Q(POOL_1)));
+    QVERIFY(t.contains(QStringLiteral("bad-record-auth-expired")));
+    QVERIFY(t.endsWith(QStringLiteral("press it again.")));
+    // Nothing sent, or everything: not a half-sent step.
+    QVERIFY(StakingStep::PartialText(b, 0, QString(), QString(), W()).isEmpty());
+    QVERIFY(StakingStep::PartialText(b, 2, QString(), QString(), W()).isEmpty());
+}
+
+void StakingStepTests::contextIsLabelled()
+{
+    const QString label = QStringLiteral("Read from the chain when this step was built, not part of what is sent:");
+    const auto after = [&](const QString& t, const QString& figure) {
+        const int l = t.indexOf(label), f = t.indexOf(figure);
+        return l >= 0 && f > l;
+    };
+    // Withdraw: the shares and the pools lent to are context; the amounts are not.
+    const std::string result = "{\"unstaked\":30000,\"stake_before\":" + ToString(80000 * COIN_) + ",\"stake_after\":" +
+                               ToString(50000 * COIN_) + ",\"share_before\":0.4,\"share_after\":0.25,\"lent_to\":[{\"signer\":\"" +
+                               POOL_1 + "\",\"mode\":\"lottery\"}]}";
+    const std::string ins = In(PREV_1, 0, "40000", "stake", ",\"pubkey\":\"" + KEY_A + "\",\"lock_blocks\":10");
+    const std::string outs = Out(0, "29999.9999", "address", ",\"address\":\"tb1qdest\",\"mine\":true") + "," +
+                             StakeOut(1, "10000", "\"lock_seconds\":1296000", false) + "," + Out(2, "0.0001", "fee");
+    const QString wd = StakingStep::WithdrawText(Build(result, Tx(TX_1, "00", "0.0001", ins, outs)), W());
+    QVERIFY(after(wd, QStringLiteral("registered stake drops")));
+    QVERIFY(after(wd, QStringLiteral("is lent to pool")));
+    QVERIFY(!after(wd, A(30000 * COIN_)) && wd.contains(A(30000 * COIN_)));   // read from the transaction
+    // Speed up: the replaced fee.
+    const std::string sr = "{\"replaced_txid\":\"" + PREV_3 + "\",\"old_fee\":0.0001,\"old_fee_asset\":\"" + ASSET + "\"}";
+    const QString su = StakingStep::SpeedUpText(Build(sr, Tx(TX_1, "00", "0.0003", In(PREV_1, 0, "40000", "stake", ",\"pubkey\":\"" + KEY_A + "\""),
+                                                             Out(0, "39999.9997", "address", ",\"address\":\"tb1qdest\",\"mine\":true") + "," + Out(1, "0.0003", "fee"))), W());
+    QVERIFY(after(su, A(10000)));
+    QVERIFY(!after(su, A(30000)) && su.contains(A(30000)));
+    // Delegate: the key's stake and the pool's terms.
+    const std::string rec = Tx(TX_2, "02", "0.00005", In(PREV_2, 0, "1", "address", ",\"address\":\"tb1qc\",\"mine\":true"),
+                               Out(0, "0.0007", "delegation", ",\"controller\":\"" + KEY_A + "\",\"signer\":\"" + POOL_1 + "\"") + "," + Out(1, "0.00005", "fee"));
+    const QString de = StakingStep::DelegateText(Build("{\"delegated_weight\":" + ToString(77 * COIN_) + "}", rec), W(), QStringLiteral("POOL TERMS"));
+    QVERIFY(after(de, A(77 * COIN_)));
+    QVERIFY(after(de, QStringLiteral("POOL TERMS")));
+    // Leave: the weights.
+    const std::string lr = "{\"reclaimed\":[{\"controller\":\"" + KEY_A + "\",\"weight\":" + ToString(55 * COIN_) + "}]}";
+    const QString le = StakingStep::LeaveText(Build(lr, Tx(TX_1, "00", "0.00001", In(PREV_1, 0, "0.0007", "delegation", ",\"controller\":\"" + KEY_A + "\",\"signer\":\"" + POOL_1 + "\""),
+                                                          Out(0, "0.00069", "address", ",\"address\":\"tb1qh\",\"mine\":true") + "," + Out(1, "0.00001", "fee"))), W());
+    QVERIFY(after(le, A(55 * COIN_)));
+    // Announce: the notice.
+    const std::string pr = Out(0, "0.0000066", "payout_record", ",\"signer\":\"" + KEY_A + "\",\"mode\":\"split\",\"activation\":1234,\"commission_bp\":250");
+    const QString an = StakingStep::AnnounceText(Build("{\"notice_blocks\":100}", Tx(TX_1, "00", "0.00003", "", pr + "," + Out(1, "0.00003", "fee"))), W());
+    QVERIFY(after(an, QStringLiteral("100 blocks")));
+    QVERIFY(!after(an, QStringLiteral("1,234")));
+}

@@ -20,6 +20,7 @@
 
 #ifdef ENABLE_WALLET
 #include <qt/test/addressbooktests.h>
+#include <qt/test/heldoutputtests.h>
 #include <qt/test/wallettests.h>
 #endif // ENABLE_WALLET
 
@@ -118,6 +119,10 @@ int main(int argc, char* argv[])
         fInvalid = true;
     }
 #ifdef ENABLE_WALLET
+    HeldOutputTests held_output_tests;
+    if (QTest::qExec(&held_output_tests) != 0) {
+        fInvalid = true;
+    }
     WalletTests test5(app.node());
     if (QTest::qExec(&test5) != 0) {
         fInvalid = true;

@@ -120,6 +120,15 @@ bool SpendsWalletCoins(const Built& b)
     return false;
 }
 
+//! The figures a confirmation shows that are not in the transactions it sends:
+//! read from the chain when the step was built, under one label.
+QString Context(const QStringList& lines)
+{
+    if (lines.isEmpty()) return QString();
+    return QStringLiteral("\n\n") + Tr("Read from the chain when this step was built, not part of what is sent:") +
+           QStringLiteral("\n") + lines.join(QStringLiteral("\n"));
+}
+
 QString Percent(double share)
 {
     return QString::number(share * 100.0, 'f', share * 100.0 >= 10 ? 1 : 2) + QLatin1Char('%');
@@ -255,8 +264,13 @@ QString SignText(const Built& b, const Words& w)
 QString WithdrawText(const Built& b, const Words& w)
 {
     const UniValue& r = b.result;
+    // What leaves the stake: the staking outputs spent, less any remainder
+    // staked again, both read from the transaction.
+    const std::vector<Input> spent_stakes = InputsOf(b, "stake");
+    if (spent_stakes.empty()) return QString();
     CAmount unstaked = 0;
-    if (!ReadAmount(r["unstaked"], unstaked)) return QString();
+    for (const Input& in : spent_stakes) unstaked += in.spent.amount;
+    for (const Output& o : OutputsOf(b, "stake")) unstaked -= o.amount;
     QString text = w.wallet.isEmpty()
         ? Tr("You are about to withdraw %1 from your stake.").arg(AmountIn(unstaked, w.policy_asset, w))
         : Tr("%1 leaves your stake in %2 when the withdrawal confirms.").arg(AmountIn(unstaked, w.policy_asset, w), w.wallet);
@@ -294,20 +308,21 @@ QString WithdrawText(const Built& b, const Words& w)
                                              .arg(AmountIn(s.amount, s.asset, w), Q(s.pubkey), LockText(s));
     }
 
+    QStringList context;
     if (r["stake_before"].isNum() && r["stake_after"].isNum()) {
         const int64_t before = r["stake_before"].get_int64(), after = r["stake_after"].get_int64();
-        text += QStringLiteral("\n\n") + Tr("When the withdrawal confirms, this wallet's registered stake drops from "
-                                            "%1 to %2")
-                                             .arg(Amount(before), AmountIn(after, w.policy_asset, w));
+        QString line = Tr("When the withdrawal confirms, this wallet's registered stake drops from %1 to %2")
+                           .arg(Amount(before), AmountIn(after, w.policy_asset, w));
         if (r["share_before"].isNum()) {
             const double share_before = r["share_before"].get_real();
             const double share_after = r["share_after"].isNum() ? r["share_after"].get_real() : 0.0;
-            text += after <= 0 || share_after <= 0
+            line += after <= 0 || share_after <= 0
                 ? Tr(", and its share of the network stake goes from %1 to nothing.").arg(Percent(share_before))
                 : Tr(", and its share of the network stake goes from %1 to about %2.").arg(Percent(share_before), Percent(share_after));
         } else {
-            text += QLatin1Char('.');
+            line += QLatin1Char('.');
         }
+        context << line;
     }
     QStringList pools;
     bool split = false;
@@ -317,9 +332,10 @@ QString WithdrawText(const Built& b, const Words& w)
         split |= r["lent_to"][i]["mode"].getValStr() == "split";
     }
     if (!pools.isEmpty()) {
-        text += QLatin1Char(' ') + Tr("This stake is lent to pool %1: the pool loses its weight, and you stop earning "
-                                      "from the pool for it.").arg(pools.join(QStringLiteral(", ")));
+        context << Tr("This stake is lent to pool %1: the pool loses its weight, and you stop earning from the pool "
+                      "for it.").arg(pools.join(QStringLiteral(", ")));
     }
+    text += Context(context);
     if (split) {
         text += QStringLiteral("\n\n") + Tr("Collect your pool rewards first. The pool pays its members when someone "
                                             "collects, and whatever it owes you and has not paid when this "
@@ -332,23 +348,32 @@ QString WithdrawText(const Built& b, const Words& w)
 QString SpeedUpText(const Built& b, const Words& w)
 {
     const UniValue& r = b.result;
-    CAmount old_fee = 0, fee = 0, amount = 0;
-    if (!ReadAmount(r["old_fee"], old_fee) || !ReadAmount(r["fee"], fee) || !ReadAmount(r["amount"], amount)) return QString();
-    const std::string fee_asset = r["fee_asset"].getValStr(), old_asset = r["old_fee_asset"].getValStr();
+    if (b.txs.empty()) return QString();
+    const Tx& tx = b.txs.front();
+    // Where the withdrawal pays, and how much: its unbonding output, or its first output.
+    const Output* payout = nullptr;
+    for (const Output& o : tx.outputs) {
+        if (o.kind == "unbonding" || (o.kind == "address" && o.n == 0)) { payout = &o; break; }
+    }
+    if (!payout) return QString();
     QString text = Tr("The withdrawal waiting to confirm (transaction %1) is replaced by one that pays a network fee "
-                      "of %2 instead of %3. A higher fee can help it confirm sooner. Only one of the two can ever "
-                      "confirm.")
-                       .arg(Q(r["replaced_txid"].getValStr()), AmountIn(fee, fee_asset, w), AmountIn(old_fee, old_asset, w));
+                      "of %2. A higher fee can help it confirm sooner. Only one of the two can ever confirm.")
+                       .arg(Q(r["replaced_txid"].getValStr()), AmountIn(tx.fee, tx.fee_asset, w));
     QStringList spent;
     for (const Input& in : InputsOf(b, "stake")) spent << Tr("%1 (%2)").arg(Outpoint(in), AmountIn(in.spent.amount, in.spent.asset, w));
     if (!spent.isEmpty()) text += QLatin1Char(' ') + Tr("It spends the same staking outputs: %1.").arg(spent.join(QStringLiteral(", ")));
-    const QString dest = r["destination"].getValStr() == "unbonding" ? Tr("unbonding") : Q(r["destination"].getValStr());
+    const QString dest = payout->kind == "unbonding" ? Tr("unbonding") : Destination(*payout);
     text += QStringLiteral("\n\n");
     text += SpendsWalletCoins(b)
         ? Tr("The fee is paid from this wallet's other coins, so the amount does not change: %1 goes to %2.")
-              .arg(AmountIn(amount, w.policy_asset, w), dest)
+              .arg(AmountIn(payout->amount, payout->asset, w), dest)
         : Tr("The fee is paid out of the amount withdrawn, so it is smaller by the extra fee: %1 goes to %2.")
-              .arg(AmountIn(amount, w.policy_asset, w), dest);
+              .arg(AmountIn(payout->amount, payout->asset, w), dest);
+    CAmount old_fee = 0;
+    if (ReadAmount(r["old_fee"], old_fee)) {
+        text += Context({Tr("The withdrawal it replaces pays a network fee of %1.")
+                             .arg(AmountIn(old_fee, r["old_fee_asset"].getValStr(), w))});
+    }
     return text + QStringLiteral("\n\n") + Tr("Re-send it with the higher fee?");
 }
 
@@ -373,13 +398,8 @@ QString DelegateText(const Built& b, const Words& w, const QString& pool_terms)
     const std::vector<Output> records = OutputsOf(b, "delegation");
     if (records.empty()) return QString();
     const Output& record = records.front();
-    QString text = Tr("The block-signing rights of key %1 go to pool %2.").arg(Q(record.controller), Q(record.signer));
-    if (b.result["delegated_weight"].isNum()) {
-        text += QLatin1Char(' ') + Tr("The record lends the pool all the stake key %1 holds while the record lasts: "
-                                      "%2 once this confirms.")
-                                       .arg(Q(record.controller), AmountIn(b.result["delegated_weight"].get_int64(), w.policy_asset, w));
-    }
-    if (!pool_terms.isEmpty()) text += QStringLiteral("\n\n") + pool_terms;
+    QString text = Tr("The block-signing rights of key %1 go to pool %2: the record lends the pool all the stake that "
+                      "key holds while the record lasts.").arg(Q(record.controller), Q(record.signer));
     text += QStringLiteral("\n\n");
     text += b.txs.size() > 1 ? Tr("This sends %1 transactions:").arg(b.txs.size()) : Tr("This sends one transaction:");
     for (size_t i = 0; i < b.txs.size(); ++i) {
@@ -410,6 +430,14 @@ QString DelegateText(const Built& b, const Words& w, const QString& pool_terms)
         parts << Tr("network fee %1").arg(AmountIn(tx.fee, tx.fee_asset, w));
         text += QLatin1Char('\n') + QString::number(i + 1) + QStringLiteral(". ") + parts.join(QStringLiteral("; ")) + QLatin1Char('.');
     }
+    QStringList context;
+    if (b.result["delegated_weight"].isNum()) {
+        // What the key holds now, and the stake this step bonds, together.
+        context << Tr("Key %1 holds %2 of stake with this step.")
+                       .arg(Q(record.controller), AmountIn(b.result["delegated_weight"].get_int64(), w.policy_asset, w));
+    }
+    if (!pool_terms.isEmpty()) context << pool_terms;
+    text += Context(context);
     text += QStringLiteral("\n\n") +
             Tr("Your coins do NOT move to the pool, and it can never spend them: only this wallet can. Leaving the "
                "pool returns what the membership holds, less a network fee, and needs no one's permission.\n\n"
@@ -428,12 +456,15 @@ QString LeaveText(const Built& b, const Words& w)
         if (reclaimed[i]["weight"].isNum()) weights[reclaimed[i]["controller"].getValStr()] = reclaimed[i]["weight"].get_int64();
     }
     QString text = Tr("This leaves:");
+    QStringList context;
     for (const Input& in : records) {
-        const auto it = weights.find(in.spent.controller);
-        text += QLatin1Char('\n') + Tr("%1 of your stake (key %2), lent to pool %3; its record holds %4")
-                                        .arg(AmountIn(it == weights.end() ? 0 : it->second, w.policy_asset, w),
-                                             Q(in.spent.controller), Q(in.spent.signer),
+        text += QLatin1Char('\n') + Tr("the membership of key %1 in pool %2; its record holds %3")
+                                        .arg(Q(in.spent.controller), Q(in.spent.signer),
                                              AmountIn(in.spent.amount, in.spent.asset, w));
+        const auto it = weights.find(in.spent.controller);
+        if (it != weights.end()) {
+            context << Tr("Key %1 lends that pool %2 of stake.").arg(Q(in.spent.controller), AmountIn(it->second, w.policy_asset, w));
+        }
     }
     for (const Output& o : OutputsOf(b, "address")) {
         if (o.n != 0) continue;
@@ -441,6 +472,7 @@ QString LeaveText(const Built& b, const Words& w)
                                              .arg(AmountIn(o.amount, o.asset, w), Destination(o));
     }
     text += QLatin1Char(' ') + FeeSentence(b, w, Tr("paid out of the records"));
+    text += Context(context);
     text += QStringLiteral("\n\n") +
             Tr("Your stake's weight counts for you again from the confirmation, and the pool loses it.\n\n"
                "This does NOT withdraw your stake: your coins were never moved by delegating and are not moved now. "
@@ -477,19 +509,96 @@ QString AnnounceText(const Built& b, const Words& w)
                  "check the address shares anything with your members, and they can see that.")
                   .arg(IdleStake::Count(p.activation), Q(p.signer), Q(address));
     }
-    if (b.result["notice_blocks"].isNum()) {
-        text += QStringLiteral("\n\n") + Tr("It cannot bind sooner: the chain requires a notice of %1 blocks, so your "
-                                            "members can read it and leave first. Until then your current "
-                                            "arrangement stands.")
-                                             .arg(IdleStake::Count(b.result["notice_blocks"].get_int64()));
-    }
     text += QStringLiteral("\n\n") + Tr("%1 is set aside in the announcement's record.").arg(AmountIn(p.amount, p.asset, w));
     if (b.txs.size() > 1) {
         text += QLatin1Char(' ') + Tr("A payment to your key goes first, which the announcement spends: that is how "
                                       "the network knows the policy is yours.");
     }
     text += QLatin1Char(' ') + FeeSentence(b, w, Tr("paid from this wallet"));
+    if (b.result["notice_blocks"].isNum()) {
+        text += Context({Tr("It cannot bind sooner: the chain requires a notice of %1 blocks, so your members can read "
+                            "it and leave first. Until then your current arrangement stands.")
+                             .arg(IdleStake::Count(b.result["notice_blocks"].get_int64()))});
+    }
     return text + QStringLiteral("\n\n") + Tr("Announce it?");
+}
+
+Refusal KindOf(const QString& refusal)
+{
+    if (refusal.contains(QLatin1String("statement")) &&
+        (refusal.contains(QLatin1String("expired")) || refusal.contains(QLatin1String("too close to its expiry")))) {
+        return Refusal::EXPIRED;
+    }
+    if (refusal.contains(QLatin1String("auth-expired"))) return Refusal::EXPIRED;
+    if (refusal.contains(QLatin1String("has been spent by another transaction")) ||
+        refusal.contains(QLatin1String("inputs-missingorspent")) || refusal.contains(QLatin1String("missing-inputs")) ||
+        refusal.contains(QLatin1String("mempool-conflict")) || refusal.contains(QLatin1String("already in this wallet"))) {
+        return Refusal::COIN_GONE;
+    }
+    if (refusal.contains(QLatin1String("fee"), Qt::CaseInsensitive)) return Refusal::FEE_RULES;
+    return Refusal::OTHER;
+}
+
+QString StartAgainText(const QString& refusal)
+{
+    QString cause;
+    switch (KindOf(refusal)) {
+    case Refusal::EXPIRED:
+        cause = Tr("The statement it carries no longer holds for long enough to be mined: statements are signed to "
+                   "expire, and this step waited too long.");
+        break;
+    case Refusal::COIN_GONE:
+        cause = Tr("A coin it spends was spent by another transaction after it was built.");
+        break;
+    case Refusal::FEE_RULES:
+        cause = Tr("The node's fee rules changed after it was built, and no longer accept its fee.");
+        break;
+    case Refusal::OTHER:
+        break;
+    }
+    return Tr("Nothing was sent: %1.").arg(refusal) + QStringLiteral("\n\n") +
+           (cause.isEmpty() ? QString() : cause + QLatin1Char(' ')) +
+           Tr("Start again? It is built anew from the wallet as it is now, and shown to you before anything is sent.");
+}
+
+QString PartialText(const Built& b, size_t sent, const QString& reason, const QString& again, const Words& w)
+{
+    if (sent == 0 || sent >= b.txs.size()) return QString();
+    // The key the step's record belongs to: a payment to it is what proves the record is its key's.
+    std::string key;
+    for (const Tx& tx : b.txs) {
+        for (const Output& o : tx.outputs) {
+            if (o.kind == "delegation" && key.empty()) key = o.controller;
+            if (o.kind == "payout_record" && key.empty()) key = o.signer;
+        }
+    }
+    QString text = Tr("Only part of this step was sent.");
+    for (size_t i = 0; i < sent; ++i) {
+        const Tx& tx = b.txs[i];
+        QString what;
+        for (const Output& o : tx.outputs) {
+            if (o.kind == "address" && !key.empty() && o.pubkey == key) {
+                what = Tr("a payment of %1 to key %2, at this wallet's address %3. It stays in this wallet, as part of "
+                          "its balance").arg(AmountIn(o.amount, o.asset, w), Q(key), Q(o.address));
+            }
+        }
+        if (what.isEmpty()) what = Tr("transaction %1").arg(Q(tx.txid));
+        text += QStringLiteral("\n\n") + Tr("Sent (%1 of %2): %3.").arg(i + 1).arg(b.txs.size()).arg(what);
+    }
+    for (size_t i = sent; i < b.txs.size(); ++i) {
+        QStringList held;
+        for (const Output& o : b.txs[i].outputs) {
+            if (o.kind == "stake") held << Tr("the stake of %1 (not bonded)").arg(AmountIn(o.amount, o.asset, w));
+            if (o.kind == "delegation") held << Tr("the membership record for pool %1").arg(Q(o.signer));
+            if (o.kind == "payout_record") held << Tr("the announcement's record");
+        }
+        text += QStringLiteral("\n\n") +
+                (held.isEmpty() ? Tr("Not sent (%1 of %2): transaction %3.").arg(i + 1).arg(b.txs.size()).arg(Q(b.txs[i].txid))
+                                : Tr("Not sent (%1 of %2): %3.").arg(i + 1).arg(b.txs.size()).arg(held.join(Tr(" and "))));
+    }
+    text += QStringLiteral("\n\n") + Tr("Why: %1.").arg(reason) + QStringLiteral("\n\n") +
+            Tr("Nothing of the part not sent reached the network, and its coins are free again. Next: %1").arg(again);
+    return text;
 }
 
 bool UnderAThird(int64_t pool_weight, int64_t network, int64_t stake, bool stake_counted)

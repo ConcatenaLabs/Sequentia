@@ -112,6 +112,22 @@ QString DelegateText(const Built& built, const Words& w, const QString& pool_ter
 QString LeaveText(const Built& built, const Words& w);
 QString AnnounceText(const Built& built, const Words& w);
 
+//! Why the wallet sent nothing of a step, as far as its refusal says.
+enum class Refusal {
+    EXPIRED,    //!< a statement in it has expired, or is too close to expiring
+    COIN_GONE,  //!< a coin it spends was spent by another transaction, or is gone
+    FEE_RULES,  //!< the node's fee rules no longer accept its fee
+    OTHER,      //!< anything else: no cause is guessed
+};
+Refusal KindOf(const QString& refusal);
+//! The question offering to build the step again, with the cause its refusal
+//! names, and only that cause.
+QString StartAgainText(const QString& refusal);
+//! A step of several transactions that ended part sent: what went out, what
+//! did not and why, and the one next step (`again`, the action to take).
+//! `sent` is how many of the step's transactions went out, in order.
+QString PartialText(const Built& built, size_t sent, const QString& reason, const QString& again, const Words& w);
+
 //! The one fact read again at Yes: whether a pool, holding `pool_weight` of a
 //! network of `network` atoms, stays under a third of all stake with `stake`
 //! added. `stake_counted` says the network total already counts the stake.

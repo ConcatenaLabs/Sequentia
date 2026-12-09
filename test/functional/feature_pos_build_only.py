@@ -23,6 +23,7 @@ it serves, this checks:
 """
 
 from decimal import Decimal
+import threading
 import time
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -30,10 +31,12 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.key import ECKey
 from test_framework.address import byte_to_base58
 from test_framework.messages import tx_from_hex
+from test_framework.authproxy import AuthServiceProxy, JSONRPCException
 
 UNBONDING = 5
 DEPTH = 3
 AUTH_EXPIRY = 6   # blocks a statement signed now holds for
+STATEMENT_MARGIN = 6   # blocks a statement must still hold for when its step is sent
 COIN = 100_000_000
 
 
@@ -324,27 +327,30 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         assert_equal(self.locked(), set())
         self.mine(1)
 
-        self.log.info("A statement checked against the tip: one block before its expiry, at it, after it")
-        # Coins enough for three builds held at once (each may lock two).
-        for _ in range(8):
-            w.sendtoaddress(address=w.getnewaddress(), amount=200, fee_asset_label="bitcoin")
+        self.log.info("A statement must hold for the next %d blocks: at that edge it sends; one block past it, and at "
+                      "and after its expiry, nothing is sent" % STATEMENT_MARGIN)
+        # Coins enough for four builds held at once (each locks up to three): one
+        # transaction, so none of them is spent making the next.
+        w.sendmany(amounts={w.getnewaddress(): 200 for _ in range(16)}, fee_asset="bitcoin")
         self.mine(1)
         tip = self.n.getblockcount()
-        builds = [self.build("delegatestake", [make_staker()[1], 10, None, 600]) for _ in range(3)]
+        builds = [self.build("delegatestake", [make_staker()[1], 10, None, 600]) for _ in range(4)]
         expiry = tip + AUTH_EXPIRY          # the last block a record's statement may be in
-        self.mine(expiry - 1 - self.n.getblockcount())
-        assert_equal(self.n.getblockcount(), expiry - 1)
+        # At this tip the statement holds for exactly the next 6 blocks.
+        assert_equal(self.n.getblockcount(), expiry - STATEMENT_MARGIN)
         assert_equal(len(w.sendbuilt([t["hex"] for t in builds[0]["transactions"]])["sent"]), 2)
         self.mine(1)
-        for b, tip_now in ((builds[1], expiry), (builds[2], expiry + 1)):
+        for b, tip_now, why in ((builds[1], expiry - STATEMENT_MARGIN + 1, "holds for fewer than %d more blocks" % STATEMENT_MARGIN),
+                                (builds[2], expiry, "has expired"), (builds[3], expiry + 1, "has expired")):
+            self.mine(tip_now - self.n.getblockcount())
             assert_equal(self.n.getblockcount(), tip_now)
             mempool = self.n.getrawmempool()
-            assert_raises_rpc_error(-26, "has expired", w.sendbuilt, [t["hex"] for t in b["transactions"]])
+            assert_raises_rpc_error(-26, why, w.sendbuilt, [t["hex"] for t in b["transactions"]])
             assert_equal(self.n.getrawmempool(), mempool)   # not the payment alone either
             for t in b["transactions"]:
                 assert_raises_rpc_error(-5, None, w.gettransaction, t["txid"])
-            self.mine(1)
         assert_equal(self.locked(), set())
+        self.mine(1)
 
         self.log.info("A coin spent elsewhere and confirmed: nothing is sent, and nothing is left in the wallet")
         k5 = w.getaddressinfo(w.getnewaddress())["pubkey"]
@@ -359,6 +365,41 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         assert_raises_rpc_error(-5, None, w.gettransaction, built["transactions"][0]["txid"])
         assert not [t for t in w.listtransactions("*", 1000) if t.get("abandoned")]
         assert_equal(self.locked(), set())
+
+        self.log.info("Half sent: blocks forced between the two sends; the payment stays, and delegating again works")
+        # The blocks were made on a mock clock: the node restarts on it.
+        self.restart_node(0, self.extra_args[0] + ["-testfeedecisiondelay=2500", "-mocktime=%d" % self.clock])
+        self.n = self.nodes[0]
+        self.w = w = self.n.get_wallet_rpc(self.default_wallet_name)
+        pool = make_staker()[1]
+        built = self.build("delegatestake", [pool, 10, None, 600])
+        txs = built["transactions"]
+        errors = []
+        sender = AuthServiceProxy(self.n.url + "/wallet/" + self.default_wallet_name, timeout=60)
+
+        def send():
+            try:
+                sender.sendbuilt([t["hex"] for t in txs])
+            except JSONRPCException as e:
+                errors.append(e.error["message"])
+
+        thread = threading.Thread(target=send)
+        thread.start()
+        time.sleep(0.5)
+        self.mine(AUTH_EXPIRY)       # the payment waits in the send; the record's statement expires meanwhile
+        thread.join(30)
+        assert not thread.is_alive()
+        assert_equal(len(errors), 1)
+        assert "1 of 2 transactions were sent" in errors[0], errors[0]
+        assert txs[0]["txid"] in self.n.getrawmempool()
+        assert_raises_rpc_error(-5, None, w.gettransaction, txs[1]["txid"])
+        assert_equal(self.locked(), set())
+        payment = [o for o in txs[0]["outputs"] if o["kind"] == "address" and o.get("pubkey") == built["result"]["controller"]]
+        assert_equal(len(payment), 1)
+        assert any(u["txid"] == txs[0]["txid"] and u["vout"] == payment[0]["n"] for u in w.listunspent(0))
+        again = w.delegatestake(pool, 10, None, 600)
+        self.mine(1)
+        assert_equal(self.n.getdelegationinfo()[again["controller"]], pool)
 
 
 if __name__ == '__main__':

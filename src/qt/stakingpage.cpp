@@ -58,6 +58,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShowEvent>
@@ -1646,7 +1647,7 @@ StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::
                                              const std::function<bool(StakingStep::Built&, QString&)>& build,
                                              const std::function<QString(const StakingStep::Built&)>& render,
                                              const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,
-                                             StakingStep::Built& sent, QString& err)
+                                             StakingStep::Built& sent, QString& err, const QString& again)
 {
     bool relocked = false;
     for (;;) {
@@ -1696,15 +1697,25 @@ StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::
         // its word for a refusal before anything left: then start again, if
         // the person wants to.
         if (!why.startsWith(QLatin1String("nothing was sent"))) {
+            // "N of M transactions were sent (…); transaction … was not sent: why"
+            // is sendbuilt's word for a step that ended part sent.
+            static const QRegularExpression partial(QStringLiteral("^(\\d+) of (\\d+) transactions were sent .*? was not sent: (.*)$"),
+                                                    QRegularExpression::DotMatchesEverythingOption);
+            const QRegularExpressionMatch m = partial.match(why);
+            if (m.hasMatch()) {
+                LogPrintf("Staking page: %s of %s transactions of %s sent\n", m.captured(1).toStdString(),
+                          m.captured(2).toStdString(), built.txs.front().txid);
+                err = StakingStep::PartialText(built, (size_t)m.captured(1).toUInt(), m.captured(3),
+                                               again.isEmpty() ? tr("do the same again: a new step is built.") : again,
+                                               words(false));
+                if (!err.isEmpty()) return StepResult::PARTIAL;
+            }
             err = why;
             return StepResult::FAILED;
         }
         if (stopping()) { err.clear(); return StepResult::CANCELLED; }
         const QString reason = why.mid(QStringLiteral("nothing was sent: ").size());
-        if (confirmBox(tr("Nothing was sent"),
-                       tr("Nothing was sent: %1.\n\nThis happens when a coin it spends was spent or changed after it "
-                          "was built. Start again? It is built anew from the wallet as it is now, and shown to you "
-                          "before anything is sent.").arg(reason)) != QMessageBox::Yes) {
+        if (confirmBox(tr("Nothing was sent"), StakingStep::StartAgainText(reason)) != QMessageBox::Yes) {
             err = tr("Nothing was sent: %1").arg(reason);
             return StepResult::FAILED;
         }
@@ -1734,9 +1745,9 @@ void StakingPage::onStake()
     // apart than that (the testnet: 30-second slots, 60-second blocks) it lasts
     // that much longer; a time lock lasts exactly what it names.
     const int64_t required = PosRequiredUnbondingSeconds();
-    // Staking also starts production, which needs the wallet unlocked too: it
-    // is unlocked before anything is built, and stays so until the step is sent
-    // or let go.
+    // A locked wallet is unlocked to build the step, which signs it, and locked
+    // again as soon as the step is held (runStep). Starting production after
+    // Yes needs the key once more, and asks for it then (enableProduction).
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
     if (!unlock.isValid()) {
         setCardResult(m_result, tr("Nothing was done: the wallet is still locked."), true);
@@ -2409,8 +2420,8 @@ void StakingPage::onDelegate()
     } else {
         params.push_back(UniValue(UniValue::VNULL));
     }
-    // A locked wallet is unlocked before anything is built, and stays so until
-    // the step is sent or let go.
+    // A locked wallet is unlocked to build the step, which signs it, and locked
+    // again as soon as the step is held (runStep): sending needs no key.
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
     if (!unlock.isValid()) {
         setCardResult(m_deleg_result, tr("Nothing was done: the wallet is still locked."), true);
@@ -2427,7 +2438,13 @@ void StakingPage::onDelegate()
         tr("Delegate to this pool?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("delegatestake", params, b, e) && third(b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(false), QString()); },
-        third, done, err);
+        third, done, err, tr("press \"Delegate to this pool\" again. It builds the whole step anew, with a new "
+                             "payment, and shows it to you first."));
+    if (step == StepResult::PARTIAL) {
+        setCardResult(m_deleg_result, err, true);
+        refresh();
+        return;
+    }
     if (step != StepResult::SENT) {
         if (!err.isEmpty()) setCardResult(m_deleg_result, tr("Delegating failed: %1").arg(err), true);
         return;
@@ -2766,7 +2783,13 @@ void StakingPage::onAnnouncePayout()
         tr("Announce this payout policy?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("announcepayout", params, b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::AnnounceText(b, words(false)); },
-        {}, done, err);
+        {}, done, err, tr("press \"Announce this policy\" again. It builds the whole step anew, with a new "
+                          "payment, and shows it to you first."));
+    if (step == StepResult::PARTIAL) {
+        setCardResult(m_payout_result, err, true);
+        refresh();
+        return;
+    }
     if (step != StepResult::SENT) {
         if (!err.isEmpty()) setCardResult(m_payout_result, tr("Could not announce: %1").arg(err), true);
         return;
@@ -3226,14 +3249,11 @@ bool StakingPage::idleDelegate(const IdleStake::Stake& stake, const std::string&
         tr("Delegate this stake?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("delegatestake", params, b, e) && suggested(b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(true), terms); },
-        third, done, err);
+        third, done, err, tr("answer Delegate again when this question comes back. It builds the whole step anew, "
+                             "with a new payment, and shows it to you first."));
     if (step == StepResult::CANCELLED) { msg.clear(); return false; }
-    if (step == StepResult::FAILED) {
-        // sendbuilt names what went out when only the first part did.
-        msg = err.startsWith(QLatin1String("1 of 2"))
-            ? tr("Only the first part went out: a small payment to your stake's own key. It stays in this wallet's "
-                 "balance. The delegation itself was not sent: %1").arg(err)
-            : tr("Nothing was done: %1").arg(err);
+    if (step == StepResult::PARTIAL || step == StepResult::FAILED) {
+        msg = step == StepResult::PARTIAL ? err : tr("Nothing was done: %1").arg(err);
         setCardResult(m_deleg_result, msg, true);
         return false;
     }

@@ -325,7 +325,9 @@ private:
     bool buildStep(const std::string& command, const UniValue& args, StakingStep::Built& built, QString& err);
     //! Let a built step go (dropbuilt): its coins are free again.
     void dropStep(const StakingStep::Built& built);
-    enum class StepResult { SENT, CANCELLED, FAILED };
+    //! PARTIAL: a step of several transactions ended with only the first ones
+    //! sent; `err` then says what went out, what did not, and the next step.
+    enum class StepResult { SENT, CANCELLED, FAILED, PARTIAL };
     //! The one way the page sends. `build` builds the step; `render` writes its
     //! confirmation from the build alone (empty: it cannot, and nothing is
     //! sent); `at_yes`, when given, is the one fact read again at Yes. Yes sends
@@ -340,7 +342,7 @@ private:
                        const std::function<bool(StakingStep::Built&, QString&)>& build,
                        const std::function<QString(const StakingStep::Built&)>& render,
                        const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,
-                       StakingStep::Built& sent, QString& err);
+                       StakingStep::Built& sent, QString& err, const QString& again = QString());
     //! The words a confirmation needs beside the build; `name_wallet` names it.
     StakingStep::Words words(bool name_wallet) const;
     //! Whether `signer` stays under a third of all stake once it is lent all

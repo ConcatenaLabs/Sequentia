@@ -119,6 +119,9 @@ static std::vector<CAsset> SubtractFeeFromAssets(const std::vector<CRecipient>& 
 // would have taken with it; dropbuilt lets it go. So what is held is, byte for
 // byte, what the command sends, and nothing is chosen again when it is sent.
 
+//! Blocks a step's statements must still hold for when it is sent (sendbuilt).
+static constexpr int64_t SENDBUILT_STATEMENT_MARGIN{6};
+
 namespace {
 struct BuildCapture {
     CWallet* wallet{nullptr};
@@ -4164,8 +4167,8 @@ RPCHelpMan sendbuilt()
                 "\nSend transactions buildonly built and this wallet holds: exactly these bytes, in the order they were\n"
                 "built, each the way the command that built it sends it. Every transaction of the build must be\n"
                 "given, unchanged. One the network or this wallet already has counts as sent. Before anything is\n"
-                "sent, every statement must still hold in the next block, every coin spent from outside the build\n"
-                "must be unspent, and the node must take the first transaction: if not, nothing is sent.\n"
+                "sent, every statement must still hold for the next 6 blocks, every coin spent from outside the\n"
+                "build must be unspent, and the node must take the first transaction: if not, nothing is sent.\n"
                 "A later transaction spends an earlier one, so it can be judged only once that one is in the\n"
                 "mempool; should the node refuse it then, the error names what was sent. Either way the build is\n"
                 "let go, its coins unlocked.\n",
@@ -4235,6 +4238,10 @@ RPCHelpMan sendbuilt()
         return JSONRPCError(RPC_VERIFY_REJECTED, strprintf("nothing was sent: %s", why));
     };
     const int next_height = pwallet->GetLastBlockHeight() + 1;
+    // Blocks a statement must still hold for when its step is sent: the six
+    // next, or the whole window statements are signed for, if that is shorter.
+    const int statement_margin = (int)std::clamp<int64_t>(
+        gArgs.GetIntArg("-posauthexpiry", DEFAULT_POS_AUTH_EXPIRY_BLOCKS), 1, SENDBUILT_STATEMENT_MARGIN);
     std::vector<bool> known(txs.size(), false);
     for (size_t i = 0; i < txs.size(); ++i) {
         const uint256& txid = txs[i]->GetHash();
@@ -4250,8 +4257,16 @@ RPCHelpMan sendbuilt()
     for (size_t i = 0; i < txs.size(); ++i) {
         if (known[i]) continue;
         if (PosTxAuthExpired(*txs[i], next_height, Params().GetConsensus())) {
-            throw refuse_all(strprintf("the statement transaction %s carries has expired: the next block, %d, is past it",
+            throw refuse_all(strprintf("the statement in transaction %s has expired: the next block, %d, is past it",
                                        txs[i]->GetHash().GetHex(), next_height));
+        }
+        // A step's transactions are sent one after the other, and no wallet can
+        // make two broadcasts one act: a statement must hold for the next
+        // blocks too, so the last transaction still has room to be mined after
+        // the first.
+        if (PosTxAuthExpired(*txs[i], next_height + statement_margin - 1, Params().GetConsensus())) {
+            throw refuse_all(strprintf("the statement in transaction %s holds for fewer than %d more blocks, too "
+                                       "close to its expiry to send", txs[i]->GetHash().GetHex(), statement_margin));
         }
         std::map<COutPoint, Coin> coins;
         for (const CTxIn& in : txs[i]->vin) {

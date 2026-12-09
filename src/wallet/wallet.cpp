@@ -2012,9 +2012,12 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
         std::map<uint256, CWalletTx>::const_iterator mi = mapWallet.find(input.prevout.hash);
         if(mi == mapWallet.end() || input.prevout.n >= mi->second.tx->vout.size()) {
             // SEQUENTIA: an output of a transaction this wallet built and holds
-            // unsent, spent by a later transaction of the same build.
+            // unsent, spent by a later transaction of the same build: only that
+            // build, on its own thread, signs with it.
             const auto held = m_held_transactions.find(input.prevout.hash);
-            if (held == m_held_transactions.end() || input.prevout.n >= held->second.tx->vout.size()) {
+            if (held == m_held_transactions.end() || input.prevout.n >= held->second.tx->vout.size() ||
+                m_building_step == 0 || held->second.step != m_building_step ||
+                m_building_thread != std::this_thread::get_id()) {
                 return false;
             }
             coins[input.prevout] = Coin(held->second.tx->vout[input.prevout.n], 0, false);

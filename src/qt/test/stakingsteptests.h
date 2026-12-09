@@ -27,6 +27,9 @@ private Q_SLOTS:
     void leaveShowsEveryMembership();
     void announceIsShownFromTheRecord();
     void aThirdWithTheStakeAdded();
+    void refusalsHaveTheirOwnFollowUp();
+    void halfSentSaysWhatWentOut();
+    void contextIsLabelled();
 };
 
 #endif // BITCOIN_QT_TEST_STAKINGSTEPTESTS_H

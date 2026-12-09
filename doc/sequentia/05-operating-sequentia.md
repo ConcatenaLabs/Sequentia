@@ -680,30 +680,42 @@ instead, signed, with the coins it spends locked. Its answer is the command's
 own answer and every transaction, byte for byte, with what each input spends
 and each output makes: amounts, keys, locks, records, addresses and the fee.
 `sendbuilt` sends those transactions, unchanged and in the order built, the way
-the command would have; a step of two transactions is sent whole or not at
-all, and if a coin it spends is gone, nothing is sent. `dropbuilt` lets a build
+the command would have. They go out one after the other, and no wallet can
+make two broadcasts one act: if a later one is refused, the ones before it stay
+sent. Before anything is sent, every statement in the step must still hold for
+the next 6 blocks, which leaves the last transaction room to be mined after the
+first, and every coin it spends must still be there; if not, nothing is sent. A
+delegation or payout announcement whose payment went out alone leaves that
+payment in the wallet, at the address of the record's key, as ordinary balance;
+delegating or announcing again builds a whole new step. `dropbuilt` lets a build
 go and unlocks its coins, and so does unloading the wallet. It cannot take
 back the signed bytes: a dropped build stays a valid transaction until a coin
 it spends is spent or its statement expires, and only whoever called
 `buildonly` holds them. A transaction of the build that has already reached the
 network by another route counts as sent; one whose coin was spent elsewhere,
-or whose statement would not hold in the next block, stops the whole build
+or whose statement would not hold for the next 6 blocks, stops the whole build
 before anything is sent.
 
 The desktop wallet's Staking tab works this way for every action that sends a
 transaction: Stake, Withdraw, Speed up, Claim, Delegate, Leave, Announce payout
-and Start producing blocks. A step is built once. Its confirmation is written
-from what was built and from nothing else. Yes sends exactly those bytes, and
-nothing is read again, chosen again or created after Yes. Cancel, closing the
-window, closing the wallet and shutting down let the step go. If a coin it
-spends has gone by the time Yes is pressed, nothing is sent and the tab offers
-to start again, building anew and asking again. One thing is read at Yes:
-that a pool about to be joined still holds less than a third of all stake with
-this stake added; if not, nothing is sent and the tab says why. An encrypted
-wallet is unlocked only while it signs: it asks for its passphrase before the
-step is built and is locked again as soon as the step is held, since sending
-needs no key. Starting block production after Stake or a set-up hands the key
-to the producer, so it asks for the passphrase once more, after Yes.
+and Start producing blocks. A step is built once. Every amount, fee, address and
+lock its confirmation shows is read from the transactions built; the figures
+that are not part of them (a stake and its share before and after, the fee of a
+withdrawal being replaced, a key's stake, a pool's terms, a policy's notice)
+are shown under their own label, read from the chain when the step was built.
+Yes sends exactly those bytes, and nothing is read again, chosen again or
+created after Yes. If only part of a step of two transactions goes out, the
+tab says what was sent, what was not and why, and the one thing to do next.
+Cancel, closing the window, closing the wallet and shutting down let the step
+go. If a coin it spends has gone by the time Yes is pressed, or a statement in
+it would expire too soon, nothing is sent and the tab offers to start again,
+building anew and asking again. One thing is read at Yes: that a pool about to
+be joined still holds less than a third of all stake with this stake added; if
+not, nothing is sent and the tab says why. An encrypted wallet is unlocked only
+while it signs: it asks for its passphrase before the step is built and is
+locked again as soon as the step is held, since sending needs no key. Starting
+block production after Stake or a set-up hands the key to the producer, so it
+asks for the passphrase once more, after Yes.
 
 The steps below are the same thing done by hand, for a key that lives outside
 a wallet.

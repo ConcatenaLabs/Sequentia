@@ -158,9 +158,11 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
         } else if (CTxOut txout; coin_control && coin_control->GetExternalOutput(input.prevout, txout)) {
             txouts.emplace_back(txout);
         } else if (const auto held = wallet->m_held_transactions.find(input.prevout.hash);
-                   held != wallet->m_held_transactions.end() && input.prevout.n < held->second.tx->vout.size()) {
+                   held != wallet->m_held_transactions.end() && input.prevout.n < held->second.tx->vout.size() &&
+                   wallet->m_building_step != 0 && held->second.step == wallet->m_building_step &&
+                   wallet->m_building_thread == std::this_thread::get_id()) {
             // SEQUENTIA: an output of a transaction built earlier in the same
-            // build, held unsent (buildonly).
+            // build, held unsent (buildonly): only that build, on its thread.
             txouts.emplace_back(held->second.tx->vout[input.prevout.n]);
         } else {
             return TxSize{-1, -1};
