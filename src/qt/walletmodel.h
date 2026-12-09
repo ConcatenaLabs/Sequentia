@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <QObject>
+#include <QPointer>
 
 enum class OutputType;
 
@@ -137,7 +138,9 @@ public:
         UnlockContext(UnlockContext&& obj) { CopyFrom(std::move(obj)); }
         UnlockContext& operator=(UnlockContext&& rhs) { CopyFrom(std::move(rhs)); return *this; }
     private:
-        WalletModel *wallet;
+        //! Guarded: a context can outlive its model when a shutdown is handled
+        //! inside a modal dialog's event loop while the context is held.
+        QPointer<WalletModel> wallet;
         bool valid;
         mutable bool relock; // mutable, as it can be set to false by copying
 
