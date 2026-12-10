@@ -25,6 +25,7 @@
 #include <QApplication>
 #include <QMessageBox>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QThread>
 #include <QTimer>
 #include <QWindow>
@@ -61,6 +62,13 @@ WalletController::~WalletController()
     m_activity_thread->quit();
     m_activity_thread->wait();
     delete m_activity_worker;
+    // No more wallet loads reach this controller; a model whose parent was
+    // still to be set from the event loop (see getOrCreateWallet) is not a
+    // child yet, so it is deleted here as the children are.
+    m_handler_load_wallet.reset();
+    for (WalletModel* wallet_model : m_wallets) {
+        if (wallet_model->parent() != this) delete wallet_model;
+    }
 }
 
 std::map<std::string, bool> WalletController::listWalletDir() const
@@ -135,9 +143,19 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     // handled on the GUI event loop.
     wallet_model->moveToThread(thread());
     // setParent(parent) must be called in the thread which created the parent object. More details in #18948.
-    GUIUtil::ObjectInvoke(this, [wallet_model, this] {
+    // Off that thread this runs inside the node's wallet-load notification,
+    // which holds the node's wallets lock, and the GUI thread calls wallet RPCs
+    // that take that lock (the Assets page does, while a wallet's view is
+    // built): waiting here for the GUI thread can deadlock both. So the parent
+    // is set from the event loop instead, before walletAdded below is emitted
+    // (both are queued to this object, in that order).
+    if (QThread::currentThread() == thread()) {
         wallet_model->setParent(this);
-    }, GUIUtil::blockingGUIThreadConnection());
+    } else {
+        QMetaObject::invokeMethod(this, [wallet_model, this] {
+            wallet_model->setParent(this);
+        }, Qt::QueuedConnection);
+    }
 
     m_wallets.push_back(wallet_model);
 
@@ -165,7 +183,16 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     //TODO(stevenroose) fix
     //connect(wallet_model, &WalletModel::coinsSent, this, &WalletController::coinsSent);
 
-    Q_EMIT walletAdded(wallet_model);
+    // Off the GUI thread, the window hears of the wallet from the event loop,
+    // and only if the model still exists then: a shutdown, or an unload, can
+    // delete it before a signal queued from here would arrive.
+    if (QThread::currentThread() == thread()) {
+        Q_EMIT walletAdded(wallet_model);
+    } else {
+        QMetaObject::invokeMethod(this, [this, model = QPointer<WalletModel>(wallet_model)] {
+            if (model) Q_EMIT walletAdded(model);
+        }, Qt::QueuedConnection);
+    }
 
     return wallet_model;
 }
