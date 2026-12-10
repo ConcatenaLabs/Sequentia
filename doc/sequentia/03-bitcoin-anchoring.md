@@ -91,10 +91,11 @@ risk. The selection arithmetic is the pure function `AnchorUncontestedHeight`,
 unit-tested without a Bitcoin daemon. This is block-producer policy and not a
 consensus rule; §5 covers what it costs and why it is worth paying.
 
-**Two cases skip the back-off and anchor at Bitcoin's best tip.** A leader that
-signed, or holds a certificate for, a block at this height whose anchor Bitcoin
-replaced: the fork block is exactly the anchor its signers must refuse, because
-a block there and the replaced block could both stand if Bitcoin returned.
+**One case skips the back-off, and `-anchorminconf`, and anchors at Bitcoin's
+best tip:** a leader that signed, or holds a certificate for, a block at this
+height whose anchor Bitcoin replaced. The fork block is exactly the anchor its
+signers must refuse, because a block there and the replaced block could both
+stand if Bitcoin returned.
 
 **Whether the anchor keeps moving during a contest depends on the rivals**, and
 both regimes occur. `AnchorUncontestedHeight` takes the lowest fork point among
