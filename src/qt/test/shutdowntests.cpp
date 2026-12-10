@@ -46,7 +46,7 @@ private:
 void InMainLoop(const std::function<void()>& body)
 {
     QEventLoop main;
-    QTimer::singleShot(0, [&] {
+    QTimer::singleShot(0, &main, [&] {
         body();
         main.quit();
     });
@@ -81,7 +81,7 @@ void ShutdownTests::messageBoxWithoutEscapeStays()
         box.setStandardButtons(QMessageBox::Save | QMessageBox::Discard);
         box.setDefaultButton(QMessageBox::Discard);
         bool still_open{false};
-        QTimer::singleShot(600, [&] {
+        QTimer::singleShot(600, &box, [&] {
             still_open = box.isVisible();
             box.button(QMessageBox::Discard)->click();
         });
@@ -112,7 +112,7 @@ void ShutdownTests::nestedDialogsCloseInnermostFirst()
         Poll poll;
         QDialog outer;
         QStringList order;
-        QTimer::singleShot(0, [&] {
+        QTimer::singleShot(0, &outer, [&] {
             const auto inner = QMessageBox::question(&outer, "Unlock wallet", "Unlock?",
                                                      QMessageBox::Ok | QMessageBox::Cancel);
             order << (inner == QMessageBox::Cancel ? "inner cancelled" : "inner answered");
@@ -167,7 +167,7 @@ void ShutdownTests::popupMenuCloses()
         QMenu menu;
         menu.addAction("Copy address");
         bool closed_by_poll{true};
-        QTimer::singleShot(3000, [&] {
+        QTimer::singleShot(3000, &menu, [&] {
             if (menu.isVisible()) {
                 closed_by_poll = false;
                 menu.close();

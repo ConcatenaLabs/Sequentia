@@ -26,6 +26,10 @@ private Q_SLOTS:
     void consoleTests(RPCConsole* console);
 
 private:
+    //! Not a slot, so that QTest runs it only from guiTests, inside the
+    //! application's loop.
+    void stopTests();
+
     //! Add expected callback name to list of pending callbacks.
     void expectCallback(std::string callback) { m_callbacks.emplace(std::move(callback)); }
 
@@ -45,6 +49,9 @@ private:
     //! either run or thrown exceptions. This could be a simple int counter
     //! instead of a set of names, but the names might be useful for debugging.
     std::multiset<std::string> m_callbacks;
+
+    //! How many times the application asked its node to shut down.
+    int m_shutdowns{0};
 };
 
 #endif // BITCOIN_QT_TEST_APPTESTS_H

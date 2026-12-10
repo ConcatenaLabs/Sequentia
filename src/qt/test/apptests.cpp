@@ -9,6 +9,7 @@
 #include <key.h>
 #include <qt/bitcoin.h>
 #include <qt/bitcoingui.h>
+#include <qt/guiconstants.h>
 #include <qt/networkstyle.h>
 #include <qt/rpcconsole.h>
 #include <shutdown.h>
@@ -19,14 +20,19 @@
 #include <config/bitcoin-config.h>
 #endif
 
+#include <QAbstractButton>
 #include <QAction>
+#include <QEvent>
 #include <QLineEdit>
+#include <QMenu>
+#include <QMessageBox>
 #include <QRegularExpression>
 #include <QScopedPointer>
 #include <QSignalSpy>
 #include <QString>
 #include <QTest>
 #include <QTextEdit>
+#include <QTimer>
 #include <QtGlobal>
 #include <QtTest/QtTestWidgets>
 #include <QtTest/QtTestGui>
@@ -82,12 +88,18 @@ void AppTests::appTests()
     m_app.setupPlatformStyle();
     m_app.createWindow(style.data());
     connect(&m_app, &BitcoinApplication::windowShown, this, &AppTests::guiTests);
+    connect(&m_app, &BitcoinApplication::requestedShutdown, this, [this] { ++m_shutdowns; });
     expectCallback("guiTests");
     m_app.baseInitialize();
     m_app.requestInitialize();
-    m_app.exec();
+    // The last of the tests (stopTests) stops the application as the platform's
+    // Quit does, so this loop ends with the shutdown, not before it.
+    QCOMPARE(m_app.exec(), 0);
+    QCOMPARE(m_app.getReturnValue(), 0);
+    QCOMPARE(m_shutdowns, 1);
+    // A second request (the window's Quit after the platform's) does nothing.
     m_app.requestShutdown();
-    m_app.exec();
+    QCOMPARE(m_shutdowns, 1);
 
     // Reset global state to avoid interfering with later tests.
     ClearGlobalAssetDir();
@@ -103,6 +115,60 @@ void AppTests::guiTests(BitcoinGUI* window)
     expectCallback("consoleTests");
     QAction* action = window->findChild<QAction*>("openRPCConsoleAction");
     action->activate(QAction::Trigger);
+    expectCallback("stopTests");
+    QTimer::singleShot(0, this, [this] { stopTests(); });
+}
+
+//! The application's shutdown poll: it leaves a person's windows alone until a
+//! stop is requested, and a stop requested inside a window's event loop (the
+//! platform's Quit) answers that window as a close, then shuts down once.
+void AppTests::stopTests()
+{
+    m_callbacks.erase(m_callbacks.find("stopTests"));
+    bool quit_sent{false};
+    // However this ends, the application stops, so that appTests' loop returns.
+    struct StopAnyway {
+        BitcoinApplication& app;
+        bool& sent;
+        ~StopAnyway() { if (!sent) app.node().startShutdown(); }
+    } stop_anyway{m_app, quit_sent};
+
+    // No stop requested: a menu and a box stay open across several polls.
+    const auto wait = 5 * SHUTDOWN_POLLING_DELAY;
+    QMenu menu;
+    menu.addAction("Copy address");
+    bool menu_stayed{false};
+    QTimer::singleShot(wait, &menu, [&] {
+        menu_stayed = menu.isVisible();
+        menu.close();
+    });
+    menu.exec(QPoint(0, 0));
+    QVERIFY(menu_stayed);
+
+    QMessageBox box(QMessageBox::Question, "Confirm options reset", "Do you want to proceed?",
+                    QMessageBox::Yes | QMessageBox::Cancel);
+    bool box_stayed{false};
+    QTimer::singleShot(wait, &box, [&] {
+        box_stayed = box.isVisible();
+        box.button(QMessageBox::Cancel)->click();
+    });
+    box.exec();
+    QVERIFY(box_stayed);
+    QCOMPARE(m_shutdowns, 0);
+
+    // The platform's Quit, delivered inside a box's loop: the box is closed, as a
+    // person closing it would (Cancel), and the shutdown starts only after it has
+    // returned.
+    QMessageBox quit_box(QMessageBox::Question, "Confirm options reset", "Do you want to proceed?",
+                         QMessageBox::Yes | QMessageBox::Cancel);
+    QTimer::singleShot(0, &quit_box, [&] {
+        QEvent quit(QEvent::Quit);
+        QCoreApplication::sendEvent(&m_app, &quit);
+    });
+    quit_sent = true;
+    const int answer = quit_box.exec();
+    QCOMPARE(answer, int(QMessageBox::Cancel));
+    QCOMPARE(m_shutdowns, 0);
 }
 
 //! Entry point for RPCConsole tests.
