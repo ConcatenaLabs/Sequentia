@@ -45,6 +45,7 @@ void DummyWalletInit::AddWalletOptions(ArgsManager& argsman) const
         "-walletbroadcast",
         "-walletdir=<dir>",
         "-walletnotify=<cmd>",
+        "-posauthexpiry=<n>",
         "-walletrbf",
         "-dblogsize=<n>",
         "-flushwallet",

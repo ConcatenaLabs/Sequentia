@@ -96,7 +96,8 @@ still cannot derive is the BLS pubkey. Put it in the registry once:
 - **Proof-of-possession is verified ONCE, at registration**, not per block. The staking output
   (or the config entry, for genesis stakers) commits to the BLS pubkey and a PoP; the
   consensus rule that admits a staking output verifies the PoP then. This binds the BLS key to
-  the staker permanently and stops anyone registering someone else's BLS key.
+  the staker until a newer registration, signed by the staker (doc 04), replaces it, and stops
+  anyone registering a BLS key they do not hold.
 - **The certificate becomes**: the leader signature, one 96-byte BLS aggregate signature, and a
   `K`-bit signer bitfield over the deterministic committee order (32 bytes at CAP 250). No
   per-member pubkeys, VRF proofs, or PoPs. Validation: recompute committee(H) and `K`, read the

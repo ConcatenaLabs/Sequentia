@@ -15,8 +15,12 @@
 #include <undo.h>
 #include <vrf.h>
 #include <bls.h>
+#include <consensus/params.h>
+#include <crypto/common.h>
 #include <crypto/sha256.h>
 #include <hash.h>
+#include <key.h>
+#include <random.h>
 #include <util/strencodings.h>
 
 #include <algorithm>
@@ -1976,6 +1980,289 @@ ParseStakeBlsRegistration(const CScript& script)
     return std::make_pair(full->bls_pubkey, full->bls_pop);
 }
 
+static const std::vector<unsigned char> STAKE_AUTH_MARKER = {'S', 'E', 'Q', 'B', 'L', 'S'};
+static const size_t STAKE_AUTH_SIG_SIZE = 64;
+
+static const std::vector<unsigned char> RECORD_AUTH_MARKER = {'S', 'E', 'Q', 'R', 'E', 'C'};
+
+//! An authorization output: OP_RETURN <marker> <output index> <expiry height> <signature(64)>.
+static CScript BuildAuthScript(const std::vector<unsigned char>& marker, uint32_t vout, uint32_t expiry,
+                               const std::vector<unsigned char>& sig)
+{
+    CScript s;
+    s << OP_RETURN << marker << (int64_t)vout << (int64_t)expiry << sig;
+    return s;
+}
+
+CScript BuildStakeAuthScript(uint32_t stake_vout, uint32_t expiry, const std::vector<unsigned char>& sig)
+{
+    return BuildAuthScript(STAKE_AUTH_MARKER, stake_vout, expiry, sig);
+}
+
+CScript BuildRecordAuthScript(uint32_t record_vout, uint32_t expiry, const std::vector<unsigned char>& sig)
+{
+    return BuildAuthScript(RECORD_AUTH_MARKER, record_vout, expiry, sig);
+}
+
+//! A non-negative script number of at most four bytes, or -1.
+static int64_t ParseAuthNumber(opcodetype opcode, const std::vector<unsigned char>& data)
+{
+    if (opcode == OP_0) return 0;
+    if (opcode >= OP_1 && opcode <= OP_16) return (int)opcode - (int)(OP_1 - 1);
+    if (data.empty() || data.size() > 4) return -1;
+    try {
+        const int64_t n = CScriptNum(data, /*fRequireMinimal=*/true).getint();
+        return n < 0 ? -1 : n;
+    } catch (const scriptnum_error&) {
+        return -1;
+    }
+}
+
+static std::optional<std::pair<uint32_t, PosAuthStatement>> ParseAuthScript(const CScript& script, const std::vector<unsigned char>& marker)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    if (!script.GetOp(pc, opcode, data) || opcode != OP_RETURN) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data) || data != marker) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data)) return std::nullopt;
+    const int64_t vout = ParseAuthNumber(opcode, data);
+    if (vout < 0) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data)) return std::nullopt;
+    const int64_t expiry = ParseAuthNumber(opcode, data);
+    if (expiry < 1) return std::nullopt;
+    if (!script.GetOp(pc, opcode, data) || data.size() != STAKE_AUTH_SIG_SIZE) return std::nullopt;
+    if (pc != script.end()) return std::nullopt;
+    // One encoding only: the bytes must be exactly what the builder writes.
+    if (script != BuildAuthScript(marker, (uint32_t)vout, (uint32_t)expiry, data)) return std::nullopt;
+    return std::make_pair((uint32_t)vout, PosAuthStatement{(uint32_t)expiry, data});
+}
+
+std::optional<std::pair<uint32_t, PosAuthStatement>> ParseStakeAuthScript(const CScript& script)
+{
+    return ParseAuthScript(script, STAKE_AUTH_MARKER);
+}
+
+std::optional<std::pair<uint32_t, PosAuthStatement>> ParseRecordAuthScript(const CScript& script)
+{
+    return ParseAuthScript(script, RECORD_AUTH_MARKER);
+}
+
+//! The fields every statement ends with: the first input's outpoint and the
+//! expiry height.
+static void WriteAuthBinding(CHashWriter& h, const COutPoint& first_input, uint32_t expiry)
+{
+    h.write(AsBytes(Span{first_input.hash.begin(), first_input.hash.size()}));
+    unsigned char n[4];
+    WriteLE32(n, first_input.n);
+    h.write(AsBytes(Span{n, sizeof(n)}));
+    WriteLE32(n, expiry);
+    h.write(AsBytes(Span{n, sizeof(n)}));
+}
+
+//! Both statements have one shape: genesis hash, SHA256 of the script they
+//! authorize, first input, expiry. Only the tag tells them apart.
+static uint256 ScriptAuthHash(const CHashWriter& tagged, const uint256& genesis_hash, const CScript& script,
+                              const COutPoint& first_input, uint32_t expiry)
+{
+    uint256 script_hash;
+    CSHA256().Write(script.data(), script.size()).Finalize(script_hash.begin());
+    CHashWriter h = tagged;
+    h.write(AsBytes(Span{genesis_hash.begin(), genesis_hash.size()}));
+    h.write(AsBytes(Span{script_hash.begin(), script_hash.size()}));
+    WriteAuthBinding(h, first_input, expiry);
+    return h.GetSHA256();
+}
+
+uint256 PosStakeAuthHash(const uint256& genesis_hash, const CScript& stake_script, const COutPoint& first_input,
+                         uint32_t expiry)
+{
+    static const CHashWriter HASHER = TaggedHash("Sequentia/stake-bls-auth/v1");
+    return ScriptAuthHash(HASHER, genesis_hash, stake_script, first_input, expiry);
+}
+
+bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const CScript& stake_script,
+                      const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig)
+{
+    const uint256 hash = PosStakeAuthHash(genesis_hash, stake_script, first_input, expiry);
+    sig.resize(STAKE_AUTH_SIG_SIZE);
+    uint256 aux;
+    GetStrongRandBytes(aux.begin(), aux.size());
+    return key.SignSchnorr(hash, sig, /*merkle_root=*/nullptr, aux);
+}
+
+std::optional<PosAuthMap> PosStakeAuths(const CTransaction& tx)
+{
+    PosAuthMap auths;
+    for (const CTxOut& out : tx.vout) {
+        auto auth = ParseStakeAuthScript(out.scriptPubKey);
+        if (auth && !auths.emplace(auth->first, std::move(auth->second)).second) return std::nullopt;
+    }
+    return auths;
+}
+
+//! The signature first, so that EXPIRED only ever describes a true statement.
+static PosAuthCheck CheckAuthStatement(const PosAuthStatement& statement, const uint256& hash, const CPubKey& key, int height)
+{
+    if (!XOnlyPubKey(key).VerifySchnorr(hash, statement.sig)) return PosAuthCheck::INVALID;
+    return (int64_t)height > (int64_t)statement.expiry ? PosAuthCheck::EXPIRED : PosAuthCheck::VALID;
+}
+
+PosAuthCheck PosVerifyStakeAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t stake_vout,
+                                const ParsedStake& stake, const uint256& genesis_hash, int height)
+{
+    if (tx.IsCoinBase() || tx.vin.empty() || stake_vout >= tx.vout.size()) return PosAuthCheck::INVALID;
+    const auto it = auths.find(stake_vout);
+    if (it == auths.end()) return PosAuthCheck::INVALID;
+    const uint256 hash = PosStakeAuthHash(genesis_hash, tx.vout[stake_vout].scriptPubKey, tx.vin[0].prevout, it->second.expiry);
+    return CheckAuthStatement(it->second, hash, stake.pubkey, height);
+}
+
+uint256 PosRecordAuthHash(const uint256& genesis_hash, const CScript& record, const COutPoint& first_input, uint32_t expiry)
+{
+    static const CHashWriter HASHER = TaggedHash("Sequentia/stake-record-auth/v1");
+    return ScriptAuthHash(HASHER, genesis_hash, record, first_input, expiry);
+}
+
+bool PosSignRecordAuth(const CKey& key, const uint256& genesis_hash, const CScript& record,
+                       const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig)
+{
+    const uint256 hash = PosRecordAuthHash(genesis_hash, record, first_input, expiry);
+    sig.resize(STAKE_AUTH_SIG_SIZE);
+    uint256 aux;
+    GetStrongRandBytes(aux.begin(), aux.size());
+    return key.SignSchnorr(hash, sig, /*merkle_root=*/nullptr, aux);
+}
+
+std::optional<PosAuthMap> PosRecordAuths(const CTransaction& tx)
+{
+    PosAuthMap auths;
+    for (const CTxOut& out : tx.vout) {
+        auto auth = ParseRecordAuthScript(out.scriptPubKey);
+        if (auth && !auths.emplace(auth->first, std::move(auth->second)).second) return std::nullopt;
+    }
+    return auths;
+}
+
+PosAuthCheck PosVerifyRecordAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t record_vout,
+                                 const CPubKey& key, const uint256& genesis_hash, int height)
+{
+    if (tx.IsCoinBase() || tx.vin.empty() || record_vout >= tx.vout.size()) return PosAuthCheck::INVALID;
+    const auto it = auths.find(record_vout);
+    if (it == auths.end()) return PosAuthCheck::INVALID;
+    const uint256 hash = PosRecordAuthHash(genesis_hash, tx.vout[record_vout].scriptPubKey, tx.vin[0].prevout, it->second.expiry);
+    return CheckAuthStatement(it->second, hash, key, height);
+}
+
+std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CMutableTransaction& mtx,
+                                                  const uint256& genesis_hash, int next_height)
+{
+    const auto refuse = [](const std::string& why) {
+        return why + ", and a fee bump never signs a new one: once it has left the mempool, abandon it "
+                     "(abandontransaction) and issue the operation again (registerstake, delegatestake, "
+                     "announcepayout or withdrawstake)";
+    };
+    // An expired statement needs no abandon: the wallet frees the inputs of a
+    // transaction the node refuses for that.
+    const auto refuse_expired = [] {
+        return std::string("this transaction's stake statement has expired, and a fee bump never signs a new one: "
+                           "its coins become spendable again once it has left the mempool, so issue the operation "
+                           "again (registerstake, delegatestake, announcepayout or withdrawstake)");
+    };
+    const auto stake_auths = PosStakeAuths(old_tx);
+    const auto record_auths = PosRecordAuths(old_tx);
+    if (!stake_auths || !record_auths) return refuse("this transaction carries two stake statements for one output");
+    if (stake_auths->empty() && record_auths->empty()) return std::nullopt;
+
+    size_t first = 0;
+    while (first < mtx.vin.size() && mtx.vin[first].prevout != old_tx.vin.at(0).prevout) ++first;
+    const bool all_explicit = std::all_of(mtx.vout.begin(), mtx.vout.end(), [](const CTxOut& out) {
+        return out.nValue.IsExplicit() && out.nAsset.IsExplicit();
+    });
+    // A blinded output's proofs are tied to the order of the inputs.
+    if (first == mtx.vin.size() || (first != 0 && !all_explicit)) {
+        return refuse("the replacement would change the first input its stake statement is bound to");
+    }
+
+    // Worked out in full before anything is written, so a refusal changes nothing.
+    std::vector<std::pair<size_t, CScript>> rewrites;
+    const auto carry = [&](const PosAuthMap& auths, bool is_record) -> std::optional<std::string> {
+        for (const auto& [old_n, statement] : auths) {
+            PosAuthCheck check{PosAuthCheck::INVALID};
+            if (old_n < old_tx.vout.size()) {
+                const CScript& named = old_tx.vout[old_n].scriptPubKey;
+                if (is_record) {
+                    const auto deleg = ParseDelegationScript(named);
+                    const auto payout = deleg ? std::nullopt : ParsePayoutScript(named);
+                    if (deleg || payout) {
+                        check = PosVerifyRecordAuth(old_tx, auths, old_n, deleg ? deleg->first : payout->first, genesis_hash, next_height);
+                    }
+                } else if (const auto stake = ParseStakeScriptFull(named); stake && !stake->bls_pubkey.empty()) {
+                    check = PosVerifyStakeAuth(old_tx, auths, old_n, *stake, genesis_hash, next_height);
+                }
+            }
+            if (check == PosAuthCheck::EXPIRED) return refuse_expired();
+            if (check != PosAuthCheck::VALID) return refuse("this transaction carries a stake statement that does not verify");
+
+            // The same occurrence of the same output.
+            size_t occurrence = 0;
+            for (uint32_t n = 0; n < old_n; ++n) occurrence += old_tx.vout[n] == old_tx.vout[old_n];
+            std::optional<uint32_t> new_n;
+            for (uint32_t n = 0; n < mtx.vout.size() && !new_n; ++n) {
+                if (mtx.vout[n] == old_tx.vout[old_n] && occurrence-- == 0) new_n = n;
+            }
+            if (!new_n) return refuse("the replacement would change the output a stake statement names");
+
+            const CScript carried = is_record ? BuildRecordAuthScript(old_n, statement.expiry, statement.sig)
+                                              : BuildStakeAuthScript(old_n, statement.expiry, statement.sig);
+            size_t at = 0;
+            while (at < mtx.vout.size() && mtx.vout[at].scriptPubKey != carried) ++at;
+            if (at == mtx.vout.size()) return refuse("the replacement lost a stake statement");
+            rewrites.emplace_back(at, is_record ? BuildRecordAuthScript(*new_n, statement.expiry, statement.sig)
+                                                : BuildStakeAuthScript(*new_n, statement.expiry, statement.sig));
+        }
+        return std::nullopt;
+    };
+    if (auto refusal = carry(*stake_auths, /*is_record=*/false)) return refusal;
+    if (auto refusal = carry(*record_auths, /*is_record=*/true)) return refusal;
+
+    if (first != 0) {
+        std::swap(mtx.vin[0], mtx.vin[first]);
+        if (first < mtx.witness.vtxinwit.size()) std::swap(mtx.witness.vtxinwit[0], mtx.witness.vtxinwit[first]);
+    }
+    for (const auto& [at, script] : rewrites) mtx.vout[at].scriptPubKey = script;
+    return std::nullopt;
+}
+
+bool PosTxAuthExpired(const CTransaction& tx, int height, const Consensus::Params& params)
+{
+    if (!params.PosStakeAuthActiveAt(height)) return false;
+    const auto stake_auths = PosStakeAuths(tx);
+    const auto record_auths = PosRecordAuths(tx);
+    // Nearly every transaction carries no statement: this runs over the whole
+    // mempool at each block, so those stop here.
+    if ((!stake_auths || stake_auths->empty()) && (!record_auths || record_auths->empty())) return false;
+    const auto expired = [&](const std::optional<PosAuthMap>& auths, uint32_t n) {
+        if (!auths) return false;
+        const auto it = auths->find(n);
+        return it != auths->end() && (int64_t)height > (int64_t)it->second.expiry;
+    };
+    for (uint32_t n = 0; n < tx.vout.size(); ++n) {
+        const CTxOut& out = tx.vout[n];
+        if (StakeFromTxOut(out)) {
+            if (!g_pos_public_committee) continue;
+            const auto full = ParseStakeScriptFull(out.scriptPubKey);
+            if (full && !full->bls_pubkey.empty() && expired(stake_auths, n)) return true;
+            continue;
+        }
+        const auto payout = PayoutFromTxOut(out);
+        // A split record below its flag day is inert and needs no statement.
+        if (payout && payout->second.mode == PosPayoutMode::SPLIT && !params.SplitPayoutActiveAt(height)) continue;
+        if ((payout || DelegationFromTxOut(out)) && expired(record_auths, n)) return true;
+    }
+    return false;
+}
+
 //! The effective slot interval in seconds (>=1), used to put height- and
 //! time-based locks on one comparable axis.
 static int64_t EffectiveSlotSeconds()
@@ -2279,8 +2566,7 @@ void PosRevertBlockStake(const CBlock& block, const CBlockUndo& undo, int height
 bool RebuildUtxoStake(CCoinsView& view)
 {
     std::map<CPubKey, uint64_t> utxo_stake;
-    std::map<CPubKey, std::vector<unsigned char>> utxo_bls;
-    std::map<CPubKey, uint32_t> utxo_bls_outputs;
+    std::map<CPubKey, PosBlsByHeight> utxo_bls;
     std::map<CPubKey, CPubKey> utxo_deleg;
     std::map<CPubKey, std::map<int64_t, PosPayoutPolicy>> utxo_payout;
     std::map<CPubKey, std::map<int, uint64_t>> utxo_tranches;
@@ -2304,13 +2590,14 @@ bool RebuildUtxoStake(CCoinsView& view)
         if (auto stake = StakeFromTxOut(coin.out)) {
             utxo_stake[stake->first] += stake->second;
             utxo_tranches[stake->first][(int)coin.nHeight] += stake->second;
-            // A staking output's BLS registration (its PoP was verified when the
-            // output's block connected; the UTXO set is trusted here). All of a
-            // staker's outputs carry the same key (a consensus rule at connect),
-            // so any one is authoritative.
+            // A staking output's BLS registration (its PoP and authorization
+            // were verified when the output's block connected; the UTXO set is
+            // trusted here), by creation height: the newest is the one in force,
+            // and one block holds one key per staker (a consensus rule).
             if (auto reg = ParseStakeBlsRegistration(coin.out.scriptPubKey)) {
-                utxo_bls[stake->first] = reg->first;
-                ++utxo_bls_outputs[stake->first];
+                auto& entry = utxo_bls[stake->first][(int)coin.nHeight];
+                entry.first = reg->first;
+                ++entry.second;
             }
         }
         // Unspent delegation records re-point weight onto signers. A consensus
@@ -2339,10 +2626,11 @@ bool RebuildUtxoStake(CCoinsView& view)
         }
         pcursor->Next();
     }
-    StakeRegistry::GetInstance().SetUtxoStake(std::move(utxo_stake), std::move(utxo_bls),
+    StakeRegistry::GetInstance().SetUtxoStake(std::move(utxo_stake), {},
                                               std::move(utxo_deleg), std::move(utxo_payout),
                                               std::move(utxo_tranches), std::move(deleg_height),
-                                              std::move(pot_utxo), std::move(utxo_bls_outputs));
+                                              std::move(pot_utxo),
+                                              std::move(utxo_bls));
     return true;
 }
 

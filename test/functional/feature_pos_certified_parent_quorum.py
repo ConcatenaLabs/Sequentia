@@ -59,6 +59,9 @@ class PosCertifiedParentQuorumTest(BitcoinTestFramework):
         self.stakers = [make_staker() for _ in range(4)]
         self.e_wif, self.e_pub = make_staker()
         self.common = [
+            # Registers a staker with a hand-built output and no authorization, the
+            # form below -posstakeauthheight (feature_pos_stake_bls_auth covers the rule).
+            "-posstakeauthheight=0",
             "-con_pos=1", "-posvrf=1", "-posbls=1", "-pospubliccommittee=1", "-poscommitteesize=5",
             "-posslotinterval=1", "-con_max_block_sig_size=8000",
             "-signblockscript=51", "-con_blocksubsidy=0", "-initialfreecoins=1000000000000",

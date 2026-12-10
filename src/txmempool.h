@@ -695,6 +695,10 @@ public:
      *  once the block's records are in the registry, and only when the block
      *  carried one, so an ordinary block pays nothing. */
     void removeStaleSupervision(CCoinsView& view) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Evict transactions whose stake statement has expired by `next_height`, with
+     *  their descendants: no block can include them unless the chain reorganizes
+     *  back below the statement's expiry height. */
+    void removeExpiredStakeAuth(int next_height, const Consensus::Params& params) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** SEQUENTIA: whether `entry` spends a confirmed coinbase output that is
      *  not mature for a spend at `spend_height` under the chain's maturity
      *  there (CoinbaseMaturityAt), reading confirmed coins from `coins_tip`.

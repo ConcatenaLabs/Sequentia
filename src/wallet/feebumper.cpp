@@ -2,10 +2,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>
 #include <exchangerates.h>
 #include <interfaces/chain.h>
 #include <policy/fees.h>
 #include <policy/policy.h>
+#include <pos.h>
 #include <validation.h> //for mempool access
 #include <util/moneystr.h>
 #include <util/rbf.h>
@@ -390,6 +392,13 @@ Result CreateRateBumpTransaction(CWallet& wallet, const uint256& txid, const CCo
 
     // Write back transaction
     mtx = CMutableTransaction(*tx_new);
+    // A rebuild may shuffle inputs and outputs. A stake statement survives that
+    // as it is or the bump is refused: a fee bump never signs one.
+    if (const auto refusal = PosCarryAuthStatements(*wtx.tx, mtx, Params().GetConsensus().hashGenesisBlock,
+                                                    wallet.GetLastBlockHeight() + 1)) {
+        errors.push_back(Untranslated(*refusal));
+        return Result::WALLET_ERROR;
+    }
     // Mark new tx not replaceable, if requested.
     if (!coin_control.m_signal_bip125_rbf.value_or(wallet.m_signal_rbf)) {
         for (auto& input : mtx.vin) {
@@ -426,6 +435,12 @@ Result CommitTransaction(CWallet& wallet, const uint256& txid, CMutableTransacti
 
     // commit/broadcast the tx
     CTransactionRef tx = MakeTransactionRef(std::move(mtx));
+    // Asked before anything is recorded: the wallet commits a replacement
+    // whatever the node makes of it, and would report a refused one as sent.
+    if (const auto refusal = wallet.chain().checkMempoolAccept(tx)) {
+        errors.push_back(Untranslated(strprintf("the node refused this replacement (%s); nothing was sent", refusal->reason)));
+        return Result::WALLET_ERROR;
+    }
     mapValue_t mapValue = oldWtx.mapValue;
     mapValue["replaces_txid"] = oldWtx.GetHash().ToString();
     // wipe blinding details to not store old information

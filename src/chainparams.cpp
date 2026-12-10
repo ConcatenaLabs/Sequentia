@@ -462,6 +462,9 @@ public:
         // Second-generation stake records (params.h), from the first block.
         consensus.pos_records_v2_height = 1;
         g_pos_records_v2_height = consensus.pos_records_v2_height;
+        // A BLS registration needs its staking key's authorization (params.h),
+        // from the first block. The genesis registration is not checked.
+        consensus.pos_stake_auth_height = 1;
         g_pos_split_epoch = DEFAULT_POS_SPLIT_EPOCH;
         // Supervised assets (src/supervision.h): in force from mainnet's first
         // block, so a supervised issuance is possible from day one and there is
@@ -957,6 +960,10 @@ public:
         // the audit hardening: one upgrade, one height, for all of it.
         consensus.pos_records_v2_height = 163000;
         g_pos_records_v2_height = consensus.pos_records_v2_height;
+        // A BLS registration needs its staking key's authorization (params.h).
+        // Off here until a height is agreed for this chain; this class asserts
+        // its genesis hash below, so the height can only ever bind this chain.
+        consensus.pos_stake_auth_height = 0;
         g_pos_split_epoch = DEFAULT_POS_SPLIT_EPOCH;
         g_coinbase_maturity = consensus.coinbase_maturity;
         g_coinbase_maturity_height = consensus.coinbase_maturity_height;
@@ -2121,6 +2128,7 @@ protected:
         g_pos_hardening_height = consensus.pos_hardening_height;
         consensus.pos_records_v2_height = (int)args.GetIntArg("-posrecordsv2height", 1);
         g_pos_records_v2_height = consensus.pos_records_v2_height;
+        consensus.pos_stake_auth_height = (int)args.GetIntArg("-posstakeauthheight", 1);
         g_pos_split_epoch = (int)args.GetIntArg("-possplitepoch", DEFAULT_POS_SPLIT_EPOCH);
         if (g_pos_split_epoch < 1 || g_pos_split_epoch > 1000000) {
             throw std::runtime_error("-possplitepoch must be between 1 and 1000000");

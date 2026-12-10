@@ -146,6 +146,7 @@ class PosSplitRoundsTest(BitcoinTestFramework):
             CTxOut(1_000_000, bytes.fromhex(rec["script"])),
             CTxOut(endowment, w0_spk),
             CTxOut(in_amount - 1_000_000 - endowment - fee, CScript([0x51])),
+            CTxOut(0, bytes.fromhex(n0.getrecordauthorization(self.a_wif, rec["script"], txid, voutn, 0)["script"])),
             CTxOut(fee),
         ]
         n0.sendrawtransaction(fund.serialize().hex())

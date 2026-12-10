@@ -669,7 +669,37 @@ outside a wallet.
    height-based `csv_blocks` form - the ~2-week lock exceeds the 16-bit
    height-CSV range, so the bundled chains use a **time-based** CSV
    (`csv_seconds`).
-3. Pay at least the minimum stake to that script in an ordinary transaction (it
+3. On a public-committee chain, a staking output that carries a BLS key needs,
+   in the same transaction, your staker key's signed authorization for exactly
+   that transaction (see doc 04, "A BLS registration carries its staking
+   key's statement"). Once you have chosen the transaction's first input and
+   the index the staking output will take, sign it:
+   ```
+   sequentia-cli getblsauthorization "<staker-WIF>" <scriptPubKey> <first-input-txid> <first-input-vout> <stake-vout>
+   ```
+   and add the returned `script` to the transaction as an explicit zero-value
+   output, at any index; `<stake-vout>` is the staking output's index in that
+   transaction, and the txid is given as RPCs print it. It holds for this chain,
+   this exact staking script and a transaction whose first input is that
+   outpoint, up to its `expiry_height` (12 blocks ahead unless you pass a later
+   one, at most 10,080), which is compared with the height of the block that
+   includes it: the mempool takes it only while the next block is at or below
+   that height. Changing the first input, or a byte of the staking script, voids
+   it; moving the staking output needs only the index in the statement changed,
+   since the index is outside what is signed. Two
+   statements naming the same output void each other. Below the
+   stake-authorization height the statement is ignored, so including it is
+   always safe. The byte-level encoding is in doc 04, "How a statement is
+   encoded and judged". A registration without it is refused
+   (`bad-stake-bls-auth`), and one mined past its expiry too
+   (`bad-stake-bls-auth-expired`), from the chain's stake-authorization height:
+   the first block on the mainnet and on custom chains, the height set for it on
+   the testnet (`getdeploymentinfo` reports it as `stakeauth`). A standard
+   transaction holds one such output, so each staker registers in a transaction
+   of its own. When another party funds the transaction, keep the expiry
+   short: until it passes, the statement can be mined even after a later
+   registration of yours.
+4. Pay at least the minimum stake to that script in an ordinary transaction (it
    relays and mines under standard policy - no special configuration). The
    staking script is a bare script with no address form, so a plain
    `sendtoaddress` cannot target it: build the funding transaction raw
@@ -679,7 +709,7 @@ outside a wallet.
    confirms and stays unspent, its weight registers automatically: the registry
    is rebuilt from the UTXO set at startup and mirrored on every connect,
    disconnect, and reorg.
-4. Run a producer holding that key (`-posproducer -posproducerkey=<WIF>`, with
+5. Run a producer holding that key (`-posproducer -posproducerkey=<WIF>`, with
    the default BLS gossip committee) so the node signs and produces when it is
    selected.
 
@@ -783,7 +813,10 @@ announces a change, and leaves in one action.
 Pools are listed on the public board, not in the wallets: a wallet takes the
 signer key of the pool you chose.
 
-`delegatestake` funds the record from the wallet. Calling it again with a
+`delegatestake` funds the record from the wallet, as an unblinded output beside
+the controller key's signed statement, which every record needs from the chain's
+stake-authorization height (doc 04; `getrecordauthorization` signs one for a
+transaction built by hand). Calling it again with a
 different signer **re-points** the delegation: it spends the old record and
 creates the new one in the *same* transaction. That is not an optimisation - two
 loose transactions could be mined in an order that leaves two live records for

@@ -708,8 +708,19 @@ public:
                 }
             }
         }
+        // A stake statement past its expiry is refused as policy, so that a peer
+        // relaying one is not punished. It cannot be mined unless the chain
+        // reorganizes back below its expiry height, so for the wallet it frees
+        // its inputs as a consensus refusal does; if such a reorganization lifts
+        // the refusal, the wallet locks them again and resends it.
+        const bool statement_expired = reason == "bad-stake-bls-auth-expired" || reason == "bad-record-auth-expired";
+        if (statement_expired) {
+            reason += ": its stake statement has expired, so it cannot be mined unless the chain reorganizes "
+                      "back below its expiry height; its coins are spendable again, and the operation can be "
+                      "issued again";
+        }
         return interfaces::MempoolRefusal{reason,
-                                          state.GetResult() == TxValidationResult::TX_CONSENSUS};
+                                          statement_expired || state.GetResult() == TxValidationResult::TX_CONSENSUS};
     }
     bool broadcastTransaction(const CTransactionRef& tx,
         const CAmount& max_tx_fee,

@@ -65,6 +65,9 @@ class PosRecordsV2Test(BitcoinTestFramework):
         self.c_key, self.c_wif, self.c_pub = make_key()   # a controller
         self.p_key, self.p_wif, self.p_pub = make_key()   # a pool
         self.extra_args = [[
+            # Builds records by hand with no authorization, the form below
+            # -posstakeauthheight (feature_pos_record_auth covers the rule).
+            "-posstakeauthheight=0",
             "-con_pos=1", "-posvrf=1", "-posunbonding=5", "-posslotinterval=1",
             "-posrecordsv2height=%d" % V2_HEIGHT,
             "-signblockscript=51", "-initialfreecoins=1000000000000", "-anyonecanspendaremine=0",
