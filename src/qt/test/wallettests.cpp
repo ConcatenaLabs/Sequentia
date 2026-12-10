@@ -252,6 +252,17 @@ void TestGUI(interfaces::Node& node)
     BumpFee(transactionView, txid2, false /* expect disabled */, {} /* expected error */, false /* cancel */);
     BumpFee(transactionView, txid2, true /* expect disabled */, "already bumped" /* expected error */, false /* cancel */);
 
+    // A fee bump processes events before it focuses the new transaction, and a
+    // shutdown or a wallet unload handled there can delete the wallet's model under
+    // a view that outlives it: the focus then reads nothing of that model.
+    {
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        TransactionView late_view(platformStyle.get());
+        late_view.setModel(late_model);
+        delete late_model;
+        Q_EMIT late_view.bumpedFee(txid2);
+    }
+
     // Check current balance on OverviewPage: one row per asset, and the chain's own
     // coin shows the wallet's balance in its Available column. (labelBalance is still
     // in the form but nothing writes it since the page became a table.)
