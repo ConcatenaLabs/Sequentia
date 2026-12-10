@@ -44,11 +44,14 @@
 #include <fstream>
 #include <memory>
 
+#include <thread>
+
 #include <QDoubleValidator>
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QScrollBar>
 #include <QRadioButton>
 #include <QSpinBox>
@@ -425,20 +428,38 @@ void SendCoinsDialog::buildBtcFeeControls()
 
 void SendCoinsDialog::refreshBtcFeeHint()
 {
-    if (!model || !m_btc_fee_recommended) return;
-    int rate = 0;
-    bool estimated = false;
-    try {
-        UniValue r = model->node().executeRpc("getbtcfeerate", UniValue(UniValue::VARR),
-                                              "/wallet/" + model->getWalletName().toStdString());
-        if (r.isObject() && r.exists("sat_vb") && r["sat_vb"].isNum()) {
-            rate = (int)r["sat_vb"].get_int64();
-            estimated = r.exists("estimated") && r["estimated"].get_bool();
+    // Asking for the estimate asks the Bitcoin node, which can take as long as
+    // its RPC timeout when it is busy or gone: off the GUI thread, like the
+    // Overview page's Bitcoin requests, so the window never waits for it. The
+    // panel says nothing new until the answer arrives, and one question is
+    // asked at a time.
+    if (!model || !m_btc_fee_recommended || m_btc_fee_hint_inflight) return;
+    m_btc_fee_hint_inflight = true;
+    interfaces::Node* node = &model->node();
+    const std::string uri = "/wallet/" + model->getWalletName().toStdString();
+    QPointer<SendCoinsDialog> self(this);
+    std::thread([self, node, uri]() {
+        int rate = 0;
+        bool estimated = false;
+        try {
+            UniValue r = node->executeRpc("getbtcfeerate", UniValue(UniValue::VARR), uri);
+            if (r.isObject() && r.exists("sat_vb") && r["sat_vb"].isNum()) {
+                rate = (int)r["sat_vb"].get_int64();
+                estimated = r.exists("estimated") && r["estimated"].get_bool();
+            }
+        } catch (...) {
+            // Leave the label generic: an unreachable parent is reported by the send
+            // itself, and a fee panel is not the place to explain it.
         }
-    } catch (...) {
-        // Leave the label generic: an unreachable parent is reported by the send
-        // itself, and a fee panel is not the place to explain it.
-    }
+        QMetaObject::invokeMethod(qApp, [self, rate, estimated]() {
+            if (self) self->applyBtcFeeHint(rate, estimated);
+        });
+    }).detach();
+}
+
+void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated)
+{
+    m_btc_fee_hint_inflight = false;
     m_btc_fee_hint = rate;
     if (rate > 0) {
         m_btc_fee_recommended->setText(estimated

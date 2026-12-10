@@ -130,8 +130,10 @@ private:
     QRadioButton* m_btc_fee_custom{nullptr};
     QSpinBox* m_btc_fee_spin{nullptr};
     int m_btc_fee_hint{0};          //!< the parent chain's estimate, in sat/vB
+    bool m_btc_fee_hint_inflight{false}; //!< an estimate is being asked for
     void buildBtcFeeControls();
     void refreshBtcFeeHint();
+    void applyBtcFeeHint(int rate, bool estimated);
     int chosenBtcFeeRate() const;   //!< 0 = let the node use its own estimate
 
     /** vsize of the transaction as currently composed, 0 when it cannot be sized
