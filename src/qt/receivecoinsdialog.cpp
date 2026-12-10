@@ -23,6 +23,7 @@
 #include <QHeaderView>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
 #include <QScrollBar>
 #include <QSettings>
 #include <QTextDocument>
@@ -184,7 +185,13 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
     QString label = ui->reqLabel->text();
     /* Generate new receiving address */
     const OutputType address_type = (OutputType)ui->addressType->currentData().toInt();
+    // A locked wallet asks for its passphrase in a dialog with an event loop of
+    // its own, and a shutdown or an unload handled in it can delete the wallet
+    // model, and this dialog with its wallet's view: then neither may be used.
+    const QPointer<ReceiveCoinsDialog> self(this);
+    const QPointer<WalletModel> wallet_model(model);
     address = model->getAddressTableModel()->addRow(AddressTableModel::Receive, label, "", address_type, m_reqConfidential && m_reqConfidential->isChecked());
+    if (!self || !wallet_model) return;
 
     switch(model->getAddressTableModel()->getEditStatus())
     {
