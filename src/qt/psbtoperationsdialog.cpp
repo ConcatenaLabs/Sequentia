@@ -79,8 +79,8 @@ void PSBTOperationsDialog::signTransaction()
     size_t n_signed;
 
     WalletModel::UnlockContext ctx(m_wallet_model->requestUnlock());
-    // Locked still, or the model is gone: a shutdown handled inside the
-    // passphrase dialog deletes it, and nothing may be asked of it then.
+    // Locked still, or the model was deleted while the passphrase dialog
+    // ran: nothing may be asked of it then.
     if (!ctx.isValid()) {
         showStatus(tr("Cannot sign inputs while wallet is locked."), StatusLevel::WARN);
         return;

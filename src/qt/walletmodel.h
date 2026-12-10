@@ -138,8 +138,8 @@ public:
         UnlockContext(UnlockContext&& obj) { CopyFrom(std::move(obj)); }
         UnlockContext& operator=(UnlockContext&& rhs) { CopyFrom(std::move(rhs)); return *this; }
     private:
-        //! Guarded: a context can outlive its model when a shutdown is handled
-        //! inside a modal dialog's event loop while the context is held.
+        //! Guarded: a context held across a modal dialog's event loop can
+        //! outlive its model, should the model be deleted while that loop runs.
         QPointer<WalletModel> wallet;
         bool valid;
         mutable bool relock; // mutable, as it can be set to false by copying

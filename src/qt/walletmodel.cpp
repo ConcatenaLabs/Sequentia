@@ -521,9 +521,9 @@ WalletModel::UnlockContext WalletModel::requestUnlock()
         // Request UI to unlock wallet
         QPointer<WalletModel> self(this);
         Q_EMIT requireUnlock();
-        // The passphrase dialog runs an event loop of its own, and a shutdown
-        // handled in it can delete this model before it returns: then nothing
-        // was unlocked, and nothing of this model may be read.
+        // The passphrase dialog runs an event loop of its own. Should this
+        // model be deleted before it returns, nothing was unlocked, and
+        // nothing of this model may be read.
         if (!self) return UnlockContext(nullptr, false, false);
     }
     // If wallet is still locked, unlock was failed or cancelled, mark context as invalid

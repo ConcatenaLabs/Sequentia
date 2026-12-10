@@ -376,9 +376,9 @@ QString AddressTableModel::addRow(const QString &type, const QString &label, con
         // matching the web wallet (tb1...). add_blinding_key=false; a confidential option can be opt-in.
         if(!walletModel->wallet().getNewDestination(address_type, strLabel, dest, confidential))
         {
-            // The passphrase dialog runs an event loop of its own, and a
-            // shutdown handled in it deletes the wallet model and this table,
-            // its child: then nothing of this object may be touched.
+            // The passphrase dialog runs an event loop of its own. Should the
+            // wallet model, and this table with it (its child), be deleted
+            // while that loop runs, nothing of this object may be touched.
             QPointer<AddressTableModel> self(this);
             WalletModel::UnlockContext ctx(walletModel->requestUnlock());
             if (!self) return QString();

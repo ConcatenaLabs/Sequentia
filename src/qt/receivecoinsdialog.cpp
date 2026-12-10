@@ -186,10 +186,8 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
     /* Generate new receiving address */
     const OutputType address_type = (OutputType)ui->addressType->currentData().toInt();
     // A locked wallet asks for its passphrase in a dialog with an event loop of
-    // its own. A shutdown started inside that loop (the platform's Quit does)
-    // deletes the wallet model, and the dialog is tested as well, in case its
-    // view goes with it: then neither may be used. (A wallet unload waits until
-    // no modal dialog is open.)
+    // its own. Should the wallet model, or this dialog with its view, be
+    // deleted while that loop runs, neither may be used afterwards.
     const QPointer<ReceiveCoinsDialog> self(this);
     const QPointer<WalletModel> wallet_model(model);
     address = model->getAddressTableModel()->addRow(AddressTableModel::Receive, label, "", address_type, m_reqConfidential && m_reqConfidential->isChecked());
