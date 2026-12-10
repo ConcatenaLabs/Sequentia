@@ -601,6 +601,29 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         assert_equal(self.bls_of(twin.pub), twin_bls[0])
         assert_equal(n0.getstakerinfo(True)[twin.pub]["weight"], 2 * COIN)
 
+        self.log.info("Wallet: a fee bump is one transaction, so it is sent even in its statement's last blocks")
+        d = w.withdrawstake(w_key, Decimal(2))
+        auth = [o["scriptPubKey"]["asm"].split() for o in n0.decoderawtransaction(n0.getrawtransaction(d["txid"]))["vout"]
+                if o["scriptPubKey"]["asm"].startswith("OP_RETURN")]
+        assert_equal(len(auth), 1)
+        expiry = int(auth[0][3])                     # OP_RETURN SEQBLS <stake output> <expiry> <signature>
+        # The withdrawal waits in the mempool, kept out of blocks, until two blocks
+        # are left of the statement it carries, and the bump with it.
+        n0.prioritisetransaction(d["txid"], 0, -COIN)
+        while n0.getblockcount() < expiry - 2:
+            self.produce()
+        assert d["txid"] in n0.getrawmempool()
+        built = w.buildonly("bumpwithdrawstakefee", [])
+        assert_equal(len(built["transactions"]), 1)
+        carried = [o["scriptPubKey"]["asm"].split() for o in n0.decoderawtransaction(built["transactions"][0]["hex"])["vout"]
+                   if o["scriptPubKey"]["asm"].startswith("OP_RETURN")]
+        assert_equal([int(a[3]) for a in carried], [expiry])      # the same statement, two blocks from its end
+        sent = w.sendbuilt([t["hex"] for t in built["transactions"]])["sent"]
+        assert_equal(sent, [built["transactions"][0]["txid"]])
+        assert d["txid"] not in n0.getrawmempool()
+        self.produce()
+        assert sent[0] in n0.getblock(n0.getbestblockhash())["tx"]
+
 
 if __name__ == '__main__':
     PosStakeBlsAuthTest().main()

@@ -119,10 +119,18 @@ enum class Refusal {
     FEE_RULES,  //!< the node's fee rules no longer accept its fee
     OTHER,      //!< anything else: no cause is guessed
 };
-Refusal KindOf(const QString& refusal);
-//! The question offering to build the step again, with the cause its refusal
-//! names, and only that cause.
-QString StartAgainText(const QString& refusal);
+//! The kind sendbuilt gives a refusal, as a field of its own ("kind"), read
+//! exactly: no sentence is searched. No field, or an unknown one, is OTHER.
+Refusal KindOf(const UniValue& error);
+//! The question offering to build the step again (`refusal` is sendbuilt's
+//! "why"), with the cause of `kind`, and only that cause.
+QString StartAgainText(const QString& refusal, Refusal kind);
+//! Whether building again can help. A step that carries a statement it did not
+//! sign itself (a fee bump carries its withdrawal's) cannot renew it, so an
+//! expired statement is not worth a Start again there.
+bool OffersStartAgain(Refusal kind, bool renews_statements);
+//! What a fee bump says instead when its statement is too old to send.
+QString NoStartAgainText(const QString& refusal);
 //! A step of several transactions that ended part sent: what went out, what
 //! did not and why, and the one next step (`again`, the action to take).
 //! `sent` is how many of the step's transactions went out, in order.

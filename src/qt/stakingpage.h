@@ -301,7 +301,9 @@ private:
     int64_t payoutCommissionBp() const;
 
     //! Run an RPC (wallet=true uses the /wallet/<name> endpoint; false the node endpoint).
-    UniValue callRpc(const std::string& method, const UniValue& params, bool& ok, QString& error, bool wallet = true);
+    //! `error_object`, when given, receives the error the node returned, whole.
+    UniValue callRpc(const std::string& method, const UniValue& params, bool& ok, QString& error, bool wallet = true,
+                     UniValue* error_object = nullptr);
     std::string walletUri() const;
     void setStatus(const QString& msg, bool error = false);
     //! Report the outcome of a card's action IN that card, next to the button
@@ -338,11 +340,15 @@ private:
     //! `unlock` is the caller's unlock, taken before the build: the wallet is
     //! locked again as soon as the step is held, since sending needs no key, and
     //! unlocked again (asking for the passphrase) only to build anew.
+    //! `renews_statements` is false for a step that carries a statement it did
+    //! not sign (a fee bump): building it again cannot renew an expired one, so
+    //! that refusal offers no Start again.
     StepResult runStep(const QString& title, WalletModel::UnlockContext& unlock,
                        const std::function<bool(StakingStep::Built&, QString&)>& build,
                        const std::function<QString(const StakingStep::Built&)>& render,
                        const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,
-                       StakingStep::Built& sent, QString& err, const QString& again = QString());
+                       StakingStep::Built& sent, QString& err, const QString& again = QString(),
+                       bool renews_statements = true);
     //! The words a confirmation needs beside the build; `name_wallet` names it.
     StakingStep::Words words(bool name_wallet) const;
     //! Whether `signer` stays under a third of all stake once it is lent all

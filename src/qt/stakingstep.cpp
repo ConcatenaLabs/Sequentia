@@ -7,6 +7,9 @@
 #include <qt/bitcoinunits.h>
 #include <qt/idlestake.h>
 #include <rpc/util.h>
+#include <util/strencodings.h>
+#include <script/standard.h>
+#include <key_io.h>
 
 #include <QCoreApplication>
 #include <QStringList>
@@ -287,11 +290,9 @@ QString WithdrawText(const Built& b, const Words& w)
     if (!unbonding.empty()) {
         CAmount total = 0;
         for (const Output& o : unbonding) total += o.amount;
-        const int64_t depth = r["unbond_depth"].isNum() ? r["unbond_depth"].get_int64() : 0;
         text += Tr("%1 does not come back right away: it moves into an unbonding output that only this wallet can "
-                   "spend, and can be claimed into the wallet %2 after the withdrawal confirms, with Claim on the "
-                   "Withdraw stake card.")
-                    .arg(AmountIn(total, unbonding.front().asset, w), IdleStake::LockLength(depth, w.parent_blocks));
+                   "spend, and is claimed into the wallet later, with Claim on the Withdraw stake card.")
+                    .arg(AmountIn(total, unbonding.front().asset, w));
     } else {
         for (const Output& o : OutputsOf(b, "address")) {
             if (o.asset != w.policy_asset || o.n != 0) continue;   // the withdrawal pays its first output
@@ -309,6 +310,10 @@ QString WithdrawText(const Built& b, const Words& w)
     }
 
     QStringList context;
+    if (!unbonding.empty() && r["unbond_depth"].isNum()) {
+        context << Tr("The chain lets an unbonding output be claimed %1 after its withdrawal confirms.")
+                       .arg(IdleStake::LockLength(r["unbond_depth"].get_int64(), w.parent_blocks));
+    }
     if (r["stake_before"].isNum() && r["stake_after"].isNum()) {
         const int64_t before = r["stake_before"].get_int64(), after = r["stake_after"].get_int64();
         QString line = Tr("When the withdrawal confirms, this wallet's registered stake drops from %1 to %2")
@@ -356,9 +361,9 @@ QString SpeedUpText(const Built& b, const Words& w)
         if (o.kind == "unbonding" || (o.kind == "address" && o.n == 0)) { payout = &o; break; }
     }
     if (!payout) return QString();
-    QString text = Tr("The withdrawal waiting to confirm (transaction %1) is replaced by one that pays a network fee "
-                      "of %2. A higher fee can help it confirm sooner. Only one of the two can ever confirm.")
-                       .arg(Q(r["replaced_txid"].getValStr()), AmountIn(tx.fee, tx.fee_asset, w));
+    QString text = Tr("The withdrawal waiting to confirm is replaced by one that pays a network fee of %1. A higher "
+                      "fee can help it confirm sooner. Only one of the two can ever confirm.")
+                       .arg(AmountIn(tx.fee, tx.fee_asset, w));
     QStringList spent;
     for (const Input& in : InputsOf(b, "stake")) spent << Tr("%1 (%2)").arg(Outpoint(in), AmountIn(in.spent.amount, in.spent.asset, w));
     if (!spent.isEmpty()) text += QLatin1Char(' ') + Tr("It spends the same staking outputs: %1.").arg(spent.join(QStringLiteral(", ")));
@@ -369,11 +374,13 @@ QString SpeedUpText(const Built& b, const Words& w)
               .arg(AmountIn(payout->amount, payout->asset, w), dest)
         : Tr("The fee is paid out of the amount withdrawn, so it is smaller by the extra fee: %1 goes to %2.")
               .arg(AmountIn(payout->amount, payout->asset, w), dest);
+    QStringList context;
+    if (!r["replaced_txid"].getValStr().empty()) context << Tr("The withdrawal it replaces is transaction %1.").arg(Q(r["replaced_txid"].getValStr()));
     CAmount old_fee = 0;
     if (ReadAmount(r["old_fee"], old_fee)) {
-        text += Context({Tr("The withdrawal it replaces pays a network fee of %1.")
-                             .arg(AmountIn(old_fee, r["old_fee_asset"].getValStr(), w))});
+        context << Tr("The withdrawal it replaces pays a network fee of %1.").arg(AmountIn(old_fee, r["old_fee_asset"].getValStr(), w));
     }
+    text += Context(context);
     return text + QStringLiteral("\n\n") + Tr("Re-send it with the higher fee?");
 }
 
@@ -500,7 +507,13 @@ QString AnnounceText(const Built& b, const Words& w)
                   "anyone else is invalid.")
                    .arg(IdleStake::Count(p.activation), Q(p.signer), cut);
     } else {
-        const std::string address = b.result["address"].getValStr();
+        // The address is read from the record's own payout script.
+        std::string address;
+        if (IsHex(p.payout_script)) {
+            const std::vector<unsigned char> bytes = ParseHex(p.payout_script);
+            CTxDestination dest;
+            if (ExtractDestination(CScript(bytes.begin(), bytes.end()), dest)) address = EncodeDestination(dest);
+        }
         text = address.empty()
             ? Tr("From block %1 on, every block key %2 produces must pay the script %3, byte for byte. The chain "
                  "checks only that: if those bytes cannot be spent by anyone, every reward this key earns is burned.")
@@ -523,26 +536,32 @@ QString AnnounceText(const Built& b, const Words& w)
     return text + QStringLiteral("\n\n") + Tr("Announce it?");
 }
 
-Refusal KindOf(const QString& refusal)
+Refusal KindOf(const UniValue& error)
 {
-    if (refusal.contains(QLatin1String("statement")) &&
-        (refusal.contains(QLatin1String("expired")) || refusal.contains(QLatin1String("too close to its expiry")))) {
-        return Refusal::EXPIRED;
-    }
-    if (refusal.contains(QLatin1String("auth-expired"))) return Refusal::EXPIRED;
-    if (refusal.contains(QLatin1String("has been spent by another transaction")) ||
-        refusal.contains(QLatin1String("inputs-missingorspent")) || refusal.contains(QLatin1String("missing-inputs")) ||
-        refusal.contains(QLatin1String("mempool-conflict")) || refusal.contains(QLatin1String("already in this wallet"))) {
-        return Refusal::COIN_GONE;
-    }
-    if (refusal.contains(QLatin1String("fee"), Qt::CaseInsensitive)) return Refusal::FEE_RULES;
+    if (!error.isObject() || !error["kind"].isStr()) return Refusal::OTHER;
+    const std::string& kind = error["kind"].get_str();
+    if (kind == "statement-expired") return Refusal::EXPIRED;
+    if (kind == "coin-spent") return Refusal::COIN_GONE;
+    if (kind == "fee-rules") return Refusal::FEE_RULES;
     return Refusal::OTHER;
 }
 
-QString StartAgainText(const QString& refusal)
+bool OffersStartAgain(Refusal kind, bool renews_statements)
+{
+    return renews_statements || kind != Refusal::EXPIRED;
+}
+
+QString NoStartAgainText(const QString& why)
+{
+    return Tr("Nothing was sent: %1.").arg(why) + QStringLiteral("\n\n") +
+           Tr("The withdrawal it would speed up carries this same statement, so building the step again cannot renew "
+              "it. The Withdraw stake card shows where your stake stands now.");
+}
+
+QString StartAgainText(const QString& refusal, Refusal kind)
 {
     QString cause;
-    switch (KindOf(refusal)) {
+    switch (kind) {
     case Refusal::EXPIRED:
         cause = Tr("The statement it carries no longer holds for long enough to be mined: statements are signed to "
                    "expire, and this step waited too long.");

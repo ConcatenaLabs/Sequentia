@@ -111,6 +111,23 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         assert_equal(self.locked(), set())
         return sent
 
+    def refusal(self, built, expect_message):
+        """sendbuilt refuses the build: its error, with the fields a refusal carries."""
+        hexes = [t["hex"] for t in built["transactions"]]
+        try:
+            self.w.sendbuilt(hexes)
+        except JSONRPCException as e:
+            err = e.error
+        else:
+            raise AssertionError("sendbuilt sent what it should have refused")
+        assert_equal(err["code"], -26)
+        assert expect_message in err["message"], err["message"]
+        assert isinstance(err["sent"], list)
+        assert_equal(err["total"], len(hexes))
+        assert err["why"] and err["why"] in err["message"]
+        assert err["not_sent"] in [t["txid"] for t in built["transactions"]]
+        return err
+
     def drop(self, built):
         assert self.locked(), "a build holds its coins"
         self.w.dropbuilt([built["transactions"][0]["txid"]])
@@ -345,12 +362,37 @@ class PosBuildOnlyTest(BitcoinTestFramework):
             self.mine(tip_now - self.n.getblockcount())
             assert_equal(self.n.getblockcount(), tip_now)
             mempool = self.n.getrawmempool()
-            assert_raises_rpc_error(-26, why, w.sendbuilt, [t["hex"] for t in b["transactions"]])
+            err = self.refusal(b, why)
+            assert_equal(err["sent"], [])
+            assert_equal(err["kind"], "statement-expired")
             assert_equal(self.n.getrawmempool(), mempool)   # not the payment alone either
             for t in b["transactions"]:
                 assert_raises_rpc_error(-5, None, w.gettransaction, t["txid"])
         assert_equal(self.locked(), set())
         self.mine(1)
+
+        self.log.info("A single transaction cannot be half sent: a record moved to another pool is sent in its "
+                      "statement's last %d blocks" % (STATEMENT_MARGIN - 1))
+        controller = w.delegatestake(make_staker()[1], 10)["controller"]
+        self.mine(1)
+        built = self.build("delegatestake", [make_staker()[1], None, controller])
+        assert_equal(len(built["transactions"]), 1)
+        expiry = self.n.getblockcount() + AUTH_EXPIRY      # the record's statement, signed now
+        self.mine(expiry - 2 - self.n.getblockcount())
+        # Two blocks left, fewer than a margin's worth: a step of two would be refused here.
+        self.send(built)
+        self.mine(1)
+        assert_equal(self.n.getrawtransaction(built["transactions"][0]["txid"], True)["confirmations"], 1)
+
+        self.log.info("A refusal's kind is the node's own reason, compared exactly: the fee rules")
+        k7 = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        built = self.build("registerstake", [k7, 100])
+        # Its fee no longer meets the node's rules once the node counts it as almost nothing.
+        self.n.prioritisetransaction(built["transactions"][0]["txid"], 0, -COIN)
+        err = self.refusal(built, "min relay fee not met")
+        assert_equal((err["sent"], err["kind"]), ([], "fee-rules"))
+        assert_equal(self.locked(), set())
+        self.n.prioritisetransaction(built["transactions"][0]["txid"], 0, COIN)
 
         self.log.info("A coin spent elsewhere and confirmed: nothing is sent, and nothing is left in the wallet")
         k5 = w.getaddressinfo(w.getnewaddress())["pubkey"]
@@ -360,8 +402,8 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         balance = w.getbalances()["mine"]["trusted"]["bitcoin"]
         w.sendtoaddress(address=w.getnewaddress(), amount=balance, subtractfeefromamount=True)
         self.mine(1)
-        assert_raises_rpc_error(-26, "has been spent by another transaction", w.sendbuilt,
-                                [built["transactions"][0]["hex"]])
+        err = self.refusal(built, "has been spent by another transaction")
+        assert_equal((err["sent"], err["kind"]), ([], "coin-spent"))
         assert_raises_rpc_error(-5, None, w.gettransaction, built["transactions"][0]["txid"])
         assert not [t for t in w.listtransactions("*", 1000) if t.get("abandoned")]
         assert_equal(self.locked(), set())
@@ -381,7 +423,7 @@ class PosBuildOnlyTest(BitcoinTestFramework):
             try:
                 sender.sendbuilt([t["hex"] for t in txs])
             except JSONRPCException as e:
-                errors.append(e.error["message"])
+                errors.append(e.error)
 
         thread = threading.Thread(target=send)
         thread.start()
@@ -390,7 +432,8 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         thread.join(30)
         assert not thread.is_alive()
         assert_equal(len(errors), 1)
-        assert "1 of 2 transactions were sent" in errors[0], errors[0]
+        assert "1 of 2 transactions were sent" in errors[0]["message"], errors[0]
+        assert_equal((errors[0]["sent"], errors[0]["total"], errors[0]["not_sent"]), ([txs[0]["txid"]], 2, txs[1]["txid"]))
         assert txs[0]["txid"] in self.n.getrawmempool()
         assert_raises_rpc_error(-5, None, w.gettransaction, txs[1]["txid"])
         assert_equal(self.locked(), set())
@@ -400,6 +443,22 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         again = w.delegatestake(pool, 10, None, 600)
         self.mine(1)
         assert_equal(self.n.getdelegationinfo()[again["controller"]], pool)
+
+        self.log.info("With statements signed for fewer than %d blocks, the margin is their whole window" % STATEMENT_MARGIN)
+        window = 3
+        args = [a for a in self.extra_args[0] if not a.startswith("-posauthexpiry=")]
+        self.restart_node(0, args + ["-posauthexpiry=%d" % window, "-mocktime=%d" % self.clock])
+        self.n = self.nodes[0]
+        self.w = w = self.n.get_wallet_rpc(self.default_wallet_name)
+        w.sendmany(amounts={w.getnewaddress(): 200 for _ in range(8)}, fee_asset="bitcoin")
+        self.mine(1)
+        first, second = [self.build("delegatestake", [make_staker()[1], 10, None, 600]) for _ in range(2)]
+        # Built at this tip, a statement holds for exactly the window: enough.
+        assert_equal(len(w.sendbuilt([t["hex"] for t in first["transactions"]])["sent"]), 2)
+        self.mine(1)
+        err = self.refusal(second, "holds for fewer than %d more blocks" % window)
+        assert_equal((err["sent"], err["kind"]), ([], "statement-expired"))
+        assert_equal(self.locked(), set())
 
 
 if __name__ == '__main__':

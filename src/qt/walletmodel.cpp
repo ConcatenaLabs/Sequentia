@@ -549,7 +549,7 @@ WalletModel::UnlockContext::~UnlockContext()
 
 void WalletModel::UnlockContext::relockNow()
 {
-    if (valid && relock) {
+    if (valid && relock && wallet) {
         wallet->setWalletLocked(true);
         relock = false;
     }

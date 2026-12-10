@@ -6,6 +6,9 @@
 
 #include <qt/idlestake.h>
 #include <qt/stakingstep.h>
+#include <key_io.h>
+#include <script/standard.h>
+#include <util/strencodings.h>
 
 #include <univalue.h>
 #include <util/string.h>
@@ -287,9 +290,20 @@ void StakingStepTests::announceIsShownFromTheRecord()
     QVERIFY(t.contains(QStringLiteral("100 blocks")));
     QVERIFY(t.contains(A(660)));
     QVERIFY(t.contains(A(3000)));
-    const std::string direct = Out(0, "0.0000066", "payout_record", ",\"signer\":\"" + KEY_A + "\",\"mode\":\"direct\",\"activation\":99,\"payout_script\":\"0014ab\"");
-    const QString t2 = StakingStep::AnnounceText(Build("{\"address\":\"tb1qpay\"}", Tx(TX_1, "00", "0.00003", "", direct + "," + Out(1, "0.00003", "fee"))), W());
-    QVERIFY(t2.contains(QStringLiteral("tb1qpay")));
+    // Direct: the address is the record's own payout script, whatever the
+    // command's answer says; a script that is no address is shown as bytes.
+    const std::string script = "0014" + std::string(40, 'a');
+    const std::vector<unsigned char> bytes = ParseHex(script);
+    CTxDestination dest;
+    QVERIFY(ExtractDestination(CScript(bytes.begin(), bytes.end()), dest));
+    const QString address = QString::fromStdString(EncodeDestination(dest));
+    const std::string direct = Out(0, "0.0000066", "payout_record", ",\"signer\":\"" + KEY_A + "\",\"mode\":\"direct\",\"activation\":99,\"payout_script\":\"" + script + "\"");
+    const QString t2 = StakingStep::AnnounceText(Build("{\"address\":\"tb1qnotthis\"}", Tx(TX_1, "00", "0.00003", "", direct + "," + Out(1, "0.00003", "fee"))), W());
+    QVERIFY(t2.contains(address));
+    QVERIFY(!t2.contains(QStringLiteral("tb1qnotthis")));
+    const std::string odd = Out(0, "0.0000066", "payout_record", ",\"signer\":\"" + KEY_A + "\",\"mode\":\"direct\",\"activation\":99,\"payout_script\":\"0014ab\"");
+    const QString t3 = StakingStep::AnnounceText(Build("{\"address\":\"tb1qnotthis\"}", Tx(TX_1, "00", "0.00003", "", odd + "," + Out(1, "0.00003", "fee"))), W());
+    QVERIFY(t3.contains(QStringLiteral("0014ab")) && !t3.contains(QStringLiteral("tb1qnotthis")));
 }
 
 void StakingStepTests::aThirdWithTheStakeAdded()
@@ -308,31 +322,51 @@ void StakingStepTests::aThirdWithTheStakeAdded()
 void StakingStepTests::refusalsHaveTheirOwnFollowUp()
 {
     using StakingStep::Refusal;
-    const QString expired = QStringLiteral("the statement in transaction 11 has expired: the next block, 9, is past it");
-    const QString close = QStringLiteral("the statement in transaction 11 holds for fewer than 6 more blocks, too close to its expiry to send");
-    const QString coin = QStringLiteral("coin 77:1, which transaction 11 spends, has been spent by another transaction");
-    const QString fee = QStringLiteral("the node refused transaction 11 (min relay fee not met)");
-    const QString other = QStringLiteral("the node refused transaction 11 (something new)");
-    QCOMPARE(StakingStep::KindOf(expired), Refusal::EXPIRED);
-    QCOMPARE(StakingStep::KindOf(close), Refusal::EXPIRED);
-    QCOMPARE(StakingStep::KindOf(QStringLiteral("the node refused it (bad-record-auth-expired: …)")), Refusal::EXPIRED);
-    QCOMPARE(StakingStep::KindOf(coin), Refusal::COIN_GONE);
-    QCOMPARE(StakingStep::KindOf(QStringLiteral("the node refused transaction 11 (txn-mempool-conflict)")), Refusal::COIN_GONE);
-    QCOMPARE(StakingStep::KindOf(fee), Refusal::FEE_RULES);
-    QCOMPARE(StakingStep::KindOf(other), Refusal::OTHER);
+    // sendbuilt's refusal, as the page receives it: the kind is a field of its
+    // own, and the message is never searched.
+    const auto error = [](const std::string& why, const std::string& kind) {
+        UniValue e(UniValue::VOBJ);
+        e.pushKV("code", -26);
+        e.pushKV("message", "nothing was sent: " + why);
+        e.pushKV("sent", UniValue(UniValue::VARR));
+        e.pushKV("why", why);
+        if (!kind.empty()) e.pushKV("kind", kind);
+        return e;
+    };
+    // An id carrying "fee" (and words that would once have been searched for)
+    // decides nothing: only the field does.
+    const std::string fee_id = "00fee000c0de0000000000000000000000000000000000000000000000feefee";
+    const std::string loud = "the node refused transaction " + fee_id + " (too-long-mempool-chain): coin expired, fee";
+    QCOMPARE(StakingStep::KindOf(error(loud, "")), Refusal::OTHER);
+    QCOMPARE(StakingStep::KindOf(error("the statement in transaction " + fee_id + " has expired", "")), Refusal::OTHER);
+    QCOMPARE(StakingStep::KindOf(error("anything", "statement-expired")), Refusal::EXPIRED);
+    QCOMPARE(StakingStep::KindOf(error("anything", "coin-spent")), Refusal::COIN_GONE);
+    QCOMPARE(StakingStep::KindOf(error("anything", "fee-rules")), Refusal::FEE_RULES);
+    QCOMPARE(StakingStep::KindOf(error("anything", "something-new")), Refusal::OTHER);
+    QCOMPARE(StakingStep::KindOf(UniValue(UniValue::VSTR)), Refusal::OTHER);
     // Each follow-up names its own cause, and only that one.
-    for (const QString& r : {expired, close}) {
-        const QString t = StakingStep::StartAgainText(r);
-        QVERIFY(t.contains(QStringLiteral("statement it carries")));
-        QVERIFY(!t.contains(QStringLiteral("coin it spends")));
-    }
-    QVERIFY(StakingStep::StartAgainText(coin).contains(QStringLiteral("A coin it spends was spent by another transaction")));
-    QVERIFY(!StakingStep::StartAgainText(coin).contains(QStringLiteral("statement")));
-    QVERIFY(StakingStep::StartAgainText(fee).contains(QStringLiteral("fee rules changed")));
-    const QString t = StakingStep::StartAgainText(other);
+    const QString why = QString::fromStdString(loud);
+    const QString expired = StakingStep::StartAgainText(why, Refusal::EXPIRED);
+    QVERIFY(expired.contains(QStringLiteral("statement it carries")) && !expired.contains(QStringLiteral("coin it spends")));
+    const QString coin = StakingStep::StartAgainText(why, Refusal::COIN_GONE);
+    QVERIFY(coin.contains(QStringLiteral("A coin it spends was spent by another transaction")));
+    QVERIFY(!coin.contains(QStringLiteral("statement it carries")) && !coin.contains(QStringLiteral("fee rules")));
+    QVERIFY(StakingStep::StartAgainText(why, Refusal::FEE_RULES).contains(QStringLiteral("fee rules changed")));
+    const QString t = StakingStep::StartAgainText(why, Refusal::OTHER);
     QVERIFY(!t.contains(QStringLiteral("coin it spends")) && !t.contains(QStringLiteral("statement it carries")) &&
             !t.contains(QStringLiteral("fee rules")));
     QVERIFY(t.contains(QStringLiteral("Start again?")));
+    // A step that cannot renew its statement offers no Start again for an
+    // expired one, which could only be refused again; it does for the rest.
+    QVERIFY(!StakingStep::OffersStartAgain(Refusal::EXPIRED, /*renews_statements=*/false));
+    for (Refusal k : {Refusal::COIN_GONE, Refusal::FEE_RULES, Refusal::OTHER}) {
+        QVERIFY(StakingStep::OffersStartAgain(k, false));
+    }
+    for (Refusal k : {Refusal::EXPIRED, Refusal::COIN_GONE, Refusal::FEE_RULES, Refusal::OTHER}) {
+        QVERIFY(StakingStep::OffersStartAgain(k, true));
+    }
+    const QString no = StakingStep::NoStartAgainText(QStringLiteral("the statement in transaction 11 has expired"));
+    QVERIFY(no.contains(QStringLiteral("cannot renew")) && !no.contains(QStringLiteral("Start again?")));
 }
 
 void StakingStepTests::halfSentSaysWhatWentOut()
@@ -376,11 +410,18 @@ void StakingStepTests::contextIsLabelled()
     QVERIFY(after(wd, QStringLiteral("registered stake drops")));
     QVERIFY(after(wd, QStringLiteral("is lent to pool")));
     QVERIFY(!after(wd, A(30000 * COIN_)) && wd.contains(A(30000 * COIN_)));   // read from the transaction
-    // Speed up: the replaced fee.
+    // Withdraw into unbonding: the wait before it can be claimed is a rule of the chain.
+    const std::string ur = "{\"unstaked\":40000,\"unbonding\":true,\"unbond_depth\":2016,\"lent_to\":[]}";
+    const std::string uouts = Out(0, "39999.9999", "unbonding", ",\"pubkey\":\"" + KEY_A + "\"") + "," + Out(1, "0.0001", "fee");
+    const QString wu = StakingStep::WithdrawText(Build(ur, Tx(TX_1, "00", "0.0001", In(PREV_1, 0, "40000", "stake", ",\"pubkey\":\"" + KEY_A + "\""), uouts)), W(true));
+    QVERIFY(after(wu, IdleStake::LockLength(2016, true)));
+    QVERIFY(!after(wu, A(3999999990000)) && wu.contains(A(3999999990000)));
+    // Speed up: the withdrawal replaced and its fee.
     const std::string sr = "{\"replaced_txid\":\"" + PREV_3 + "\",\"old_fee\":0.0001,\"old_fee_asset\":\"" + ASSET + "\"}";
     const QString su = StakingStep::SpeedUpText(Build(sr, Tx(TX_1, "00", "0.0003", In(PREV_1, 0, "40000", "stake", ",\"pubkey\":\"" + KEY_A + "\""),
                                                              Out(0, "39999.9997", "address", ",\"address\":\"tb1qdest\",\"mine\":true") + "," + Out(1, "0.0003", "fee"))), W());
     QVERIFY(after(su, A(10000)));
+    QVERIFY(after(su, Q(PREV_3)));
     QVERIFY(!after(su, A(30000)) && su.contains(A(30000)));
     // Delegate: the key's stake and the pool's terms.
     const std::string rec = Tx(TX_2, "02", "0.00005", In(PREV_2, 0, "1", "address", ",\"address\":\"tb1qc\",\"mine\":true"),

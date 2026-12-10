@@ -122,6 +122,31 @@ static std::vector<CAsset> SubtractFeeFromAssets(const std::vector<CRecipient>& 
 //! Blocks a step's statements must still hold for when it is sent (sendbuilt).
 static constexpr int64_t SENDBUILT_STATEMENT_MARGIN{6};
 
+//! The kind of a sendbuilt refusal, a field of its own beside the message, so
+//! that no reader has to look for words in a sentence that carries ids.
+static const std::string SENDBUILT_KIND_EXPIRED{"statement-expired"};
+static const std::string SENDBUILT_KIND_COIN{"coin-spent"};
+static const std::string SENDBUILT_KIND_FEE{"fee-rules"};
+
+//! The kind of the node's own refusal, from its reject reason compared exactly
+//! against the reasons validation gives; any other reason has no kind.
+static std::string SendbuiltRefusalKind(const std::string& reason)
+{
+    // A statement past its expiry height.
+    static const std::set<std::string> expired{"bad-record-auth-expired", "bad-stake-bls-auth-expired"};
+    // An input missing, or spent by another transaction.
+    static const std::set<std::string> coin{"bad-txns-inputs-missingorspent", "txn-mempool-conflict",
+                                            "bad-txns-spends-conflicting-tx"};
+    // The node's fee rules: a fee too small for them, or worth more than the
+    // rate configured for its asset can express.
+    static const std::set<std::string> fee{"min relay fee not met", "mempool min fee not met", "insufficient fee",
+                                           "fee-value-out-of-range"};
+    if (expired.count(reason)) return SENDBUILT_KIND_EXPIRED;
+    if (coin.count(reason)) return SENDBUILT_KIND_COIN;
+    if (fee.count(reason)) return SENDBUILT_KIND_FEE;
+    return {};
+}
+
 namespace {
 struct BuildCapture {
     CWallet* wallet{nullptr};
@@ -4167,11 +4192,15 @@ RPCHelpMan sendbuilt()
                 "\nSend transactions buildonly built and this wallet holds: exactly these bytes, in the order they were\n"
                 "built, each the way the command that built it sends it. Every transaction of the build must be\n"
                 "given, unchanged. One the network or this wallet already has counts as sent. Before anything is\n"
-                "sent, every statement must still hold for the next 6 blocks, every coin spent from outside the\n"
-                "build must be unspent, and the node must take the first transaction: if not, nothing is sent.\n"
-                "A later transaction spends an earlier one, so it can be judged only once that one is in the\n"
-                "mempool; should the node refuse it then, the error names what was sent. Either way the build is\n"
-                "let go, its coins unlocked.\n",
+                "sent, every statement must still hold in the next block, every coin spent from outside the build\n"
+                "must be unspent, and the node must take the first transaction: if not, nothing is sent. While two\n"
+                "or more transactions remain to be sent, every statement must also hold for the next 6 blocks, or\n"
+                "for its whole window (-posauthexpiry) where that is shorter, so the last can still be mined after\n"
+                "the first. A later transaction spends an earlier one, so it can be judged only once that one is in\n"
+                "the mempool; should the node refuse it then, the error names what was sent. Either way the build\n"
+                "is let go, its coins unlocked. A refusal's error carries, beside its message, \"sent\" (the\n"
+                "transactions sent, perhaps none), \"total\", \"not_sent\" (the first not sent), \"why\", and\n"
+                "\"kind\" when the reason is a known one: \"statement-expired\", \"coin-spent\" or \"fee-rules\".\n",
                 {
                     {"transactions", RPCArg::Type::ARR, RPCArg::Optional::NO, "The transactions, as buildonly returned them (hex).",
                         {
@@ -4227,19 +4256,34 @@ RPCHelpMan sendbuilt()
 
     // Before anything is sent, the whole build is judged: a transaction the
     // network or the wallet already has (sent by another route) counts as sent;
-    // otherwise every statement must still hold in the next block, every coin
-    // from outside the build must still be unspent, and the node must take the
-    // first transaction not yet sent. Any of these failing sends nothing, so a
-    // payment never goes out alone behind a record that would be refused.
+    // otherwise every statement must still hold in the next block (and, while
+    // two or more transactions remain, for the margin below), every coin from
+    // outside the build must still be unspent, and the node must take the
+    // first transaction not yet sent. Any of these failing sends nothing. A
+    // later transaction can still be refused once an earlier one has gone out:
+    // the error then says which were sent.
     std::set<uint256> in_build;
     for (const CTransactionRef& tx : txs) in_build.insert(tx->GetHash());
-    const auto refuse_all = [&](const std::string& why) {
+    // A refusal: what was sent (perhaps nothing), the first transaction not
+    // sent, why, and the kind of the reason when it is a known one.
+    const auto refused = [&](const std::string& message, const UniValue& sent_so_far, const uint256& not_sent,
+                             const std::string& why, const std::string& kind) {
+        UniValue e = JSONRPCError(RPC_VERIFY_REJECTED, message);
+        e.pushKV("sent", sent_so_far);
+        e.pushKV("total", (uint64_t)txs.size());
+        e.pushKV("not_sent", not_sent.GetHex());
+        e.pushKV("why", why);
+        if (!kind.empty()) e.pushKV("kind", kind);
+        return e;
+    };
+    const auto refuse_all = [&](const std::string& why, const uint256& not_sent, const std::string& kind) {
         ReleaseSteps(*pwallet, {step});
-        return JSONRPCError(RPC_VERIFY_REJECTED, strprintf("nothing was sent: %s", why));
+        return refused(strprintf("nothing was sent: %s", why), UniValue(UniValue::VARR), not_sent, why, kind);
     };
     const int next_height = pwallet->GetLastBlockHeight() + 1;
-    // Blocks a statement must still hold for when its step is sent: the six
-    // next, or the whole window statements are signed for, if that is shorter.
+    // Blocks a statement must still hold for while two or more transactions of
+    // its step remain to be sent: the six next, or the whole window statements
+    // are signed for, where that is shorter.
     const int statement_margin = (int)std::clamp<int64_t>(
         gArgs.GetIntArg("-posauthexpiry", DEFAULT_POS_AUTH_EXPIRY_BLOCKS), 1, SENDBUILT_STATEMENT_MARGIN);
     std::vector<bool> known(txs.size(), false);
@@ -4250,23 +4294,28 @@ RPCHelpMan sendbuilt()
                 known[i] = true;
                 continue;
             }
-            throw refuse_all(strprintf("transaction %s is already in this wallet, abandoned or replaced", txid.GetHex()));
+            // Not known to be a spent coin: no kind.
+            throw refuse_all(strprintf("transaction %s is already in this wallet, abandoned or replaced", txid.GetHex()),
+                             txid, {});
         }
         known[i] = pwallet->chain().isInMempool(txid);
     }
+    // A single transaction cannot be half sent: the margin is for steps that can.
+    const size_t unsent = std::count(known.begin(), known.end(), false);
     for (size_t i = 0; i < txs.size(); ++i) {
         if (known[i]) continue;
         if (PosTxAuthExpired(*txs[i], next_height, Params().GetConsensus())) {
             throw refuse_all(strprintf("the statement in transaction %s has expired: the next block, %d, is past it",
-                                       txs[i]->GetHash().GetHex(), next_height));
+                                       txs[i]->GetHash().GetHex(), next_height), txs[i]->GetHash(), SENDBUILT_KIND_EXPIRED);
         }
         // A step's transactions are sent one after the other, and no wallet can
-        // make two broadcasts one act: a statement must hold for the next
-        // blocks too, so the last transaction still has room to be mined after
-        // the first.
-        if (PosTxAuthExpired(*txs[i], next_height + statement_margin - 1, Params().GetConsensus())) {
+        // make two broadcasts one act: while two or more remain, a statement
+        // must hold for the next blocks too, so the last transaction still has
+        // room to be mined after the first.
+        if (unsent >= 2 && PosTxAuthExpired(*txs[i], next_height + statement_margin - 1, Params().GetConsensus())) {
             throw refuse_all(strprintf("the statement in transaction %s holds for fewer than %d more blocks, too "
-                                       "close to its expiry to send", txs[i]->GetHash().GetHex(), statement_margin));
+                                       "close to its expiry to send", txs[i]->GetHash().GetHex(), statement_margin),
+                             txs[i]->GetHash(), SENDBUILT_KIND_EXPIRED);
         }
         std::map<COutPoint, Coin> coins;
         for (const CTxIn& in : txs[i]->vin) {
@@ -4291,14 +4340,16 @@ RPCHelpMan sendbuilt()
         for (const auto& [op, coin] : coins) {
             if (coin.IsSpent() || spent_elsewhere(op)) {
                 throw refuse_all(strprintf("coin %s:%d, which transaction %s spends, has been spent by another transaction",
-                                           op.hash.GetHex(), op.n, txs[i]->GetHash().GetHex()));
+                                           op.hash.GetHex(), op.n, txs[i]->GetHash().GetHex()),
+                                 txs[i]->GetHash(), SENDBUILT_KIND_COIN);
             }
         }
     }
     for (size_t i = 0; i < txs.size(); ++i) {
         if (known[i]) continue;
         if (const auto refusal = pwallet->chain().checkMempoolAccept(txs[i])) {
-            throw refuse_all(strprintf("the node refused transaction %s (%s)", txs[i]->GetHash().GetHex(), refusal->reason));
+            throw refuse_all(strprintf("the node refused transaction %s (%s)", txs[i]->GetHash().GetHex(), refusal->reason),
+                             txs[i]->GetHash(), SendbuiltRefusalKind(refusal->reason));
         }
         break;   // a later one is judged once those before it are in the mempool
     }
@@ -4322,9 +4373,11 @@ RPCHelpMan sendbuilt()
             sent.push_back(tx->GetHash().GetHex());
             continue;
         }
+        std::string fail_kind;   // known only from a reason of the node's own
         try {
             if (i > 0) {
                 if (const auto refusal = pwallet->chain().checkMempoolAccept(tx)) {
+                    fail_kind = SendbuiltRefusalKind(refusal->reason);
                     throw JSONRPCError(RPC_VERIFY_REJECTED, strprintf("the node refused it (%s)", refusal->reason));
                 }
             }
@@ -4358,12 +4411,14 @@ RPCHelpMan sendbuilt()
         } catch (const UniValue& err) {
             ReleaseSteps(*pwallet, {step});
             const std::string why = find_value(err, "message").isStr() ? find_value(err, "message").get_str() : std::string("refused");
-            if (i == 0) throw JSONRPCError(RPC_VERIFY_REJECTED, strprintf("nothing was sent: %s", why));
+            if (sent.empty()) {
+                throw refused(strprintf("nothing was sent: %s", why), sent, tx->GetHash(), why, fail_kind);
+            }
             std::string done;
             for (size_t k = 0; k < sent.size(); ++k) done += (done.empty() ? "" : ", ") + sent[k].get_str();
-            throw JSONRPCError(RPC_VERIFY_REJECTED, strprintf(
-                "%d of %d transactions were sent (%s); transaction %s was not sent: %s",
-                i, txs.size(), done, tx->GetHash().GetHex(), why));
+            throw refused(strprintf("%d of %d transactions were sent (%s); transaction %s was not sent: %s",
+                                    sent.size(), txs.size(), done, tx->GetHash().GetHex(), why),
+                          sent, tx->GetHash(), why, fail_kind);
         }
         sent.push_back(tx->GetHash().GetHex());
     }

@@ -58,7 +58,6 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShowEvent>
@@ -888,7 +887,8 @@ std::string StakingPage::walletUri() const
     return "/wallet/" + m_wallet_model->getWalletName().toStdString();
 }
 
-UniValue StakingPage::callRpc(const std::string& method, const UniValue& params, bool& ok, QString& error, bool wallet)
+UniValue StakingPage::callRpc(const std::string& method, const UniValue& params, bool& ok, QString& error, bool wallet,
+                              UniValue* error_object)
 {
     ok = false;
     if (!m_wallet_model) { error = tr("No wallet loaded."); return UniValue(); }
@@ -897,6 +897,7 @@ UniValue StakingPage::callRpc(const std::string& method, const UniValue& params,
         ok = true;
         return r;
     } catch (const UniValue& e) {
+        if (error_object) *error_object = e;
         if (e.isObject() && e.exists("message")) error = QString::fromStdString(e["message"].get_str());
         else error = QString::fromStdString(e.write());
     } catch (const std::exception& e) {
@@ -1647,7 +1648,8 @@ StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::
                                              const std::function<bool(StakingStep::Built&, QString&)>& build,
                                              const std::function<QString(const StakingStep::Built&)>& render,
                                              const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,
-                                             StakingStep::Built& sent, QString& err, const QString& again)
+                                             StakingStep::Built& sent, QString& err, const QString& again,
+                                             bool renews_statements)
 {
     bool relocked = false;
     for (;;) {
@@ -1686,37 +1688,41 @@ StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::
             return StepResult::FAILED;
         }
         bool ok = false;
-        QString why;
-        callRpc("sendbuilt", StakingStep::SendParams(built), ok, why);
+        QString message;
+        UniValue error(UniValue::VNULL);
+        callRpc("sendbuilt", StakingStep::SendParams(built), ok, message, true, &error);
         if (ok) {
             LogPrintf("Staking page: sent %s/%s\n", built.txs.front().txid, built.txs.front().wtxid);
             sent = built;
             return StepResult::SENT;
         }
-        // sendbuilt lets the build go whatever happened. "nothing was sent" is
-        // its word for a refusal before anything left: then start again, if
-        // the person wants to.
-        if (!why.startsWith(QLatin1String("nothing was sent"))) {
-            // "N of M transactions were sent (…); transaction … was not sent: why"
-            // is sendbuilt's word for a step that ended part sent.
-            static const QRegularExpression partial(QStringLiteral("^(\\d+) of (\\d+) transactions were sent .*? was not sent: (.*)$"),
-                                                    QRegularExpression::DotMatchesEverythingOption);
-            const QRegularExpressionMatch m = partial.match(why);
-            if (m.hasMatch()) {
-                LogPrintf("Staking page: %s of %s transactions of %s sent\n", m.captured(1).toStdString(),
-                          m.captured(2).toStdString(), built.txs.front().txid);
-                err = StakingStep::PartialText(built, (size_t)m.captured(1).toUInt(), m.captured(3),
-                                               again.isEmpty() ? tr("do the same again: a new step is built.") : again,
-                                               words(false));
-                if (!err.isEmpty()) return StepResult::PARTIAL;
-            }
-            err = why;
+        // sendbuilt lets the build go whatever happened. A refusal of what was
+        // built says, in fields of its own, what was sent (perhaps nothing),
+        // why, and the kind of the reason; anything else is an error to show.
+        if (!error.isObject() || !error["sent"].isArray() || !error["why"].isStr()) {
+            err = message;
+            return StepResult::FAILED;
+        }
+        const size_t n_sent = error["sent"].size();
+        const QString why = QString::fromStdString(error["why"].get_str());
+        if (n_sent > 0) {
+            LogPrintf("Staking page: %u of %u transactions of %s sent\n", (unsigned)n_sent, (unsigned)built.txs.size(),
+                      built.txs.front().txid);
+            err = StakingStep::PartialText(built, n_sent, why,
+                                           again.isEmpty() ? tr("do the same again: a new step is built.") : again,
+                                           words(false));
+            if (!err.isEmpty()) return StepResult::PARTIAL;
+            err = message;
             return StepResult::FAILED;
         }
         if (stopping()) { err.clear(); return StepResult::CANCELLED; }
-        const QString reason = why.mid(QStringLiteral("nothing was sent: ").size());
-        if (confirmBox(tr("Nothing was sent"), StakingStep::StartAgainText(reason)) != QMessageBox::Yes) {
-            err = tr("Nothing was sent: %1").arg(reason);
+        const StakingStep::Refusal kind = StakingStep::KindOf(error);
+        if (!StakingStep::OffersStartAgain(kind, renews_statements)) {
+            err = StakingStep::NoStartAgainText(why);
+            return StepResult::FAILED;
+        }
+        if (confirmBox(tr("Nothing was sent"), StakingStep::StartAgainText(why, kind)) != QMessageBox::Yes) {
+            err = tr("Nothing was sent: %1").arg(why);
             return StepResult::FAILED;
         }
     }
@@ -1780,7 +1786,10 @@ void StakingPage::onStake()
         [&](const StakingStep::Built& b) { return StakingStep::StakeText(b, words(false)); },
         {}, done, err);
     if (step == StepResult::CANCELLED) { if (!err.isEmpty()) setCardResult(m_result, err, true); return; }
-    if (step == StepResult::FAILED) { setCardResult(m_result, tr("Staking failed: %1").arg(err), true); return; }
+    if (step != StepResult::SENT) {
+        setCardResult(m_result, step == StepResult::PARTIAL ? err : tr("Staking failed: %1").arg(err), true);
+        return;
+    }
     const UniValue& res = done.result;
     const QString txid = QString::fromStdString(done.txs.front().txid);
     const qint64 unbond = res.exists("unbonding_seconds") ? (qint64)res["unbonding_seconds"].get_int64() : 0;
@@ -2158,7 +2167,7 @@ void StakingPage::onUnstakeBump()
         tr("Speed up the withdrawal?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("bumpwithdrawstakefee", UniValue(UniValue::VARR), b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::SpeedUpText(b, words(false)); },
-        {}, done, err);
+        {}, done, err, QString(), /*renews_statements=*/false);
     if (m_unstake_bump) m_unstake_bump->setEnabled(true);
     if (step != StepResult::SENT) {
         if (!err.isEmpty()) setCardResult(m_unstake_result, tr("Could not speed up the withdrawal: %1").arg(err), true);
@@ -3249,8 +3258,8 @@ bool StakingPage::idleDelegate(const IdleStake::Stake& stake, const std::string&
         tr("Delegate this stake?"), unlock,
         [&](StakingStep::Built& b, QString& e) { return buildStep("delegatestake", params, b, e) && suggested(b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(true), terms); },
-        third, done, err, tr("answer Delegate again when this question comes back. It builds the whole step anew, "
-                             "with a new payment, and shows it to you first."));
+        third, done, err, tr("press Delegate in this question again. It builds the whole step anew, with a new "
+                             "payment, and shows it to you first."));
     if (step == StepResult::CANCELLED) { msg.clear(); return false; }
     if (step == StepResult::PARTIAL || step == StepResult::FAILED) {
         msg = step == StepResult::PARTIAL ? err : tr("Nothing was done: %1").arg(err);
@@ -3303,8 +3312,8 @@ bool StakingPage::idleSignYourself(const IdleStake::Stake& stake, QString& msg, 
             [&](const StakingStep::Built& b) { return StakingStep::SignText(b, words(true)); },
             {}, done, err);
         if (step == StepResult::CANCELLED) { msg.clear(); return false; }
-        if (step == StepResult::FAILED) {
-            msg = tr("Nothing was done: %1").arg(err);
+        if (step != StepResult::SENT) {
+            msg = step == StepResult::PARTIAL ? err : tr("Nothing was done: %1").arg(err);
             setCardResult(m_result, msg, true);
             return false;
         }
@@ -3371,9 +3380,9 @@ bool StakingPage::idleWithdraw(const IdleStake::Stake& stake, QString& msg)
         [&](const StakingStep::Built& b) { return StakingStep::WithdrawText(b, words(true)); },
         {}, done, err);
     if (step == StepResult::CANCELLED) { msg.clear(); return false; }
-    if (step == StepResult::FAILED) {
-        msg = tr("Nothing was done: %1").arg(err);
-        setCardResult(m_unstake_result, tr("The withdrawal failed: %1").arg(err), true);
+    if (step != StepResult::SENT) {
+        msg = step == StepResult::PARTIAL ? err : tr("Nothing was done: %1").arg(err);
+        setCardResult(m_unstake_result, step == StepResult::PARTIAL ? err : tr("The withdrawal failed: %1").arg(err), true);
         return false;
     }
     const UniValue& res = done.result;
