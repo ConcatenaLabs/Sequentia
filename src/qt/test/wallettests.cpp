@@ -17,6 +17,8 @@
 #include <qt/transactiontablemodel.h>
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
+#include <qt/walletcontroller.h>
+#include <interfaces/handler.h>
 #include <key_io.h>
 #include <policy/policy.h>
 #include <test/util/setup_common.h>
@@ -33,6 +35,8 @@
 
 #include <chrono>
 #include <memory>
+#include <thread>
+#include <atomic>
 
 #include <QAbstractButton>
 #include <QAction>
@@ -43,6 +47,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QLineEdit>
+#include <QSignalSpy>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QTextEdit>
@@ -182,6 +187,59 @@ void BumpFee(TransactionView& view, const uint256& txid, bool expectDisabled, st
 //     QT_QPA_PLATFORM=xcb     src/qt/test/test_bitcoin-qt  # Linux
 //     QT_QPA_PLATFORM=windows src/qt/test/test_bitcoin-qt  # Windows
 //     QT_QPA_PLATFORM=cocoa   src/qt/test/test_bitcoin-qt  # macOS
+//! The node announces a loaded wallet while it holds its wallets lock, and the
+//! GUI thread takes that lock too: the Assets page's wallet RPCs do, while a
+//! wallet's view is built. Here the GUI thread, handling the first wallet's
+//! walletAdded, starts loading a second wallet and takes the lock while that
+//! one's announcement is under way. Nothing in the announcement may wait for the
+//! GUI thread then, or neither ever goes on (QTEST_FUNCTION_TIMEOUT ends it).
+void TestLoadWhileGuiTakesWalletsLock(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle)
+{
+    std::atomic<bool> second_announced{false};
+    // Registered before the controller's own hook, so it runs first in each
+    // announcement, with the lock already held.
+    auto marker = node.walletLoader().handleLoadWallet([&](std::unique_ptr<interfaces::Wallet> wallet) {
+        if (wallet->getWalletName() == "load_b") second_announced = true;
+    });
+    auto controller = std::make_unique<WalletController>(clientModel, platformStyle, nullptr);
+    const auto create = [&node](const std::string& name) {
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        return node.walletLoader().createWallet(name, {}, wallet::WALLET_FLAG_BLANK_WALLET, error, warnings) != nullptr;
+    };
+    std::thread first_loader, second_loader;
+    std::atomic<bool> first_created{false}, second_created{false};
+    int added{0};
+    bool took_lock{false};
+    QObject gui; // runs the slot on the GUI thread, whichever thread emits
+    QObject::connect(controller.get(), &WalletController::walletAdded, &gui, [&](WalletModel* model) {
+        ++added;
+        if (model->wallet().getWalletName() != "load_a") return;
+        second_loader = std::thread([&] { second_created = create("load_b"); });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!second_announced && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        node.walletLoader().getWallets(); // takes the wallets lock
+        took_lock = true;
+    });
+    first_loader = std::thread([&] { first_created = create("load_a"); });
+    QTRY_VERIFY_WITH_TIMEOUT(added >= 2, 30000);
+    first_loader.join();
+    second_loader.join();
+    QVERIFY(first_created);
+    QVERIFY(second_created);
+    QVERIFY(second_announced);
+    QVERIFY(took_lock);
+
+    controller.reset();
+    marker.reset();
+    for (auto& wallet : node.walletLoader().getWallets()) {
+        const std::string name = wallet->getWalletName();
+        if (name == "load_a" || name == "load_b") wallet->remove();
+    }
+}
+
 void TestGUI(interfaces::Node& node)
 {
     // Set up wallet and chain with 105 blocks (5 mature blocks for spending).
@@ -363,8 +421,10 @@ void TestGUI(interfaces::Node& node)
     }
 
     // A locked wallet asks for its passphrase in a dialog that is a child of the
-    // wallet's view; a wallet unload while it is open deletes the view, and the
-    // dialog with it, which then must not be deleted a second time.
+    // wallet's view. Should the view be deleted while the dialog runs, the
+    // dialog goes with it and must not be deleted a second time. (No path does
+    // that today: an unload waits until no modal dialog is open, and the view is
+    // deleted with the window only after the application's loop has returned.)
     {
         const std::shared_ptr<CWallet> locked_wallet = std::make_shared<CWallet>(node.context()->chain.get(), "locked", gArgs, CreateMockWalletDatabase());
         locked_wallet->LoadWallet();
@@ -433,6 +493,9 @@ void TestGUI(interfaces::Node& node)
         auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
         OverviewPage late_page(platformStyle.get());
         late_page.setWalletModel(late_model);
+        auto* history = late_page.findChild<ParentChainTxModel*>();
+        QVERIFY(history);
+        QSignalSpy applied(history, &ParentChainTxModel::sendsApplied);
         GUIUtil::ParentChainUtxo utxo;
         utxo.txid = QString(64, '1');
         utxo.amount = "0.00012345";
@@ -444,7 +507,8 @@ void TestGUI(interfaces::Node& node)
             Q_ARG(QList<GUIUtil::ParentChainUtxo>, QList<GUIUtil::ParentChainUtxo>{utxo}));
         QVERIFY(delivered);
         delete late_model;
-        QTest::qWait(2000);
+        // However long the read takes, its answer is applied before this goes on.
+        QVERIFY(applied.wait(60000));
     }
 
     // Check Request Payment button
@@ -531,6 +595,8 @@ void TestGUI(interfaces::Node& node)
 
     // Check removal from wallet
     QCOMPARE(walletModel.wallet().getAddressReceiveRequests().size(), size_t{0});
+
+    TestLoadWhileGuiTakesWalletsLock(node, clientModel, platformStyle.get());
 }
 
 } // namespace
