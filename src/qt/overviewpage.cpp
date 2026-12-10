@@ -382,6 +382,9 @@ OverviewPage::~OverviewPage()
 
 void OverviewPage::setBalance(const interfaces::WalletBalances& balances)
 {
+    // A Bitcoin scan's result can arrive after shutdown has deleted the wallet's
+    // model (the page outlives it): then there is no balance to show.
+    if (!walletModel) return;
     int unit = walletModel->getOptionsModel()->getDisplayUnit();
     m_balances = balances;
 
@@ -594,6 +597,7 @@ void OverviewPage::populateAssetTable(const interfaces::WalletBalances& balances
 
 QString OverviewPage::assetTableSignature(const interfaces::WalletBalances& balances, const QString& refCur) const
 {
+    if (!walletModel) return QString();
     auto get = [](const CAmountMap& m, const CAsset& a) -> CAmount {
         auto it = m.find(a);
         return it != m.end() ? it->second : 0;

@@ -273,6 +273,20 @@ void TestGUI(interfaces::Node& node)
     }
     QVERIFY2(shown.contains(balanceComparison), qPrintable("no row shows " + balanceComparison + "; rows show: " + shown.join(", ")));
 
+    // A successful Bitcoin scan that lands after shutdown has deleted the wallet's
+    // model (the page outlives it, and its result is queued to it) reads nothing of
+    // that model, although its amount differs from the one shown.
+    {
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        OverviewPage late_page(platformStyle.get());
+        late_page.setWalletModel(late_model);
+        delete late_model;
+        const bool delivered = QMetaObject::invokeMethod(&late_page, "onBtcScanResult", Qt::DirectConnection,
+            Q_ARG(bool, true), Q_ARG(QString, QString()), Q_ARG(CAmount, 12345), Q_ARG(int, 1), Q_ARG(int, 100),
+            Q_ARG(QList<GUIUtil::ParentChainUtxo>, QList<GUIUtil::ParentChainUtxo>()));
+        QVERIFY(delivered);
+    }
+
     // Check Request Payment button
     ReceiveCoinsDialog receiveCoinsDialog(platformStyle.get());
     receiveCoinsDialog.setModel(&walletModel);
