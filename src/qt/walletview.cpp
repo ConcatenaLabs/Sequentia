@@ -312,9 +312,9 @@ void WalletView::unlockWallet()
     if (walletModel->getEncryptionStatus() == WalletModel::Locked) {
         // A modal dialog must be synchronous here as expected
         // in the WalletModel::requestUnlock() function. It is this view's
-        // child, and the view can be deleted while it runs (a wallet unload
-        // deletes it): so it lives on the heap, and is deleted here only if it
-        // still exists.
+        // child. Should the view be deleted while it runs, a dialog on the
+        // stack would be deleted twice: so it lives on the heap, and is deleted
+        // here only if it still exists.
         const QPointer<AskPassphraseDialog> dlg = new AskPassphraseDialog(AskPassphraseDialog::Unlock, this);
         dlg->setModel(walletModel);
         dlg->exec();
