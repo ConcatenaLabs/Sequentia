@@ -88,6 +88,9 @@ void ParentChainTxModel::refresh(const QList<GUIUtil::ParentChainUtxo>& utxos, i
 
 void ParentChainTxModel::rebuild(const QList<GUIUtil::ParentChainUtxo>& utxos, const QList<Row>& sends)
 {
+    // A reset walks the history this model is joined into, which holds the
+    // wallet's transaction table: once the wallet's model is gone, so is it.
+    if (!m_wallet_model) return;
     QSet<QString> send_txids;
     for (const Row& s : sends) send_txids.insert(s.txid);
 
