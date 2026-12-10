@@ -77,9 +77,10 @@ Three liveness and safety rules sit alongside the happy path:
   signer, when the Bitcoin anchor has advanced at least
   `POS_ESCAPING_STALL_ANCHOR_GAP` (3) past the parent's anchor *and* the two
   anchors are separated by at least `-posescapestallmtpgap` seconds of Bitcoin
-  median-time-past (default 600). The producer lowers its own minimum to one
-  signer whenever both hold for the proposal it is backing; a node that holds a
-  certificate for the height does not use the valve.
+  median-time-past (default 600). The producer uses it only for a block it
+  signed whose round has ended without a quorum, with both still holding: a
+  block never goes out below quorum in the round in which it was signed. A node
+  that holds a certificate for the height does not use the valve.
 - **A quorum cannot make an invalid block valid.** Every node validates every
   block, so a block that breaks a rule is rejected whoever signed it. The
   paper's *enforce-consensus* procedure - certifying an alternative block with a
@@ -200,7 +201,10 @@ a rival at that height until the round has ended, it has asked its peers for a
 certificate on X (`getposcert`), and one further `ROUND_MS` has passed in
 silence. It also does not sign or lead at the next height on a parent that is a
 rival of X until that parent is final on this node, or the escaping-stall
-evidence holds for it. The
+evidence holds for it. If Bitcoin replaced X's anchor, both arms free the member
+at once, but only for a block that cannot stand on a Bitcoin history where X
+stands; a member whose own rebuild is held this way anchors it at Bitcoin's
+best tip, past `-anchorminconf` and the contest back-off. The
 arithmetic that makes this safe, and what it cannot bind, are in
 [`../04-proof-of-stake.md`](../04-proof-of-stake.md) §9.
 
@@ -220,7 +224,9 @@ unreachable Bitcoin daemon cannot deadlock production.
 node that gathers a quorum of shares can assemble the certificate and submit
 the block. Competing assemblies share the block hash and duplicates are
 dropped. A leader that proposes and then withholds or crashes is covered by
-whichever node completes the quorum first.
+whichever node completes the quorum first. A node collects shares only for the
+block it signed, so only a node that signed a block can assemble it, at quorum
+or, once its round has ended, below it.
 
 **Exhaustion.** If the round index runs past the last candidate, collection
 restarts and the node re-arms its own proposal.
