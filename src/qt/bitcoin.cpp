@@ -46,6 +46,7 @@
 
 #include <QApplication>
 #include <QDebug>
+#include <QDialog>
 #include <QLatin1String>
 #include <QLibraryInfo>
 #include <QLocale>
@@ -268,9 +269,24 @@ void BitcoinApplication::createWindow(const NetworkStyle *networkStyle)
 
     pollShutdownTimer = new QTimer(window);
     connect(pollShutdownTimer, &QTimer::timeout, [this]{
-        if (!QApplication::activeModalWidget()) {
-            window->detectShutdown();
+        // Shutdown never starts while a modal dialog is open: such a dialog runs
+        // an event loop of its own, and the code waiting on it would resume with
+        // the window, models and wallets torn down under it. A shutdown asked for
+        // by other means than the window (the stop command, a signal) answers the
+        // open dialog as if cancelled instead, one per poll, topmost first, so
+        // that each dialog's caller returns, perhaps opening another, before the
+        // next one is closed; shutdown starts once none is left.
+        if (QWidget* modal = QApplication::activeModalWidget()) {
+            if (node().shutdownRequested()) {
+                if (auto* dialog = qobject_cast<QDialog*>(modal)) {
+                    dialog->reject();
+                } else {
+                    modal->close();
+                }
+            }
+            return;
         }
+        window->detectShutdown();
     });
 }
 
