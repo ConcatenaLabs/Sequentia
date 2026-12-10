@@ -980,6 +980,11 @@ block stays a valid aggregate-committee block (every named member
 sortition-eligible, `aggkey` equal to the aggregate of the named set) - only the
 *count* relaxes. Otherwise the full strict-majority quorum is required.
 
+A producer uses the relaxation only for a block that has had its round: it
+assembles below quorum once the round in which it signed the block has ended
+without a quorum, so a block with the whole committee online goes out at quorum
+even with a `+3` gap.
+
 The path is self-limiting and abuse-proof: a `+3` anchor gap requires Bitcoin to
 have genuinely produced three blocks (~30 minutes), which a healthy
 60-second chain never permits, and each further sub-threshold block needs
@@ -1382,8 +1387,19 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
 
 - the anchor stands: X binds as above;
 - Bitcoin replaced it, or the anchor of a block below X (the anchor watcher
-  then drops X with that block): X binds nothing from the moment the node
-  learns it, and any escape X had is void;
+  then drops X with that block): any escape X had is void, and from the moment
+  the node learns it X binds nothing **for a block that cannot share a Bitcoin
+  history with X**: one anchored at least as high as the replaced anchor, whose
+  Bitcoin chain holds a different block at that height; or one anchored lower,
+  at a block that the replaced anchor's own chain does not hold, as when Bitcoin
+  moves to a shorter branch with more work. No block can stand on one chain with
+  X then, whatever Bitcoin does next. A block on the fork, or on any chain that
+  still holds the replaced anchor, stays refused, with no timer: were Bitcoin to
+  return, it and X would both be valid on one history. The first test reads
+  only the new block's ancestry, so it needs no header the member's daemon may
+  never have received; the second reads the replaced anchor's ancestry, so a
+  daemon that never received that header keeps the member waiting until
+  Bitcoin's chain reaches the replaced anchor's height;
 - Bitcoin returns to it later: X binds again, so the next rival waits for a new
   query and a new round. An escape counts only while the anchor stood unbroken
   (a Bitcoin block that only extends Bitcoin's chain breaks nothing);
@@ -1391,8 +1407,8 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
   until it does (see "The signing record" for what ends that wait).
 
 A member may hold signatures for X and for Y at one height on two Bitcoin
-branches: that is following Bitcoin, never a fault. The same block again is
-always free.
+branches that share no history: that is following Bitcoin, never a fault. The
+same block again is always free.
 
 A block the node holds a full certificate for binds its height for good while
 this node could still accept it, whether or not this member signed it, and
@@ -1414,8 +1430,9 @@ not failed for any reason (on the block or on any block below it) and its
 Bitcoin anchor stands. Otherwise:
 
 - Bitcoin replaced its anchor, or the anchor of a block below it (the anchor
-  watcher then drops that block and everything above it): it binds nothing
-  from the moment the node learns it. "Replaced" is the parent chain's verdict
+  watcher then drops that block and everything above it): from the moment the
+  node learns it, it binds nothing for a block that cannot share a Bitcoin
+  history with it, and refuses any other (see above). "Replaced" is the parent chain's verdict
   now, its daemon's answer in the check itself. It is not the watcher's mark
   in the block index, which persists on disk until the watcher revives the
   block, so after a restart it can name an anchor Bitcoin has returned to
@@ -1477,7 +1494,13 @@ signed until the escaping-stall evidence holds for that parent - the Bitcoin
 anchor gap of §5 together with the median-time-past gap of §6, the same
 evidence consensus accepts for a sub-quorum block - and it asks its peers for
 X's certificate while it waits. The cut-off minority waits out the partition; the
-majority side never waits.
+majority side never waits. If Bitcoin replaced X's anchor, the arm frees the
+member as the lock does at X's own height: only for a block at H+1 that cannot
+stand on a Bitcoin history where X stands, by the same two tests (anchored at
+least as high as the replaced anchor on a chain holding another block there, or
+lower at a block the replaced anchor's own chain does not hold). A block at H+1 that
+could share that history waits like any other, for the parent's finality or the
+escaping-stall evidence.
 
 That wait applies only to a parent that is not final. A quorum-certified parent
 is final on the node once its observation window has passed (§6), and from then
@@ -1572,8 +1595,9 @@ member signs nothing else at that height, for as long as that takes. That wait
 ends in every case:
 
 - the daemon answers: the check asks it again at every attempt and never keeps
-  a missing answer, so the first verdict ends the wait (replaced: free at once;
-  standing: the query and the round). Each check asks once, in one request,
+  a missing answer, so the first verdict ends the wait (replaced: free at once
+  for a block that cannot share a Bitcoin history with it; standing: the query
+  and the round). Each check asks once, in one request,
   about every anchor it needs, and waits at most half a round (at least
   500 ms, and never longer than `-mainchainrpctimeout`); an anchor not
   answered by then is undecided. For the same span after a request that ran

@@ -144,6 +144,14 @@ AnchorCheckResult CheckMainchainAnchor(uint32_t height, const uint256& hash);
  *  every anchor not answered from the cache is NO_CONNECTION, and so is every
  *  call for the next `deadline_ms`, so that checks queued behind one that
  *  waited do not each wait again. Replies in the order of `anchors`. */
+/** The hash of the block at `ancestor_height` on the chain ending at the
+ *  parent-chain block `hash` (at `height`), read by walking that block's own
+ *  previous-block links, so the answer is a fact of the block tree whichever
+ *  chain is best. Nothing when the daemon does not know a header on the way or
+ *  gives no answer within `deadline_ms` (what was walked is kept, so the next
+ *  call goes on from there). */
+std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms);
+
 std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
                                                           int64_t deadline_ms);
 
@@ -250,6 +258,24 @@ extern std::atomic<bool> g_anchor_watch_wake;
 bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_anchor_hash,
                           uint32_t& anchor_height, uint256& anchor_hash,
                           bool* parent_anchor_replaced = nullptr);
+
+/** While one of these is alive on this thread with `at_tip` true,
+ *  GetAnchorForNewBlock anchors at the parent chain's best tip: neither
+ *  -anchorminconf nor the contest back-off steps it down. A leader uses it for
+ *  a rebuild at a height where it signed, or holds a certificate for, a block
+ *  whose anchor Bitcoin replaced: the fork block below it could share a history
+ *  with that block, and nobody bound by it can sign there. */
+class AnchorAtBestTipScope
+{
+public:
+    explicit AnchorAtBestTipScope(bool at_tip);
+    ~AnchorAtBestTipScope();
+    AnchorAtBestTipScope(const AnchorAtBestTipScope&) = delete;
+    AnchorAtBestTipScope& operator=(const AnchorAtBestTipScope&) = delete;
+
+private:
+    bool m_previous;
+};
 
 /** Scheduler task: poll the parent chain for new tips. On a parent chain
  *  reorganization, invalidate blocks of this chain whose anchors were

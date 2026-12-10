@@ -935,6 +935,56 @@ std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std:
     return out;
 }
 
+std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms)
+{
+    if (hash.IsNull() || ancestor_height > height) return std::nullopt;
+    if (ancestor_height == height) return hash;
+    // What was walked, per starting block. Ancestry never changes, so nothing
+    // here can go stale; a long walk finishes over several calls.
+    static Mutex s_mutex;
+    static std::map<uint256, std::map<uint32_t, uint256>> s_walks GUARDED_BY(s_mutex);
+    uint32_t at = height;
+    uint256 cursor = hash;
+    {
+        LOCK(s_mutex);
+        const auto walk = s_walks.find(hash);
+        if (walk != s_walks.end()) {
+            const auto known = walk->second.lower_bound(ancestor_height);
+            if (known != walk->second.end()) {
+                if (known->first == ancestor_height) return known->second;
+                at = known->first;
+                cursor = known->second;
+            }
+        }
+    }
+    const int64_t deadline = GetTimeMillis() + deadline_ms;
+    while (at > ancestor_height) {
+        const int64_t left = deadline - GetTimeMillis();
+        if (left <= 0) return std::nullopt;
+        UniValue params(UniValue::VARR);
+        params.push_back(cursor.GetHex());
+        uint256 previous;
+        try {
+            const std::vector<UniValue> replies = CallMainChainRPCCalls({{"getblockheader", params}}, left);
+            if (!find_value(replies[0], "error").isNull()) return std::nullopt;
+            const UniValue result = find_value(replies[0], "result");
+            if (!result.isObject()) return std::nullopt;
+            const UniValue reply_height = find_value(result.get_obj(), "height");
+            const UniValue prev = find_value(result.get_obj(), "previousblockhash");
+            if (!reply_height.isNum() || reply_height.get_int64() != (int64_t)at || !prev.isStr()) return std::nullopt;
+            previous = uint256S(prev.get_str());
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        --at;
+        cursor = previous;
+        LOCK(s_mutex);
+        if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
+        s_walks[hash][at] = cursor;
+    }
+    return cursor;
+}
+
 int AnchorUncontestedHeight(int active_tip_height, int window,
                             const std::vector<std::pair<int, int>>& competing_branches,
                             int committed_height)
@@ -953,11 +1003,21 @@ int AnchorUncontestedHeight(int active_tip_height, int window,
 
 std::atomic<bool> g_anchor_watch_wake{false};
 
+static thread_local bool g_anchor_at_best_tip{false};
+
+AnchorAtBestTipScope::AnchorAtBestTipScope(bool at_tip) : m_previous(g_anchor_at_best_tip)
+{
+    g_anchor_at_best_tip = g_anchor_at_best_tip || at_tip;
+}
+
+AnchorAtBestTipScope::~AnchorAtBestTipScope() { g_anchor_at_best_tip = m_previous; }
+
 bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_anchor_hash,
                           uint32_t& anchor_height, uint256& anchor_hash, bool* parent_anchor_replaced)
 {
     if (parent_anchor_replaced) *parent_anchor_replaced = false;
-    const int min_conf = std::max<int64_t>(1, gArgs.GetIntArg("-anchorminconf", DEFAULT_ANCHOR_MIN_CONF));
+    const bool at_best_tip = g_anchor_at_best_tip;
+    const int min_conf = at_best_tip ? 1 : std::max<int64_t>(1, gArgs.GetIntArg("-anchorminconf", DEFAULT_ANCHOR_MIN_CONF));
     int count = 0;
     // Set when the daemon answered but the target it yielded is not above this
     // block's parent anchor, so monotonicity forbids moving onto it. The
@@ -1004,7 +1064,7 @@ bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_ancho
         // the branch it is committed to for as long as that branch is the
         // parent chain's best chain: the parent anchor must still be the
         // daemon's block at its height, otherwise every rival counts as before.
-        if (gArgs.GetBoolArg("-anchoravoidcontested", DEFAULT_ANCHOR_AVOID_CONTESTED)) {
+        if (!at_best_tip && gArgs.GetBoolArg("-anchoravoidcontested", DEFAULT_ANCHOR_AVOID_CONTESTED)) {
             int committed = -1;
             if (have_prev && active_at_prev == prev_anchor_hash) {
                 committed = (int)prev_anchor_height;

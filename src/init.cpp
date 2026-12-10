@@ -256,6 +256,7 @@ void Shutdown(NodeContext& node)
     // the connection manager does.
     PosSigningSetNetwork(nullptr, nullptr);
     PosSigningSetAnchorJudge(nullptr);
+    PosSigningSetAncestorReader(nullptr);
     PosSigningSetIndexJudge(nullptr);
     SetMainchainMoveListener(nullptr);
 
@@ -1794,8 +1795,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // The signing check judges each signed block's Bitcoin anchor, on a
         // node that watches Bitcoin (g_validate_anchor can be turned off later
         // in the start, so it is read at each judgement). A replaced anchor
-        // releases at once, so it is believed only from the daemon's answer in
-        // this check (CheckMainchainAnchorsFresh), within the check's bound.
+        // releases at once, for a block on another Bitcoin branch, so it is
+        // believed only from the daemon's answer in this check
+        // (CheckMainchainAnchorsFresh), within the check's bound.
         PosSigningSetAnchorJudge([](const std::vector<std::pair<uint32_t, uint256>>& anchors)
                                      -> std::optional<std::vector<PosAnchorStanding>> {
             if (!g_validate_anchor) return std::nullopt;
@@ -1812,6 +1814,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                 }
             }
             return out;
+        });
+        PosSigningSetAncestorReader([](uint32_t height, const uint256& hash, uint32_t ancestor_height) {
+            return GetMainchainAncestorHash(height, hash, ancestor_height, PosSigningDaemonBudgetMs());
         });
         SetMainchainMoveListener(PosSigningParentMoved);
         // The certificate query lives with the check, so that every signing

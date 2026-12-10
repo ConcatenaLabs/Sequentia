@@ -28,8 +28,14 @@
 // (a share, a certified or led block, or a MuSig2 partial signature whose
 // block it knows) is judged against Bitcoin:
 //  - its anchor is gone from Bitcoin's best chain, as the parent chain's
-//    daemon answers in this check (never a remembered answer): it binds
-//    nothing (Bitcoin anchoring is supreme), and any escape it had is void;
+//    daemon answers in this check (never a remembered answer): any escape it
+//    had is void, and it binds nothing for a block that cannot share a
+//    Bitcoin history with it: one anchored at least as high, whose Bitcoin
+//    chain holds a different block at the old anchor's height, or one
+//    anchored lower at a block the old anchor's own chain does not hold (read
+//    from the old anchor's header when the daemon has it). Bitcoin may
+//    return to the old anchor, so a block that could stand on the same history
+//    stays refused, with no timer and no Bitcoin release;
 //  - the parent chain's daemon gives no verdict (no answer within the check's
 //    bound, PosSigningDaemonBudgetMs): B is refused until it does;
 //  - its anchor stands: it binds until its escape, which is the protocol's
@@ -39,7 +45,8 @@
 //    anchor and later returns to it, the block binds again and the next rival
 //    waits for a new query and a new round.
 // The same block again is always free, and blocks signed on two Bitcoin
-// branches never refuse each other: that is following Bitcoin, not a fault.
+// branches that share no history never refuse each other: that is following
+// Bitcoin, not a fault.
 // A block this node holds a verified full certificate for binds its height for
 // good, whether or not this member signed it, for as long as this node could
 // still accept it: its block index entry is not failed for any reason, and its
@@ -47,8 +54,9 @@
 // active chain). A certified block invalid here for a reason other than
 // Bitcoin (an operator's invalidateblock, an invalid ancestor) escapes as
 // above, with or without the anchor watcher; one the anchor watcher dropped,
-// through its own anchor or an ancestor's, binds nothing once the parent
-// chain says now that the anchor is replaced (the watcher's mark alone,
+// through its own anchor or an ancestor's, binds nothing for a block that
+// cannot share a Bitcoin history with it once the parent chain says now that
+// the anchor is replaced (the watcher's mark alone,
 // which can be from before a restart, is no verdict). What binds a height is decided in RunCheck, from
 // one map of what this node learned (the record's entries: this member's
 // signatures; and every verified certificate, which comes from the block index
@@ -162,7 +170,8 @@ enum class PosAnchorStanding {
  *  entries loaded from the disk bind nothing: such a node cannot tell a
  *  replaced anchor from a standing one. An entry invalid on the node escapes
  *  after one round either way.
- *  GONE releases a block at once, so it must be the daemon's answer in this
+ *  GONE releases a block at once for a block that cannot share a Bitcoin
+ *  history with it, so it must be the daemon's answer in this
  *  check, never a remembered one (init: CheckMainchainAnchorsFresh); STANDS
  *  may come from what the node remembers, since it only ever holds more (a
  *  remembered STANDS lasts until the anchor watcher's next tick, so that is
@@ -172,6 +181,14 @@ enum class PosAnchorStanding {
 using PosAnchorJudge = std::function<std::optional<std::vector<PosAnchorStanding>>(
     const std::vector<std::pair<uint32_t, uint256>>& anchors)>;
 void PosSigningSetAnchorJudge(PosAnchorJudge judge);
+
+/** How the signing check reads Bitcoin's block tree: the hash of the block at
+ *  `ancestor_height` on the chain ending at the block `hash` (at `height`), or
+ *  nothing when the daemon gives no answer. It walks that block's own ancestry,
+ *  so its answer does not depend on which chain is best when it is asked, and
+ *  it never needs the header of a block the daemon may not have received. */
+using PosAnchorAncestorReader = std::function<std::optional<uint256>(uint32_t height, const uint256& hash, uint32_t ancestor_height)>;
+void PosSigningSetAncestorReader(PosAnchorAncestorReader reader);
 void PosSigningSetNetwork(std::function<void(const uint256& block_hash)> query_certificate, std::function<int()> peer_count);
 
 /** The parent chain moved (the anchor watcher): every anchor above
@@ -287,21 +304,29 @@ private:
  *  runs it again. */
 PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t now_ms, int tip_height = -1, const uint256& tip_hash = uint256());
 
-/** A block this node signed at `height`, other than `except`, that binds now
- *  (anchor standing or undecided, not escaped). Starts its grace and its
- *  certificate query when they have not started. For the producer's ancestry
- *  arm. */
+/** A block this node signed at `height`, other than `except`, that binds the
+ *  signing of `to_sign` at the next height now: its anchor stands or is
+ *  undecided and it has not escaped, or its anchor was replaced and `to_sign`
+ *  can still stand on a Bitcoin history where it stands (the same test as at
+ *  its own height). Starts its grace and its certificate query when they have
+ *  not started. For the producer's ancestry arm. */
 struct PosBoundBlock {
     uint256 hash;
     int64_t grace_start_ms{0};
     bool undecided{false};
     bool certified{false};
 };
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, int64_t now_ms);
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms);
 
 /** Whether this node signed a block at `height` whose anchor has not been
  *  replaced (escaped or not): it then never produces alone there. */
 bool PosSigningSignedAt(int height);
+
+/** Whether this node signed, or holds a certificate for, a block at `height`
+ *  whose Bitcoin anchor the parent chain's daemon says now is replaced. Such a
+ *  member can sign there only a block on another Bitcoin branch, so a leader
+ *  in that position anchors its rebuild at the best tip. */
+bool PosSigningLostAnchorAt(int height);
 
 /** A gossip collection restarted at `height`: the grace of every block that
  *  binds there starts again now, so that every locked member's grace ends
