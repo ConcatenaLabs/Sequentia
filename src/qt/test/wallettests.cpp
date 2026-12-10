@@ -28,6 +28,8 @@
 #include <qt/receiverequestdialog.h>
 #include <qt/replacetxdialog.h>
 #include <qt/guiutil.h>
+#include <qt/walletview.h>
+#include <qt/parentchaintxmodel.h>
 
 #include <chrono>
 #include <memory>
@@ -37,6 +39,10 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QPushButton>
+#include <QPointer>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QLineEdit>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QTextEdit>
@@ -242,7 +248,8 @@ void TestGUI(interfaces::Node& node)
     QCOMPARE(transactionTableModel->rowCount({}), 105);
     uint256 txid1 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 5 * COIN, false /* rbf */);
     uint256 txid2 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 10 * COIN, true /* rbf */);
-    QCOMPARE(transactionTableModel->rowCount({}), 107);
+    // The list learns of a new transaction from the event loop.
+    QTRY_COMPARE(transactionTableModel->rowCount({}), 107);
     QVERIFY(FindTx(*transactionTableModel, txid1).isValid());
     QVERIFY(FindTx(*transactionTableModel, txid2).isValid());
 
@@ -261,6 +268,125 @@ void TestGUI(interfaces::Node& node)
         late_view.setModel(late_model);
         delete late_model;
         Q_EMIT late_view.bumpedFee(txid2);
+    }
+
+    // A wallet unload handled in the events a fee bump processes deletes the
+    // wallet's view, and this list with it: the bump then touches nothing of
+    // either. Here the list goes when the new transaction reaches it, which is
+    // inside those events.
+    {
+        const uint256 txid3 = SendCoins(*wallet.get(), sendCoinsDialog, PKHash(), 3 * COIN, true /* rbf */);
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        ParentChainTxModel parent_chain_model;
+        parent_chain_model.setWalletModel(late_model);
+        auto* doomed_view = new TransactionView(platformStyle.get());
+        const QPointer<TransactionView> view_alive(doomed_view);
+        bool deleted{false};
+        QObject::connect(late_model->getTransactionTableModel(), &QAbstractItemModel::rowsInserted, &parent_chain_model, [&] {
+            if (view_alive && !deleted) {
+                deleted = true;
+                delete doomed_view;
+            }
+        });
+        doomed_view->setParentChainModel(&parent_chain_model);
+        doomed_view->setModel(late_model);
+        BumpFee(*doomed_view, txid3, false /* expect disabled */, {} /* expected error */, false /* cancel */);
+        QVERIFY(deleted);
+        QVERIFY(!view_alive);
+        delete late_model;
+    }
+
+    // The search and the minimum amount filter the list after a typing delay,
+    // which a shutdown can outlast: the filter then reads nothing of the deleted
+    // wallet model, nor of the history joined with its table.
+    for (const QString& field : {QStringLiteral("search"), QStringLiteral("amount")}) {
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        ParentChainTxModel parent_chain_model;
+        parent_chain_model.setWalletModel(late_model);
+        TransactionView late_view(platformStyle.get());
+        late_view.setParentChainModel(&parent_chain_model);
+        late_view.setModel(late_model);
+        QLineEdit* edit{nullptr};
+        for (QLineEdit* candidate : late_view.findChildren<QLineEdit*>()) {
+            const bool is_amount = candidate->placeholderText() == QObject::tr("Min amount");
+            const bool is_search = candidate->placeholderText().contains(QObject::tr("search"));
+            if ((field == "amount" && is_amount) || (field == "search" && is_search)) edit = candidate;
+        }
+        QVERIFY2(edit, qPrintable("no " + field + " field"));
+        edit->setText(field == "amount" ? "1" : "tb1");
+        delete late_model;
+        QTest::qWait(500);
+    }
+
+    // Adding a recipient row scrolls to it from the event loop, and processes no
+    // events itself: a model, or the Send tab, deleted by the next events is
+    // never read by the code that added the row.
+    {
+        QObject timers;
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        SendCoinsDialog late_send(platformStyle.get());
+        late_send.setModel(late_model);
+        QTimer::singleShot(0, &timers, [&] { delete late_model; });
+        late_send.addEntry();
+        QTest::qWait(600);
+
+        auto* doomed_send = new SendCoinsDialog(platformStyle.get());
+        const QPointer<SendCoinsDialog> send_alive(doomed_send);
+        doomed_send->setModel(&walletModel);
+        QTimer::singleShot(0, &timers, [&] { delete doomed_send; });
+        doomed_send->addEntry();
+        QTest::qWait(100);
+        QVERIFY(!send_alive);
+    }
+
+    // For a person, the new row is scrolled into view, as it was.
+    {
+        SendCoinsDialog scroll_send(platformStyle.get());
+        scroll_send.setModel(&walletModel);
+        scroll_send.resize(900, 500);
+        scroll_send.show();
+        QTest::qWait(100);
+        // One row at a time, with the event loop running between them, as a
+        // person's clicks on Add Recipient arrive.
+        SendCoinsEntry* last{nullptr};
+        for (int i = 0; i < 6; ++i) {
+            last = scroll_send.addEntry();
+            QTest::qWait(50);
+        }
+        QScrollArea* area = scroll_send.findChild<QScrollArea*>("scrollArea");
+        QVERIFY(area);
+        QScrollBar* bar = area->verticalScrollBar();
+        QVERIFY2(bar->maximum() > 0, "six rows fit without scrolling: the check would prove nothing");
+        QCOMPARE(bar->value(), bar->maximum());
+        const QPoint bottom = last->mapTo(area->viewport(), QPoint(0, last->height() - 1));
+        QVERIFY2(area->viewport()->rect().contains(bottom), "the new row is not in view");
+    }
+
+    // A locked wallet asks for its passphrase in a dialog that is a child of the
+    // wallet's view; a wallet unload while it is open deletes the view, and the
+    // dialog with it, which then must not be deleted a second time.
+    {
+        const std::shared_ptr<CWallet> locked_wallet = std::make_shared<CWallet>(node.context()->chain.get(), "locked", gArgs, CreateMockWalletDatabase());
+        locked_wallet->LoadWallet();
+        locked_wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        {
+            LOCK(locked_wallet->cs_wallet);
+            locked_wallet->SetupDescriptorScriptPubKeyMans();
+        }
+        QVERIFY(locked_wallet->EncryptWallet("passphrase"));
+        WalletModel locked_model(interfaces::MakeWallet(context, locked_wallet), clientModel, platformStyle.get());
+        QCOMPARE(locked_model.getEncryptionStatus(), WalletModel::Locked);
+        auto* doomed_wallet_view = new WalletView(&locked_model, platformStyle.get(), nullptr);
+        const QPointer<WalletView> wallet_view_alive(doomed_wallet_view);
+        QObject timers;
+        bool dialog_was_open{false};
+        QTimer::singleShot(0, &timers, [&] {
+            dialog_was_open = QApplication::activeModalWidget() != nullptr;
+            delete doomed_wallet_view;
+        });
+        doomed_wallet_view->unlockWallet();
+        QVERIFY(dialog_was_open);
+        QVERIFY(!wallet_view_alive);
     }
 
     // Check current balance on OverviewPage: one row per asset, and the chain's own

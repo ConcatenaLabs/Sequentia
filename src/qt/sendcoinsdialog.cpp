@@ -1065,10 +1065,13 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
     entry->clear();
     entry->setFocus();
     ui->scrollAreaWidgetContents->resize(ui->scrollAreaWidgetContents->sizeHint());
-    qApp->processEvents();
-    QScrollBar* bar = ui->scrollArea->verticalScrollBar();
-    if(bar)
-        bar->setSliderPosition(bar->maximum());
+    // Scroll to the new row once the layout has taken it in. From the event
+    // loop rather than by processing events here: whatever those events do
+    // (a shutdown, a wallet unload) would have to be survived by the rest of
+    // this function and by every caller.
+    QTimer::singleShot(0, this, [this] {
+        if (QScrollBar* bar = ui->scrollArea->verticalScrollBar()) bar->setSliderPosition(bar->maximum());
+    });
 
     updateTabsAndLabels();
     return entry;

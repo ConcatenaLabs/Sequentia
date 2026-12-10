@@ -546,14 +546,16 @@ void TransactionView::chooseWatchonly(int idx)
 
 void TransactionView::changedSearch()
 {
-    if(!transactionProxyModel)
+    // The typing delay can run out after shutdown has deleted the wallet's model,
+    // and with it the table the filter reads through.
+    if (!transactionProxyModel || !model)
         return;
     transactionProxyModel->setSearchString(search_widget->text());
 }
 
 void TransactionView::changedAmount()
 {
-    if(!transactionProxyModel)
+    if (!transactionProxyModel || !model)
         return;
     CAmount amount_parsed = 0;
     if (BitcoinUnits::parse(model->getOptionsModel()->getDisplayUnit(), amountWidget->text(), &amount_parsed)) {

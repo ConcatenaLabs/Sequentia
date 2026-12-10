@@ -9,6 +9,7 @@
 
 #include <QDialog>
 #include <QMessageBox>
+#include <QPointer>
 #include <QString>
 #include <QTimer>
 
@@ -77,7 +78,9 @@ Q_SIGNALS:
 private:
     Ui::SendCoinsDialog *ui;
     ClientModel *clientModel;
-    WalletModel *model;
+    //! Guarded: shutdown deletes the wallet's model while this tab, which
+    //! outlives it, can still have a timer or a handler due to run.
+    QPointer<WalletModel> model;
     std::unique_ptr<wallet::CCoinControl> m_coin_control;
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
     std::unique_ptr<wallet::BlindDetails> m_current_blind_details;
