@@ -9,6 +9,7 @@
 #include <qt/guiutil.h>
 
 #include <QList>
+#include <QPointer>
 #include <QWidget>
 #include <memory>
 
@@ -76,7 +77,10 @@ protected:
 private:
     Ui::OverviewPage *ui;
     ClientModel *clientModel;
-    WalletModel *walletModel;
+    //! Guarded: the page's own timer and the Bitcoin scan's queued results can
+    //! run after shutdown has deleted the wallet's model and before the page
+    //! itself is gone.
+    QPointer<WalletModel> walletModel;
     interfaces::WalletBalances m_balances;
     bool m_privacy{false};
 

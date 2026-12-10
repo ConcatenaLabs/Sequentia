@@ -41,6 +41,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
 #include <QSet>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -518,7 +519,12 @@ WalletModel::UnlockContext WalletModel::requestUnlock()
     if(was_locked)
     {
         // Request UI to unlock wallet
+        QPointer<WalletModel> self(this);
         Q_EMIT requireUnlock();
+        // The passphrase dialog runs an event loop of its own. Should this
+        // model be deleted before it returns, nothing was unlocked, and
+        // nothing of this model may be read.
+        if (!self) return UnlockContext(nullptr, false, false);
     }
     // If wallet is still locked, unlock was failed or cancelled, mark context as invalid
     bool valid = getEncryptionStatus() != Locked;
@@ -535,7 +541,7 @@ WalletModel::UnlockContext::UnlockContext(WalletModel *_wallet, bool _valid, boo
 
 WalletModel::UnlockContext::~UnlockContext()
 {
-    if(valid && relock)
+    if(valid && relock && wallet)
     {
         wallet->setWalletLocked(true);
     }
