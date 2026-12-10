@@ -397,6 +397,21 @@ void TestGUI(interfaces::Node& node)
         QVERIFY(!send_alive);
     }
 
+    // The Send tab sizes the transaction a person is typing 400 ms after the
+    // last change, through the wallet's model. A stop inside that delay deletes
+    // the model; the sizing must then read nothing of it.
+    {
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        SendCoinsDialog sizing_send(platformStyle.get());
+        sizing_send.setModel(late_model);
+        QVBoxLayout* entries = sizing_send.findChild<QVBoxLayout*>("entries");
+        SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+        entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(PKHash())));
+        entry->findChild<BitcoinAmountField*>("payAmount")->setValue(1 * COIN);
+        delete late_model;
+        QTest::qWait(800);
+    }
+
     // For a person, the new row is scrolled into view, as it was.
     {
         SendCoinsDialog scroll_send(platformStyle.get());
