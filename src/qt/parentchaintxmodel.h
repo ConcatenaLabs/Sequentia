@@ -10,6 +10,7 @@
 #include <QAbstractTableModel>
 #include <QDateTime>
 #include <QList>
+#include <QPointer>
 
 class WalletModel;
 
@@ -49,7 +50,11 @@ private:
 
     void rebuild(const QList<GUIUtil::ParentChainUtxo>& utxos, const QList<Row>& sends);
 
-    WalletModel* m_wallet_model{nullptr};
+    //! Guarded: a scan result queued by the Overview page, or the read of the
+    //! sends finishing on its thread, can arrive after shutdown has deleted the
+    //! wallet's model, and with it the transaction table this model is shown
+    //! beside; then neither may be read.
+    QPointer<WalletModel> m_wallet_model;
     QList<Row> m_rows;
 };
 

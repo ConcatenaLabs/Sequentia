@@ -699,6 +699,8 @@ void OverviewPage::setWalletModel(WalletModel *model)
     if (m_seq_status_timer && walletModel) {
         updateSeqStatus();
         m_seq_status_timer->start();
+        // It reads the model: it stops when the model goes.
+        connect(walletModel, &QObject::destroyed, m_seq_status_timer, &QTimer::stop);
         refreshBtcBalance(); // auto-load the dual (tBTC) balance; no manual button
     }
 }
