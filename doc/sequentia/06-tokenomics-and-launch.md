@@ -200,5 +200,5 @@ between honest operators without forking the chain (see
 
 For the architectural substrate these choices sit on, see
 [`01-architecture.md`](01-architecture.md); for the security model and the
-pre-mainnet audit, see [`07-security-and-audit.md`](07-security-and-audit.md);
+pre-mainnet internal reviews, see [`07-security-and-audit.md`](07-security-and-audit.md);
 for the system overview and chapter map, see [`00-overview.md`](00-overview.md).

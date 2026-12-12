@@ -191,7 +191,7 @@ Two rules keep the map well-defined:
   would admit cycles.
 - **Only the controller creates a record** (from `pos_hardening_height`). A
   record took effect merely by existing, so anyone could create one naming any
-  controller for a dust output and take its whole weight (audit A1). A record
+  controller for a dust output and take its whole weight (review A1). A record
   is now valid only in a transaction that spends a coin only the controller's
   key can spend: a P2PK/P2PKH/P2WPKH output of the key, its staking or
   unbonding output, or its previous record (which every rotation spends).
@@ -237,7 +237,7 @@ function. Three modes ship:
 - **LOTTERY** - the coinbase must pay ONE participant drawn weighted by stake.
   Below `pos_hardening_height` the draw used the block's election seed, fixed
   by the parent's anchor, so the parent's producer could compute the draw for
-  each Bitcoin block it might anchor to and pick the one paying itself (audit
+  each Bitcoin block it might anchor to and pick the one paying itself (review
   T2-PAY-1). From that height the draw's seed is fixed by the anchor of the
   block three below and the height (`PosPayoutSeedForChild`): whoever chose
   that anchor could not know who would lead the block it decides. Each delegator earns its exact proportional
@@ -253,7 +253,7 @@ function. Three modes ship:
   the `POS_SPLIT_MAX_PARTICIPANTS` (100) largest participants only, in
   proportion among themselves: the claim pays every participant in one
   transaction, and without a bound a pool of ~1,500 delegators had a pot no
-  block could hold (audit A11). From `pos_records_v2_height` that cap is
+  block could hold (review A11). From `pos_records_v2_height` that cap is
   replaced by rounds: an epoch's pots are paid a bucket of about 32 delegators
   at a time, any bucket by anyone, so a pool may have any number of
   delegators and each can collect its own share. The claim is fully determined by the UTXO set, so no
@@ -637,7 +637,7 @@ chains; `getblsregistration` derives the registration from the staking key.
 on mainnet).** One place per staker, ordered by `H(seed, key)/stake`, capped a
 large stake at a single seat and handed the remaining seats almost uniformly to
 whoever held many identities, so a coalition split into minimum-stake
-identities took far more seats than its stake (audit A13): the capture figures
+identities took far more seats than its stake (review A13): the capture figures
 below hold for equal stakes only. From the hardening height the committee is
 `K = -poscommitteesize` **seats** apportioned by stake
 (`PosPublicCommitteeSeats`): each eligible, BLS-registered staker has a quota
@@ -1493,4 +1493,4 @@ moving `possigned.dat` aside to start past a refusal.
 
 Operating a producer and the surrounding tooling are covered in
 [`05-operating-sequentia.md`](05-operating-sequentia.md); the security model and
-audit findings in [`07-security-and-audit.md`](07-security-and-audit.md).
+internal review findings in [`07-security-and-audit.md`](07-security-and-audit.md).
