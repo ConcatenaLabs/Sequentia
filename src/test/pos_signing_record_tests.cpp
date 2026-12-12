@@ -524,9 +524,16 @@ BOOST_AUTO_TEST_CASE(a_lower_anchor_off_the_replaced_anchors_chain_is_free)
     BOOST_CHECK(on_f.why.find("can share a Bitcoin history") != std::string::npos);
     BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 220, 0x24, 0xa4, 498), 1000).ok);
     // The daemon never received A's header: G cannot be told apart from an
-    // ancestor of A, so it waits for Bitcoin to reach 500.
+    // ancestor of A, so it stays refused while the header is missing, however
+    // far Bitcoin grows; a block anchored at 500 or above on the new branch is
+    // signed by the first test.
     g_no_header.insert(A);
     BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 220, 0x25, 0xa5, 499), 2000).ok);
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 220, 0x25, 0xa5, 499), 60000).ok);
+    // Bitcoin's new branch reaches 500 (another block there) and 501 (whose
+    // ancestor at 500 is not A): free by the first test, header or none.
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 220, 0x26, 0xa6, 500), 60000).ok);
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 220, 0x27, 0xa7, 501), 60000).ok);
     (void)G;
     fs::remove(RecordFile());
     PosSigningRecordResetForTesting();

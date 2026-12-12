@@ -804,8 +804,8 @@ sortition-eligible, `aggkey` equal to the aggregate of the named set) - only the
 
 A producer uses the relaxation only for a block that has had its round: it
 assembles below quorum once the round in which it signed the block has ended
-without a quorum, so a block with the whole committee online goes out at quorum
-even with a `+3` gap.
+without a quorum, so a block goes out at quorum even with a `+3` gap when the
+shares of a quorum arrive within that round.
 
 The path is self-limiting and abuse-proof: a `+3` anchor gap requires Bitcoin to
 have genuinely produced three blocks (~30 minutes), which a healthy
@@ -1219,9 +1219,11 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
   still holds the replaced anchor, stays refused, with no timer: were Bitcoin to
   return, it and X would both be valid on one history. The first test reads
   only the new block's ancestry, so it needs no header the member's daemon may
-  never have received; the second reads the replaced anchor's ancestry, so a
-  daemon that never received that header keeps the member waiting until
-  Bitcoin's chain reaches the replaced anchor's height;
+  never have received; the second reads the replaced anchor's ancestry, so
+  while the member's daemon lacks that header a block anchored lower stays
+  refused, however far Bitcoin's chain grows. The member signs again on
+  Bitcoin's new branch once that branch reaches the replaced anchor's height,
+  by the first test;
 - Bitcoin returns to it later: X binds again, so the next rival waits for a new
   query and a new round. An escape counts only while the anchor stood unbroken
   (a Bitcoin block that only extends Bitcoin's chain breaks nothing);
