@@ -2003,6 +2003,7 @@ int64_t PosProducer::DriveRound()
 
     // Determine the current round index and the proposal it backs.
     int round_index;
+    int64_t round_offset_ms{0};
     std::shared_ptr<const CBlock> backed;
     std::shared_ptr<const CBlock> ended_round;
     std::vector<uint256> restart_lock;
@@ -2014,6 +2015,7 @@ int64_t PosProducer::DriveRound()
         const int64_t elapsed = now - *anchor_ms;
         if (elapsed < WINDOW_MS) return 150;                        // still collecting proposals
         round_index = (int)((elapsed - WINDOW_MS) / ROUND_MS);
+        round_offset_ms = (elapsed - WINDOW_MS) % ROUND_MS;
         // The round this member last signed in has ended: before it signs the
         // next one or the collection restarts (either drops the shares), see
         // whether that block may go out below a quorum.
@@ -2166,6 +2168,10 @@ int64_t PosProducer::DriveRound()
             }
         }
     }
+    // -posdebugsigndelayms (tests only): sign no earlier than this far into the
+    // round, as a member with a slow signing check would; the producer keeps
+    // polling meanwhile, so nothing else of the round is held up.
+    if (want_sign && m_debug_sign_delay_ms > 0 && round_offset_ms < m_debug_sign_delay_ms) return 50;
     if (want_sign && !m_byzantine_equivocate) {
         // Lazy validation (paper P6 step 10): validate the backed block only now,
         // when we are about to sign it — not every proposal on the message thread.
@@ -2274,7 +2280,6 @@ int64_t PosProducer::DriveRound()
         // shares, recorded and synced before they can leave, by flood or by an
         // assembled certificate. A failed write releases nothing; the node is
         // stopping.
-        if (m_debug_sign_delay_ms > 0) UninterruptibleSleep(std::chrono::milliseconds{m_debug_sign_delay_ms});
         PosSigningGate gate(PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), now);
         if (!gate.Allowed()) return 150;
         std::vector<PosShare> shares = MakeLocalShares(*backed);

@@ -392,8 +392,9 @@ private:
     //! share before handling it, to stop a node with its message handler inside
     //! the producer. Always 0 on a real node.
     int64_t m_debug_share_delay_ms{0};
-    //! Regtest only (-posdebugsigndelayms): how long DriveRound waits before
-    //! each signature, as a slow signing check would. Always 0 on a real node.
+    //! Regtest only (-posdebugsigndelayms): how far into a round DriveRound
+    //! signs at the earliest, as a slow signing check would. Always 0 on a
+    //! real node.
     int64_t m_debug_sign_delay_ms{0};
 
     //! One round candidate: a validated proposal and its leader's VRF.
