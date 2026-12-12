@@ -4762,6 +4762,7 @@ RPCHelpMan getbtcfeerate()
         "fee nobody was shown is a fee nobody agreed to.\n",
         {
             {"conf_target", RPCArg::Type::NUM, RPCArg::Default{6}, "Blocks to target."},
+            {"timeout", RPCArg::Type::NUM, RPCArg::Default{0}, "Give up on the parent chain after this many milliseconds and answer with the floor (0: wait as long as -mainchainrpctimeout allows)."},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::NUM, "sat_vb", "the rate a send would use, in sat/vB"},
@@ -4773,13 +4774,18 @@ RPCHelpMan getbtcfeerate()
     int conf_target = 6;
     if (!request.params[0].isNull()) conf_target = request.params[0].get_int();
     if (conf_target < 1) conf_target = 1;
+    const int64_t timeout_ms = request.params[1].isNull() ? 0 : request.params[1].get_int64();
 
     CAmount sat_per_vb = 0;
     bool estimated = false;
     try {
         UniValue p(UniValue::VARR);
         p.push_back(conf_target);
-        UniValue r = CallMainChainRPC("estimatesmartfee", p);
+        // With a timeout, one exchange that ends by then whatever the daemon does
+        // (an interactive caller, the desktop wallet's fee panel, must not wait
+        // on a daemon that accepts and never answers).
+        UniValue r = timeout_ms > 0 ? CallMainChainRPCCalls({{"estimatesmartfee", p}}, timeout_ms).at(0)
+                                    : CallMainChainRPC("estimatesmartfee", p);
         if (r.exists("result") && r["result"].isObject() && r["result"].exists("feerate")) {
             const CAmount per_kvb = AmountFromValue(r["result"]["feerate"]);
             sat_per_vb = per_kvb / 1000;
