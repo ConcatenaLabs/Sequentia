@@ -19,7 +19,7 @@ verified against the source on this branch. Start at `00`.
 | [`04-proof-of-stake.md`](04-proof-of-stake.md) | The full consensus: stake registry, VRF sortition, BLS committee certification (incl. the public fixed-size committee the testnet runs), liveness, fork choice, checkpoints, production. |
 | [`05-operating-sequentia.md`](05-operating-sequentia.md) | The operator and wallet manual: joining the public testnet, fee policy, anchoring, producing blocks, the stake lifecycle, monitoring. |
 | [`06-tokenomics-and-launch.md`](06-tokenomics-and-launch.md) | Sequence token (SEQ) supply, genesis construction, the genesis-seeded bootstrap, bundled and custom chains, governance vs engineering. |
-| [`07-security-and-audit.md`](07-security-and-audit.md) | Security model, audit findings and their disposition, implementation status. |
+| [`07-security-and-audit.md`](07-security-and-audit.md) | Security model, internal review findings and their disposition, implementation status. |
 
 Reference (current):
 
@@ -48,7 +48,7 @@ Operating runbooks (current):
 
 ## 2. Design documents
 
-Design notes, investigations, and audits. These record how decisions were
+Design notes, investigations, and reviews. These record how decisions were
 reached and may describe superseded iterations; the numbered chapters above,
 not these, are authoritative for current behavior. Status of each:
 
@@ -71,7 +71,7 @@ not these, are authoritative for current behavior. Status of each:
 | [`incident-2026-07-17-finality-partition.md`](incident-2026-07-17-finality-partition.md) | Incident record: a finality partition on the testnet and its fix. |
 | [`gui-intro-dialog-texts-2026-07-10.md`](gui-intro-dialog-texts-2026-07-10.md) | Record of the first-run dialog copy changes in the desktop GUI (`src/qt/intro.cpp`). |
 | [`anchor-reorg-of-reorg-recovery-design.md`](anchor-reorg-of-reorg-recovery-design.md) | Implemented. Recovery when Bitcoin reorganizes back and forth; exercised by `feature_pos_reorg_of_reorg_recovery.py` and `feature_pos_parent_reorg_recovery.py`. |
-| [`AUDIT-2026-06.md`](AUDIT-2026-06.md) | Audit record, ecosystem-wide. Node-relevant dispositions are folded into `07-security-and-audit.md`. |
+| [`AUDIT-2026-06.md`](AUDIT-2026-06.md) | Record of an internal automated review, ecosystem-wide. Node-relevant dispositions are folded into `07-security-and-audit.md`. |
 | [`escaping-stall-investigation-2026-06.md`](escaping-stall-investigation-2026-06.md) | Historical investigation of single-signer blocks on the pre-re-genesis testnet; led to fixes now in the code. |
 | [`fee-asset-mempool-crash.md`](fee-asset-mempool-crash.md) | Incident record; the crash is fixed. |
 | [`handoff-2026-06-28.md`](handoff-2026-06-28.md) | Historical session handover (order-book DEX and anchor consensus state at the time). |

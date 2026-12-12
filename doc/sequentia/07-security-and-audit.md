@@ -1,23 +1,27 @@
-# Security & audit
+# Security and internal reviews
 
-This chapter records the security model, the pre-mainnet adversarial audit and
+This chapter records the security model, the internal pre-mainnet reviews and
 the disposition of every finding, the analyses behind a few non-obvious
 decisions, the features deliberately outside the implemented scope, and the
 overall implementation status.
 
-The threat review covered six subsystems - PoS block validation; anchoring,
+No independent third-party audit of Sequentia has been done.
+
+The first internal review covered six subsystems - PoS block validation; anchoring,
 reorg-following and fork choice; the VRF and MuSig2 cryptography; genesis, money
 and tokenomics; the stake registry and unbonding; and the fee market, RPC and
 DoS surface. No reviewer of that first round found a way to steal funds, mint
 SEQ beyond the 400M cap, or force a permanent consensus split. The October 2026
-audit (below) did find ways to take a staker's weight and a producer's rewards,
+internal review (below) did find ways to take a staker's weight and a producer's rewards,
 and to halt or split the chain; their fixes are listed there. Every node
 validates every block itself: it verifies the VRF proofs, committee
 eligibility, the aggregate signature and the finality gate, and checks the
 block's Bitcoin anchor against the Bitcoin node it is configured to use (its
 own, or on the public testnet by default a shared one).
 
-## 1. Audit findings and their disposition
+<a id="1-audit-findings-and-their-disposition"></a>
+
+## 1. Review findings and their disposition
 
 ### Fixed (consensus, policy, and launch-blocking)
 
@@ -99,9 +103,11 @@ own, or on the public testnet by default a shared one).
   genesis. This enables the bootstrap tooling
   ([`05-operating-sequentia.md`](05-operating-sequentia.md) §7).
 
-### October 2026 audit
+<a id="october-2026-audit"></a>
 
-An adversarial audit of the protocol and the node against master `bbaed47ca`.
+### October 2026 internal review
+
+An internal adversarial review of the protocol and the node against master `bbaed47ca`.
 Fixed without a fork (local validation, mempool, block assembly, gossip, anchor
 handling, configuration):
 
