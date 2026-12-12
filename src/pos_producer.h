@@ -326,12 +326,21 @@ private:
     int CollectedSeats(const CBlockIndex* tip, int height) const;
     //! `backed` with a certificate from the collected shares, or nullptr.
     std::shared_ptr<CBlock> AssembleCollected(const CBlock& backed, const CBlockIndex* tip, int height, size_t& members_n);
-    //! Submit an assembled block and flood its certificate.
-    void SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
+    //! Submit an assembled block and flood its certificate. Whether the block
+    //! was accepted.
+    bool SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
+    //! Clear the round state of the height being collected, as after a parent-
+    //! chain rollback; the signing record is untouched. m_gossip_mutex held.
+    void ResetRound();
     //! The round in which this member signed `block` has ended without a
     //! quorum: assemble it below quorum if the stall release allows it. Returns
-    //! true if a block was submitted. Takes m_gossip_mutex internally.
+    //! true if the block was accepted. Refused for a provisional anchor reason,
+    //! the height's round is reset so that this member proposes again on
+    //! Bitcoin's chain as it now is. Takes m_gossip_mutex internally.
     bool AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index);
+    //! `backed` assembled at quorum from the collected shares and submitted, if
+    //! they reach one. Whether a block was submitted. Takes m_gossip_mutex.
+    bool AssembleAtQuorum(const CBlock& backed, const CBlockIndex* tip, int height, int round_index);
     //! Flood a certified block's header (the certificate) to all peers.
     void BroadcastCertificate(const CBlockHeader& header);
     //! If we hold both a certificate and the proposal body for the same block,
@@ -383,6 +392,10 @@ private:
     //! share before handling it, to stop a node with its message handler inside
     //! the producer. Always 0 on a real node.
     int64_t m_debug_share_delay_ms{0};
+    //! Regtest only (-posdebugsigndelayms): how far into a round DriveRound
+    //! signs at the earliest, as a slow signing check would. Always 0 on a
+    //! real node.
+    int64_t m_debug_sign_delay_ms{0};
 
     //! One round candidate: a validated proposal and its leader's VRF.
     struct RoundCandidate {
@@ -420,6 +433,9 @@ private:
     std::map<CPubKey, PosShare> m_collected;           //!< shares for the currently-backed proposal
     uint256 m_backed_hash;                             //!< hash of the proposal we are signing/collecting for
     int m_signed_round{-1};                            //!< highest round index we have signed for
+    int64_t m_signed_ms{0};                            //!< when we signed in m_signed_round (round clock)
+    int m_refusal_logged_height{0};                    //!< the last refusal by the signing check logged in
+    int m_refusal_logged_round{-1};                    //!< DriveRound: at most one line per height and round
     int m_proposed_height{0};                          //!< height we have already proposed our own block at
     int m_proposal_refused_height{-1};                 //!< height whose proposal refusal by the signing check was logged
     int m_propose_at_height{0};                        //!< height m_propose_at_ms is for

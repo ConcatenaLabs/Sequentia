@@ -760,6 +760,7 @@ PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
     m_byzantine_stamp_floor = std::clamp<int64_t>(gArgs.GetIntArg("-posbyzantinestampfloor", 0), -100000, 100000);
     m_debug_round_skew_ms = gArgs.GetIntArg("-posdebugroundskewms", 0);
     m_debug_share_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsharedelayms", 0), 0, 10000);
+    m_debug_sign_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsigndelayms", 0), 0, 10000);
     m_recovery_wait_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posanchorrecoverywait", 30), 0, 3600) * 1000;
     // Local liveness timings, NOT consensus rules (every node derives the
     // round index from the same global anchor, so nodes with different
@@ -904,15 +905,7 @@ int64_t PosProducer::Step()
                 LogPrintf("PoS producer: tip moved to %s (height %d) at/below tracked round height " /* Continued */
                           "%d/%d; resetting round state (parent-chain reorg recovery)\n",
                           tip_hash.ToString(), tip->nHeight, m_round_height, m_proposed_height);
-                m_round_height = 0;
-                m_proposed_height = 0;
-                m_propose_at_height = 0;
-                m_candidates.clear();
-                m_collected.clear();
-                m_excluded.clear();
-                m_anchor_deferred.clear();
-                m_backed_hash.SetNull();
-                m_signed_round = -1;
+                ResetRound();
             }
             m_last_tip = tip_hash;
         }
@@ -1795,8 +1788,26 @@ std::shared_ptr<CBlock> PosProducer::AssembleCollected(const CBlock& backed, con
     return final_block;
 }
 
-//! Submit an assembled block and flood its certificate.
-void PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n)
+//! The round state of the height being collected, as after a parent-chain
+//! rollback: this member proposes again and the next proposals seed a new
+//! collection. Nothing of the signing record (the share-lock and what each
+//! signed block still binds) is touched, so the record still decides every
+//! signature. m_gossip_mutex held.
+void PosProducer::ResetRound()
+{
+    m_round_height = 0;
+    m_proposed_height = 0;
+    m_propose_at_height = 0;
+    m_candidates.clear();
+    m_collected.clear();
+    m_excluded.clear();
+    m_anchor_deferred.clear();
+    m_backed_hash.SetNull();
+    m_signed_round = -1;
+}
+
+//! Submit an assembled block and flood its certificate. Whether it was accepted.
+bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n)
 {
     const uint256 final_hash = final_block->GetHash();
     if (m_chainman.ProcessNewBlock(m_chainparams, final_block, /*force_processing=*/true, nullptr)) {
@@ -1816,9 +1827,26 @@ void PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, in
             if (m_recent_certs.size() > 100) m_recent_certs.erase(m_recent_certs.begin());
         }
         BroadcastCertificate(final_block->GetBlockHeader());
-    } else {
-        LogPrint(BCLog::VALIDATION, "PoS gossip: assembled block %s was not accepted\n", final_hash.GetHex());
+        return true;
     }
+    LogPrint(BCLog::VALIDATION, "PoS gossip: assembled block %s was not accepted\n", final_hash.GetHex());
+    return false;
+}
+
+bool PosProducer::AssembleAtQuorum(const CBlock& backed, const CBlockIndex* tip, int height, int round_index)
+{
+    std::shared_ptr<CBlock> final_block;
+    size_t members_n = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        const int quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
+        if (m_round_height == height && m_backed_hash == backed.GetHash() && CollectedSeats(tip, height) >= quorum) {
+            final_block = AssembleCollected(backed, tip, height, members_n);
+        }
+    }
+    if (!final_block) return false;
+    SubmitAssembled(final_block, height, round_index, members_n);
+    return true;
 }
 
 bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index)
@@ -1848,8 +1876,40 @@ bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block,
         final_block = AssembleCollected(*block, tip, height, members_n);
     }
     if (!final_block) return false;
-    SubmitAssembled(final_block, height, round_index, members_n);
-    return true;
+    if (SubmitAssembled(final_block, height, round_index, members_n)) return true;
+    // Refused. Why, on this node's view of Bitcoin now: the same validation,
+    // asked again for its reason (ProcessNewBlock gives only the refusal).
+    std::string reason;
+    {
+        LOCK(cs_main);
+        CBlockIndex* now_tip = m_chainman.ActiveChain().Tip();
+        if (now_tip && now_tip->GetBlockHash() == final_block->hashPrevBlock) {
+            BlockValidationState state;
+            if (!TestBlockValidity(state, m_chainparams, m_chainman.ActiveChainstate(), *final_block, now_tip,
+                                   /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true)) {
+                reason = state.GetRejectReason();
+            }
+        }
+    }
+    // Its anchor is off Bitcoin's best chain, or not verifiable here yet:
+    // typically Bitcoin replaced it during the round. The block cannot go out,
+    // and every other block of this collection was proposed before Bitcoin
+    // moved, so waiting for the collection to run out (up to its whole
+    // length) gains nothing. Start the height again now, as after a parent-
+    // chain rollback: this member proposes again, at Bitcoin's best tip (it
+    // signed a block whose anchor is lost here), and the signing record still
+    // frees it only for a block that cannot share a Bitcoin history with the
+    // one it signed. Any other refusal changes nothing: the next round's
+    // block is backed as before.
+    if (PosAnchorRejectIsProvisional(reason)) {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_round_height == height) {
+            LogPrintf("PoS gossip: block %s assembled below quorum at height %d was refused (%s); starting the height again\n",
+                      final_block->GetHash().GetHex(), height, reason);
+            ResetRound();
+        }
+    }
+    return false;
 }
 
 static uint256 PosGossipContentId(const CBlockHeader& header);
@@ -1943,6 +2003,7 @@ int64_t PosProducer::DriveRound()
 
     // Determine the current round index and the proposal it backs.
     int round_index;
+    int64_t round_offset_ms{0};
     std::shared_ptr<const CBlock> backed;
     std::shared_ptr<const CBlock> ended_round;
     std::vector<uint256> restart_lock;
@@ -1954,6 +2015,7 @@ int64_t PosProducer::DriveRound()
         const int64_t elapsed = now - *anchor_ms;
         if (elapsed < WINDOW_MS) return 150;                        // still collecting proposals
         round_index = (int)((elapsed - WINDOW_MS) / ROUND_MS);
+        round_offset_ms = (elapsed - WINDOW_MS) % ROUND_MS;
         // The round this member last signed in has ended: before it signs the
         // next one or the collection restarts (either drops the shares), see
         // whether that block may go out below a quorum.
@@ -1976,6 +2038,23 @@ int64_t PosProducer::DriveRound()
         }
     }
     if (ended_round) {
+        // Below quorum only a full round after this member's own signature, and
+        // never before: a member that signed late in its round (a slow signing
+        // check, a proposal that reached it late) would otherwise send the
+        // block out on the few shares that had arrived by the round's end, with
+        // the whole committee online. Until then the shares keep coming in and
+        // a quorum is still assembled at once.
+        if (g_con_bitcoin_anchor && PosEscapingStallAllowed(tip->m_anchor_height, ended_round->m_anchor_height)) {
+            int64_t signed_ms;
+            {
+                std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                signed_ms = m_signed_ms;
+            }
+            if (now < signed_ms + ROUND_MS) {
+                AssembleAtQuorum(*ended_round, tip, height, round_index);
+                return 150;
+            }
+        }
         if (AssembleEndedRound(ended_round, tip, height, round_index)) return 150;
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         if (m_round_height != height) return POS_PRODUCER_POLL_MS;
@@ -2076,8 +2155,23 @@ int64_t PosProducer::DriveRound()
     if (want_sign) {
         const PosSignCheck check = PosSigningCheckNow(
             PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), now);
-        if (!check.ok) want_sign = false;
+        if (!check.ok) {
+            want_sign = false;
+            // Refused before the block is even validated: say so, once per
+            // height and round, or a member held by its signing record looks
+            // the same in its log as one that never saw the proposal.
+            if (m_refusal_logged_height != height || m_refusal_logged_round != round_index) {
+                m_refusal_logged_height = height;
+                m_refusal_logged_round = round_index;
+                LogPrintf("PoS gossip: not signing proposal %s at height %d (round %d): %s\n",
+                          backed->GetHash().GetHex(), height, round_index, check.why);
+            }
+        }
     }
+    // -posdebugsigndelayms (tests only): sign no earlier than this far into the
+    // round, as a member with a slow signing check would; the producer keeps
+    // polling meanwhile, so nothing else of the round is held up.
+    if (want_sign && m_debug_sign_delay_ms > 0 && round_offset_ms < m_debug_sign_delay_ms) return 50;
     if (want_sign && !m_byzantine_equivocate) {
         // Lazy validation (paper P6 step 10): validate the backed block only now,
         // when we are about to sign it — not every proposal on the message thread.
@@ -2212,6 +2306,7 @@ int64_t PosProducer::DriveRound()
                 still_backed = false;
             } else {
                 m_signed_round = round_index;
+                m_signed_ms = GetTimeMillis() + m_debug_round_skew_ms;
                 if (m_backed_hash != backed->GetHash()) {
                     m_backed_hash = backed->GetHash();
                     m_collected.clear(); // shares were for the previous backed leader
@@ -2237,19 +2332,7 @@ int64_t PosProducer::DriveRound()
     // share the same block hash, so duplicates are dropped by ProcessNewBlock.
     // Below a quorum nothing is assembled here, whatever the anchor gap: that
     // is AssembleEndedRound, once the round has ended without one.
-    {
-        std::shared_ptr<CBlock> final_block;
-        size_t members_n = 0;
-        {
-            std::lock_guard<std::mutex> lock(m_gossip_mutex);
-            const int quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
-            if (m_round_height == height && m_backed_hash == backed->GetHash() &&
-                CollectedSeats(tip, height) >= quorum) {
-                final_block = AssembleCollected(*backed, tip, height, members_n);
-            }
-        }
-        if (final_block) SubmitAssembled(final_block, height, round_index, members_n);
-    }
+    AssembleAtQuorum(*backed, tip, height, round_index);
 
     // Poll fast while a round for the current height is still in progress.
     {

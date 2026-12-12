@@ -15,6 +15,11 @@ Then Bitcoin moves to a shorter branch. A block anchored below the replaced
 anchor's height is refused while it is that anchor's ancestor, and signed at
 once when the replaced anchor's own chain holds another block there.
 
+Last, Bitcoin replaces an anchor with a branch hundreds of blocks long. The
+member's rebuild at the best tip must tell that its anchor's chain holds another
+block at the replaced anchor's height: that block is read from Bitcoin's best
+chain in one request, not by walking the new branch block by block.
+
 Topology: node0 = parent ("Bitcoin"); node1 = the member, holding the three
 stakers; node2 = a builder that never saw X and anchors one block behind the tip.
 """
@@ -30,6 +35,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
 
 PARENT_BLOCK_SECONDS = 600
+DEEP = 300           # blocks in the branch that replaces A3
 
 
 def make_staker():
@@ -197,6 +203,29 @@ class PosReplacedAnchorSigningTest(BitcoinTestFramework):
         assert_equal(self.anchor(member, y2), (a2_height - 1, b1))
         assert member.getblockheader(y2)["poscertified"]
         assert not self.on_one_history(self.anchor(member, x2), self.anchor(member, y2))
+
+        self.log.info("X3 is certified on A3; Bitcoin replaces A3 with a branch %d blocks long" % DEEP)
+        self.mine_parent(1)
+        a3_height = parent.getblockcount()
+        a3 = parent.getbestblockhash()
+        x3 = self.mint(member)
+        h3 = member.getblockcount()
+        assert_equal(self.anchor(member, x3), (a3_height, a3))
+        parent.invalidateblock(a3)
+        self.mine_parent(DEEP)
+        self.wait_until(lambda: member.getblockcount() == h3 - 1, timeout=60)
+
+        self.log.info("Positive: the rebuild at the best tip reads its ancestry at A3's height from the best chain, not by a walk")
+        headers_before = member.getmainchainrpcstats()["bymethod"].get("getblockheader", 0)
+        t0 = time.monotonic()
+        y3 = self.mint(member)
+        took = time.monotonic() - t0
+        headers = member.getmainchainrpcstats()["bymethod"].get("getblockheader", 0) - headers_before
+        self.log.info("rebuild signed in %.2f s with %d getblockheader call(s) to the Bitcoin daemon" % (took, headers))
+        assert_equal(self.anchor(member, y3), (parent.getblockcount(), parent.getbestblockhash()))
+        assert member.getblockheader(y3)["poscertified"]
+        assert not self.on_one_history(self.anchor(member, x3), self.anchor(member, y3))
+        assert headers < DEEP // 4, "the member walked the new branch block by block (%d header reads)" % headers
 
 
 if __name__ == '__main__':

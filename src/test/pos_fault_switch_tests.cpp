@@ -19,7 +19,7 @@ BOOST_FIXTURE_TEST_SUITE(pos_fault_switch_tests, BasicTestingSetup)
 static const char* const FAULT_SWITCHES[] = {
     "-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
     "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
-    "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce",
+    "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck", "-posgossipstaleonce",
 };
 
 BOOST_AUTO_TEST_CASE(fault_switches_are_refused_on_the_named_networks)

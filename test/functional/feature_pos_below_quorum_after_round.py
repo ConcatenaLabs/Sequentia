@@ -11,9 +11,14 @@ With the quorum gone and the escaping-stall gap open, a block goes out below
 quorum, but never in the round in which its signers signed it: only once that
 round has ended without a quorum.
 
+A member that signs late in its round (here forced with -posdebugsigndelayms)
+assembles below quorum only a full round after its own signature, not at the
+round's end: the shares of the other members get a whole round to arrive.
+
 Topology: node0 = parent ("Bitcoin"); nodes 1-4 = members, one key each. The
 committee cap of 10 makes a collection 10 rounds long.
 """
+from datetime import datetime
 import itertools
 import re
 import shutil
@@ -29,6 +34,7 @@ PARENT_BLOCK_SECONDS = 600
 ROUND_MS = 1500
 WINDOW_MS = 500
 CAP = 10
+SIGN_DELAY_MS = 1000     # a signature this late in a 1,500 ms round
 
 
 def make_staker():
@@ -71,13 +77,22 @@ class PosBelowQuorumAfterRoundTest(BitcoinTestFramework):
         self.mine_parent(12)
         self.add_nodes(4, [self.base(i) for i in (1, 2, 3, 4)], chain=[chain] * 4)
         self.start_node(1, extra_args=self.base(1) + ["-staker=%s:1" % pub for _, pub in self.stakers])
-        specs = ["-staker=%s:1%s" % (pub, self.nodes[1].getblsregistration(wif)["spec"]) for wif, pub in self.stakers]
+        self.specs = ["-staker=%s:1%s" % (pub, self.nodes[1].getblsregistration(wif)["spec"]) for wif, pub in self.stakers]
         self.stop_node(1)
         shutil.rmtree(os.path.join(self.nodes[1].datadir, chain))
         for i in (1, 2, 3, 4):
-            self.start_node(i, extra_args=self.base(i) + specs + ["-posproducer=1", "-posproducerkey=%s" % self.stakers[i - 1][0]])
+            self.start_node(i, extra_args=self.member_args(i))
         for a, b in itertools.combinations((1, 2, 3, 4), 2):
             self.connect_nodes(a, b)
+
+    def member_args(self, i, extra=()):
+        return self.base(i) + self.specs + ["-posproducer=1", "-posproducerkey=%s" % self.stakers[i - 1][0]] + list(extra)
+
+    def stamped(self, node, verb, height, block):
+        """Times (seconds) of the node's `verb` lines for `block` at `height`."""
+        pat = re.compile(r"^(\S+)Z .*PoS gossip: %s (?:block )?%s at height %d \(round" % (verb, block, height), re.M)
+        with open(node.debug_log_path, encoding="utf-8", errors="replace") as fh:
+            return [datetime.strptime(t, "%Y-%m-%dT%H:%M:%S.%f").timestamp() for t in pat.findall(fh.read())]
 
     def mine_parent(self, n):
         for _ in range(n):
@@ -127,6 +142,29 @@ class PosBelowQuorumAfterRoundTest(BitcoinTestFramework):
         self.log.info("signed in rounds %s, assembled in rounds %s", signed, assembled)
         assert assembled and signed
         assert min(assembled) > max(signed), "assembled below quorum in the round it was signed"
+
+        self.log.info("Members that sign late in their round wait a full round from their own signature")
+        for i in (1, 2):
+            self.restart_node(i, extra_args=self.member_args(i, ["-posdebugsigndelayms=%d" % SIGN_DELAY_MS]))
+        self.connect_nodes(1, 2)
+        self.sync_blocks(self.nodes[1:3], timeout=60)
+        h = m.getblockcount()
+        self.mine_parent(3)
+        self.wait_until(lambda: m.getblockcount() > h, timeout=4 * collection_s)
+        block = m.getblockhash(h + 1)
+        hdr = m.getblockheader(block)
+        assert not hdr["poscertified"]
+        waits = []
+        for node in self.nodes[1:3]:
+            signed = self.stamped(node, "signed", h + 1, block)
+            for t in self.stamped(node, "certified", h + 1, block):
+                own = [s for s in signed if s <= t]
+                assert own, "assembled a block it had not signed"
+                waits.append(t - max(own))
+        self.log.info("below quorum %.0f ms or more after the assembler's own signature (round %d ms, signing %d ms late)",
+                      1000 * min(waits), ROUND_MS, SIGN_DELAY_MS)
+        assert waits, "no member logged the assembly"
+        assert min(waits) * 1000 >= ROUND_MS - 50, "assembled below quorum less than a round after its own signature"
 
 
 if __name__ == '__main__':

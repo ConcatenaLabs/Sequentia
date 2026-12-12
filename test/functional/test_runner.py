@@ -334,6 +334,8 @@ BASE_SCRIPTS = [
     'feature_pos_stall_cert_upgrade.py',
     'feature_pos_replaced_anchor_signing.py',
     'feature_pos_below_quorum_after_round.py',
+    'feature_pos_below_quorum_lost_anchor.py',
+    'feature_pos_below_quorum_lost_anchor.py --testnet-round-length',
     'feature_pos_finality_restart.py',
     'feature_pos_finality_hold.py',
     'feature_pos_anchor_freshness.py',
