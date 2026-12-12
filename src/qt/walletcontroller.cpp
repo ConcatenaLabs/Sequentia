@@ -181,7 +181,9 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     const bool called = QMetaObject::invokeMethod(wallet_model, "startPollBalance");
     assert(called);
 
-    connect(wallet_model, &WalletModel::unload, this, [this, wallet_model] {
+    // Bound to the model, so that a removal still queued when Close All Wallets
+    // deletes the model is dropped with it.
+    connect(wallet_model, &WalletModel::unload, wallet_model, [this, wallet_model] {
         // Defer removeAndDeleteWallet when no modal widget is active.
         // TODO: remove this workaround by removing usage of QDialog::exec.
         if (QApplication::activeModalWidget()) {
@@ -215,10 +217,13 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
 
 void WalletController::removeAndDeleteWallet(WalletModel* wallet_model)
 {
-    // Unregister wallet model.
+    // Unregister wallet model. A model no longer in the list was taken out, and
+    // deleted, by Close All Wallets: there is nothing left to remove.
     {
         QMutexLocker locker(&m_mutex);
-        m_wallets.erase(std::remove(m_wallets.begin(), m_wallets.end(), wallet_model));
+        const auto it = std::find(m_wallets.begin(), m_wallets.end(), wallet_model);
+        if (it == m_wallets.end()) return;
+        m_wallets.erase(it);
     }
     Q_EMIT walletRemoved(wallet_model);
     // Currently this can trigger the unload since the model can hold the last
