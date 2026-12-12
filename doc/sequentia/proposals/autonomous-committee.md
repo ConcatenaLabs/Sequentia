@@ -229,7 +229,9 @@ block it signed, so only a node that signed a block can assemble it, at quorum
 or, once its round has ended, below it.
 
 **Exhaustion.** If the round index runs past the last candidate, collection
-restarts and the node re-arms its own proposal.
+restarts and the node re-arms its own proposal. A node whose block, assembled
+below quorum, is refused because Bitcoin replaced its anchor during the round
+does the same at once, without waiting for the collection to run out.
 
 ## 4. P2P messages
 

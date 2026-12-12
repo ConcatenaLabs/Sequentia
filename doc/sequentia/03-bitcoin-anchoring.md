@@ -197,7 +197,10 @@ out. A collection lasts one round per seat of the committee cap, so on the
 testnet, with its cap of 250 seats and 9.45 s rounds, that is about 39.5
 minutes after the collection began, whatever the number of members. The run-out,
 not Bitcoin's next block, ends the silence; making the run-out short is
-tracked in #418.
+tracked in #418. One case does not wait for it: a member whose block, assembled
+below quorum at the end of its round, is refused because Bitcoin replaced its
+anchor meanwhile starts the height again at once and proposes on Bitcoin's new
+branch.
 
 ### The reorg-following watcher
 

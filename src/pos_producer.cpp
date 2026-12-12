@@ -904,15 +904,7 @@ int64_t PosProducer::Step()
                 LogPrintf("PoS producer: tip moved to %s (height %d) at/below tracked round height " /* Continued */
                           "%d/%d; resetting round state (parent-chain reorg recovery)\n",
                           tip_hash.ToString(), tip->nHeight, m_round_height, m_proposed_height);
-                m_round_height = 0;
-                m_proposed_height = 0;
-                m_propose_at_height = 0;
-                m_candidates.clear();
-                m_collected.clear();
-                m_excluded.clear();
-                m_anchor_deferred.clear();
-                m_backed_hash.SetNull();
-                m_signed_round = -1;
+                ResetRound();
             }
             m_last_tip = tip_hash;
         }
@@ -1795,8 +1787,26 @@ std::shared_ptr<CBlock> PosProducer::AssembleCollected(const CBlock& backed, con
     return final_block;
 }
 
-//! Submit an assembled block and flood its certificate.
-void PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n)
+//! The round state of the height being collected, as after a parent-chain
+//! rollback: this member proposes again and the next proposals seed a new
+//! collection. Nothing of the signing record (the share-lock and what each
+//! signed block still binds) is touched, so the record still decides every
+//! signature. m_gossip_mutex held.
+void PosProducer::ResetRound()
+{
+    m_round_height = 0;
+    m_proposed_height = 0;
+    m_propose_at_height = 0;
+    m_candidates.clear();
+    m_collected.clear();
+    m_excluded.clear();
+    m_anchor_deferred.clear();
+    m_backed_hash.SetNull();
+    m_signed_round = -1;
+}
+
+//! Submit an assembled block and flood its certificate. Whether it was accepted.
+bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n)
 {
     const uint256 final_hash = final_block->GetHash();
     if (m_chainman.ProcessNewBlock(m_chainparams, final_block, /*force_processing=*/true, nullptr)) {
@@ -1816,9 +1826,10 @@ void PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, in
             if (m_recent_certs.size() > 100) m_recent_certs.erase(m_recent_certs.begin());
         }
         BroadcastCertificate(final_block->GetBlockHeader());
-    } else {
-        LogPrint(BCLog::VALIDATION, "PoS gossip: assembled block %s was not accepted\n", final_hash.GetHex());
+        return true;
     }
+    LogPrint(BCLog::VALIDATION, "PoS gossip: assembled block %s was not accepted\n", final_hash.GetHex());
+    return false;
 }
 
 bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index)
@@ -1848,8 +1859,40 @@ bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block,
         final_block = AssembleCollected(*block, tip, height, members_n);
     }
     if (!final_block) return false;
-    SubmitAssembled(final_block, height, round_index, members_n);
-    return true;
+    if (SubmitAssembled(final_block, height, round_index, members_n)) return true;
+    // Refused. Why, on this node's view of Bitcoin now: the same validation,
+    // asked again for its reason (ProcessNewBlock gives only the refusal).
+    std::string reason;
+    {
+        LOCK(cs_main);
+        CBlockIndex* now_tip = m_chainman.ActiveChain().Tip();
+        if (now_tip && now_tip->GetBlockHash() == final_block->hashPrevBlock) {
+            BlockValidationState state;
+            if (!TestBlockValidity(state, m_chainparams, m_chainman.ActiveChainstate(), *final_block, now_tip,
+                                   /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true)) {
+                reason = state.GetRejectReason();
+            }
+        }
+    }
+    // Its anchor is off Bitcoin's best chain, or not verifiable here yet:
+    // typically Bitcoin replaced it during the round. The block cannot go out,
+    // and every other block of this collection was proposed before Bitcoin
+    // moved, so waiting for the collection to run out (up to its whole
+    // length) gains nothing. Start the height again now, as after a parent-
+    // chain rollback: this member proposes again, at Bitcoin's best tip (it
+    // signed a block whose anchor is lost here), and the signing record still
+    // frees it only for a block that cannot share a Bitcoin history with the
+    // one it signed. Any other refusal changes nothing: the next round's
+    // block is backed as before.
+    if (PosAnchorRejectIsProvisional(reason)) {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_round_height == height) {
+            LogPrintf("PoS gossip: block %s assembled below quorum at height %d was refused (%s); starting the height again\n",
+                      final_block->GetHash().GetHex(), height, reason);
+            ResetRound();
+        }
+    }
+    return false;
 }
 
 static uint256 PosGossipContentId(const CBlockHeader& header);

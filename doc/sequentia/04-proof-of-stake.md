@@ -805,7 +805,10 @@ sortition-eligible, `aggkey` equal to the aggregate of the named set) - only the
 A producer uses the relaxation only for a block that has had its round: it
 assembles below quorum once the round in which it signed the block has ended
 without a quorum, so a block goes out at quorum even with a `+3` gap when the
-shares of a quorum arrive within that round.
+shares of a quorum arrive within that round. If the block is refused because
+Bitcoin replaced its anchor meanwhile, the member starts the height again and
+proposes on Bitcoin's chain as it now is, instead of waiting for the
+collection to run out.
 
 The path is self-limiting and abuse-proof: a `+3` anchor gap requires Bitcoin to
 have genuinely produced three blocks (~30 minutes), which a healthy

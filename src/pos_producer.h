@@ -326,11 +326,17 @@ private:
     int CollectedSeats(const CBlockIndex* tip, int height) const;
     //! `backed` with a certificate from the collected shares, or nullptr.
     std::shared_ptr<CBlock> AssembleCollected(const CBlock& backed, const CBlockIndex* tip, int height, size_t& members_n);
-    //! Submit an assembled block and flood its certificate.
-    void SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
+    //! Submit an assembled block and flood its certificate. Whether the block
+    //! was accepted.
+    bool SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
+    //! Clear the round state of the height being collected, as after a parent-
+    //! chain rollback; the signing record is untouched. m_gossip_mutex held.
+    void ResetRound();
     //! The round in which this member signed `block` has ended without a
     //! quorum: assemble it below quorum if the stall release allows it. Returns
-    //! true if a block was submitted. Takes m_gossip_mutex internally.
+    //! true if the block was accepted. Refused for a provisional anchor reason,
+    //! the height's round is reset so that this member proposes again on
+    //! Bitcoin's chain as it now is. Takes m_gossip_mutex internally.
     bool AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index);
     //! Flood a certified block's header (the certificate) to all peers.
     void BroadcastCertificate(const CBlockHeader& header);
