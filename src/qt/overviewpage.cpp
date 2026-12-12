@@ -288,27 +288,30 @@ OverviewPage::OverviewPage(const PlatformStyle *platformStyle, QWidget *parent) 
             const int row = cell->row();
             QTableWidgetItem* id_item = m_asset_table->item(row, COL_ID);
             QTableWidgetItem* name_item = m_asset_table->item(row, COL_ASSET);
-            QMenu menu(m_asset_table);
+            // While the menu is open, a balance update can rebuild the table and a
+            // wallet unload can delete the page with it: the menu keeps copies of
+            // the texts, belongs to no widget of the page, and runs no event loop
+            // of its own.
+            auto* menu = new QMenu;
+            menu->setAttribute(Qt::WA_DeleteOnClose);
             // The id is what a command line or another wallet needs, so it leads.
             if (id_item) {
-                QAction* copy_id = menu.addAction(tr("Copy asset id"));
-                connect(copy_id, &QAction::triggered, this, [id_item] {
-                    GUIUtil::setClipboard(id_item->text());
-                });
+                const QString id = id_item->text();
+                menu->addAction(tr("Copy asset id"), [id] { GUIUtil::setClipboard(id); });
             }
             if (name_item) {
-                QAction* copy_name = menu.addAction(tr("Copy asset name"));
-                connect(copy_name, &QAction::triggered, this, [name_item] {
-                    GUIUtil::setClipboard(name_item->text());
-                });
+                const QString name = name_item->text();
+                menu->addAction(tr("Copy asset name"), [name] { GUIUtil::setClipboard(name); });
             }
             if (cell != id_item && cell != name_item && !cell->text().isEmpty()) {
-                QAction* copy_cell = menu.addAction(tr("Copy amount"));
-                connect(copy_cell, &QAction::triggered, this, [cell] {
-                    GUIUtil::setClipboard(cell->text());
-                });
+                const QString amount = cell->text();
+                menu->addAction(tr("Copy amount"), [amount] { GUIUtil::setClipboard(amount); });
             }
-            if (!menu.isEmpty()) menu.exec(m_asset_table->viewport()->mapToGlobal(pos));
+            if (menu->isEmpty()) {
+                delete menu;
+                return;
+            }
+            menu->popup(m_asset_table->viewport()->mapToGlobal(pos));
         });
         m_asset_table->setSelectionBehavior(QAbstractItemView::SelectRows);
         m_asset_table->setSelectionMode(QAbstractItemView::NoSelection);

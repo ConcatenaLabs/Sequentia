@@ -31,6 +31,7 @@
 #include <QActionGroup>
 #include <QFileDialog>
 #include <QHBoxLayout>
+#include <QPointer>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -309,11 +310,15 @@ void WalletView::unlockWallet()
 {
     // Unlock wallet when requested by wallet model
     if (walletModel->getEncryptionStatus() == WalletModel::Locked) {
-        AskPassphraseDialog dlg(AskPassphraseDialog::Unlock, this);
-        dlg.setModel(walletModel);
         // A modal dialog must be synchronous here as expected
-        // in the WalletModel::requestUnlock() function.
-        dlg.exec();
+        // in the WalletModel::requestUnlock() function. It is this view's
+        // child. Should the view be deleted while it runs, a dialog on the
+        // stack would be deleted twice: so it lives on the heap, and is deleted
+        // here only if it still exists.
+        const QPointer<AskPassphraseDialog> dlg = new AskPassphraseDialog(AskPassphraseDialog::Unlock, this);
+        dlg->setModel(walletModel);
+        dlg->exec();
+        delete dlg;
     }
 }
 

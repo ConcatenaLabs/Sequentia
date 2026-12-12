@@ -11,6 +11,7 @@
 
 #include <vector>
 
+#include <QPointer>
 #include <QWidget>
 #include <QKeyEvent>
 
@@ -78,7 +79,9 @@ private:
     //! Restore or lay out the column header. Must run with a model attached.
     void setupHeader();
 
-    WalletModel *model{nullptr};
+    //! Guarded: shutdown or a wallet unload can delete it while this view, which
+    //! outlives it, still has a handler running (after a processEvents).
+    QPointer<WalletModel> model;
     TransactionFilterProxy *transactionProxyModel{nullptr};
     QTreeView *transactionView{nullptr};
 
