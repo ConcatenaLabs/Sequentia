@@ -35,13 +35,17 @@ implemented here and exercised by the tests listed below:
    Bitcoin block header at a non-decreasing height. If Bitcoin reorganizes
    away an anchor, every node that watches Bitcoin (`-validateanchor`, the
    default) reorganizes Sequentia with it, in real time; finality never
-   blocks that reorganization. Between Bitcoin reorganizations, a block
+   blocks that reorganization. This real-time reorg-following is what makes
+   cross-chain atomic swaps and Lightning swaps safe without extra
+   reorg-protection timelocks. Between Bitcoin reorganizations, a block
    certified by a quorum of the staking committee is final against competing
-   Sequentia blocks once its observation window of a few seconds has passed,
-   on a node that watches Bitcoin and provided a majority of the committee
-   signs honestly. Cross-chain atomic swaps against native BTC rely on this
-   and need no reorg-protection timelock beyond Bitcoin's own confirmation
-   wait.
+   Sequentia blocks on a node that watches Bitcoin, once it has stood on the
+   active chain for its observation window (3 seconds by default) with no
+   unresolved competing certificate at its height. The quorum is a strict
+   majority of the committee: honest members cannot certify two blocks at one
+   height, and section 12.4 of
+   [`doc/sequentia/proposals/autonomous-committee.md`](doc/sequentia/proposals/autonomous-committee.md)
+   states what members who deliberately sign twice would need in order to.
    See [`doc/sequentia/03-bitcoin-anchoring.md`](doc/sequentia/03-bitcoin-anchoring.md).
 3. **Proof of stake.** Stake-weighted private VRF leader sortition plus
    committee certification with BLS12-381 aggregation (MuSig2 legacy,
