@@ -268,9 +268,12 @@ void BitcoinApplication::createWindow(const NetworkStyle *networkStyle)
 
     pollShutdownTimer = new QTimer(window);
     connect(pollShutdownTimer, &QTimer::timeout, [this]{
-        if (!QApplication::activeModalWidget()) {
-            window->detectShutdown();
-        }
+        // A shutdown asked for by other means than the window (the stop command,
+        // a signal, the platform's Quit) never starts inside a popup's or a modal
+        // dialog's event loop: those are closed first, one per poll (see
+        // GUIUtil::PrepareForShutdown).
+        if (!node().shutdownRequested() || !GUIUtil::PrepareForShutdown()) return;
+        window->detectShutdown();
     });
 }
 
@@ -335,6 +338,9 @@ void BitcoinApplication::requestInitialize()
 
 void BitcoinApplication::requestShutdown()
 {
+    if (m_shutdown_started) return;
+    m_shutdown_started = true;
+
     for (const auto w : QGuiApplication::topLevelWindows()) {
         w->hide();
     }
@@ -441,8 +447,14 @@ WId BitcoinApplication::getMainWinId() const
 bool BitcoinApplication::event(QEvent* e)
 {
     if (e->type() == QEvent::Quit) {
-        requestShutdown();
-        return true;
+        // The platform's Quit (the macOS menu, a session ending) can arrive inside
+        // any event loop, a modal dialog's included: it only records that a
+        // shutdown was requested, and the shutdown poll does the rest, as for
+        // every other stop.
+        if (m_node) {
+            m_node->startShutdown();
+            return true;
+        }
     }
 
     return QApplication::event(e);
