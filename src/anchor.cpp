@@ -958,29 +958,55 @@ std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& 
         }
     }
     const int64_t deadline = GetTimeMillis() + deadline_ms;
+    const auto remember = [&](uint32_t h, const uint256& b) {
+        LOCK(s_mutex);
+        if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
+        s_walks[hash][h] = b;
+    };
     while (at > ancestor_height) {
         const int64_t left = deadline - GetTimeMillis();
         if (left <= 0) return std::nullopt;
-        UniValue params(UniValue::VARR);
-        params.push_back(cursor.GetHex());
+        // One round trip: the block's header, and the best chain's block at the
+        // wanted height between two reads of the best tip. A block on the best
+        // chain has that chain's block there as its ancestor, so when the tip
+        // did not move between the two reads the answer needs no walk at all.
+        // Off the best chain, step to the parent and ask again: only the part of
+        // the ancestry off the best chain is walked.
+        UniValue header_params(UniValue::VARR);
+        header_params.push_back(cursor.GetHex());
+        UniValue hash_params(UniValue::VARR);
+        hash_params.push_back((int64_t)ancestor_height);
         uint256 previous;
         try {
-            const std::vector<UniValue> replies = CallMainChainRPCCalls({{"getblockheader", params}}, left);
-            if (!find_value(replies[0], "error").isNull()) return std::nullopt;
-            const UniValue result = find_value(replies[0], "result");
+            const std::vector<UniValue> replies = CallMainChainRPCCalls({{"getbestblockhash", UniValue(UniValue::VARR)},
+                                                                         {"getblockheader", header_params},
+                                                                         {"getblockhash", hash_params},
+                                                                         {"getbestblockhash", UniValue(UniValue::VARR)}},
+                                                                        left);
+            if (!find_value(replies[1], "error").isNull()) return std::nullopt;
+            const UniValue result = find_value(replies[1], "result");
             if (!result.isObject()) return std::nullopt;
             const UniValue reply_height = find_value(result.get_obj(), "height");
             const UniValue prev = find_value(result.get_obj(), "previousblockhash");
+            const UniValue confirmations = find_value(result.get_obj(), "confirmations");
             if (!reply_height.isNum() || reply_height.get_int64() != (int64_t)at || !prev.isStr()) return std::nullopt;
+            const UniValue best_before = find_value(replies[0], "result");
+            const UniValue best_after = find_value(replies[3], "result");
+            const UniValue at_height = find_value(replies[2], "result");
+            if (confirmations.isNum() && confirmations.get_int64() >= 1 && best_before.isStr() && best_after.isStr() &&
+                best_before.get_str() == best_after.get_str() && find_value(replies[2], "error").isNull() &&
+                at_height.isStr()) {
+                const uint256 ancestor = uint256S(at_height.get_str());
+                remember(ancestor_height, ancestor);
+                return ancestor;
+            }
             previous = uint256S(prev.get_str());
         } catch (const std::exception&) {
             return std::nullopt;
         }
         --at;
         cursor = previous;
-        LOCK(s_mutex);
-        if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
-        s_walks[hash][at] = cursor;
+        remember(at, cursor);
     }
     return cursor;
 }

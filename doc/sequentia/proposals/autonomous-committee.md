@@ -78,9 +78,10 @@ Three liveness and safety rules sit alongside the happy path:
   `POS_ESCAPING_STALL_ANCHOR_GAP` (3) past the parent's anchor *and* the two
   anchors are separated by at least `-posescapestallmtpgap` seconds of Bitcoin
   median-time-past (default 600). The producer uses it only for a block it
-  signed whose round has ended without a quorum, with both still holding: a
-  block never goes out below quorum in the round in which it was signed. A node
-  that holds a certificate for the height does not use the valve.
+  signed whose round has ended without a quorum, a full round after its own
+  signature, with both still holding: a block never goes out below quorum in
+  the round in which it was signed. A node that holds a certificate for the
+  height does not use the valve.
 - **A quorum cannot make an invalid block valid.** Every node validates every
   block, so a block that breaks a rule is rejected whoever signed it. The
   paper's *enforce-consensus* procedure - certifying an alternative block with a

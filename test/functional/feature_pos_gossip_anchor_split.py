@@ -13,8 +13,9 @@ Nodes 1 and 3 propose at H. The parent then moves one block and node2, started
 a few seconds later, proposes with that fresher anchor: its proposal is round 0
 on every member, and its stamp is later than the others. Then node6 alone
 replaces its top two blocks. Nodes 2 and 3 leave every proposal at H aside for
-its anchor (anchor-stale) while node1, which sees no reorganization, still
-backs round 0.
+its anchor (anchor-stale), or, a member that signed a block whose anchor was
+replaced, refuse it at the signing check before validating it, while node1,
+which sees no reorganization, still backs round 0.
 
 Every member must keep timing the collection from round 0's stamp. A member
 that timed it from another candidate's stamp once it could back none of them
@@ -170,13 +171,19 @@ class PosGossipAnchorSplitTest(BitcoinTestFramework):
         replacement = self.nodes[PARENT_B].getbestblockhash()
         time.sleep(2 * self.collection_s + 3)
         texts = {i: self.log_since(i, split[i]) for i in (1, 2, 3)}
+        # A member that signed a block whose anchor the reorganization replaced
+        # refuses every proposal that could share a Bitcoin history with it at
+        # its signing check, before the block is validated: that is the same
+        # view of the replaced anchor, reached one step earlier.
+        held = re.compile(r"not signing proposal [0-9a-f]{64} at height %d \(round \d+\): .*was replaced" % h)
         for i, text in texts.items():
-            self.log.info("node%d: left aside %d, anchor-stale %d, restarts %d" %
-                          (i, text.count("leaving aside proposal"), text.count("anchor-stale"),
+            self.log.info("node%d: left aside %d, anchor-stale %d, held by a replaced anchor %d, restarts %d" %
+                          (i, text.count("leaving aside proposal"), text.count("anchor-stale"), len(held.findall(text)),
                            text.count("restarting collection")))
-        assert "anchor-stale" not in texts[1], "the case was not reached: node1 saw the reorganization"
+        assert "anchor-stale" not in texts[1] and not held.search(texts[1]), "the case was not reached: node1 saw the reorganization"
         for i in REORG_VIEW:
-            assert "anchor-stale" in texts[i], "the case was not reached: node%d left no proposal aside" % i
+            assert "anchor-stale" in texts[i] or held.search(texts[i]), \
+                "the case was not reached: node%d neither left a proposal aside nor was held by the replaced anchor" % i
         assert all("restarting collection" in texts[i] for i in (1, 2, 3)), "a collection never ran out"
         assert self.nodes[1].getblockcount() == h - 1
         excluded = self.exclusions(marks)
