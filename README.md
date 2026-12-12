@@ -1,7 +1,7 @@
 # Sequentia
 
 Sequentia is a Bitcoin sidechain for asset tokenization and disintermediated
-exchanges, built as a fork of [Blockstream Elements](https://github.com/ElementsProject/elements) 23.3.3.
+exchanges, built as a fork of [Blockstream Elements](https://github.com/ElementsProject/elements).
 This repository is the Sequentia node, released as **Sequentia Core**: the
 `sequentiad` daemon, `sequentia-cli`, and the `sequentia-qt` desktop GUI,
 covering consensus, Bitcoin anchoring, proof of
@@ -13,24 +13,35 @@ Website: https://sequentia.io/ · Public testnet: https://sequentiatestnet.com
 
 **Everything here is testnet software.** There is no Sequentia mainnet; the
 `-chain=sequentia` mainnet parameters exist in the code but carry a placeholder
-genesis that must be regenerated at a real launch.
+genesis that must be regenerated at a real launch. The cryptographic code the
+consensus relies on (the vendored blst library for BLS12-381, the ECVRF and the
+secp256k1 MuSig2 module) has had no independent review. Parts of the
+proof-of-stake design are still being worked on;
+[`doc/sequentia/04-proof-of-stake.md`](doc/sequentia/04-proof-of-stake.md)
+describes what is built.
 
 ## How Sequentia differs from Elements/Liquid
 
-Four defining properties, all implemented and tested in this repository:
+Four properties set Sequentia apart from Elements and Liquid; each is
+implemented here and exercised by the tests listed below:
 
-1. **Open ("no-coin") fee market.** There is no privileged native fee asset.
+1. **Open fee market.** There is no privileged native fee asset.
    Fees may be proposed in ANY issued asset; block producers choose which
    assets they accept and at what rate: a whitelist written by hand (static),
    or read from a price server the node is connected to (dynamic). The Sequence token (SEQ; tSEQ on testnet)
    has equal standing with every issued asset everywhere except staking.
    See [`doc/sequentia/02-open-fee-market.md`](doc/sequentia/02-open-fee-market.md).
 2. **Bitcoin anchoring is supreme.** Every Sequentia block references a
-   Bitcoin block header at a non-decreasing height; if Bitcoin reorganizes
-   away an anchor, Sequentia reorganizes with it, in real time, no exception.
-   Otherwise a committee-certified block is final. This real-time
-   reorg-following is what makes cross-chain atomic swaps and Lightning swaps
-   safe without extra reorg-protection timelocks.
+   Bitcoin block header at a non-decreasing height. If Bitcoin reorganizes
+   away an anchor, every node that watches Bitcoin (`-validateanchor`, the
+   default) reorganizes Sequentia with it, in real time; finality never
+   blocks that reorganization. Between Bitcoin reorganizations, a block
+   certified by a quorum of the staking committee is final against competing
+   Sequentia blocks once its observation window of a few seconds has passed,
+   on a node that watches Bitcoin and provided a majority of the committee
+   signs honestly. Cross-chain atomic swaps against native BTC rely on this
+   and need no reorg-protection timelock beyond Bitcoin's own confirmation
+   wait.
    See [`doc/sequentia/03-bitcoin-anchoring.md`](doc/sequentia/03-bitcoin-anchoring.md).
 3. **Proof of stake.** Stake-weighted private VRF leader sortition plus
    committee certification with BLS12-381 aggregation (MuSig2 legacy,
@@ -58,29 +69,28 @@ plays no role. Sequentia configures no parent-chain peg and depends on no
 pegged asset; anchoring-based atomic swaps against native BTC replace the peg's
 main use.
 
-Consensus rules added since the fork. Each is active from genesis on every
-fresh chain, and height-gated only on the already-running testnet:
+### Consensus rules beyond Elements
+
+Each rule is active from genesis on a fresh chain. On the public testnet each
+applies from the activation height listed in
+[`doc/sequentia/hard-fork-and-restart-runbook.md`](doc/sequentia/hard-fork-and-restart-runbook.md).
 
 - **Simplicity and tapscript introspection.** Full
   [Simplicity](https://blockstream.com/simplicity.pdf) (tapleaf version
-  `0xbe`) and Elements' transaction-introspection opcodes (tapleaf `0xc4`),
-  activated on the testnet via BIP9 at height 89,856. This is what the
-  covenant-based on-chain order book builds on.
-- **60-second block spacing as a consensus rule.** A minimum-spacing hard
-  fork at height 93,800, with coinbase maturity and the leader time-gate
-  rescaled at the same height. Fresh chains enforce it from block 1.
+  `0xbe`) and Elements' transaction-introspection opcodes (tapleaf `0xc4`).
+  This is what the covenant-based on-chain order book builds on.
+- **60-second block spacing.** Blocks are at least 60 seconds apart, and
+  coinbase maturity and the leader time gate are sized to that spacing.
 - **Supervised assets.** An issuer may opt an asset into supervision at
   issuance (and only then: an unsupervised asset can never become
-  supervised), gaining on-chain freeze/unfreeze of individual outputs.
-  Consensus-enforced from height 94,600 on the testnet. See
+  supervised), gaining on-chain freeze/unfreeze of individual outputs. See
   [`doc/sequentia/supervised-assets-implementation.md`](doc/sequentia/supervised-assets-implementation.md).
-- **Simplicity execution budget ×4.** The per-input Simplicity budget is
-  quadrupled from height 101,810, so larger covenant programs fit without
+- **Simplicity execution budget ×4.** A Simplicity program may use four
+  times Elements' per-input budget, so larger covenant programs fit without
   padding. See "The budget" in
   [`doc/sequentia/simplicity.md`](doc/sequentia/simplicity.md).
 - **Split pool payouts.** A staking pool can commit to proportional payouts
-  from an on-chain pot that any delegator may claim, from height 102,150.
-  See
+  from an on-chain pot that any delegator may claim. See
   [`doc/sequentia/split-payouts-design.md`](doc/sequentia/split-payouts-design.md).
 
 ## The public testnet
@@ -247,7 +257,7 @@ Sequentia functional tests live in `test/functional/`. Run one with
 | `feature_pos_pools.py` | staking pools: pool creation, delegating into a pool, the committed payout modes |
 | `feature_pos_exprace*.py`, `feature_pos_finalized_anchor_reorg.py`, `feature_pos_certified_sibling_guard.py`, `feature_anchor_unreachable_parent.py` | the exponential-race sortition rule, anchor reorgs across a finalized block, the certified-sibling guard, an unreachable parent-chain RPC |
 | `feature_supervised_assets.py`, `feature_supervised_zero_supply.py`, `feature_supervised_mempool_load.py`, `feature_supervised_reorg_resurrection.py` | supervised issuance and the end-to-end freeze/unfreeze flow, plus its edge cases (zero-supply issuance, mempool reload, frozen outputs across a reorg) |
-| `feature_openamp_m0.py`, `feature_openamp_wallet.py` | OpenAMP restricted assets: the enclave, co-signed transfers, freeze-by-refusal, fee conversion and clawback; and the holder side in this repository — account and enclave derivation against openampd's own vectors, a wallet-signed transfer accepted by consensus, and the refusals that keep it from blind signing |
+| `feature_openamp_m0.py`, `feature_openamp_wallet.py` | OpenAMP restricted assets: the enclave, co-signed transfers, freeze-by-refusal, fee conversion and clawback; and the holder side in this repository: account and enclave derivation against openampd's own vectors, a wallet-signed transfer accepted by consensus, and the refusals that keep it from blind signing |
 | `feature_fee_estimation.py` | per-asset fee estimation |
 | `feature_pos_genesis_bootstrap.py` | bootstrapping a chain from a genesis-seeded staking output |
 | `feature_ct_opt_in.py` | transparent-by-default addresses with opt-in confidential transactions |
@@ -276,7 +286,7 @@ All repos live at https://github.com/ConcatenaLabs/ and are public.
 
 | Repo | One-liner |
 |---|---|
-| `Sequentia` | The Sequentia node, Sequentia Core (fork of Elements 23.3.3): consensus, anchoring, proof of stake, open fee market, supervised assets, plus the canonical protocol documentation in `doc/sequentia/`. (This repository.) |
+| `Sequentia` | The Sequentia node, Sequentia Core (fork of Elements): consensus, anchoring, proof of stake, open fee market, supervised assets, plus the canonical protocol documentation in `doc/sequentia/`. (This repository.) |
 | `SWK` | Sequentia Wallet Kit: a fork of Blockstream LWK, with Rust wallet library, CLI, and WASM bindings for building dual-chain Sequentia + Bitcoin testnet4 wallets. |
 | `sequentia-extension` | Ambra for Chromium: the non-custodial browser extension wallet on SWK, dual-chain, with Lightning, OpenAMP restricted assets, pool delegation, and the `window.sequentia` provider that the SeqDEX site and Levo connect through. |
 | `sequentia-web-wallet` | Proof-of-concept browser wallet built on SWK, live at https://sequentiatestnet.com/wallet. |

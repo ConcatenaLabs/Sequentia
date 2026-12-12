@@ -3,13 +3,13 @@
 Notes for AI coding agents and new contributors. These are the conventions that
 are not obvious from the code, and where getting them wrong is expensive.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers the parts that are shared with Bitcoin
-Core — commit hygiene, PR titles prefixed by area, squashing, atomic commits —
-plus this project's rules on consensus activation heights. That document is
-authoritative for everything it covers; this one does not repeat it. One thing it
-inherits from upstream does **not** apply here: the Bitcoin Core review and
-"decision making" process in its second half describes the upstream project. See
-below for what actually happens to a pull request in this repository.
+[CONTRIBUTING.md](CONTRIBUTING.md) carries this project's rules on consensus
+activation heights, and points at Bitcoin Core's CONTRIBUTING.md for the
+conventions shared with it: commit hygiene, PR titles prefixed by area,
+squashing, atomic commits. Those documents are authoritative for everything they
+cover; this one does not repeat them. Bitcoin Core's review and "decision
+making" process describes the upstream project; see below for what actually
+happens to a pull request in this repository.
 
 <!-- BEGIN SHARED AGENT CONVENTIONS: identical in every Sequentia repo. Change it in all of them together. -->
 ## Working with git and GitHub here

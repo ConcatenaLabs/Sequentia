@@ -8,8 +8,8 @@ and adds four defining properties that distinguish it from Liquid.
 
 This document set is the definitive specification of those properties and a
 manual for operating the network. It describes the system as built. The
-network running today is the **public testnet** (re-genesis 2026-07-05,
-anchored to Bitcoin testnet4); there is no Sequentia mainnet yet.
+network running today is the **public testnet**, anchored to Bitcoin
+testnet4; there is no Sequentia mainnet.
 
 ## The four defining properties
 
@@ -32,17 +32,22 @@ anchored to Bitcoin testnet4); there is no Sequentia mainnet yet.
 
 2. **Bitcoin anchoring.** Every Sequentia block references a Bitcoin block whose
    height is non-decreasing along the chain. A Sequentia node therefore maintains
-   a connection to a Bitcoin node. The chain reorganizes *if and only if* Bitcoin
-   reorganizes away a referenced block; otherwise Sequentia has **immediate
-   finality**. This binds Sequentia's reorg risk to Bitcoin's, which is what makes
-   real-time cross-chain atomic swaps against native BTC possible with no extra
-   reorg-protection timelock. See [`03-bitcoin-anchoring.md`](03-bitcoin-anchoring.md).
+   a connection to a Bitcoin node. If Bitcoin reorganizes away a referenced
+   block, every node that watches Bitcoin (`-validateanchor`, the default)
+   reorganizes Sequentia with it; finality never blocks that reorganization.
+   Otherwise a block certified by a quorum of the committee is final against
+   competing Sequentia blocks once its observation window has passed, on a node
+   that watches Bitcoin and provided a majority of the committee signs
+   honestly; chapter 04 (§6) gives the exact conditions. This binds Sequentia's
+   reorg risk to Bitcoin's, which is what makes real-time cross-chain atomic
+   swaps against native BTC possible with no extra reorg-protection timelock.
+   See [`03-bitcoin-anchoring.md`](03-bitcoin-anchoring.md).
 
 3. **Proof-of-Stake consensus.** Block production is a stake-weighted election
    with private VRF sortition; a committee certifies each block with a single
-   aggregated signature (BLS12-381 by default; MuSig2 the `-posbls=0` fallback),
-   giving the chain its immediate finality. The public testnet runs the
-   **public fixed-size committee** (`-pospubliccommittee`, cap 250, quorum 126)
+   aggregated signature (BLS12-381 by default; MuSig2 the `-posbls=0` fallback);
+   that certificate is what makes a block final in the sense of (2). The public
+   testnet runs the **public fixed-size committee** (`-pospubliccommittee`, cap 250, quorum 126)
    with compact bitfield certificates. Voluntary Bitcoin checkpoints resist
    long-range attacks. SEQ is the staking asset and the one thing that confers
    production eligibility. See [`04-proof-of-stake.md`](04-proof-of-stake.md).
@@ -64,18 +69,12 @@ confidential transactions.
 
 ## Built on Elements
 
-Sequentia is based on Elements `23.3.3` and tracks it downstream, so future
-Elements releases can be merged in. The four properties are layered on the
+Sequentia is based on Elements 23.3.3. Fixes from later Elements releases are
+ported into this tree. The four properties are layered on the
 inherited stack: the open fee market on Elements' multi-asset plumbing, anchoring
 on its Bitcoin-RPC transport, and Proof-of-Stake on its signed-block machinery.
 [`01-architecture.md`](01-architecture.md) describes that substrate and how each
 property attaches to it.
-
-```sh
-# Catch up to a later Elements release:
-git fetch elements-upstream --tags
-git merge elements-23.3.3        # resolve conflicts, then build and run the suite
-```
 
 ## Reading guide
 
