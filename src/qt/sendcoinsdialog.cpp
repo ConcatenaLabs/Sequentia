@@ -113,6 +113,7 @@ SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *p
     // ever -- which reads, on screen, as a "Total for this transaction" that
     // shows an em dash and refuses to be typed into even under Custom.
     m_size_timer = new QTimer(this);
+    m_size_timer->setObjectName("sizeTimer");
     m_size_timer->setSingleShot(true);
     m_size_timer->setInterval(400);
     connect(m_size_timer, &QTimer::timeout, this, &SendCoinsDialog::refreshTxSize);
@@ -1185,6 +1186,8 @@ void SendCoinsDialog::setBalance(const interfaces::WalletBalances& balances)
 
 void SendCoinsDialog::updateDisplayUnit()
 {
+    // Connected to the options model, which outlives the wallet's model.
+    if (!model) return;
     setBalance(model->wallet().getBalances());
     ui->customFee->setDisplayUnit(model->getOptionsModel()->getDisplayUnit());
     updateSmartFeeLabel();
@@ -1262,6 +1265,7 @@ void SendCoinsDialog::on_buttonMinimizeFee_clicked()
 
 void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
 {
+    if (!model) return;
     // Include watch-only for wallets without private key
     m_coin_control->fAllowWatchOnly = model->wallet().privateKeysDisabled() && !model->wallet().hasExternalSigner();
 
@@ -1382,6 +1386,7 @@ void SendCoinsDialog::updateFeeMinimizedLabel()
 
 void SendCoinsDialog::updateCoinControlState()
 {
+    if (!model) return;
     if (ui->radioCustomFee->isChecked()) {
         m_coin_control->m_feerate = CFeeRate(ui->customFee->value());
     } else {
