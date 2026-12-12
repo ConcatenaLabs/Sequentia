@@ -36,14 +36,14 @@ Operating runbooks (current):
 
 | Runbook | Status |
 |---|---|
-| [`runbook-windows-node.md`](runbook-windows-node.md) | Join the public testnet from a Windows machine, stake, issue assets, exercise the fee market. Matches the post-re-genesis (2026-07-05) chain. |
+| [`runbook-windows-node.md`](runbook-windows-node.md) | Join the public testnet from a Windows machine, stake, issue assets, exercise the fee market. Matches the current public chain. |
 | [`hard-fork-and-restart-runbook.md`](hard-fork-and-restart-runbook.md) | Operator runbook for the testnet box: watching a consensus activation, the all-at-once committee cutover, wallet capture and reload, and the activation-height table. |
-| [`demos/sequentia-testnet-runbook.md`](demos/sequentia-testnet-runbook.md) | Stand up a local `chain=test` committee with the bootstrap tooling. Written before the 2026-07-05 re-genesis: for the current public chain add `--public-committee` (i.e. `pospubliccommittee=1`, cap 250), and note `chain=test` now auto-adds the public gateway as a peer. |
+| [`demos/sequentia-testnet-runbook.md`](demos/sequentia-testnet-runbook.md) | Stand up a local `chain=test` committee with the bootstrap tooling. For the current public chain add `--public-committee` (i.e. `pospubliccommittee=1`, cap 250); `chain=test` adds the public gateway as a peer by itself. |
 | [`demos/100-node-bootstrap-runbook.md`](demos/100-node-bootstrap-runbook.md) | Historical demo: the 100-node mainnet-style bootstrap (pre-public-committee, anchored to Bitcoin testnet3 at the time). The tooling it drives is current (`contrib/sequentia/bootstrap-autonomous-testnet.py`). |
-| [`regenesis-box-runbook.md`](regenesis-box-runbook.md) | Historical record: the box-side execution plan for the 2026-07-05 testnet re-genesis (executed; kept as the record of how the current chain was launched). |
+| [`regenesis-box-runbook.md`](regenesis-box-runbook.md) | Record of the box-side execution plan for the testnet re-genesis that launched the current chain. |
 | [`fee-market-testing.md`](fee-market-testing.md) | The standard fee-market acceptance suite: what confirms and who decides, once the block is full. Explains `feature_any_asset_fee_market.py` case by case, the traps that produce convincing false results, and how much of it a shared testnet can reproduce. |
 | [`release-versioning.md`](release-versioning.md) | Policy: official releases are git-tagged at the build commit; private/test rebuilds keep the version number and identify via `-uacomment` instead. |
-| [`history-normalisation-2026-08-24.md`](history-normalisation-2026-08-24.md) | The one-time commit-metadata rewrite of 2026-08-24 (no tree changed) and how to resync a clone that predates it, including the tag `--force` step and the correct verification. |
+| [`history-normalisation-2026-08-24.md`](history-normalisation-2026-08-24.md) | The one-time commit-metadata rewrite (no tree changed) and how to resync a clone that predates it, including the tag `--force` step and the correct verification. |
 | [`build-windows-installer.md`](build-windows-installer.md) | Build the Windows setup executable (MinGW cross-compile + NSIS from Linux/WSL), including the bundled price server and its Python runtime. |
 
 ## 2. Design documents
@@ -63,18 +63,18 @@ not these, are authoritative for current behavior. Status of each:
 | Document | Status |
 |---|---|
 | [`proposals/autonomous-committee.md`](proposals/autonomous-committee.md) | Implemented. The specification of the autonomous gossip-and-sign production layer (`-posproducer` + `-posbls`), including the liveness/safety arguments. |
-| [`committee-regenesis-parameters.md`](committee-regenesis-parameters.md) | Implemented. The locked committee-design decisions behind the 2026-07-05 re-genesis (public fixed-size committee, cap 250, anchor-derived seed, bitfield certificate). |
-| [`committee-public-selection-impl-spec.md`](committee-public-selection-impl-spec.md) | Implemented. The implementation spec for the public fixed-size committee (Option A, confirmed 2026-07-03): deterministic membership, the bitfield certificate, quorum. |
+| [`committee-regenesis-parameters.md`](committee-regenesis-parameters.md) | Implemented. The locked committee-design decisions behind the current testnet's genesis (public fixed-size committee, cap 250, anchor-derived seed, bitfield certificate). |
+| [`committee-public-selection-impl-spec.md`](committee-public-selection-impl-spec.md) | Implemented. The implementation spec for the public fixed-size committee (Option A): deterministic membership, the bitfield certificate, quorum. |
 | [`split-payouts-design.md`](split-payouts-design.md) | Implemented (flag day: testnet height 102,150, Sequentia Core 24.4.0). The third pool payout mode: proportional rewards through a claimable on-chain pot. |
 | [`supervised-assets-proposal.html`](supervised-assets-proposal.html) / `.pdf` | The proposal that argued for supervised assets; the implementation notes above describe what shipped. |
 | [`proof-of-stake.html`](proof-of-stake.html) / `.pdf` | "Proof of Stake on Sequentia": the standalone rendering of the proof-of-stake design for readers outside the repository. `04-proof-of-stake.md` is the maintained text. |
-| [`incident-2026-07-17-finality-partition.md`](incident-2026-07-17-finality-partition.md) | Incident record: the finality partition of 2026-07-17 and the fix shipped in 23.3.6. |
+| [`incident-2026-07-17-finality-partition.md`](incident-2026-07-17-finality-partition.md) | Incident record: a finality partition on the testnet and its fix. |
 | [`gui-intro-dialog-texts-2026-07-10.md`](gui-intro-dialog-texts-2026-07-10.md) | Record of the first-run dialog copy changes in the desktop GUI (`src/qt/intro.cpp`). |
 | [`anchor-reorg-of-reorg-recovery-design.md`](anchor-reorg-of-reorg-recovery-design.md) | Implemented. Recovery when Bitcoin reorganizes back and forth; exercised by `feature_pos_reorg_of_reorg_recovery.py` and `feature_pos_parent_reorg_recovery.py`. |
-| [`AUDIT-2026-06.md`](AUDIT-2026-06.md) | Audit record (2026-06), ecosystem-wide. Node-relevant dispositions are folded into `07-security-and-audit.md`. |
+| [`AUDIT-2026-06.md`](AUDIT-2026-06.md) | Audit record, ecosystem-wide. Node-relevant dispositions are folded into `07-security-and-audit.md`. |
 | [`escaping-stall-investigation-2026-06.md`](escaping-stall-investigation-2026-06.md) | Historical investigation of single-signer blocks on the pre-re-genesis testnet; led to fixes now in the code. |
 | [`fee-asset-mempool-crash.md`](fee-asset-mempool-crash.md) | Incident record; the crash is fixed. |
-| [`handoff-2026-06-28.md`](handoff-2026-06-28.md) | Historical session handover (order-book DEX + anchor consensus state as of 2026-06-28). |
+| [`handoff-2026-06-28.md`](handoff-2026-06-28.md) | Historical session handover (order-book DEX and anchor consensus state at the time). |
 | [`committee-seed-grind.py`](committee-seed-grind.py), [`committee-size-dist.py`](committee-size-dist.py), [`committee-sizing-tables.py`](committee-sizing-tables.py) | Analysis scripts backing the committee-sizing and seed-grinding memos. |
 | [`bls-share-verify-bench.cpp`](bls-share-verify-bench.cpp) | Micro-benchmark of BLS share verification, backing the committee-size decision. |
 
