@@ -35,7 +35,7 @@ from test_framework.util import get_auth_cookie, get_datadir_path, p2p_port, rpc
 
 PARENT_BLOCK_SECONDS = 600
 CAP = 10
-SPACING_S = 20        # time to stop four members and open the gap before the next proposals
+SPACING_S = 20
 
 
 def make_staker():
@@ -62,7 +62,7 @@ class PosBelowQuorumLostAnchorTest(BitcoinTestFramework):
     def base(self, i):
         return ["-port=%d" % p2p_port(i), "-rpcport=%d" % rpc_port(i), "-validatepegin=0", "-anyonecanspendaremine=1",
                 "-signblockscript=51", "-con_pos=1", "-posvrf=1", "-posbls=1", "-pospubliccommittee=1",
-                "-poscommitteesize=%d" % CAP, "-posslotinterval=1", "-posblockspacing=%d" % SPACING_S,
+                "-poscommitteesize=%d" % CAP, "-posslotinterval=1", "-posblockspacing=%d" % self.spacing_s,
                 "-posblockspacingheight=1", "-poswindowms=%d" % self.window_ms, "-posroundms=%d" % self.round_ms,
                 "-posexpraceheight=1", "-con_max_block_sig_size=8000", "-con_blocksubsidy=0",
                 "-initialfreecoins=1000000000000", "-con_connect_genesis_outputs=1", "-par=1",
@@ -76,6 +76,7 @@ class PosBelowQuorumLostAnchorTest(BitcoinTestFramework):
             self.round_ms, self.window_ms = 9450, 6750
         else:
             self.round_ms, self.window_ms = 6000, 650
+        self.spacing_s = SPACING_S
         self.nodes = []
         chain = "elementsregtest"
         self.add_nodes(1, [["-port=%d" % p2p_port(0), "-rpcport=%d" % rpc_port(0), "-validatepegin=0", "-initialfreecoins=0",
@@ -120,20 +121,33 @@ class PosBelowQuorumLostAnchorTest(BitcoinTestFramework):
         m = self.nodes[1]
         self.wait_until(lambda: m.getblockcount() >= 2 and m.getblockheader(m.getbestblockhash())["poscertified"], timeout=180)
         h = m.getblockcount()
-        tip_time = m.getblockheader(m.getbestblockhash())["time"]
         H = h + 1
 
-        self.log.info("Four of six members stop and Bitcoin opens the gap before anyone proposes at %d", H)
+        self.log.info("Four of six members stop and Bitcoin opens the escaping-stall gap")
         for i in (3, 4, 5, 6):
-            self.stop_node(i)
-        self.mine_parent(3)
-        assert time.time() < tip_time + SPACING_S - 2, "too slow: proposals at the height may already carry the old anchor"
+            self.nodes[i].stop_node(wait_until_stopped=False)
+        for i in (3, 4, 5, 6):
+            self.nodes[i].wait_until_stopped()
         assert m.getblockcount() == h
+        self.mine_parent(3)
         a_hash = parent.getbestblockhash()
         a_height = parent.getblockcount()
+        time.sleep(2)       # past the members' anchor polls: what they propose from here is anchored on A
+        marks = {i: os.path.getsize(self.nodes[i].debug_log_path) for i in (1, 2)}
 
-        self.log.info("The two online members sign a block at %d anchored on Bitcoin's tip", H)
-        self.wait_until(lambda: self.signed_at(self.nodes[1], H) and self.signed_at(self.nodes[2], H), timeout=SPACING_S + 30)
+        self.log.info("The two online members sign a block at %d anchored on Bitcoin's tip A", H)
+        # A collection begun before A arrived carries an older anchor and cannot
+        # go out below quorum; it runs out and restarts, and its re-proposals are
+        # anchored on A.
+        proposed = re.compile(r"PoS gossip: proposing block ([0-9a-f]{64}) at height %d " % H)
+
+        def fresh_signed():
+            fresh = set()
+            for i in (1, 2):
+                fresh |= set(proposed.findall(self.log_text(self.nodes[i])[marks[i]:]))
+            return [b for b in self.signed_at(self.nodes[1], H) + self.signed_at(self.nodes[2], H) if b in fresh]
+        collection_s = (self.window_ms + CAP * self.round_ms) / 1000
+        self.wait_until(lambda: fresh_signed(), timeout=self.spacing_s + collection_s + 60)
         lost = set(self.signed_at(self.nodes[1], H) + self.signed_at(self.nodes[2], H))
         assert m.getblockcount() == h, "the height went out before its round ended"
 
@@ -141,7 +155,6 @@ class PosBelowQuorumLostAnchorTest(BitcoinTestFramework):
         parent.invalidateblock(a_hash)
         self.mine_parent(2)
         t_rep = time.monotonic()
-        collection_s = (self.window_ms + CAP * self.round_ms) / 1000
         self.wait_until(lambda: m.getblockcount() >= H, timeout=collection_s + 120)
         took = time.monotonic() - t_rep
         rounds = took * 1000 / self.round_ms
