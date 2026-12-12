@@ -37,6 +37,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QTextEdit>
@@ -308,6 +309,21 @@ void TestGUI(interfaces::Node& node)
         QVERIFY(delivered);
         delete late_model;
         QTest::qWait(2000);
+    }
+
+    // The Bitcoin fee panel's estimate arrives after the question was asked. It
+    // raises the rate only if the person has not changed it meanwhile.
+    {
+        SendCoinsDialog fee_send(platformStyle.get());
+        auto* spin = fee_send.findChild<QSpinBox*>("btcFeeRate");
+        QVERIFY(spin);
+        spin->setValue(5); // typed while the question was out; it held 3 when asked
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 3)));
+        QCOMPARE(spin->value(), 5);
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 5)));
+        QCOMPARE(spin->value(), 40);
     }
 
     // Check Request Payment button

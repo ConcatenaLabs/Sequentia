@@ -73,6 +73,9 @@ static constexpr std::array confTargets{1, 2, 5, 10, 30, 60};
 //! before it goes. Not a limit -- there is none -- just the point past which an
 //! amount is far likelier to be a slip than an intention.
 static constexpr double HIGH_FEE_WARNING_VALUE = 30.0;
+//! How long the Bitcoin fee estimate may take before the panel gives up on it:
+//! it bounds how long a wallet's close, or a stop, waits for the question.
+static constexpr int BTC_FEE_HINT_DEADLINE_MS = 2000;
 int getConfTargetForIndex(int index) {
     if (index+1 > static_cast<int>(confTargets.size())) {
         return confTargets.back();
@@ -227,6 +230,9 @@ void SendCoinsDialog::setClientModel(ClientModel *_clientModel)
 void SendCoinsDialog::setModel(WalletModel *_model)
 {
     this->model = _model;
+    // The fee estimate's thread uses the node: it is waited for before the
+    // wallet's model goes, which shutdown does before it shuts the node down.
+    if (_model) connect(_model, &QObject::destroyed, this, &SendCoinsDialog::joinBtcFeeHint);
 
     if(_model && _model->getOptionsModel())
     {
@@ -377,6 +383,7 @@ void SendCoinsDialog::setModel(WalletModel *_model)
 
 SendCoinsDialog::~SendCoinsDialog()
 {
+    joinBtcFeeHint();
     QSettings settings;
     settings.setValue("fFeeSectionMinimized", fFeeMinimized);
     settings.setValue("nFeeRadio", ui->groupFee->checkedId());
@@ -409,6 +416,7 @@ void SendCoinsDialog::buildBtcFeeControls()
     QHBoxLayout* row = new QHBoxLayout();
     m_btc_fee_custom = new QRadioButton(tr("Custom:"), m_btc_fee_frame);
     m_btc_fee_spin = new QSpinBox(m_btc_fee_frame);
+    m_btc_fee_spin->setObjectName("btcFeeRate");
     m_btc_fee_spin->setRange(1, 5000);
     m_btc_fee_spin->setSuffix(tr(" sat/vB"));
     m_btc_fee_spin->setEnabled(false);
@@ -429,20 +437,29 @@ void SendCoinsDialog::buildBtcFeeControls()
 void SendCoinsDialog::refreshBtcFeeHint()
 {
     // Asking for the estimate asks the Bitcoin node, which can take as long as
-    // its RPC timeout when it is busy or gone: off the GUI thread, like the
-    // Overview page's Bitcoin requests, so the window never waits for it. The
-    // panel says nothing new until the answer arrives, and one question is
-    // asked at a time.
+    // its RPC timeout when it is busy or gone: off the GUI thread, so the window
+    // never waits for it. The panel says nothing new until the answer arrives,
+    // and one question is asked at a time. The thread is this tab's own: it is
+    // joined when the wallet's model goes (shutdown deletes the models before
+    // it shuts the node down) and when the tab goes, and its question gives up
+    // after BTC_FEE_HINT_DEADLINE_MS, so that a join waits that long at most.
+    // It answers through the tab's own event queue, never through anything
+    // that can outlive the tab.
     if (!model || !m_btc_fee_recommended || m_btc_fee_hint_inflight) return;
+    joinBtcFeeHint(); // the previous question's thread, which has answered
     m_btc_fee_hint_inflight = true;
     interfaces::Node* node = &model->node();
     const std::string uri = "/wallet/" + model->getWalletName().toStdString();
-    QPointer<SendCoinsDialog> self(this);
-    std::thread([self, node, uri]() {
+    const int spin_at_request = m_btc_fee_spin ? m_btc_fee_spin->value() : 0;
+    SendCoinsDialog* dialog = this;
+    m_btc_fee_hint_thread = std::thread([dialog, node, uri, spin_at_request]() {
         int rate = 0;
         bool estimated = false;
         try {
-            UniValue r = node->executeRpc("getbtcfeerate", UniValue(UniValue::VARR), uri);
+            UniValue params(UniValue::VARR);
+            params.push_back(6);
+            params.push_back(BTC_FEE_HINT_DEADLINE_MS);
+            UniValue r = node->executeRpc("getbtcfeerate", params, uri);
             if (r.isObject() && r.exists("sat_vb") && r["sat_vb"].isNum()) {
                 rate = (int)r["sat_vb"].get_int64();
                 estimated = r.exists("estimated") && r["estimated"].get_bool();
@@ -451,21 +468,31 @@ void SendCoinsDialog::refreshBtcFeeHint()
             // Leave the label generic: an unreachable parent is reported by the send
             // itself, and a fee panel is not the place to explain it.
         }
-        QMetaObject::invokeMethod(qApp, [self, rate, estimated]() {
-            if (self) self->applyBtcFeeHint(rate, estimated);
-        });
-    }).detach();
+        // Queued to the tab, which outlives this thread (it joins it); if the tab
+        // goes before the answer is applied, the answer goes with it.
+        QMetaObject::invokeMethod(dialog, "applyBtcFeeHint", Qt::QueuedConnection,
+            Q_ARG(int, rate), Q_ARG(bool, estimated), Q_ARG(int, spin_at_request));
+    });
 }
 
-void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated)
+void SendCoinsDialog::joinBtcFeeHint()
+{
+    if (m_btc_fee_hint_thread.joinable()) m_btc_fee_hint_thread.join();
+}
+
+void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated, int spin_at_request)
 {
     m_btc_fee_hint_inflight = false;
     m_btc_fee_hint = rate;
-    if (rate > 0) {
+    if (rate > 0 && m_btc_fee_recommended) {
         m_btc_fee_recommended->setText(estimated
             ? tr("Recommended: %1 sat/vB (the Bitcoin node's estimate)").arg(rate)
             : tr("Recommended: %1 sat/vB (minimum; Bitcoin gave no estimate)").arg(rate));
-        if (m_btc_fee_spin && m_btc_fee_spin->value() < rate) m_btc_fee_spin->setValue(rate);
+        // Raised to the estimate only if the person has not changed the rate
+        // since the question was asked.
+        if (m_btc_fee_spin && m_btc_fee_spin->value() == spin_at_request && m_btc_fee_spin->value() < rate) {
+            m_btc_fee_spin->setValue(rate);
+        }
     }
 }
 
