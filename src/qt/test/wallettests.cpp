@@ -29,6 +29,7 @@
 #include <qt/recentrequeststablemodel.h>
 #include <qt/receiverequestdialog.h>
 #include <qt/replacetxdialog.h>
+#include <qt/feeselectionwidget.h>
 #include <qt/guiutil.h>
 #include <qt/walletview.h>
 #include <qt/parentchaintxmodel.h>
@@ -36,17 +37,20 @@
 #include <chrono>
 #include <memory>
 #include <thread>
+#include <algorithm>
 #include <atomic>
 
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QPointer>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QLineEdit>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -193,6 +197,75 @@ void BumpFee(TransactionView& view, const uint256& txid, bool expectDisabled, st
 //! walletAdded, starts loading a second wallet and takes the lock while that
 //! one's announcement is under way. Nothing in the announcement may wait for the
 //! GUI thread then, or neither ever goes on (QTEST_FUNCTION_TIMEOUT ends it).
+//! A wallet unload (unloadwallet) reaches the controller as a queued removal.
+//! Close All Wallets can take the model out of the list, and delete it, before
+//! that removal arrives (here B's unload arrives just after Close All removed
+//! A, and Close All deletes B next). The late removal must then do nothing: no
+//! erase of a model that is not in the list, no second delete. A wallet loaded
+//! from elsewhere inside Close All's run stays loaded, with one model.
+void TestUnloadOvertakenByCloseAll(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle)
+{
+    auto controller = std::make_unique<WalletController>(clientModel, platformStyle, nullptr);
+    const auto create = [&node](const std::string& name) {
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        return node.walletLoader().createWallet(name, {}, wallet::WALLET_FLAG_BLANK_WALLET, error, warnings);
+    };
+    std::vector<WalletModel*> models;
+    std::vector<std::string> added_names, removed_names; // read while each model lives
+    QObject::connect(controller.get(), &WalletController::walletAdded, [&](WalletModel* model) {
+        models.push_back(model);
+        added_names.push_back(model->wallet().getWalletName());
+    });
+    std::unique_ptr<interfaces::Wallet> wallet_a = create("close_a");
+    std::unique_ptr<interfaces::Wallet> wallet_b = create("close_b");
+    QVERIFY(wallet_a && wallet_b);
+    QTRY_COMPARE(models.size(), size_t{2});
+    WalletModel* model_b = models[1];
+    QCOMPARE(model_b->wallet().getWalletName(), std::string{"close_b"});
+    int removed{0};
+    QObject::connect(controller.get(), &WalletController::walletRemoved, [&](WalletModel* model) {
+        ++removed;
+        removed_names.push_back(model->wallet().getWalletName());
+    });
+    bool overtaken{false};
+    std::thread rpc_loader;
+    const auto join_rpc_loader = qScopeGuard([&] { if (rpc_loader.joinable()) rpc_loader.join(); });
+    std::atomic<bool> c_created{false};
+    QObject::connect(controller.get(), &WalletController::walletRemoved, [&](WalletModel* removed_model) {
+        if (overtaken || removed_model == model_b) return;
+        // Close All has just removed A (opened first); B is still in its list.
+        // B's unload (an unloadwallet RPC) arrives now, queued.
+        Q_EMIT model_b->unload();
+        overtaken = true;
+        // And a load from elsewhere (an RPC createwallet), after Close All took
+        // its list: Close All does not close it, and it is tracked, with one
+        // model.
+        rpc_loader = std::thread([&] { c_created = create("close_c") != nullptr; });
+    });
+    QObject answer;
+    QTimer::singleShot(0, &answer, [] {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box) box->button(QMessageBox::Yes)->click();
+    });
+    controller->closeAllWallets(nullptr);
+    if (rpc_loader.joinable()) rpc_loader.join();
+    QVERIFY(overtaken);
+    QVERIFY(c_created);
+    QTRY_COMPARE(std::count(added_names.begin(), added_names.end(), std::string{"close_c"}), 1L);
+    QCOMPARE(std::count(removed_names.begin(), removed_names.end(), std::string{"close_c"}), 0L);
+    bool c_loaded{false};
+    for (auto& w : node.walletLoader().getWallets()) c_loaded |= w->getWalletName() == "close_c";
+    QVERIFY(c_loaded);
+    QCOMPARE(removed, 2);
+    QTest::qWait(200); // the queued removal of B, if it is still due, runs here
+    QCOMPARE(removed, 2);
+    controller.reset();
+    for (auto& w : node.walletLoader().getWallets()) {
+        if (w->getWalletName() == "close_c") w->remove();
+    }
+}
+
 void TestLoadWhileGuiTakesWalletsLock(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle)
 {
     std::atomic<bool> second_announced{false};
@@ -208,6 +281,11 @@ void TestLoadWhileGuiTakesWalletsLock(interfaces::Node& node, ClientModel& clien
         return node.walletLoader().createWallet(name, {}, wallet::WALLET_FLAG_BLANK_WALLET, error, warnings) != nullptr;
     };
     std::thread first_loader, second_loader;
+    // Joined on every way out, a failed check's early return included.
+    const auto join_loaders = qScopeGuard([&] {
+        if (first_loader.joinable()) first_loader.join();
+        if (second_loader.joinable()) second_loader.join();
+    });
     std::atomic<bool> first_created{false}, second_created{false};
     int added{0};
     bool took_lock{false};
@@ -399,7 +477,10 @@ void TestGUI(interfaces::Node& node)
 
     // The Send tab sizes the transaction a person is typing 400 ms after the
     // last change, through the wallet's model. A stop inside that delay deletes
-    // the model; the sizing must then read nothing of it.
+    // the model; the sizing must then read nothing of it. This fails only by
+    // faulting, so it means something only with freed memory overwritten
+    // (MALLOC_PERTURB_) or a sanitizer; the check below makes sure the sizing
+    // is due when the model goes.
     {
         auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
         SendCoinsDialog sizing_send(platformStyle.get());
@@ -408,8 +489,30 @@ void TestGUI(interfaces::Node& node)
         SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
         entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(PKHash())));
         entry->findChild<BitcoinAmountField*>("payAmount")->setValue(1 * COIN);
+        auto* size_timer = sizing_send.findChild<QTimer*>("sizeTimer");
+        QVERIFY(size_timer && size_timer->isActive());
         delete late_model;
         QTest::qWait(800);
+    }
+
+    // Three more of the Send tab's handlers can run while the tab outlives the
+    // wallet's model: a display-unit change (the options model outlives the
+    // wallet's), "use available balance" and a typed fee rate. Each must then
+    // read nothing of the model. Like the sizing case, this fails only by
+    // faulting, so it means something only with freed memory overwritten
+    // (MALLOC_PERTURB_) or a sanitizer.
+    {
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        SendCoinsDialog handlers_send(platformStyle.get());
+        handlers_send.setModel(late_model);
+        QVBoxLayout* entries = handlers_send.findChild<QVBoxLayout*>("entries");
+        SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+        auto* fee_widget = handlers_send.findChild<FeeSelectionWidget*>();
+        QVERIFY(fee_widget);
+        delete late_model;
+        QVERIFY(QMetaObject::invokeMethod(&handlers_send, "updateDisplayUnit", Qt::DirectConnection));
+        Q_EMIT entry->useAvailableBalance(entry);
+        Q_EMIT fee_widget->feeRateEdited(1000);
     }
 
     // For a person, the new row is scrolled into view, as it was.
@@ -612,6 +715,7 @@ void TestGUI(interfaces::Node& node)
     QCOMPARE(walletModel.wallet().getAddressReceiveRequests().size(), size_t{0});
 
     TestLoadWhileGuiTakesWalletsLock(node, clientModel, platformStyle.get());
+    TestUnloadOvertakenByCloseAll(node, clientModel, platformStyle.get());
 }
 
 } // namespace
