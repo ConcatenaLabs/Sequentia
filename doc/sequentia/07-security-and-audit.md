@@ -11,9 +11,11 @@ and tokenomics; the stake registry and unbonding; and the fee market, RPC and
 DoS surface. No reviewer of that first round found a way to steal funds, mint
 SEQ beyond the 400M cap, or force a permanent consensus split. The October 2026
 audit (below) did find ways to take a staker's weight and a producer's rewards,
-and to halt or split the chain; their fixes are listed there. Block **validation** is fully
-decentralized: every node independently verifies the VRF proofs, committee
-eligibility, the aggregate signature, the anchor, and the finality gate.
+and to halt or split the chain; their fixes are listed there. Every node
+validates every block itself: it verifies the VRF proofs, committee
+eligibility, the aggregate signature and the finality gate, and checks the
+block's Bitcoin anchor against the Bitcoin node it is configured to use (its
+own, or on the public testnet by default a shared one).
 
 ## 1. Audit findings and their disposition
 
