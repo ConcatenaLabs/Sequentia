@@ -924,6 +924,8 @@ int64_t PosProducer::Step()
                 for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
                     it = it->first.first >= next_height ? m_stale_proposals.erase(it) : std::next(it);
                 }
+                if (m_disk_proposal_checked_height >= next_height) m_disk_proposal_checked_height = 0;
+                if (m_disk_proposal_logged_height >= next_height) m_disk_proposal_logged_height = 0;
                 ResetRound();
             }
             m_last_tip = tip_hash;
@@ -1176,6 +1178,7 @@ int64_t PosProducer::Step()
         const int64_t propose_now_ms = GetTimeMillis();
         if (propose_now_ms >= propose_ms && connected) {
             bool start;
+            bool check_disk_proposal = false;
             int proposed_before;
             {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
@@ -1184,6 +1187,46 @@ int64_t PosProducer::Step()
                 // the round-robin leader order — is complete and common to all.
                 proposed_before = m_proposed_height;
                 start = (m_proposed_height < height);
+                check_disk_proposal = start && (m_disk_proposal_checked_height < height);
+            }
+            if (check_disk_proposal) {
+                std::set<CPubKey> own_pubs;
+                for (const CKey& k : keys) own_pubs.insert(k.GetPubKey());
+                const std::optional<PosPriorProposal> prior =
+                    PosSigningPriorProposalAt(height, tip->GetBlockHash(), own_pubs);
+                const int64_t sched_now_ms = GetTimeMillis() + m_debug_round_skew_ms;
+                std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                if (m_disk_proposal_checked_height < height) {
+                    const int64_t prior_origin_ms = prior ? (prior->time + 1) * 1000 : 0;
+                    const int64_t prior_exhausted_ms =
+                        prior_origin_ms + WindowMs() + (int64_t)RoundsPerCollection() * RoundMs();
+                    if (!prior || prior->standing == PosAnchorStanding::GONE || sched_now_ms >= prior_exhausted_ms) {
+                        m_disk_proposal_checked_height = height;
+                        m_holding_disk_proposal = false;
+                    } else if (prior->standing == PosAnchorStanding::UNDECIDED) {
+                        start = false;
+                        if (m_proposal_refused_height != height) {
+                            m_proposal_refused_height = height;
+                            LogPrintf("PoS gossip: not proposing at height %d: waiting for parent chain verdict on prior proposal %s\n",
+                                      height, prior->block_hash.GetHex());
+                        }
+                    } else {
+                        m_disk_proposal_checked_height = height;
+                        m_proposed_height = height;
+                        m_holding_disk_proposal = true;
+                        if (m_round_height < height) {
+                            ++m_collection_seq;
+                            m_round_height = height;
+                            m_empty_origin_ms = prior_origin_ms;
+                        }
+                        start = false;
+                        if (m_disk_proposal_logged_height != height) {
+                            m_disk_proposal_logged_height = height;
+                            LogPrintf("PoS gossip: keeping prior proposal %s from signing record at height %d until collection ends\n",
+                                      prior->block_hash.GetHex(), height);
+                        }
+                    }
+                }
             }
             if (start) {
                 // The signing check, before the block is built: a proposal waits
@@ -1582,6 +1625,8 @@ std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
     // gate what we SIGN, and RecordCandidate re-clears the per-height
     // exclusions when the re-seeded round arrives.
     m_proposed_height = 0;
+    m_holding_disk_proposal = false;
+    m_disk_proposal_logged_height = 0;
     // The share-lock outlives the restart: a block we share-signed here may
     // still certify, and every re-proposal is a rival of it. Start its grace
     // now rather than at our first wish to sign in the re-seeded round. Left
@@ -1870,6 +1915,8 @@ void PosProducer::ResetRound()
     ++m_collection_seq;
     m_round_height = 0;
     m_proposed_height = 0;
+    m_holding_disk_proposal = false;
+    m_disk_proposal_logged_height = 0;
     m_propose_at_height = 0;
     m_candidates.clear();
     m_empty_origin_ms.reset();
@@ -2069,6 +2116,11 @@ int64_t PosProducer::DriveRound()
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         if (parent_tip != m_parent_tip_seen) {
             m_parent_tip_seen = parent_tip;
+            if (m_holding_disk_proposal && m_proposed_height == height) {
+                m_holding_disk_proposal = false;
+                m_disk_proposal_checked_height = 0;
+                m_proposed_height = 0;
+            }
             if (!m_anchor_deferred.empty()) {
                 LogPrint(BCLog::VALIDATION, "PoS gossip: parent chain now at %d; retrying %u proposal(s) with an anchor not yet verifiable\n",
                          parent_tip, (unsigned)m_anchor_deferred.size());

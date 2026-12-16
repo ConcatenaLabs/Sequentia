@@ -84,6 +84,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -334,6 +335,19 @@ bool PosSigningSignedAt(int height);
  *  member can sign there only a block on another Bitcoin branch, so a leader
  *  in that position anchors its rebuild at the best tip. */
 bool PosSigningLostAnchorAt(int height);
+
+/** A proposal recorded in `possigned.dat` before this run at `height` building
+ *  on `parent_hash` by one of `signers`, together with its Bitcoin anchor's
+ *  standing now. Used by a restarted producer so it does not build and flood a
+ *  conflicting proposal into a still-active collection while its earlier
+ *  proposal's anchor stands. */
+struct PosPriorProposal {
+    uint256 block_hash;
+    int64_t time{0};
+    PosAnchorStanding standing{PosAnchorStanding::STANDS};
+};
+std::optional<PosPriorProposal> PosSigningPriorProposalAt(int height, const uint256& parent_hash,
+                                                          const std::set<CPubKey>& signers);
 
 /** A gossip collection restarted at `height`: the grace of every block that
  *  binds there starts again now on the monotonic steady clock, so that every

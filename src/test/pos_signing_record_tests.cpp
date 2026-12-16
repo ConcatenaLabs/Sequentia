@@ -1406,4 +1406,49 @@ BOOST_AUTO_TEST_CASE(share_lock_grace_uses_monotonic_steady_clock)
     PosSigningRecordResetForTesting();
 }
 
+BOOST_AUTO_TEST_CASE(prior_proposal_from_disk_tracks_anchor_standing)
+{
+    AnchoredChain anchored;
+    Fresh();
+    CKey key_a, key_b;
+    key_a.MakeNewKey(true);
+    key_b.MakeNewKey(true);
+    const uint256 tip_hash = Hash32(0xef);
+
+    PosSigningEntry prop = Anchored(PosSignKind::PROPOSAL, 250, 0x51, 0xe1, 1600);
+    prop.parent_hash = tip_hash;
+    prop.time = 1700001234;
+    prop.signers = {key_a.GetPubKey()};
+    BOOST_CHECK(PosSigningRecordAppend(prop));
+
+    // In-memory entries from the current run are not reported as prior-run disk proposals.
+    BOOST_CHECK(!PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()}).has_value());
+
+    std::string error;
+    BOOST_REQUIRE(Reload(error));
+
+    // After restart, matching height, parent_hash, and signer reports the prior proposal and its anchor standing.
+    BOOST_CHECK(!PosSigningPriorProposalAt(250, Hash32(0xee), {key_a.GetPubKey()}).has_value());
+    BOOST_CHECK(!PosSigningPriorProposalAt(250, tip_hash, {key_b.GetPubKey()}).has_value());
+
+    auto standing = PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()});
+    BOOST_REQUIRE(standing.has_value());
+    BOOST_CHECK(standing->block_hash == prop.block_hash);
+    BOOST_CHECK_EQUAL(standing->time, 1700001234);
+    BOOST_CHECK(standing->standing == PosAnchorStanding::STANDS);
+
+    g_verdicts[Hash32(0xe1)] = PosAnchorStanding::UNDECIDED;
+    standing = PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()});
+    BOOST_REQUIRE(standing.has_value());
+    BOOST_CHECK(standing->standing == PosAnchorStanding::UNDECIDED);
+
+    g_verdicts[Hash32(0xe1)] = PosAnchorStanding::GONE;
+    standing = PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()});
+    BOOST_REQUIRE(standing.has_value());
+    BOOST_CHECK(standing->standing == PosAnchorStanding::GONE);
+
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

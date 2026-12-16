@@ -698,6 +698,66 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         finally:
             gate.close()
 
+    def run_restarted_member_mid_collection_case(self):
+        """A member restarted mid-collection after flooding a proposal must NOT flood
+        a conflicting proposal on the same standing Bitcoin history (0 equivocation exclusions),
+        and must still legitimately re-propose once RestartCollection runs."""
+        self.advance_height_with_two_members()
+        m1, m2 = self.nodes[1], self.nodes[2]
+        h = m1.getblockcount() + 1
+
+        pos1 = os.path.getsize(m1.debug_log_path)
+        pos2 = os.path.getsize(m2.debug_log_path)
+        prop_re = re.compile(rf"PoS gossip: proposing block ([0-9a-f]{{64}}) at height {h}\b")
+        signed_re = re.compile(rf"PoS gossip: signed ([0-9a-f]{{64}}) at height {h}\b")
+
+        # Wait until M2 floods its proposal at `h` and M1 signs round 0 (inside the 16.25s collection).
+        self.wait_until(
+            lambda: prop_re.search(self.log_since(2, pos2)) is not None
+            and signed_re.search(self.log_since(1, pos1)) is not None,
+            timeout=SPACING_S + 20,
+        )
+        p_first = prop_re.search(self.log_since(2, pos2)).group(1)
+
+        # Restart M2 immediately mid-collection and reconnect to M1.
+        self.restart_node(2, extra_args=self.member_args(2))
+        pos2_restarted = os.path.getsize(m2.debug_log_path)
+        self.connect_nodes(1, 2)
+
+        # Hold for 3.5s (still well inside the 16.25s collection): M2 must not flood a conflicting
+        # proposal and M1 must NEVER exclude M2 for equivocation.
+        time.sleep(3.5)
+        txt1_mid = self.log_since(1, pos1)
+        exclusions_mid = [
+            ln for ln in txt1_mid.splitlines() if "equivocated at height" in ln or "excluding its leader" in ln
+        ]
+        assert not exclusions_mid, (
+            f"Restarted member 2 flooded a conflicting proposal mid-collection and was excluded: {exclusions_mid}"
+        )
+
+        # Once the collection runs out (RestartCollection), M2 legitimately re-proposes a fresh
+        # block at `h` in the next collection without any equivocation conviction on M1.
+        collection_s = (WINDOW_MS + CAP * ROUND_MS) / 1000.0
+        self.wait_until(
+            lambda: prop_re.search(self.log_since(2, pos2_restarted)) is not None,
+            timeout=collection_s + 15,
+        )
+        p_after_restart_collection = prop_re.search(self.log_since(2, pos2_restarted)).group(1)
+        assert p_after_restart_collection != p_first
+        time.sleep(1.0)
+        txt1_end = self.log_since(1, pos1)
+        exclusions_end = [
+            ln for ln in txt1_end.splitlines() if "equivocated at height" in ln or "excluding its leader" in ln
+        ]
+        assert not exclusions_end, (
+            f"Post-RestartCollection re-proposal from restarted member 2 was excluded: {exclusions_end}"
+        )
+        self.log.info(
+            "Case restarted_member_mid_collection held %s mid-collection and re-proposed %s after RestartCollection with 0 exclusions",
+            p_first[:12],
+            p_after_restart_collection[:12],
+        )
+
     def run_test(self):
         m1 = self.nodes[1]
         self.wait_until(
@@ -715,6 +775,7 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         self.run_unreachable_parent_no_exclusion_case()
         self.run_fresh_proposal_not_wiped_during_stale_rpc_case()
         self.run_stale_proposal_rpc_cap_case()
+        self.run_restarted_member_mid_collection_case()
 
 
 if __name__ == "__main__":

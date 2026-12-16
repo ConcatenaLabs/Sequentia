@@ -41,6 +41,7 @@ struct Stored {
     PosSigningEntry entry;
     uint64_t bytes{0};
     bool dropped{false};
+    bool from_disk{false};
 };
 
 //! A block that may bind its height in the signing check: one per block hash.
@@ -1003,6 +1004,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         Stored st;
         st.entry = std::move(e);
         st.bytes = 12 + len;
+        st.from_disk = true;
         g_file_bytes += st.bytes;
         g_entries.push_back(std::move(st));
         pos += 12 + (size_t)len;
@@ -1354,6 +1356,45 @@ bool PosSigningLostAnchorAt(int height)
         if (!v.ignored && v.anchor == PosAnchorStanding::GONE) return true;
     }
     return false;
+}
+
+std::optional<PosPriorProposal> PosSigningPriorProposalAt(int height, const uint256& parent_hash,
+                                                          const std::set<CPubKey>& signers)
+{
+    PosAnchorJudge judge;
+    std::optional<PosSigningEntry> found;
+    {
+        LOCK(g_mutex);
+        judge = g_judge;
+        for (const Stored& s : g_entries) {
+            if (s.dropped || !s.from_disk) continue;
+            const PosSigningEntry& e = s.entry;
+            if (e.kind != (uint8_t)PosSignKind::PROPOSAL || e.height != height || e.parent_hash != parent_hash) {
+                continue;
+            }
+            if (!signers.empty()) {
+                bool ours = false;
+                for (const CPubKey& pk : e.signers) {
+                    if (signers.count(pk)) {
+                        ours = true;
+                        break;
+                    }
+                }
+                if (!ours) continue;
+            }
+            if (!found || e.time >= found->time) found = e;
+        }
+    }
+    if (!found) return std::nullopt;
+    PosPriorProposal out;
+    out.block_hash = found->block_hash;
+    out.time = found->time;
+    out.standing = PosAnchorStanding::STANDS;
+    if (g_con_bitcoin_anchor && !found->anchor_hash.IsNull() && judge) {
+        const auto ans = judge({{found->anchor_height, found->anchor_hash}});
+        out.standing = (ans && ans->size() == 1) ? (*ans)[0] : PosAnchorStanding::UNDECIDED;
+    }
+    return out;
 }
 
 std::vector<uint256> PosSigningRestartGrace(int height, int64_t steady_ms)

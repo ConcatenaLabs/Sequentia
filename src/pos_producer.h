@@ -450,6 +450,9 @@ private:
     int m_refusal_logged_height{0};                    //!< the last refusal by the signing check logged in
     int m_refusal_logged_round{-1};                    //!< DriveRound: at most one line per height and round
     int m_proposed_height{0};                          //!< height we have already proposed our own block at
+    int m_disk_proposal_checked_height{0};             //!< highest height whose prior recorded proposal from disk was settled
+    int m_disk_proposal_logged_height{0};              //!< height whose kept prior disk proposal was logged
+    bool m_holding_disk_proposal{false};               //!< true while m_proposed_height is held by a prior recorded proposal
     int m_proposal_refused_height{-1};                 //!< height whose proposal refusal by the signing check was logged
     int m_propose_at_height{0};                        //!< height m_propose_at_ms is for
     //! The tip this producer last scheduled from, and when it first saw it
