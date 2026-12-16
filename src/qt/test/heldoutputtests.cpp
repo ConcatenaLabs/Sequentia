@@ -79,3 +79,76 @@ void HeldOutputTests::heldOutputsServeTheirOwnBuildOnly()
     wallet->m_building_step = 0;
     wallet->m_held_transactions.clear();
 }
+
+void HeldOutputTests::holdRefusesLockedInputAndDuplicateTxid()
+{
+    TestingSetup test;
+    const std::shared_ptr<CWallet> wallet = std::make_shared<CWallet>(test.m_node.chain.get(), "", gArgs, CreateMockWalletDatabase());
+    wallet->LoadWallet();
+    LOCK(wallet->cs_wallet);
+
+    const COutPoint op0(uint256::ONE, 0);
+    const COutPoint op1(uint256::ONE, 1);
+    const CAsset& asset = Params().GetConsensus().pegged_asset;
+
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(op0);
+    mtx.vin.emplace_back(op1);
+    mtx.vout.emplace_back(CTxOut(asset, 50000, CScript() << OP_TRUE));
+    const CTransactionRef tx = MakeTransactionRef(mtx);
+
+    // Pre-existing lock on op1: HoldTransactionInBuild must refuse cleanly,
+    // unlock op0 that it tentatively locked, preserve op1's pre-existing lock,
+    // and store nothing in m_held_transactions.
+    wallet->LockCoin(op1);
+    std::string error;
+    QVERIFY(!wallet::HoldTransactionInBuild(*wallet, tx, /*step=*/1, /*position=*/0,
+                                            CWallet::HeldTransaction::Send::BROADCAST, {}, nullptr, error));
+    QVERIFY(!error.empty());
+    QVERIFY(!wallet->IsLockedCoin(op0.hash, op0.n));
+    QVERIFY(wallet->IsLockedCoin(op1.hash, op1.n));
+    QCOMPARE(wallet->m_held_transactions.count(tx->GetHash()), size_t{0});
+
+    // Once op1 is unlocked, holding succeeds and locks both inputs.
+    wallet->UnlockCoin(op1);
+    error.clear();
+    QVERIFY(wallet::HoldTransactionInBuild(*wallet, tx, /*step=*/1, /*position=*/0,
+                                           CWallet::HeldTransaction::Send::BROADCAST, {}, nullptr, error));
+    QVERIFY(wallet->IsLockedCoin(op0.hash, op0.n));
+    QVERIFY(wallet->IsLockedCoin(op1.hash, op1.n));
+    QCOMPARE(wallet->m_held_transactions.count(tx->GetHash()), size_t{1});
+    QCOMPARE(wallet->m_held_transactions.at(tx->GetHash()).step, uint64_t{1});
+    QCOMPARE(wallet->m_held_transactions.at(tx->GetHash()).locked.size(), size_t{2});
+
+    // Holding the same txid again must be refused without overwriting step 1's lock ownership.
+    error.clear();
+    QVERIFY(!wallet::HoldTransactionInBuild(*wallet, tx, /*step=*/2, /*position=*/0,
+                                            CWallet::HeldTransaction::Send::BROADCAST, {}, nullptr, error));
+    QVERIFY(!error.empty());
+    QCOMPARE(wallet->m_held_transactions.at(tx->GetHash()).step, uint64_t{1});
+    QCOMPARE(wallet->m_held_transactions.at(tx->GetHash()).locked.size(), size_t{2});
+    QVERIFY(wallet->IsLockedCoin(op0.hash, op0.n));
+    QVERIFY(wallet->IsLockedCoin(op1.hash, op1.n));
+
+    for (const COutPoint& op : wallet->m_held_transactions.at(tx->GetHash()).locked) {
+        wallet->UnlockCoin(op);
+    }
+    wallet->m_held_transactions.clear();
+    QVERIFY(!wallet->IsLockedCoin(op0.hash, op0.n));
+    QVERIFY(!wallet->IsLockedCoin(op1.hash, op1.n));
+}
+
+void HeldOutputTests::sendbuiltRefusalKindMatchesExpiredPrefix()
+{
+    QCOMPARE(wallet::SendbuiltRefusalKind("bad-record-auth-expired"), std::string("statement-expired"));
+    QCOMPARE(wallet::SendbuiltRefusalKind(
+                 "bad-record-auth-expired: its stake statement has expired, so it cannot be mined"),
+             std::string("statement-expired"));
+    QCOMPARE(wallet::SendbuiltRefusalKind("bad-stake-bls-auth-expired"), std::string("statement-expired"));
+    QCOMPARE(wallet::SendbuiltRefusalKind(
+                 "bad-stake-bls-auth-expired: its stake statement has expired, so it cannot be mined"),
+             std::string("statement-expired"));
+    QCOMPARE(wallet::SendbuiltRefusalKind("bad-txns-inputs-missingorspent"), std::string("coin-spent"));
+    QCOMPARE(wallet::SendbuiltRefusalKind("min relay fee not met"), std::string("fee-rules"));
+    QCOMPARE(wallet::SendbuiltRefusalKind("some-other-reason"), std::string());
+}

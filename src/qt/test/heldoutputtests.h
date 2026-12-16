@@ -17,6 +17,8 @@ class HeldOutputTests : public QObject
 
 private Q_SLOTS:
     void heldOutputsServeTheirOwnBuildOnly();
+    void holdRefusesLockedInputAndDuplicateTxid();
+    void sendbuiltRefusalKindMatchesExpiredPrefix();
 };
 
 #endif // BITCOIN_QT_TEST_HELDOUTPUTTESTS_H

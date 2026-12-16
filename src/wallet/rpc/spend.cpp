@@ -128,12 +128,17 @@ static const std::string SENDBUILT_KIND_EXPIRED{"statement-expired"};
 static const std::string SENDBUILT_KIND_COIN{"coin-spent"};
 static const std::string SENDBUILT_KIND_FEE{"fee-rules"};
 
-//! The kind of the node's own refusal, from its reject reason compared exactly
-//! against the reasons validation gives; any other reason has no kind.
-static std::string SendbuiltRefusalKind(const std::string& reason)
+//! The kind of the node's own refusal, from its reject reason compared against
+//! the reasons validation gives; any other reason has no kind.
+std::string SendbuiltRefusalKind(const std::string& reason)
 {
-    // A statement past its expiry height.
-    static const std::set<std::string> expired{"bad-record-auth-expired", "bad-stake-bls-auth-expired"};
+    // A statement past its expiry height. checkMempoolAccept appends an
+    // explanatory sentence after these two reasons, so match them by prefix
+    // as well as exact equality.
+    if (reason == "bad-record-auth-expired" || reason.rfind("bad-record-auth-expired", 0) == 0 ||
+        reason == "bad-stake-bls-auth-expired" || reason.rfind("bad-stake-bls-auth-expired", 0) == 0) {
+        return SENDBUILT_KIND_EXPIRED;
+    }
     // An input missing, or spent by another transaction.
     static const std::set<std::string> coin{"bad-txns-inputs-missingorspent", "txn-mempool-conflict",
                                             "bad-txns-spends-conflicting-tx"};
@@ -141,7 +146,6 @@ static std::string SendbuiltRefusalKind(const std::string& reason)
     // rate configured for its asset can express.
     static const std::set<std::string> fee{"min relay fee not met", "mempool min fee not met", "insufficient fee",
                                            "fee-value-out-of-range"};
-    if (expired.count(reason)) return SENDBUILT_KIND_EXPIRED;
     if (coin.count(reason)) return SENDBUILT_KIND_COIN;
     if (fee.count(reason)) return SENDBUILT_KIND_FEE;
     return {};
@@ -185,19 +189,13 @@ static void ReleaseHeld(CWallet& wallet, const uint256& txid) EXCLUSIVE_LOCKS_RE
     wallet.m_held_transactions.erase(it);
 }
 
-//! Inside buildonly: hold `tx` instead of sending it, lock the coins it spends,
-//! and return true. Otherwise return false and do nothing. The node judges it
-//! now, as it would when sent, unless it spends a transaction held before it,
-//! which the node can judge only once that one is in its mempool (sendbuilt).
-static bool HoldIfBuilding(CWallet& wallet, const CTransactionRef& tx, CWallet::HeldTransaction::Send send,
-                           mapValue_t map_value, const BlindDetails* blind_details)
+bool HoldTransactionInBuild(CWallet& wallet, const CTransactionRef& tx, uint64_t step, size_t position,
+                            CWallet::HeldTransaction::Send send, mapValue_t map_value,
+                            const BlindDetails* blind_details, std::string& error)
 {
-    if (!Building(wallet)) return false;
-    LOCK(wallet.cs_wallet);
-    if (!SpendsHeld(wallet, *tx)) {
-        if (const auto refusal = wallet.chain().checkMempoolAccept(tx)) {
-            throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this transaction (%s); nothing was built", refusal->reason));
-        }
+    if (wallet.m_held_transactions.count(tx->GetHash())) {
+        error = "This transaction is already held by another pending build";
+        return false;
     }
     CWallet::HeldTransaction held;
     held.tx = tx;
@@ -207,13 +205,42 @@ static bool HoldIfBuilding(CWallet& wallet, const CTransactionRef& tx, CWallet::
     held.map_value = std::move(map_value);
     if (blind_details) held.blind_details = std::make_shared<BlindDetails>(*blind_details);
     for (const CTxIn& in : tx->vin) {
-        if (wallet.IsLockedCoin(in.prevout.hash, in.prevout.n)) continue;
+        if (wallet.IsLockedCoin(in.prevout.hash, in.prevout.n)) {
+            for (const COutPoint& op : held.locked) wallet.UnlockCoin(op);
+            error = "An input is already locked by another pending transaction";
+            return false;
+        }
         wallet.LockCoin(in.prevout);
         held.locked.push_back(in.prevout);
     }
-    held.step = g_build_capture->step;
-    held.position = g_build_capture->held.size();
+    held.step = step;
+    held.position = position;
     wallet.m_held_transactions[tx->GetHash()] = std::move(held);
+    return true;
+}
+
+//! Inside buildonly: hold `tx` instead of sending it, lock the coins it spends,
+//! and return true. Otherwise return false and do nothing. The node judges it
+//! now, as it would when sent, unless it spends a transaction held before it,
+//! which the node can judge only once that one is in its mempool (sendbuilt).
+static bool HoldIfBuilding(CWallet& wallet, const CTransactionRef& tx, CWallet::HeldTransaction::Send send,
+                           mapValue_t map_value, const BlindDetails* blind_details)
+{
+    if (!Building(wallet)) return false;
+    LOCK(wallet.cs_wallet);
+    if (wallet.m_held_transactions.count(tx->GetHash())) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "This transaction is already held by another pending build");
+    }
+    if (!SpendsHeld(wallet, *tx)) {
+        if (const auto refusal = wallet.chain().checkMempoolAccept(tx)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this transaction (%s); nothing was built", refusal->reason));
+        }
+    }
+    std::string error;
+    if (!HoldTransactionInBuild(wallet, tx, g_build_capture->step, g_build_capture->held.size(),
+                                send, std::move(map_value), blind_details, error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, error);
+    }
     g_build_capture->held.push_back(tx->GetHash());
     return true;
 }
@@ -783,7 +810,7 @@ bool GetStakerKey(const CWallet& wallet, const CPubKey& pubkey, CKey& key_out)
 //! wallet toward one of our keys is out of scope (finding it would take a full
 //! UTXO-set scan). Maturity is judged against the current tip: the spend would
 //! land in block tip+1.
-std::vector<StakeUtxo> FindWalletStakeUtxos(CWallet& wallet, const std::optional<CPubKey>& only_pubkey) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+std::vector<StakeUtxo> FindWalletStakeUtxos(CWallet& wallet, const std::optional<CPubKey>& only_pubkey, bool include_locked = false) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     // Who spends what, so a staking output that is already spent can be told
     // apart: spent by a CONFIRMED transaction means the stake is gone, spent by
@@ -822,6 +849,7 @@ std::vector<StakeUtxo> FindWalletStakeUtxos(CWallet& wallet, const std::optional
             if (!WalletControlsStakerKey(wallet, parsed->pubkey)) continue;
             StakeUtxo s;
             s.outpoint = COutPoint(wtxid, n);
+            if (!include_locked && wallet.IsLockedCoin(wtxid, n)) continue;
             if (wallet.IsSpent(wtxid, n)) {
                 // Report it only while the spend is still pending, so the caller
                 // can say "a withdrawal is on its way" instead of contradicting
@@ -1170,7 +1198,7 @@ RPCHelpMan liststakeutxos()
     pwallet->chain().findBlock(pwallet->GetLastBlockHash(), interfaces::FoundBlock().time(tip_time));
 
     UniValue result(UniValue::VARR);
-    for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, only)) {
+    for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, only, /*include_locked=*/true)) {
         UniValue o(UniValue::VOBJ);
         o.pushKV("txid", s.outpoint.hash.GetHex());
         o.pushKV("vout", (int64_t)s.outpoint.n);
@@ -1304,6 +1332,9 @@ RPCHelpMan withdrawstake()
     // 1) The wallet's live staking outputs, split by maturity.
     std::vector<StakeUtxo> stakes = FindWalletStakeUtxos(*pwallet, only);
     if (stakes.empty()) {
+        if (!FindWalletStakeUtxos(*pwallet, only, /*include_locked=*/true).empty()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "all matching staking outputs are locked by another pending transaction");
+        }
         throw JSONRPCError(RPC_WALLET_ERROR, only
             ? strprintf("this wallet has no staking outputs for key %s", HexStr(*only))
             : std::string("this wallet has no staking outputs (see registerstake)"));
@@ -1705,7 +1736,7 @@ int UnbondSpendPoint(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_w
                                 : wallet.GetLastBlockHeight() + 1;
 }
 
-std::vector<UnbondUtxo> FindWalletUnbondUtxos(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+std::vector<UnbondUtxo> FindWalletUnbondUtxos(const CWallet& wallet, bool include_locked = false) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     const int depth = Params().GetConsensus().pos_unbond_anchor_depth;
     const int spend_point = UnbondSpendPoint(wallet);
@@ -1715,6 +1746,7 @@ std::vector<UnbondUtxo> FindWalletUnbondUtxos(const CWallet& wallet) EXCLUSIVE_L
             const CTxOut& out = wtx.tx->vout[n];
             auto pk = ParseUnbondScript(out.scriptPubKey);
             if (!pk || wallet.IsSpent(txid, n) || !WalletControlsStakerKey(wallet, *pk)) continue;
+            if (!include_locked && wallet.IsLockedCoin(txid, n)) continue;
             UnbondUtxo u;
             u.op = COutPoint(txid, n);
             u.out = out;
@@ -1787,7 +1819,12 @@ RPCHelpMan claimunbonded()
         if (u.unlock_at >= 0 && (soonest < 0 || u.unlock_at < soonest)) soonest = u.unlock_at;
     }
     if (mature.empty()) {
-        if (waiting == 0) throw JSONRPCError(RPC_WALLET_ERROR, "this wallet has no unbonding outputs (see withdrawstake)");
+        if (waiting == 0) {
+            if (!FindWalletUnbondUtxos(*pwallet, /*include_locked=*/true).empty()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "all unbonding outputs are locked by another pending transaction");
+            }
+            throw JSONRPCError(RPC_WALLET_ERROR, "this wallet has no unbonding outputs (see withdrawstake)");
+        }
         throw JSONRPCError(RPC_WALLET_ERROR, soonest >= 0
             ? strprintf("%d unbonding output(s) not claimable yet; the soonest unlocks at %s height %d (now %d)",
                         waiting, g_con_bitcoin_anchor ? "parent-chain" : "block", soonest, spend_anchor)
@@ -1907,7 +1944,7 @@ RPCHelpMan listunbonding()
     const int spend_point = UnbondSpendPoint(*pwallet);
     UniValue outputs(UniValue::VARR);
     CAmount total = 0, claimable = 0;
-    for (const UnbondUtxo& u : FindWalletUnbondUtxos(*pwallet)) {
+    for (const UnbondUtxo& u : FindWalletUnbondUtxos(*pwallet, /*include_locked=*/true)) {
         const CAmount amt = u.out.nValue.GetAmount();
         total += amt;
         if (u.claimable) claimable += amt;
@@ -2288,7 +2325,7 @@ RPCHelpMan startstaking()
             // a stake still in the mempool is exactly the one the operator just
             // made and wants producing the moment it confirms.
             std::set<CPubKey> seen;
-            for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, std::nullopt)) {
+            for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, std::nullopt, /*include_locked=*/true)) {
                 if (!s.withdrawing && seen.insert(s.parsed.pubkey).second) pubkeys.push_back(s.parsed.pubkey);
             }
             if (pubkeys.empty()) throw JSONRPCError(RPC_WALLET_ERROR, "This wallet has no registered stake to produce with (see registerstake)");
@@ -2387,7 +2424,7 @@ struct DelegationUtxo {
     uint256 spender;          //!< that reclaim or rotation, when spending
 };
 
-std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std::optional<CPubKey>& only_controller) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std::optional<CPubKey>& only_controller, bool include_locked = false) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     // Which wallet transaction, if any, still spends an outpoint. Conflicted
     // and abandoned spenders are dead and must not count -- the same reasoning
@@ -2417,6 +2454,7 @@ std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std
             if (!WalletControlsStakerKey(wallet, parsed->first)) continue;
             DelegationUtxo d;
             d.outpoint = COutPoint(wtxid, n);
+            if (!include_locked && wallet.IsLockedCoin(wtxid, n)) continue;
             if (wallet.IsSpent(wtxid, n)) {
                 const CWalletTx* sp = live_spender(d.outpoint);
                 if (!sp) continue;
@@ -2633,7 +2671,7 @@ CTransactionRef SpendDelegationRecords(CWallet& wallet, const std::vector<Delega
 std::vector<CPubKey> WalletStakerKeys(CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     std::set<CPubKey> keys;
-    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt)) {
+    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt, /*include_locked=*/true)) {
         if (!s.withdrawing) keys.insert(s.parsed.pubkey);
     }
     return std::vector<CPubKey>(keys.begin(), keys.end());
@@ -2781,6 +2819,15 @@ RPCHelpMan delegatestake()
                 d.spender.GetHex(), HexStr(controller), d.spender.GetHex()));
         }
         live_record = &d;
+    }
+    if (!live_record) {
+        for (const DelegationUtxo& d : FindWalletDelegationUtxos(*pwallet, controller, /*include_locked=*/true)) {
+            if (pwallet->IsLockedCoin(d.outpoint.hash, d.outpoint.n)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+                    "the delegation record for controller %s is locked by another pending transaction",
+                    HexStr(controller)));
+            }
+        }
     }
     if (!live_record && registry.HasDelegation(controller)) {
         throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
@@ -2966,6 +3013,9 @@ RPCHelpMan undelegatestake()
             throw JSONRPCError(RPC_WALLET_ERROR,
                 "the delegation is still waiting to confirm; it is not in force yet, and can be reclaimed "
                 "once it is");
+        }
+        if (!FindWalletDelegationUtxos(*pwallet, only, /*include_locked=*/true).empty()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "the matching delegation record is locked by another pending transaction");
         }
         throw JSONRPCError(RPC_WALLET_ERROR, only
             ? strprintf("this wallet holds no delegation for controller %s", HexStr(*only))
@@ -4545,7 +4595,7 @@ RPCHelpMan listdelegations()
     // with, and one it holds a delegation record for (which may have no stake
     // registered against it yet).
     std::map<CPubKey, const DelegationUtxo*> records;
-    const std::vector<DelegationUtxo> record_list = FindWalletDelegationUtxos(*pwallet, only);
+    const std::vector<DelegationUtxo> record_list = FindWalletDelegationUtxos(*pwallet, only, /*include_locked=*/true);
     for (const DelegationUtxo& d : record_list) records[d.controller] = &d;
 
     std::set<CPubKey> controllers;
@@ -4694,10 +4744,10 @@ std::vector<StakingReward> FindWalletStakingRewards(CWallet& wallet, bool includ
     };
     for (const auto& e : registry.ControllerWeights()) consider(e.first);
     for (const auto& e : registry.Weights()) consider(e.first);
-    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt)) {
+    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt, /*include_locked=*/true)) {
         staking_scripts.emplace(PosLeaderFeeScript(s.parsed.pubkey), s.parsed.pubkey);
     }
-    for (const DelegationUtxo& d : FindWalletDelegationUtxos(wallet, std::nullopt)) {
+    for (const DelegationUtxo& d : FindWalletDelegationUtxos(wallet, std::nullopt, /*include_locked=*/true)) {
         staking_scripts.emplace(PosLeaderFeeScript(d.controller), d.controller);
     }
 

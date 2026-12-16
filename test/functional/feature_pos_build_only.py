@@ -263,6 +263,13 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         k2 = w.getaddressinfo(w.getnewaddress())["pubkey"]
         w.registerstake(k2, 100)
         self.mine(UNBONDING + 1)
+        # Held withdrawal locks its staking output: read-only listing still shows it,
+        # while a second buildonly or ordinary withdrawal cannot select it until dropped.
+        held_wd = self.build("withdrawstake", [k2, 40, None, None, 1])
+        assert any(u["pubkey"] == k2 for u in w.liststakeutxos(k2))
+        assert_raises_rpc_error(-4, None, w.buildonly, "withdrawstake", [k2, 40, None, None, 1])
+        assert_raises_rpc_error(-4, None, w.withdrawstake, k2, 40, None, None, 1)
+        self.drop(held_wd)
         built, plain = self.same_bytes_as_plain("withdrawstake", [k2, 40, None, None, 1])
         outs = built["transactions"][0]["outputs"]
         unbond = [o for o in outs if o["kind"] == "unbonding"]
@@ -287,9 +294,17 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         built = self.build("claimunbonded", [home])
         claimed = [i for i in built["transactions"][0]["inputs"] if i["kind"] == "unbonding"]
         assert_equal(len(claimed), 1)
+        # Held claim locks the unbonding output: listunbonding still displays it,
+        # while a second buildonly or ordinary claim cannot select it until dropped.
+        assert any(u["txid"] == claimed[0]["txid"] and u["vout"] == claimed[0]["vout"]
+                   for u in w.listunbonding()["outputs"])
+        assert_raises_rpc_error(-4, None, w.buildonly, "claimunbonded", [home])
+        assert_raises_rpc_error(-4, None, w.claimunbonded, w.getnewaddress())
         self.drop(built)
         built = self.build("claimunbonded", [home])
-        # The same coins, claimed elsewhere while the build is held.
+        # Explicitly unlocking the held coin lets another spend race it; sendbuilt must refuse.
+        held_claim = [{"txid": i["txid"], "vout": i["vout"]} for i in built["transactions"][0]["inputs"]]
+        w.lockunspent(True, held_claim)
         other = w.claimunbonded(w.getnewaddress())
         assert_raises_rpc_error(-26, "has been spent by another transaction", w.sendbuilt, [built["transactions"][0]["hex"]])
         assert_equal(self.locked(), set())
@@ -308,6 +323,20 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         built = self.build("undelegatestake", [None, home])
         left = [i for i in built["transactions"][0]["inputs"] if i["kind"] == "delegation"]
         assert_equal(sorted(i["signer"] for i in left), sorted([pool, pool2]))
+        # Held delegation spend locks its records: listdelegations still shows them,
+        # while a second undelegatestake or delegatestake re-point refuses until dropped.
+        assert any(d["controller"] == controller and "record" in d for d in w.listdelegations(controller))
+        assert_raises_rpc_error(-4, None, w.buildonly, "undelegatestake", [None, home])
+        assert_raises_rpc_error(-4, None, w.undelegatestake, None, home)
+        assert_raises_rpc_error(-4, None, w.buildonly, "delegatestake", [make_staker()[1], None, controller])
+        assert_raises_rpc_error(-4, None, w.delegatestake, make_staker()[1], None, controller)
+        self.drop(built)
+        # Re-pointing held via buildonly also blocks overlapping re-point or reclaim until dropped.
+        repoint_held = self.build("delegatestake", [make_staker()[1], None, controller])
+        assert_raises_rpc_error(-4, None, w.buildonly, "delegatestake", [make_staker()[1], None, controller])
+        assert_raises_rpc_error(-4, None, w.undelegatestake, controller, home)
+        self.drop(repoint_held)
+        built = self.build("undelegatestake", [None, home])
         self.drop(built)
         plain = w.undelegatestake(None, home)
         assert_equal(self.n.getrawtransaction(plain["txid"]), built["transactions"][0]["hex"])
@@ -434,6 +463,7 @@ class PosBuildOnlyTest(BitcoinTestFramework):
         assert_equal(len(errors), 1)
         assert "1 of 2 transactions were sent" in errors[0]["message"], errors[0]
         assert_equal((errors[0]["sent"], errors[0]["total"], errors[0]["not_sent"]), ([txs[0]["txid"]], 2, txs[1]["txid"]))
+        assert_equal(errors[0].get("kind"), "statement-expired")
         assert txs[0]["txid"] in self.n.getrawmempool()
         assert_raises_rpc_error(-5, None, w.gettransaction, txs[1]["txid"])
         assert_equal(self.locked(), set())
