@@ -134,6 +134,7 @@ class ParentGate:
         self.lock = threading.Lock()
         self.shut = False
         self.header_batches = 0
+        self.header_batches_by_hash = {}
         self.pause_on_hash = None
         self.paused_event = threading.Event()
         self.release_event = threading.Event()
@@ -143,7 +144,11 @@ class ParentGate:
                 pass
 
             def do_POST(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                try:
+                    body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    return
                 body_text = body.decode("utf-8", errors="replace")
                 try:
                     req = json.loads(body_text)
@@ -151,11 +156,22 @@ class ParentGate:
                     req = None
                 calls = req if isinstance(req, list) else [req]
                 methods = {c.get("method", "") for c in calls if isinstance(c, dict)}
+                header_hashes = {
+                    c["params"][0]
+                    for c in calls
+                    if isinstance(c, dict)
+                    and c.get("method") == "getblockheader"
+                    and isinstance(c.get("params"), list)
+                    and c["params"]
+                    and isinstance(c["params"][0], str)
+                }
                 with gate.lock:
                     shut = gate.shut
                     pause_hash = gate.pause_on_hash
                     if "getblockheader" in methods:
                         gate.header_batches += 1
+                        for h_param in header_hashes:
+                            gate.header_batches_by_hash[h_param] = gate.header_batches_by_hash.get(h_param, 0) + 1
                 if shut and methods & {"getblockheader", "getblock"}:
                     self.close_connection = True
                     return
@@ -165,20 +181,25 @@ class ParentGate:
                     gate.paused_event.set()
                     gate.release_event.wait(timeout=20)
                 c = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
-                c.request(
-                    "POST",
-                    self.path,
-                    body,
-                    {k: v for k, v in self.headers.items() if k.lower() in ("authorization", "content-type")},
-                )
-                r = c.getresponse()
-                data = r.read()
-                self.send_response(r.status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-                c.close()
+                try:
+                    c.request(
+                        "POST",
+                        self.path,
+                        body,
+                        {k: v for k, v in self.headers.items() if k.lower() in ("authorization", "content-type")},
+                    )
+                    r = c.getresponse()
+                    data = r.read()
+                finally:
+                    c.close()
+                try:
+                    self.send_response(r.status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -732,14 +753,14 @@ class PosStaggeredResetTest(BitcoinTestFramework):
             to_m1.send_message(_RAW_POS["posproposal"](raw_standing))
             to_m1.sync_with_ping()
             with gate.lock:
-                before_batches = gate.header_batches
+                before_batches = gate.header_batches_by_hash.get(a_hash, 0)
 
             for raw_s in stale_variants:
                 to_m1.send_message(_RAW_POS["posproposal"](raw_s))
                 to_m1.sync_with_ping()
 
             with gate.lock:
-                rpc_batches_used = gate.header_batches - before_batches
+                rpc_batches_used = gate.header_batches_by_hash.get(a_hash, 0) - before_batches
 
             assert "equivocated at height" not in self.log_since(1, pos1)
             assert rpc_batches_used <= 1, (

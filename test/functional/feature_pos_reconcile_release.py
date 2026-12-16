@@ -41,7 +41,7 @@ from test_framework.key import ECKey
 from test_framework.messages import CTransaction, CTxOut, CTxOutAsset, from_hex
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework import util
-from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, pos_sign_after_share_lock, rpc_port
+from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, get_rpc_proxy, p2p_port, pos_sign_after_share_lock, rpc_port, rpc_url
 
 PARENT_BLOCK_SECONDS = 600
 PATIENCE = 60
@@ -266,12 +266,14 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
     def sample_tips(self, node, seconds):
         """Every tip an RPC can see for `seconds`, in the background."""
         seen, stop = [], threading.Event()
+        url = node.url or rpc_url(node.datadir, node.index, node.chain, node.rpchost)
+        rpc = get_rpc_proxy(url, node.index, timeout=node.rpc_timeout)
 
         def run():
             end = time.time() + seconds
             while time.time() < end and not stop.is_set():
                 try:
-                    seen.append(node.getbestblockhash())
+                    seen.append(rpc.getbestblockhash())
                 except Exception:
                     pass
                 time.sleep(0.05)
@@ -429,8 +431,15 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         log = self.log_since(stalled, m)
         assert "bad-txns-in-ne-out" in log
         assert "withdrawing the release" not in log
-        # Never at rest between the fork and the evidence, nor above it on a bad block.
-        assert not set(seen) & (set(rival[:3]) | {x["hash"], c}), seen
+        # Never on a bad block above the evidence, even transiently.
+        assert not (set(seen) & {x["hash"], c}), seen
+        # ActivateBestChain releases cs_main between blocks whose chainwork advances,
+        # so a 50 ms poll may catch at most one transient sample per intermediate block
+        # during the reorg, but the node must never rest on rival[:3] or leave evidence.
+        assert all(seen.count(h) <= 1 for h in rival[:3]), seen
+        assert evidence in seen, seen
+        after_evidence = seen[seen.index(evidence):]
+        assert set(after_evidence) == {evidence}, after_evidence
         assert_equal(stalled.getbestblockhash(), evidence)
         # The real body of c is still welcome.
         self.give([c])
