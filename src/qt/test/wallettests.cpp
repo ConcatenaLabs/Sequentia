@@ -1012,6 +1012,104 @@ void TestGUI(interfaces::Node& node)
         QVERIFY(!wallet_view_alive);
     }
 
+    // Unloading a wallet while its unlock dialog has a child modal on top (such
+    // as a bad-passphrase error box) must close the child modal first and only
+    // then reject the unlock dialog beneath it.
+    {
+        const std::shared_ptr<CWallet> locked_wallet = std::make_shared<CWallet>(node.context()->chain.get(), "locked_nested", gArgs, CreateMockWalletDatabase());
+        locked_wallet->LoadWallet();
+        locked_wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        {
+            LOCK(locked_wallet->cs_wallet);
+            locked_wallet->SetupDescriptorScriptPubKeyMans();
+        }
+        QVERIFY(locked_wallet->EncryptWallet("passphrase"));
+        WalletModel locked_model(interfaces::MakeWallet(context, locked_wallet), clientModel, platformStyle.get());
+        WalletView locked_view(&locked_model, platformStyle.get(), nullptr);
+        QStringList order;
+        QObject timers;
+        QTimer::singleShot(0, &timers, [&] {
+            QWidget* unlock_dlg = QApplication::activeModalWidget();
+            QVERIFY(unlock_dlg != nullptr);
+            QMessageBox child_box(QMessageBox::Critical, "Unlock failed", "Incorrect passphrase.",
+                                  QMessageBox::Ok, unlock_dlg);
+            QTimer::singleShot(0, &child_box, [&] {
+                QCOMPARE(QApplication::activeModalWidget(), static_cast<QWidget*>(&child_box));
+                Q_EMIT locked_model.unload();
+            });
+            child_box.exec();
+            order << "child closed";
+            order << (unlock_dlg->isVisible() ? "unlock still open" : "unlock closed first");
+        });
+        locked_view.unlockWallet();
+        order << "unlock returned";
+        QCOMPARE(order, (QStringList{"child closed", "unlock still open", "unlock returned"}));
+
+        // Plain unload with no nested modal rejects the unlock dialog directly.
+        QTimer::singleShot(0, &timers, [&] {
+            QVERIFY(QApplication::activeModalWidget() != nullptr);
+            Q_EMIT locked_model.unload();
+        });
+        locked_view.unlockWallet();
+    }
+
+    // Rebinding setModel on SendCoinsDialog and TransactionView disconnects the
+    // previous model's destroyed signal, stops timers on setModel(nullptr), and
+    // does not leak duplicate timers on repeated setModel calls.
+    {
+        auto* model_a = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        auto* model_b = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        {
+            SendCoinsDialog rebind_send(platformStyle.get());
+            rebind_send.setModel(model_a);
+            QTimer* size_timer = rebind_send.findChild<QTimer*>("sizeTimer");
+            QVERIFY(size_timer);
+            size_timer->start(60000);
+            QVERIFY(size_timer->isActive());
+
+            rebind_send.setModel(nullptr);
+            QVERIFY(!size_timer->isActive());
+
+            rebind_send.setModel(model_a);
+            rebind_send.setModel(model_b);
+            size_timer->start(60000);
+            QVERIFY(size_timer->isActive());
+
+            // Destroying the previous model must not stop the timer bound to model_b.
+            delete model_a;
+            model_a = nullptr;
+            QVERIFY(size_timer->isActive());
+
+            rebind_send.setModel(nullptr);
+            QVERIFY(!size_timer->isActive());
+        }
+
+        model_a = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        {
+            TransactionView rebind_tx(platformStyle.get());
+            rebind_tx.setModel(model_a);
+            QTimer* asset_refresh = rebind_tx.findChild<QTimer*>("assetRefreshTimer");
+            QTimer* asset_name_refresh = rebind_tx.findChild<QTimer*>("assetNameRefreshTimer");
+            QVERIFY(asset_refresh && asset_name_refresh);
+            QVERIFY(asset_name_refresh->isActive());
+            const int timers_after_first = rebind_tx.findChildren<QTimer*>().size();
+
+            rebind_tx.setModel(model_b);
+            QCOMPARE(rebind_tx.findChildren<QTimer*>().size(), timers_after_first);
+            QVERIFY(asset_name_refresh->isActive());
+
+            // Destroying the previous model must not stop timers bound to model_b.
+            delete model_a;
+            model_a = nullptr;
+            QVERIFY(asset_name_refresh->isActive());
+
+            rebind_tx.setModel(nullptr);
+            QVERIFY(!asset_refresh->isActive());
+            QVERIFY(!asset_name_refresh->isActive());
+        }
+        delete model_b;
+    }
+
     // Check current balance on OverviewPage: one row per asset, and the chain's own
     // coin shows the wallet's balance in its Available column. (labelBalance is still
     // in the form but nothing writes it since the page became a table.)

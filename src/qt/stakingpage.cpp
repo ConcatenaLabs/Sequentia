@@ -124,10 +124,13 @@ int AskCentred(QWidget* parent, const QString& title, const QString& text, std::
     box.setDefaultButton(QMessageBox::Cancel);
     QPointer<QMessageBox> guard(&box);
     // Shutdown hides the windows but cannot end this event loop: close the box
-    // then, so the program can exit.
+    // then, so the program can exit, only when it is the topmost modal.
     QTimer closer;
     QObject::connect(&closer, &QTimer::timeout, &box, [guard, abort] {
-        if (guard && (g_idle_shutting_down || (abort && abort()))) guard->done(QMessageBox::Cancel);
+        if (guard && QApplication::activeModalWidget() == guard &&
+            (g_idle_shutting_down || (abort && abort()))) {
+            guard->done(QMessageBox::Cancel);
+        }
     });
     closer.start(250);
     // Only once exec() has laid the dialog out does it have a real size to
@@ -3675,9 +3678,12 @@ void StakingPage::askAboutIdleStake(const IdleStake::Stake& stake, int index, in
     });
     connect(close, &QPushButton::clicked, &dlg, &QDialog::reject);
     // Shutdown hides the windows but cannot end this event loop, and the wallet
-    // model may be deleted under it: close the question then.
+    // model may be deleted under it: close the question then, only when no
+    // nested modal (unlock or confirmation) sits on top of it.
     QTimer closer;
-    connect(&closer, &QTimer::timeout, &dlg, [this, &dlg] { if (stopping()) dlg.reject(); });
+    connect(&closer, &QTimer::timeout, &dlg, [this, &dlg] {
+        if (stopping() && QApplication::activeModalWidget() == &dlg) dlg.reject();
+    });
     closer.start(250);
 
     // Wide enough to read, never taller than the screen it is on.

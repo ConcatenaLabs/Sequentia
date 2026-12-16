@@ -238,6 +238,11 @@ void SendCoinsDialog::setModel(WalletModel *_model)
     ++m_btc_fee_hint_gen;
     m_btc_fee_hint_inflight = false;
 
+    // Detach the size timer from the previous model and cancel any pending
+    // debounced sizing for it.
+    disconnect(m_size_timer_model_conn);
+    if (m_size_timer) m_size_timer->stop();
+
     this->model = _model;
     // The fee estimate's thread uses the node: it is waited for before the
     // wallet's model goes, which shutdown does before it shuts the node down.
@@ -245,7 +250,9 @@ void SendCoinsDialog::setModel(WalletModel *_model)
         m_btc_fee_hint_model_conn = connect(_model, &QObject::destroyed, this, &SendCoinsDialog::joinBtcFeeHint);
     }
     // The size timer reads the model: it stops when the model goes.
-    if (_model && m_size_timer) connect(_model, &QObject::destroyed, m_size_timer, &QTimer::stop);
+    if (_model && m_size_timer) {
+        m_size_timer_model_conn = connect(_model, &QObject::destroyed, m_size_timer, &QTimer::stop);
+    }
 
     if(_model && _model->getOptionsModel())
     {

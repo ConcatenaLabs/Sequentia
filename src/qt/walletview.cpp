@@ -323,21 +323,39 @@ void WalletView::unlockWallet()
         // stack would be deleted twice: so it lives on the heap, and is deleted
         // here only if it still exists.
         const QPointer<WalletView> self(this);
-        const QPointer<WalletModel> wm(walletModel);
         const QPointer<AskPassphraseDialog> dlg = new AskPassphraseDialog(AskPassphraseDialog::Unlock, this);
         dlg->setModel(walletModel);
-        // Closing the wallet, or shutting down, answers the dialog for the
-        // person: its event loop would otherwise hold both up until they do.
+        // Closing the wallet answers the dialog for the person: its event loop
+        // would otherwise hold the unload up until they do. (A shutdown closes
+        // every open modal dialog itself from the top down: BitcoinApplication's
+        // shutdown poll.) Never reject this dialog while another modal (such as
+        // a bad-passphrase error box) sits on top of it: close any child modal
+        // first and wait until this dialog is topmost again.
         bool unloading = false;
-        connect(walletModel, &WalletModel::unload, dlg, [dlg, &unloading] {
+        auto* unload_closer = new QTimer(dlg);
+        unload_closer->setInterval(50);
+        const auto reject_when_topmost = [dlg, unload_closer] {
+            if (!dlg) return;
+            QWidget* active = QApplication::activeModalWidget();
+            if (!active || active == dlg) {
+                unload_closer->stop();
+                dlg->reject();
+                return;
+            }
+            for (QWidget* p = active->parentWidget(); p; p = p->parentWidget()) {
+                if (p == dlg) {
+                    active->close();
+                    return;
+                }
+            }
+        };
+        connect(unload_closer, &QTimer::timeout, dlg, reject_when_topmost);
+        connect(walletModel, &WalletModel::unload, dlg, [dlg, &unloading, unload_closer, reject_when_topmost] {
             unloading = true;
-            if (dlg) dlg->reject();
+            if (!dlg) return;
+            reject_when_topmost();
+            if (dlg && dlg->isVisible()) unload_closer->start();
         });
-        QTimer closer;
-        connect(&closer, &QTimer::timeout, dlg, [wm, dlg] {
-            if (dlg && (!wm || wm->node().shutdownRequested())) dlg->reject();
-        });
-        closer.start(250);
         dlg->exec();
         delete dlg;
         // The wallet is released on the first focus change with no window
