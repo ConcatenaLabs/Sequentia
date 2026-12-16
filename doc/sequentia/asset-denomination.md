@@ -23,7 +23,7 @@ The reason nobody noticed: until `USDC.e` (6dp) went live, **every asset on the 
 was 8dp**, so the wrong assumption and the right answer coincided. The moment an asset ships
 with a denomination other than 8 (`USDC.e` is 6dp, `tADLT` 2dp), any component that assumes 8 shows amounts off by
 a factor of `10^(8 − d)` — and, worse, *parses user input* off by the same factor, which
-moves the wrong number of atoms. The 2026-06 audit already flagged this as latent in
+moves the wrong number of atoms. The 2026-06 internal review already flagged this as latent in
 several places (AUDIT-2026-06 MED-4, MED-5). This document exists to close it everywhere,
 consistently.
 
@@ -101,7 +101,7 @@ For assets issued by this software the chain and the registry agree by construct
 invariant when the registry is populated from any other path.
 
 **Rule:** never default an unknown asset to precision 0 or 8 *and silently send* — that is
-audit finding MED-5 (mis-parse). Discover the on-chain precision, or block with a warning.
+review finding MED-5 (mis-parse). Discover the on-chain precision, or block with a warning.
 
 ---
 
@@ -187,7 +187,7 @@ Files: `assetsdir.{h,cpp}`, `assetregistry.cpp`, `qt/guiutil.{h,cpp}`, `qt/asset
 `wallet/wallet.cpp`, `rpc/rawtransaction.cpp`, `wallet/rpc/elements.cpp`,
 `primitives/confidential.h`, `validation.cpp`.
 
-*(Statuses below reflect a 2026-08-22 read of each repo, not just the earlier audit.)*
+*(Statuses below reflect a 2026-08-22 read of each repo, not just the earlier review.)*
 
 ### 7.2 Price server — `Sequentia/contrib/price-server` — **Done (this branch)**
 
@@ -217,9 +217,9 @@ pass through. Foundational support is present.
 
 Precision-aware: `parseAtoms(str, d)` / `fmtAtoms(atoms, d)`, and reference/USD valuation
 uses `units = atoms / 10^d`. `precisionKnown()` / `sendPrecision()` **block sending an asset
-whose precision is unknown** (closing audit MED-5). Fees use the node's published rate
+whose precision is unknown** (closing review MED-5). Fees use the node's published rate
 directly (now correct via 7.2). Remaining: confirm the swap write-back path rounds to
-per-asset precision (audit MED-4; no longer latent now that `USDC.e` is 6dp).
+per-asset precision (review MED-4; no longer latent now that `USDC.e` is 6dp).
 
 ### 7.6 Ambra wallet — `ambra` — **Good**
 
@@ -312,4 +312,4 @@ flip it as a side effect of denomination work.
 - **Authority:** on-chain `nDenomination` › registry `precision` (index field 3) › 8.
 - **RPC boundary:** stays 1e8 atoms everywhere; scale in the UI layer.
 - **SEQ:** always 8; never changes.
-- **Audit context:** AUDIT-2026-06 HIGH-1, MED-4, MED-5.
+- **Review context:** AUDIT-2026-06 HIGH-1, MED-4, MED-5.

@@ -81,6 +81,8 @@ Q_SIGNALS:
 private:
     Ui::SendCoinsDialog *ui;
     ClientModel *clientModel;
+    //! Guarded: shutdown deletes the wallet's model while this tab, which
+    //! outlives it, can still have a timer or a handler due to run.
     QPointer<WalletModel> model;
     std::unique_ptr<wallet::CCoinControl> m_coin_control;
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
@@ -90,7 +92,7 @@ private:
     const PlatformStyle *platformStyle;
 
     // Copy PSBT to clipboard and offer to save it.
-    void presentPSBT(PartiallySignedTransaction& psbt);
+    Q_INVOKABLE void presentPSBT(PartiallySignedTransaction& psbt);
     // Process WalletModel::SendCoinsReturn and generate a pair consisting
     // of a message and message flags for use in Q_EMIT message().
     // Additional parameter msgArg can be used via .arg(msgArg).

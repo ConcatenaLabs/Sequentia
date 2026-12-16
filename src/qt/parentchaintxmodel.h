@@ -37,6 +37,11 @@ public Q_SLOTS:
     //! Fed by OverviewPage's parent-chain scan; fetches the recorded sends and rebuilds.
     void refresh(const QList<GUIUtil::ParentChainUtxo>& utxos, int parent_height);
 
+Q_SIGNALS:
+    //! The read of the recorded sends that refresh() started has come back and
+    //! been applied, or dropped because the wallet's model is gone.
+    void sendsApplied();
+
 private:
     struct Row {
         bool send{false};

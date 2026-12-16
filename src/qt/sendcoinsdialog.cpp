@@ -120,6 +120,7 @@ SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *p
     // ever -- which reads, on screen, as a "Total for this transaction" that
     // shows an em dash and refuses to be typed into even under Custom.
     m_size_timer = new QTimer(this);
+    m_size_timer->setObjectName("sizeTimer");
     m_size_timer->setSingleShot(true);
     m_size_timer->setInterval(400);
     connect(m_size_timer, &QTimer::timeout, this, &SendCoinsDialog::refreshTxSize);
@@ -627,7 +628,9 @@ bool SendCoinsDialog::trySendParentBtc()
         + QStringLiteral("</span>");
     auto confirmationDialog = new SendConfirmationDialog(tr("Confirm Bitcoin Send"), question, QString(), QString(), SEND_CONFIRM_DELAY, true, false, this);
     confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
+    const QPointer<SendCoinsDialog> self(this);
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    if (!self || !model) return true;
     if (retval != QMessageBox::Yes) return true;
 
     UniValue params(UniValue::VARR);
@@ -646,6 +649,7 @@ bool SendCoinsDialog::trySendParentBtc()
             tr("Broadcast on the parent chain.") + QStringLiteral("<br><br>")
             + tr("Transaction id: %1").arg(QStringLiteral("<span style='font-family:monospace;'>") + txid.toHtmlEscaped() + QStringLiteral("</span>"))
             + (fee.isEmpty() ? QString() : QStringLiteral("<br>") + tr("Fee: %1 %2").arg(fee, GUIUtil::parentBtcTicker())));
+        if (!self) return true;
         m_coin_control->UnSelectAll();
         accept();
         coinControlUpdateLabels();
@@ -686,7 +690,15 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
     }
 
     fNewRecipientAllowed = false;
+    // A locked wallet asks for its passphrase in a dialog with an event loop of
+    // its own. Should this dialog or its wallet model be deleted while that
+    // loop runs, neither may be touched afterwards.
+    const QPointer<SendCoinsDialog> self(this);
+    const QPointer<WalletModel> wm(model);
     WalletModel::UnlockContext ctx(model->requestUnlock());
+    if (!self || !wm || !model) {
+        return false;
+    }
     if(!ctx.isValid())
     {
         // Unlock wallet was cancelled
@@ -919,8 +931,12 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
     msgBox.setInformativeText("The PSBT has been copied to the clipboard. You can also save it.");
     msgBox.setStandardButtons(QMessageBox::Save | QMessageBox::Discard);
     msgBox.setDefaultButton(QMessageBox::Discard);
-    switch (msgBox.exec()) {
+    const QPointer<SendCoinsDialog> self(this);
+    const int choice = msgBox.exec();
+    if (!self || !model) return;
+    switch (choice) {
     case QMessageBox::Save: {
+        if (!model->getOptionsModel() || !m_current_transaction) return;
         int bitcoin_unit = model->getOptionsModel()->getDisplayUnit();
         QString selectedFilter;
         QString fileNameSuggestion = "";
@@ -939,7 +955,7 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
             tr("Save Transaction Data"), fileNameSuggestion,
             //: Expanded name of the binary PSBT file format. See: BIP 174.
             tr("Partially Signed Transaction (Binary)") + QLatin1String(" (*.psbt)"), &selectedFilter);
-        if (filename.isEmpty()) {
+        if (!self || filename.isEmpty()) {
             return;
         }
         std::ofstream out{filename.toLocal8Bit().data(), std::ofstream::out | std::ofstream::binary};
@@ -951,7 +967,7 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
     case QMessageBox::Discard:
         break;
     default:
-        assert(false);
+        break;
     } // msgBox.exec()
 }
 
@@ -994,8 +1010,10 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     // picker, amount, address — treated it exactly like any asset.
     if (trySendParentBtc()) return;
 
+    const QPointer<SendCoinsDialog> self(this);
     QString question_string, informative_text, detailed_text;
     if (!PrepareSendText(question_string, informative_text, detailed_text)) return;
+    if (!self || !model) return;
     assert(m_current_transaction);
     assert(!g_con_elementsmode || m_current_blind_details);
 
@@ -1006,6 +1024,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
     // TODO: Replace QDialog::exec() with safer QDialog::show().
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    if (!self || !model) return;
 
     if(retval != QMessageBox::Yes && retval != QMessageBox::Save)
     {
@@ -1026,6 +1045,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
 
         // Copy PSBT to clipboard and offer to save
         presentPSBT(psbtx);
+        if (!self || !model) return;
     } else {
         // "Send" clicked
         assert(!model->wallet().privateKeysDisabled() || model->wallet().hasExternalSigner());
@@ -1040,6 +1060,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
             assert(!complete);
             assert(err == TransactionError::OK);
             send_failure = !signWithExternalSigner(psbtx, mtx, complete);
+            if (!self || !model) return;
             // Don't broadcast when user rejects it on the device or there's a failure:
             broadcast = complete && !send_failure;
             if (!send_failure) {
@@ -1051,6 +1072,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
                     m_current_transaction->setWtx(tx);
                 } else {
                     presentPSBT(psbtx);
+                    if (!self || !model) return;
                 }
             }
         }
@@ -1147,10 +1169,13 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
     entry->clear();
     entry->setFocus();
     ui->scrollAreaWidgetContents->resize(ui->scrollAreaWidgetContents->sizeHint());
-    qApp->processEvents();
-    QScrollBar* bar = ui->scrollArea->verticalScrollBar();
-    if(bar)
-        bar->setSliderPosition(bar->maximum());
+    // Scroll to the new row once the layout has taken it in. From the event
+    // loop rather than by processing events here: whatever those events do
+    // (a shutdown, a wallet unload) would have to be survived by the rest of
+    // this function and by every caller.
+    QTimer::singleShot(0, this, [this] {
+        if (QScrollBar* bar = ui->scrollArea->verticalScrollBar()) bar->setSliderPosition(bar->maximum());
+    });
 
     updateTabsAndLabels();
     return entry;
@@ -1264,6 +1289,8 @@ void SendCoinsDialog::setBalance(const interfaces::WalletBalances& balances)
 
 void SendCoinsDialog::updateDisplayUnit()
 {
+    // Connected to the options model, which outlives the wallet's model.
+    if (!model) return;
     setBalance(model->wallet().getBalances());
     ui->customFee->setDisplayUnit(model->getOptionsModel()->getDisplayUnit());
     updateSmartFeeLabel();
@@ -1341,6 +1368,7 @@ void SendCoinsDialog::on_buttonMinimizeFee_clicked()
 
 void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
 {
+    if (!model) return;
     // Include watch-only for wallets without private key
     m_coin_control->fAllowWatchOnly = model->wallet().privateKeysDisabled() && !model->wallet().hasExternalSigner();
 
@@ -1461,6 +1489,7 @@ void SendCoinsDialog::updateFeeMinimizedLabel()
 
 void SendCoinsDialog::updateCoinControlState()
 {
+    if (!model) return;
     if (ui->radioCustomFee->isChecked()) {
         m_coin_control->m_feerate = CFeeRate(ui->customFee->value());
     } else {
