@@ -139,7 +139,7 @@ int PosRecertifyBlock(ChainstateManager& chainman, CBlock& block, const CKey& le
     const std::set<CPubKey> committee = PosPublicCommitteeSetAt(reg, seed, height);
     const uint256 hash = block.GetHash();
     // The signing gate (pos_signing_record.h): checked before any key signs.
-    PosSigningGate gate(PosSigningEntryFor(PosSignKind::RECERTIFY, block, height, {leader_key.GetPubKey()}), GetTimeMillis());
+    PosSigningGate gate(PosSigningEntryFor(PosSignKind::RECERTIFY, block, height, {leader_key.GetPubKey()}), PosSigningSteadyMs());
     if (!gate.Allowed()) {
         error = gate.Check().why;
         return -1;
@@ -572,7 +572,7 @@ bool ProducePosBlock(ChainstateManager& chainman, CTxMemPool& mempool,
     // or nothing leaves.
     std::vector<CPubKey> signed_by{pubkey};
     signed_by.insert(signed_by.end(), vrf_committee.begin(), vrf_committee.end());
-    PosSigningGate gate(PosSigningEntryFor(PosSignKind::CERTIFIED, block, tip->nHeight + 1, std::move(signed_by)), GetTimeMillis());
+    PosSigningGate gate(PosSigningEntryFor(PosSignKind::CERTIFIED, block, tip->nHeight + 1, std::move(signed_by)), PosSigningSteadyMs());
     if (!gate.Allowed()) {
         error = gate.Check().why;
         err_kind = PosProduceError::MISC;
@@ -1194,7 +1194,7 @@ int64_t PosProducer::Step()
                 PosSigningEntry probe;
                 probe.kind = (uint8_t)PosSignKind::PROPOSAL;
                 probe.height = height;
-                const PosSignCheck check = PosSigningCheckNow(probe, GetTimeMillis());
+                const PosSignCheck check = PosSigningCheckNow(probe, PosSigningSteadyMs());
                 if (!check.ok) {
                     start = false;
                     if (m_proposal_refused_height != height) {
@@ -1590,7 +1590,7 @@ std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
     // members would sign the re-seeded round's blocks one round apart and
     // split again, round after round. Started here, every locked member's
     // grace ends together, inside the re-seeded round 0.
-    return PosSigningRestartGrace(height, now);
+    return PosSigningRestartGrace(height, PosSigningSteadyMs());
 }
 
 //! The earliest stamp consensus allows a proposal of a leader whose election
@@ -1685,7 +1685,7 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     // before it can leave, whether flooded or assembled into a certificate.
     bool refused = false;
     const auto record = [&](const CBlock& b) {
-        PosSigningGate gate(PosSigningEntryFor(PosSignKind::PROPOSAL, b, height, {leader_key.GetPubKey()}), GetTimeMillis());
+        PosSigningGate gate(PosSigningEntryFor(PosSignKind::PROPOSAL, b, height, {leader_key.GetPubKey()}), PosSigningSteadyMs());
         if (!gate.Allowed()) {
             LogPrintf("PoS gossip: not proposing at height %d: %s\n", height, gate.Check().why);
             refused = true;
@@ -2042,6 +2042,7 @@ int64_t PosProducer::DriveRound()
     // global-clock round anchor tolerates before rounds desync. Always 0 in
     // production.
     const int64_t now = GetTimeMillis() + m_debug_round_skew_ms;
+    const int64_t steady_now = PosSigningSteadyMs();
 
     // Certificate pin (3A Tier 1): once a quorum certificate for this height
     // is known, the round is OVER — sign nothing more here (this is also the
@@ -2170,7 +2171,7 @@ int64_t PosProducer::DriveRound()
         // parent, that still binds (the signing check, pos_signing_record.h):
         // its anchor stands or is not judged yet, and it has not escaped.
         const std::optional<PosBoundBlock> rival = PosSigningBoundAt(tip->nHeight, tip->GetBlockHash(),
-                                                                     PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), now);
+                                                                     PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), steady_now);
         // Read before the gossip lock is taken: finality takes cs_main.
         const bool parent_final = rival && !rival->undecided && PosIsImmediatelyFinal(m_chainman, tip);
         bool ancestry_hold = false;
@@ -2192,7 +2193,7 @@ int64_t PosProducer::DriveRound()
                                          tip->nHeight + 1,
                                          /*record_unverified=*/false) == EscapeStallTimeVerdict::ALLOWED;
             const bool grace_passed = !rival->undecided && !g_con_bitcoin_anchor &&
-                (now - rival->grace_start_ms >= 2 * ROUND_MS);
+                (steady_now - rival->grace_start_ms >= 2 * ROUND_MS);
             ancestry_hold = !(parent_final || gap_passed || grace_passed);
         }
         if (ancestry_hold) {
@@ -2224,7 +2225,7 @@ int64_t PosProducer::DriveRound()
     // whose anchor returned holds again, with a new query and a new round.
     if (want_sign) {
         const PosSignCheck check = PosSigningCheckNow(
-            PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), now);
+            PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), steady_now);
         if (!check.ok) {
             want_sign = false;
             // Refused before the block is even validated: say so, once per
@@ -2349,7 +2350,7 @@ int64_t PosProducer::DriveRound()
         // shares, recorded and synced before they can leave, by flood or by an
         // assembled certificate. A failed write releases nothing; the node is
         // stopping.
-        PosSigningGate gate(PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), now);
+        PosSigningGate gate(PosSigningEntryFor(PosSignKind::SHARE, *backed, height, {}), steady_now);
         if (!gate.Allowed()) return 150;
         std::vector<PosShare> shares = MakeLocalShares(*backed);
         if (!shares.empty()) {
