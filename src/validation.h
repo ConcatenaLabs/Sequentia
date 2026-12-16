@@ -387,17 +387,20 @@ PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_he
 void PosResetRivalVerifierForTesting();
 
 /** Tag blocks processed on the current thread with the delivering P2P peer's
- *  NodeId (non-P2P callers leave it at PosRivalPeerTracker::LOCAL_SOURCE). */
+ *  NodeId (non-P2P callers leave it at PosRivalPeerTracker::LOCAL_SOURCE) and
+ *  whether the block body was explicitly requested via full-block download. */
 class PosP2PBlockSenderScope
 {
     int64_t m_prev;
+    bool m_prev_requested;
 public:
-    explicit PosP2PBlockSenderScope(int64_t peer_id);
+    explicit PosP2PBlockSenderScope(int64_t peer_id, bool explicitly_requested = false);
     ~PosP2PBlockSenderScope();
     PosP2PBlockSenderScope(const PosP2PBlockSenderScope&) = delete;
     PosP2PBlockSenderScope& operator=(const PosP2PBlockSenderScope&) = delete;
 };
 int64_t PosCurrentP2PBlockSender();
+bool PosCurrentP2PBlockWasRequested();
 
 /** The one place a finality reconciliation release is set. In this cs_main
  *  hold it evaluates every condition again from current state: the finalized

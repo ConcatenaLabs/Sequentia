@@ -1747,6 +1747,7 @@ struct ActiveBlockDelivery {
     NodeId peer;
     bool via_full_block;
     bool new_source_entry;
+    bool* checked;
 };
 thread_local const ActiveBlockDelivery* g_active_block_delivery{nullptr};
 
@@ -1756,8 +1757,8 @@ class ActiveBlockDeliveryScope
     const ActiveBlockDelivery* m_prev;
 public:
     ActiveBlockDeliveryScope(const PeerManager* manager, const uint256& hash, NodeId peer,
-                             bool via_full_block, bool new_source_entry)
-        : m_delivery{manager, hash, peer, via_full_block, new_source_entry},
+                             bool via_full_block, bool new_source_entry, bool* checked)
+        : m_delivery{manager, hash, peer, via_full_block, new_source_entry, checked},
           m_prev(g_active_block_delivery)
     {
         g_active_block_delivery = &m_delivery;
@@ -1786,6 +1787,9 @@ void PeerManagerImpl::BlockChecked(const CBlock& block, const BlockValidationSta
     if (g_active_block_delivery &&
         g_active_block_delivery->manager == this &&
         g_active_block_delivery->hash == hash) {
+        if (g_active_block_delivery->checked) {
+            *g_active_block_delivery->checked = true;
+        }
         const NodeId sender = g_active_block_delivery->peer;
         const bool via_full_block = g_active_block_delivery->via_full_block;
         if (state.IsInvalid() && State(sender)) {
@@ -2715,9 +2719,10 @@ void PeerManagerImpl::ProcessGetCFCheckPt(CNode& peer, CDataStream& vRecv)
 void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry, bool via_full_block)
 {
     bool new_block{false};
+    bool block_checked{false};
     {
-        PosP2PBlockSenderScope sender_scope(node.GetId());
-        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry);
+        PosP2PBlockSenderScope sender_scope(node.GetId(), /*explicitly_requested=*/via_full_block && force_processing);
+        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry, &block_checked);
         m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
     }
     LOCK(cs_main);
@@ -2734,6 +2739,12 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
     }
     if (new_source_entry && (!new_block || !retained_body)) {
         mapBlockSource.erase(block->GetHash());
+    } else if (new_block && retained_body && !block_checked &&
+               !pindex->IsValid(BLOCK_VALID_SCRIPTS) && !(pindex->nStatus & BLOCK_FAILED_MASK)) {
+        // Restore supplier attribution for deferred BlockChecked if a concurrent
+        // PosBlockDataDiscarded cleared mapBlockSource between ProcessMessage
+        // releasing cs_main and ProcessNewBlock writing this body.
+        mapBlockSource.emplace(block->GetHash(), std::make_pair(node.GetId(), via_full_block));
     }
     if (CNodeState* state = State(node.GetId())) {
         ProcessBlockAvailability(node.GetId());
