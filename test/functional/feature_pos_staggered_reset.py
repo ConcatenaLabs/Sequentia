@@ -2,19 +2,31 @@
 # Copyright (c) 2026 The Sequentia developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Safe staggered reset without equivocation conviction when an anchor is replaced.
+"""Safe staggered reset, 3-state anchor standing, race safety, and mid-collection restart.
 
-Reproduces the staggered below-quorum lost-anchor reset (both -posdebugroundskewms
-and -posdebugsigndelayms): Member 1 finishes its below-quorum wait first, finds
-its assembled block refused (`anchor-stale`), resets the height, and proposes on
-Bitcoin's new branch while Member 2 is still behind in the old collection.
-
-Member 2 must recognize that the existing candidate's anchor is stale rather than
-convicting Member 1 of equivocation, reset into the new collection, and sign the
-new branch's block — with 0 exclusions, 0 double-signatures on one Bitcoin
-history, both online signatures on the rebuilt block, and fast convergence.
+Covers:
+1. Staggered below-quorum lost-anchor reset (-posdebugroundskewms and
+   -posdebugsigndelayms): Member 1 resets on `anchor-stale` and proposes on
+   Bitcoin's new branch while Member 2 is still in the old collection; Member 2
+   confirms the old anchor is stale and resets without equivocation conviction.
+2. Empty collection exhaustion after excluding the sole candidate for
+   equivocation while local proposal build failed.
+3. Deferred sole candidate (`anchor-unverifiable`) still runs out the collection
+   schedule and calls RestartCollection.
+4. Unreachable/timed-out parent RPC during conflicting proposals (`Unknown`
+   anchor standing) neither falsely excludes an honest leader nor marks the
+   unjudged proposal seen.
+5. Fresh proposal recorded concurrently while a stale-anchor RPC is in flight
+   is never wiped when the stale candidate is dropped.
+6. Repeated distinct stale-anchor proposals from one leader at one height are
+   capped after 1 parent RPC check so `msghand` cannot hammer parent RPC.
+7. A member restarted mid-collection after flooding a proposal keeps its prior
+   proposal record for the active collection rather than flooding a conflicting
+   proposal on the same standing Bitcoin history, while still re-proposing
+   legitimately once `RestartCollection` runs.
 """
 
+import hashlib
 import http.client
 import http.server
 import itertools
@@ -22,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import threading
 import time
 
@@ -30,6 +43,37 @@ from test_framework.key import ECKey
 from test_framework.p2p import MESSAGEMAP, P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
+
+
+def sha256d(data):
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def parse_pos_proposal_offsets(payload):
+    assert len(payload) > 114
+    chal_len = payload[112]
+    assert chal_len < 253
+    chal_end = 113 + chal_len
+    sol_len = payload[chal_end]
+    assert sol_len < 253
+    sol_end = chal_end + 1 + sol_len
+    blk_hash_le = sha256d(payload[:chal_end])
+    return chal_end, sol_end, blk_hash_le[::-1].hex()
+
+
+def resign_proposal_with_time_delta(payload, eckey, time_delta):
+    chal_end, sol_end, _ = parse_pos_proposal_offsets(payload)
+    hdr_preimage = bytearray(payload[:chal_end])
+    (old_ntime,) = struct.unpack_from("<I", hdr_preimage, 68)
+    struct.pack_into("<I", hdr_preimage, 68, old_ntime + time_delta)
+    new_hash_le = sha256d(bytes(hdr_preimage))
+    der_sig = eckey.sign_ecdsa(new_hash_le, low_s=True)
+    assert len(der_sig) < 76
+    sol_script = bytes([len(der_sig)]) + der_sig
+    sol_ser = bytes([len(sol_script)]) + sol_script
+    new_payload = bytes(hdr_preimage) + sol_ser + payload[sol_end:]
+    _, _, new_hash_hex = parse_pos_proposal_offsets(new_payload)
+    return new_hash_hex, new_payload
 
 
 def _raw_pos_msg(name):
@@ -48,29 +92,51 @@ def _raw_pos_msg(name):
     return Raw
 
 
-_RAW_POS = {m: _raw_pos_msg(m) for m in ("posproposal", "poscmpctprop", "getposprop", "posshare", "poscert", "getposcert")}
+_RAW_POS = {
+    m: _raw_pos_msg(m)
+    for m in ("posproposal", "poscmpctprop", "getposprop", "posshare", "poscert", "getposcert")
+}
 for _m, _cls in _RAW_POS.items():
     MESSAGEMAP[_m.encode()] = _cls
 
 
 class ProposalTap(P2PInterface):
-    def __init__(self, forward_to=None):
+    def __init__(self, forward_to=None, fetch_compact=False):
         super().__init__()
         self.forward_to = forward_to
+        self.fetch_compact = fetch_compact
+        self.lock = threading.Lock()
+        self.full_by_hash = {}
+
+    def on_poscmpctprop(self, message):
+        if self.fetch_compact and len(message.payload) > 114:
+            chal_len = message.payload[112]
+            if chal_len < 253 and len(message.payload) >= 113 + chal_len:
+                blk_hash_le = sha256d(message.payload[: 113 + chal_len])
+                self.send_message(_RAW_POS["getposprop"](blk_hash_le))
 
     def on_posproposal(self, message):
+        if len(message.payload) > 114:
+            _, _, h_hex = parse_pos_proposal_offsets(message.payload)
+            with self.lock:
+                self.full_by_hash[h_hex] = message.payload
         if self.forward_to is not None:
             self.forward_to.send_message(_RAW_POS["posproposal"](message.payload))
 
 
-for _m in ("poscmpctprop", "getposprop", "posshare", "poscert", "getposcert"):
+for _m in ("getposprop", "posshare", "poscert", "getposcert"):
     setattr(ProposalTap, "on_" + _m, lambda self, message: None)
 
 
 class ParentGate:
     def __init__(self, port, upstream_port):
         gate = self
+        self.lock = threading.Lock()
         self.shut = False
+        self.header_batches = 0
+        self.pause_on_hash = None
+        self.paused_event = threading.Event()
+        self.release_event = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -78,15 +144,26 @@ class ParentGate:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body_text = body.decode("utf-8", errors="replace")
                 try:
-                    req = json.loads(body)
+                    req = json.loads(body_text)
                 except ValueError:
                     req = None
                 calls = req if isinstance(req, list) else [req]
                 methods = {c.get("method", "") for c in calls if isinstance(c, dict)}
-                if gate.shut and methods & {"getblockheader", "getblock"}:
+                with gate.lock:
+                    shut = gate.shut
+                    pause_hash = gate.pause_on_hash
+                    if "getblockheader" in methods:
+                        gate.header_batches += 1
+                if shut and methods & {"getblockheader", "getblock"}:
                     self.close_connection = True
                     return
+                if pause_hash and "getblockheader" in methods and pause_hash in body_text:
+                    with gate.lock:
+                        gate.pause_on_hash = None
+                    gate.paused_event.set()
+                    gate.release_event.wait(timeout=20)
                 c = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
                 c.request(
                     "POST",
@@ -108,8 +185,10 @@ class ParentGate:
         self.thread.start()
 
     def close(self):
+        self.release_event.set()
         self.server.shutdown()
         self.server.server_close()
+
 
 PARENT_BLOCK_SECONDS = 600
 CAP = 6
@@ -121,14 +200,19 @@ SPACING_S = 10
 def make_staker():
     k = ECKey()
     k.generate(compressed=True)
-    return byte_to_base58(k.get_bytes() + b"\x01", 239), k.get_pubkey().get_bytes().hex()
+    return byte_to_base58(k.get_bytes() + b"\x01", 239), k.get_pubkey().get_bytes().hex(), k
 
 
 class PosStaggeredResetTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 7
-        self.stakers = [make_staker() for _ in range(6)]
+        self.staker_keys = []
+        self.stakers = []
+        for _ in range(6):
+            wif, pub, k = make_staker()
+            self.stakers.append((wif, pub))
+            self.staker_keys.append(k)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -173,6 +257,11 @@ class PosStaggeredResetTest(BitcoinTestFramework):
             "-posproducer=1",
             f"-posproducerkey={self.stakers[i - 1][0]}",
         ] + list(extra)
+
+    def member_args_via_gate(self, i, gate_port, extra=()):
+        extra_list = list(extra) + [f"-mainchainrpcport={gate_port}"]
+        override_keys = {a.split("=", 1)[0] for a in extra_list}
+        return [a for a in self.member_args(i) if a.split("=", 1)[0] not in override_keys] + extra_list
 
     def setup_network(self, split=False):
         self.nodes = []
@@ -231,6 +320,47 @@ class PosStaggeredResetTest(BitcoinTestFramework):
             hi_h -= 1
         return hi == lo
 
+    def advance_height_with_two_members(self):
+        """Ensure m1 and m2 are synced on a clean certified tip with fresh parent progress."""
+        m1, m2 = self.nodes[1], self.nodes[2]
+        self.restart_node(1, extra_args=self.member_args(1))
+        self.restart_node(2, extra_args=self.member_args(2))
+        self.connect_nodes(1, 2)
+        self.sync_blocks([m1, m2], timeout=60)
+        h_target = m1.getblockcount() + 1
+        self.mine_parent(3)
+        self.wait_until(
+            lambda: m1.getblockcount() >= h_target
+            and m2.getblockcount() >= h_target
+            and m1.getblockhash(h_target) == m2.getblockhash(h_target),
+            timeout=60,
+        )
+
+    def capture_m2_proposal(self, height):
+        """Start node 2 alone, capture one full serialized posproposal at `height`, and return (hash_hex, raw_bytes)."""
+        m2 = self.nodes[2]
+        pos2 = os.path.getsize(m2.debug_log_path)
+        tap = m2.add_p2p_connection(ProposalTap(fetch_compact=True))
+        prop_re = re.compile(rf"PoS gossip: proposing block ([0-9a-f]{{64}}) at height {height}\b")
+
+        def got_full():
+            mm = prop_re.search(self.log_since(2, pos2))
+            if not mm:
+                return False
+            h_hex = mm.group(1)
+            with tap.lock:
+                if h_hex in tap.full_by_hash:
+                    return True
+            tap.send_message(_RAW_POS["getposprop"](bytes.fromhex(h_hex)[::-1]))
+            return False
+
+        self.wait_until(got_full, timeout=SPACING_S + 30)
+        h_hex = prop_re.search(self.log_since(2, pos2)).group(1)
+        with tap.lock:
+            raw = tap.full_by_hash[h_hex]
+        tap.peer_disconnect()
+        return h_hex, raw
+
     def run_stagger_case(self, label, extra_arg_2, stagger_ms):
         parent = self.nodes[0]
         m1, m2 = self.nodes[1], self.nodes[2]
@@ -243,7 +373,6 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         H = h0 + 1
         self.mine_parent(3)
         a_hash = parent.getbestblockhash()
-        a_height = parent.getblockcount()
         time.sleep(1.5)  # past anchor poll so proposals at H anchor on A
 
         marks = {1: os.path.getsize(m1.debug_log_path), 2: os.path.getsize(m2.debug_log_path)}
@@ -322,16 +451,15 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         gate = ParentGate(rpc_port(9), rpc_port(0))
         gate.shut = True
         try:
-            m1_args = [a for a in self.member_args(1) if not a.startswith("-mainchainrpcport=")] + [
-                f"-mainchainrpcport={rpc_port(9)}"
-            ]
-            self.start_node(1, extra_args=m1_args)
+            self.start_node(1, extra_args=self.member_args_via_gate(1, rpc_port(9)))
             pos1 = os.path.getsize(m1.debug_log_path)
             to_m1 = m1.add_p2p_connection(ProposalTap())
+
             self.wait_until(
                 lambda: "failed to build a proposal" in self.log_since(1, pos1),
                 timeout=SPACING_S + 20,
             )
+            gate.shut = False
 
             self.start_node(2, extra_args=self.member_args(2, ["-posbyzantineequivocate=1"]))
             from_m2 = m2.add_p2p_connection(ProposalTap(forward_to=to_m1))
@@ -345,7 +473,6 @@ class PosStaggeredResetTest(BitcoinTestFramework):
 
             self.restart_node(2, extra_args=self.member_args(2))
             pos1_after = os.path.getsize(m1.debug_log_path)
-            gate.shut = False
             self.connect_nodes(1, 2)
 
             collection_s = (WINDOW_MS + CAP * ROUND_MS) / 1000.0
@@ -355,6 +482,219 @@ class PosStaggeredResetTest(BitcoinTestFramework):
                 timeout=collection_s + SPACING_S + 10,
             )
             self.log.info("Case empty_after_exclusion recovered and signed at height %d", h)
+        finally:
+            gate.close()
+
+    def run_unreachable_parent_no_exclusion_case(self):
+        """An unreachable/failing parent RPC (`Unknown` standing) when a conflicting
+        re-proposal arrives must neither exclude the honest leader nor mark the proposal seen."""
+        self.advance_height_with_two_members()
+        parent = self.nodes[0]
+        m1, m2 = self.nodes[1], self.nodes[2]
+        h = m1.getblockcount() + 1
+        self.stop_node(1)
+        self.stop_node(2)
+
+        self.mine_parent(1)
+        a_hash = parent.getbestblockhash()
+        self.start_node(2, extra_args=self.member_args(2))
+        p_old_hash, raw_p_old = self.capture_m2_proposal(h)
+        self.stop_node(2)
+
+        parent.invalidateblock(a_hash)
+        self.mine_parent(2)
+        parent.reconsiderblock(a_hash)
+        self.start_node(2, extra_args=self.member_args(2))
+        p_new_hash, raw_p_new = self.capture_m2_proposal(h)
+        self.stop_node(2)
+        assert p_new_hash != p_old_hash
+
+        gate = ParentGate(rpc_port(9), rpc_port(0))
+        try:
+            self.start_node(1, extra_args=self.member_args_via_gate(1, rpc_port(9), ["-mainchainrpctimeout=1"]))
+            pos1 = os.path.getsize(m1.debug_log_path)
+            to_m1 = m1.add_p2p_connection(ProposalTap())
+
+            # Record M2's pre-reorg candidate P_old on M1 first, then shut M1's parent RPC
+            # and deliver M2's legitimate post-reorg re-proposal P_new.
+            to_m1.send_message(_RAW_POS["posproposal"](raw_p_old))
+            to_m1.sync_with_ping()
+            with gate.lock:
+                gate.shut = True
+                before_batches = gate.header_batches
+            to_m1.send_message(_RAW_POS["posproposal"](raw_p_new))
+            self.wait_until(
+                lambda: gate.header_batches > before_batches,
+                timeout=10,
+            )
+            to_m1.sync_with_ping()
+
+            txt_during_outage = self.log_since(1, pos1)
+            exclusions = [
+                ln for ln in txt_during_outage.splitlines() if "equivocated at height" in ln or "excluding its leader" in ln
+            ]
+            assert not exclusions, (
+                f"Unreachable parent RPC falsely excluded honest leader at height {h}: {exclusions}"
+            )
+
+            # Once parent RPC answers again, re-delivering P_new (which must NOT have been
+            # marked seen while Unknown!) resets the stale candidate and records P_new.
+            with gate.lock:
+                gate.shut = False
+            to_m1.send_message(_RAW_POS["posproposal"](raw_p_new))
+            to_m1.sync_with_ping()
+            to_m1.send_message(_RAW_POS["getposprop"](bytes.fromhex(p_new_hash)[::-1]))
+            self.wait_until(
+                lambda: p_new_hash in to_m1.full_by_hash,
+                timeout=10,
+            )
+            assert "equivocated at height" not in self.log_since(1, pos1)
+            to_m1.peer_disconnect()
+            self.log.info("Case unreachable_parent_no_exclusion kept leader unexcluded and accepted %s", p_new_hash[:12])
+        finally:
+            gate.close()
+
+    def run_fresh_proposal_not_wiped_during_stale_rpc_case(self):
+        """A fresh same-height proposal recorded while `OnProposal`'s stale-anchor
+        RPC is unlocked in flight must NOT be wiped by ResetRound() when the RPC finishes."""
+        self.advance_height_with_two_members()
+        parent = self.nodes[0]
+        m1, m2 = self.nodes[1], self.nodes[2]
+        h = m1.getblockcount() + 1
+        self.stop_node(1)
+        self.stop_node(2)
+
+        self.mine_parent(1)
+        a_hash = parent.getbestblockhash()
+        self.start_node(2, extra_args=self.member_args(2))
+        p2_old_hash, raw_p2_old = self.capture_m2_proposal(h)
+        self.stop_node(2)
+
+        parent.invalidateblock(a_hash)
+        self.mine_parent(2)
+        parent.reconsiderblock(a_hash)
+        self.start_node(2, extra_args=self.member_args(2))
+        p2_new_hash, raw_p2_new = self.capture_m2_proposal(h)
+        self.stop_node(2)
+        assert p2_new_hash != p2_old_hash
+
+        gate = ParentGate(rpc_port(9), rpc_port(0))
+        try:
+            self.start_node(
+                1,
+                extra_args=self.member_args_via_gate(1, rpc_port(9), ["-posroundms=20000"]),
+            )
+            pos1 = os.path.getsize(m1.debug_log_path)
+            to_m1 = m1.add_p2p_connection(ProposalTap())
+
+            # Wait until ~0.4s before M1's block-spacing floor opens so M1's posproducer
+            # proposes P1_own well within PosSigningDaemonBudgetMs() (1300 ms).
+            tip_time = m1.getblockheader(m1.getbestblockhash())["time"]
+            delay_until = tip_time + SPACING_S - 0.4
+            now_wall = time.time()
+            if delay_until > now_wall:
+                time.sleep(delay_until - now_wall)
+
+            # Seed M1's round at height `h` with M2's stale P2_old before M1 proposes its own block.
+            to_m1.send_message(_RAW_POS["posproposal"](raw_p2_old))
+            to_m1.sync_with_ping()
+
+            # Pause M1's msghand inside the unlocked stale-anchor RPC for P2_old vs P2_new
+            # until M1's posproducer thread builds and records M1's own fresh proposal P1_own at `h`.
+            with gate.lock:
+                gate.pause_on_hash = a_hash
+                gate.paused_event.clear()
+                gate.release_event.clear()
+            to_m1.send_message(_RAW_POS["posproposal"](raw_p2_new))
+            assert gate.paused_event.wait(timeout=10), "ParentGate did not intercept stale-anchor getblockheader RPC"
+
+            own_prop_re = re.compile(rf"PoS gossip: proposing block ([0-9a-f]{{64}}) at height {h}\b")
+            self.wait_until(
+                lambda: own_prop_re.search(self.log_since(1, pos1)) is not None,
+                timeout=SPACING_S + 20,
+            )
+            p1_own_hash = own_prop_re.search(self.log_since(1, pos1)).group(1)
+
+            # Now release the stale-anchor RPC on msghand and verify neither P1_own nor P2_new was wiped!
+            gate.release_event.set()
+            to_m1.sync_with_ping()
+
+            to_m1.send_message(_RAW_POS["getposprop"](bytes.fromhex(p1_own_hash)[::-1]))
+            to_m1.send_message(_RAW_POS["getposprop"](bytes.fromhex(p2_new_hash)[::-1]))
+            time.sleep(0.4)
+            to_m1.sync_with_ping()
+            with to_m1.lock:
+                have_p1_own = p1_own_hash in to_m1.full_by_hash
+                have_p2_new = p2_new_hash in to_m1.full_by_hash
+            assert have_p1_own, (
+                f"Fresh proposal {p1_own_hash[:12]} recorded during stale-anchor RPC was wiped by ResetRound()!"
+            )
+            assert have_p2_new, (
+                f"Resetting leader's fresh proposal {p2_new_hash[:12]} was not recorded after dropping stale candidate!"
+            )
+            to_m1.peer_disconnect()
+            self.log.info(
+                "Case fresh_proposal_not_wiped kept concurrent %s and incoming %s",
+                p1_own_hash[:12],
+                p2_new_hash[:12],
+            )
+        finally:
+            gate.close()
+
+    def run_stale_proposal_rpc_cap_case(self):
+        """Repeated distinct stale-anchor proposals from one leader at one height
+        are ignored immediately after 1 stale RPC check without hammering parent RPC."""
+        self.advance_height_with_two_members()
+        parent = self.nodes[0]
+        m1, m2 = self.nodes[1], self.nodes[2]
+        h = m1.getblockcount() + 1
+        self.stop_node(1)
+        self.stop_node(2)
+
+        self.mine_parent(1)
+        a_hash = parent.getbestblockhash()
+        self.start_node(2, extra_args=self.member_args(2))
+        _, raw_stale_base = self.capture_m2_proposal(h)
+        self.stop_node(2)
+
+        # Build 5 distinct valid leader-signed proposals on stale anchor A (+0..+4s nTime).
+        stale_variants = [raw_stale_base]
+        for delta in (1, 2, 3, 4):
+            _, variant_raw = resign_proposal_with_time_delta(raw_stale_base, self.staker_keys[1], delta)
+            stale_variants.append(variant_raw)
+
+        parent.invalidateblock(a_hash)
+        self.mine_parent(2)
+        parent.reconsiderblock(a_hash)
+        self.start_node(2, extra_args=self.member_args(2))
+        _, raw_standing = self.capture_m2_proposal(h)
+        self.stop_node(2)
+
+        gate = ParentGate(rpc_port(9), rpc_port(0))
+        try:
+            self.start_node(1, extra_args=self.member_args_via_gate(1, rpc_port(9), ["-anchorpollinterval=600"]))
+            pos1 = os.path.getsize(m1.debug_log_path)
+            to_m1 = m1.add_p2p_connection(ProposalTap())
+
+            # Admit M2's standing proposal first, then send 5 distinct stale proposals from M2.
+            to_m1.send_message(_RAW_POS["posproposal"](raw_standing))
+            to_m1.sync_with_ping()
+            with gate.lock:
+                before_batches = gate.header_batches
+
+            for raw_s in stale_variants:
+                to_m1.send_message(_RAW_POS["posproposal"](raw_s))
+                to_m1.sync_with_ping()
+
+            with gate.lock:
+                rpc_batches_used = gate.header_batches - before_batches
+
+            assert "equivocated at height" not in self.log_since(1, pos1)
+            assert rpc_batches_used <= 1, (
+                f"5 distinct stale proposals from one leader triggered {rpc_batches_used} parent getblockheader RPC batches (expected <= 1)"
+            )
+            to_m1.peer_disconnect()
+            self.log.info("Case stale_proposal_rpc_cap used %d parent RPC batch for 5 stale proposals", rpc_batches_used)
         finally:
             gate.close()
 
@@ -369,12 +709,12 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         for i in (3, 4, 5, 6):
             self.nodes[i].wait_until_stopped()
 
-        # 50% round-clock skew
         self.run_stagger_case("skew_50pct", f"-posdebugroundskewms={-(ROUND_MS // 2)}", ROUND_MS // 2)
-        # 50% sign delay
         self.run_stagger_case("sign_50pct", f"-posdebugsigndelayms={ROUND_MS // 2}", ROUND_MS // 2)
-        # Empty-candidate collection exhaustion after excluding sole candidate
         self.run_empty_after_exclusion_case()
+        self.run_unreachable_parent_no_exclusion_case()
+        self.run_fresh_proposal_not_wiped_during_stale_rpc_case()
+        self.run_stale_proposal_rpc_cap_case()
 
 
 if __name__ == "__main__":

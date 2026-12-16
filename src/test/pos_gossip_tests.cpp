@@ -2,12 +2,16 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <anchor.h>
 #include <bls.h>
 #include <chainparams.h>
+#include <consensus/merkle.h>
 #include <key.h>
 #include <pos.h>
 #include <pos_producer.h>
 #include <primitives/block.h>
+#include <util/time.h>
+#include <validation.h>
 #include <vrf.h>
 #include <test/util/setup_common.h>
 
@@ -161,6 +165,156 @@ BOOST_AUTO_TEST_CASE(leader_signature_in_its_one_encoding)
         BOOST_CHECK(!IsStrictLowSEcdsaSignature(high));
     }
     BOOST_CHECK(!IsStrictLowSEcdsaSignature({}));
+}
+
+BOOST_AUTO_TEST_CASE(conflicting_proposals_handle_unknown_race_and_stale_cap)
+{
+    const bool saved_anchor = g_con_bitcoin_anchor;
+    const bool saved_validate = g_validate_anchor;
+    const bool saved_pos = g_con_pos;
+    const bool saved_vrf = g_pos_vrf;
+    const bool saved_bls = g_pos_bls;
+    const bool saved_public = g_pos_public_committee;
+    g_con_bitcoin_anchor = true;
+    g_validate_anchor = true;
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_public_committee = true;
+
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    CKey leader_a, leader_b;
+    leader_a.MakeNewKey(true);
+    leader_b.MakeNewKey(true);
+    reg.SetStake(leader_a.GetPubKey(), 100 * COIN);
+    reg.SetStake(leader_b.GetPubKey(), 100 * COIN);
+
+    const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+    BOOST_REQUIRE(tip != nullptr);
+    const uint256 seed = PosSeedForChild(tip);
+    const int64_t base_time = std::max<int64_t>(GetTime(), tip->GetBlockTime() + 60);
+    SetMockTime(base_time + 10);
+
+    const auto make_proposal = [&](const CKey& key, uint32_t ntime, uint32_t anchor_h, const uint256& anchor_hash) {
+        auto b = std::make_shared<CBlock>();
+        b->nVersion = 0x20000000;
+        b->hashPrevBlock = tip->GetBlockHash();
+        b->nTime = ntime;
+        b->block_height = tip->nHeight + 1;
+        b->m_anchor_height = anchor_h;
+        b->m_anchor_hash = anchor_hash;
+        b->proof.challenge = BuildPosBlsChallenge(key.GetPubKey());
+
+        auto vrf_proof = VrfProve(key, Span<const unsigned char>(seed.begin(), 32));
+        BOOST_REQUIRE(vrf_proof.has_value());
+        CMutableTransaction cb;
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vin[0].scriptSig = CScript() << (tip->nHeight + 1);
+        cb.vout.emplace_back(CAsset(), CAmount{0}, BuildPosVrfCommitment(*vrf_proof));
+        b->vtx.push_back(MakeTransactionRef(std::move(cb)));
+        b->hashMerkleRoot = BlockMerkleRoot(*b);
+
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(key.Sign(b->GetHash(), sig));
+        b->proof.solution = CScript() << sig;
+        return b;
+    };
+
+    const uint256 stale_anchor = InsecureRand256();
+    const uint256 standing_anchor = InsecureRand256();
+
+    // (a) Unreachable parent RPC (Unknown standing) neither excludes the honest
+    // leader nor marks the unjudged re-proposal as seen.
+    {
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        auto p_old = make_proposal(leader_a, (uint32_t)base_time, 100, stale_anchor);
+        auto p_new = make_proposal(leader_a, (uint32_t)(base_time + 1), 101, standing_anchor);
+        BOOST_CHECK(producer.OnProposal(p_old) == PosGossipAction::Relay);
+        BOOST_CHECK(producer.GetProposalBlock(p_old->GetHash()) != nullptr);
+
+        SetAnchorStandingJudgeForTesting([](const auto& anchors) {
+            return std::vector<AnchorStanding>(anchors.size(), AnchorStanding::Unknown);
+        });
+        BOOST_CHECK(producer.OnProposal(p_new) == PosGossipAction::Ignore);
+        BOOST_CHECK(!producer.ProposalSeen(*p_new));
+        BOOST_CHECK(producer.GetProposalBlock(p_old->GetHash()) != nullptr);
+
+        // Once parent RPC answers (existing Stale, incoming Standing), p_new resets cleanly.
+        SetAnchorStandingJudgeForTesting([&](const auto& anchors) {
+            std::vector<AnchorStanding> out;
+            for (const auto& [h, hash] : anchors) {
+                out.push_back(hash == stale_anchor ? AnchorStanding::Stale : AnchorStanding::Standing);
+            }
+            return out;
+        });
+        BOOST_CHECK(producer.OnProposal(p_new) == PosGossipAction::Relay);
+        BOOST_CHECK(producer.GetProposalBlock(p_new->GetHash()) != nullptr);
+        BOOST_CHECK(producer.GetProposalBlock(p_old->GetHash()) == nullptr);
+    }
+
+    // (b) A fresh peer proposal admitted concurrently while CheckMainchainAnchorsStandingFresh
+    // runs unlocked bumps m_collection_seq and is never wiped by ResetRound().
+    {
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        auto p_a_old = make_proposal(leader_a, (uint32_t)base_time, 100, stale_anchor);
+        auto p_a_new = make_proposal(leader_a, (uint32_t)(base_time + 1), 101, standing_anchor);
+        auto p_b_fresh = make_proposal(leader_b, (uint32_t)(base_time + 1), 101, standing_anchor);
+        BOOST_CHECK(producer.OnProposal(p_a_old) == PosGossipAction::Relay);
+
+        bool injected = false;
+        SetAnchorStandingJudgeForTesting([&](const auto& anchors) {
+            if (!injected) {
+                injected = true;
+                BOOST_CHECK(producer.OnProposal(p_b_fresh) == PosGossipAction::Relay);
+            }
+            std::vector<AnchorStanding> out;
+            for (const auto& [h, hash] : anchors) {
+                out.push_back(hash == stale_anchor ? AnchorStanding::Stale : AnchorStanding::Standing);
+            }
+            return out;
+        });
+        BOOST_CHECK(producer.OnProposal(p_a_new) == PosGossipAction::Relay);
+        BOOST_CHECK(injected);
+        BOOST_CHECK(producer.GetProposalBlock(p_b_fresh->GetHash()) != nullptr);
+        BOOST_CHECK(producer.GetProposalBlock(p_a_new->GetHash()) != nullptr);
+        BOOST_CHECK(producer.GetProposalBlock(p_a_old->GetHash()) == nullptr);
+    }
+
+    // (c) Repeated distinct stale proposals from one leader at one height are
+    // capped after 1 parent RPC check.
+    {
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        auto p_standing = make_proposal(leader_a, (uint32_t)base_time, 101, standing_anchor);
+        BOOST_CHECK(producer.OnProposal(p_standing) == PosGossipAction::Relay);
+
+        size_t judge_calls = 0;
+        SetAnchorStandingJudgeForTesting([&](const auto& anchors) {
+            ++judge_calls;
+            std::vector<AnchorStanding> out;
+            for (const auto& [h, hash] : anchors) {
+                out.push_back(hash == stale_anchor ? AnchorStanding::Stale : AnchorStanding::Standing);
+            }
+            return out;
+        });
+        for (uint32_t k = 1; k <= 5; ++k) {
+            auto p_stale = make_proposal(leader_a, (uint32_t)(base_time + k), 100, stale_anchor);
+            BOOST_CHECK(producer.OnProposal(p_stale) == PosGossipAction::Ignore);
+        }
+        BOOST_CHECK_EQUAL(judge_calls, 1U);
+        BOOST_CHECK(producer.GetProposalBlock(p_standing->GetHash()) != nullptr);
+    }
+
+    SetAnchorStandingJudgeForTesting(nullptr);
+    SetMockTime(0);
+    reg.Clear();
+    g_con_bitcoin_anchor = saved_anchor;
+    g_validate_anchor = saved_validate;
+    g_con_pos = saved_pos;
+    g_pos_vrf = saved_vrf;
+    g_pos_bls = saved_bls;
+    g_pos_public_committee = saved_public;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

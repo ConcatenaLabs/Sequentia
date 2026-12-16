@@ -921,6 +921,9 @@ int64_t PosProducer::Step()
                 LogPrintf("PoS producer: tip moved to %s (height %d) at/below tracked round height " /* Continued */
                           "%d/%d; resetting round state (parent-chain reorg recovery)\n",
                           tip_hash.ToString(), tip->nHeight, m_round_height, m_proposed_height);
+                for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
+                    it = it->first.first >= next_height ? m_stale_proposals.erase(it) : std::next(it);
+                }
                 ResetRound();
             }
             m_last_tip = tip_hash;
@@ -1374,6 +1377,9 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
         m_candidates.clear();
         m_empty_origin_ms.reset();
         m_excluded.clear();
+        for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
+            it = it->first.first < height ? m_stale_proposals.erase(it) : std::next(it);
+        }
         m_anchor_deferred.clear();
         m_collected.clear();
         m_backed_hash.SetNull();
@@ -1386,6 +1392,7 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
     auto it = m_candidates.find(leader);
     if (it != m_candidates.end()) return;                       // already have this leader's block
     if (m_candidates.size() >= (size_t)MAX_POS_AGG_COMMITTEE_SIZE) return;
+    ++m_collection_seq;
     m_candidates.emplace(leader, RoundCandidate{block, leader_beta,
                                                 PosRoundOriginMs(block->GetBlockTime(), GetTimeMillis() + m_debug_round_skew_ms)});
     m_empty_origin_ms.reset();
@@ -1558,6 +1565,9 @@ std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
     m_round_height = 0;
     m_candidates.clear();
     m_empty_origin_ms.reset();
+    for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
+        it = it->first.first <= height ? m_stale_proposals.erase(it) : std::next(it);
+    }
     m_anchor_deferred.clear();
     m_collected.clear();
     m_backed_hash.SetNull();
@@ -2759,6 +2769,11 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                     return PosGossipAction::Ignore; // same block, duplicate
                 }
                 if (g_con_bitcoin_anchor && g_validate_anchor) {
+                    if (const auto st = m_stale_proposals.find({height, parts->leader});
+                        st != m_stale_proposals.end() && st->second >= 1) {
+                        mark_seen_and_fetched();
+                        return PosGossipAction::Ignore;
+                    }
                     check_stale_anchors = true;
                     seq_before = m_collection_seq;
                     existing_block_hash = it->second.block->GetHash();
@@ -2776,26 +2791,50 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
     PosSigningSendQueries(restart_lock);
 
     if (check_stale_anchors) {
-        const std::vector<bool> stale = AreMainchainAnchorsStaleFresh(
+        const std::vector<AnchorStanding> standing = CheckMainchainAnchorsStandingFresh(
             {{existing_anchor_height, existing_anchor_hash},
              {block->m_anchor_height, block->m_anchor_hash}},
             PosSigningDaemonBudgetMs());
-        const bool existing_stale = stale.size() == 2 && stale[0];
-        const bool incoming_stale = stale.size() == 2 && stale[1];
+        const AnchorStanding existing = standing.size() == 2 ? standing[0] : AnchorStanding::Unknown;
+        const AnchorStanding incoming = standing.size() == 2 ? standing[1] : AnchorStanding::Unknown;
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         if (m_seen_proposals.count(content_id)) return PosGossipAction::Ignore;
-        if (existing_stale) {
-            if (m_round_height == height && m_collection_seq == seq_before) {
-                LogPrintf("PoS gossip: candidate %s at height %d lost its Bitcoin anchor; starting the height again\n",
-                          existing_block_hash.GetHex(), height);
-                ResetRound();
+        if (existing == AnchorStanding::Unknown || incoming == AnchorStanding::Unknown) {
+            return PosGossipAction::Ignore;
+        }
+        if (existing == AnchorStanding::Stale) {
+            if (m_round_height == height) {
+                auto it = m_candidates.find(parts->leader);
+                if (it != m_candidates.end() && it->second.block->GetHash() == existing_block_hash) {
+                    if (m_collection_seq == seq_before && incoming == AnchorStanding::Standing) {
+                        LogPrintf("PoS gossip: candidate %s at height %d lost its Bitcoin anchor; starting the height again\n",
+                                  existing_block_hash.GetHex(), height);
+                        ResetRound();
+                    } else {
+                        LogPrintf("PoS gossip: dropping stale-anchor candidate %s at height %d without wiping concurrent proposals\n",
+                                  existing_block_hash.GetHex(), height);
+                        DropCandidate(parts->leader);
+                        m_anchor_deferred.erase(parts->leader);
+                        if (m_backed_hash == existing_block_hash) {
+                            m_collected.clear();
+                            m_backed_hash.SetNull();
+                            m_backed_block.reset();
+                            m_signed_round = -1;
+                        }
+                    }
+                }
             }
         }
-        if (incoming_stale) {
+        if (incoming == AnchorStanding::Stale) {
+            if (m_stale_proposals.size() >= 4 * (size_t)MAX_POS_AGG_COMMITTEE_SIZE &&
+                !m_stale_proposals.count({height, parts->leader})) {
+                m_stale_proposals.clear();
+            }
+            ++m_stale_proposals[{height, parts->leader}];
             mark_seen_and_fetched();
             return PosGossipAction::Ignore;
         }
-        if (!existing_stale && m_round_height == height) {
+        if (m_round_height == height) {
             if (m_excluded.count(parts->leader)) {
                 mark_seen_and_fetched();
                 return PosGossipAction::Ignore;
@@ -2806,10 +2845,15 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                     mark_seen_and_fetched();
                     return PosGossipAction::Ignore;
                 }
-                mark_seen_and_fetched();
-                m_excluded.insert(parts->leader);
-                DropCandidate(parts->leader);
-                equivocation_evidence = true;
+                if (existing == AnchorStanding::Standing && incoming == AnchorStanding::Standing &&
+                    it->second.block->GetHash() == existing_block_hash) {
+                    mark_seen_and_fetched();
+                    m_excluded.insert(parts->leader);
+                    DropCandidate(parts->leader);
+                    equivocation_evidence = true;
+                } else {
+                    return PosGossipAction::Ignore;
+                }
             }
         }
     }

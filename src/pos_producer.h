@@ -431,6 +431,7 @@ private:
     std::map<CPubKey, RoundCandidate> m_candidates;    //!< leader -> its validated proposal this round
     std::optional<int64_t> m_empty_origin_ms;          //!< collection origin kept when its last candidate is dropped
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
+    std::map<std::pair<int, CPubKey>, size_t> m_stale_proposals; //!< per-(height, leader) stale-anchor proposals ignored, capping parent RPCs
     //! Leaders whose proposal this height could not be validated YET because
     //! its anchor is not (yet) on this node's view of the parent chain
     //! (anchor-unknown, -stale, -unverifiable), mapped to the parent-chain

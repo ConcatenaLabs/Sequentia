@@ -160,13 +160,28 @@ AnchorCheckResult CheckMainchainAnchor(uint32_t height, const uint256& hash);
  *  so the next call goes on from there). */
 std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms);
 
+/** Standing of an anchor on the parent chain's best chain from a direct RPC. */
+enum class AnchorStanding {
+    Standing, //!< Confirmed on the parent chain's best chain at the claimed height
+    Stale,    //!< Confirmed off the best chain (confirmations < 1, or unknown to a daemon synced to height)
+    Unknown,  //!< Daemon unreachable, timed out, warming up, behind height, or malformed/mismatched reply
+};
+
+/** Pure interpretation of one `getblockheader` reply for `CheckMainchainAnchorsStandingFresh`,
+ *  given `synced_blocks` from the accompanying `getblockchaininfo` reply (-1 if syncing/unknown). */
+AnchorStanding InterpretAnchorStandingReply(const UniValue& reply, uint32_t height, const uint256& hash, int synced_blocks);
+
 /** Ask the parent-chain daemon directly, within `deadline_ms` and without
- *  reading `g_anchor_ok_cache`, whether each `(height, hash)` in `anchors` is
- *  confirmed off the best chain (`confirmations < 1` at `height`). Wakes the
- *  anchor watcher if any anchor is found stale. Returns `false` for every
- *  entry on timeout or connection failure. */
-std::vector<bool> AreMainchainAnchorsStaleFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
-                                                int64_t deadline_ms);
+ *  reading `g_anchor_ok_cache`, for the current standing of each `(height, hash)`
+ *  in `anchors`. Wakes the anchor watcher if any anchor is confirmed `Stale`.
+ *  Returns `AnchorStanding::Unknown` on timeout, connection failure, warmup,
+ *  non-numeric confirmations, or malformed replies. */
+std::vector<AnchorStanding> CheckMainchainAnchorsStandingFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
+                                                               int64_t deadline_ms);
+
+/** Unit tests only: override `CheckMainchainAnchorsStandingFresh`. */
+void SetAnchorStandingJudgeForTesting(
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> judge);
 
 std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
                                                           int64_t deadline_ms);

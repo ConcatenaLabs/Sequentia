@@ -951,13 +951,54 @@ static int64_t SteadyAnchorMillis()
         .count();
 }
 
-std::vector<bool> AreMainchainAnchorsStaleFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
-                                                int64_t deadline_ms)
+static std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)>
+    g_anchor_standing_judge_for_testing GUARDED_BY(g_anchor_mutex);
+
+void SetAnchorStandingJudgeForTesting(
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> judge)
 {
-    std::vector<bool> out(anchors.size(), false);
+    LOCK(g_anchor_mutex);
+    g_anchor_standing_judge_for_testing = std::move(judge);
+}
+
+AnchorStanding InterpretAnchorStandingReply(const UniValue& reply, uint32_t height, const uint256& hash, int synced_blocks)
+{
+    const UniValue errval = find_value(reply, "error");
+    if (!errval.isNull()) {
+        const UniValue code = errval.isObject() ? find_value(errval.get_obj(), "code") : UniValue();
+        if (code.isNum() && code.get_int() == RPC_INVALID_ADDRESS_OR_KEY) {
+            return (synced_blocks >= 0 && (int64_t)height <= synced_blocks)
+                       ? AnchorStanding::Stale
+                       : AnchorStanding::Unknown;
+        }
+        return AnchorStanding::Unknown;
+    }
+    const UniValue result = find_value(reply, "result");
+    if (!result.isObject()) return AnchorStanding::Unknown;
+    const UniValue rh = find_value(result.get_obj(), "hash");
+    const UniValue rheight = find_value(result.get_obj(), "height");
+    const UniValue confirmations = find_value(result.get_obj(), "confirmations");
+    if (!IsHexHash64(rh) || uint256S(rh.get_str()) != hash) return AnchorStanding::Unknown;
+    if (!rheight.isNum() || rheight.get_int64() != (int64_t)height) return AnchorStanding::Unknown;
+    if (!confirmations.isNum()) return AnchorStanding::Unknown;
+    return confirmations.get_int64() < 1 ? AnchorStanding::Stale : AnchorStanding::Standing;
+}
+
+std::vector<AnchorStanding> CheckMainchainAnchorsStandingFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
+                                                               int64_t deadline_ms)
+{
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> test_judge;
+    {
+        LOCK(g_anchor_mutex);
+        test_judge = g_anchor_standing_judge_for_testing;
+    }
+    if (test_judge) return test_judge(anchors);
+
+    std::vector<AnchorStanding> out(anchors.size(), AnchorStanding::Unknown);
     if (anchors.empty() || deadline_ms <= 0) return out;
     std::vector<std::pair<std::string, UniValue>> calls;
-    calls.reserve(anchors.size());
+    calls.reserve(1 + anchors.size());
+    calls.emplace_back("getblockchaininfo", UniValue(UniValue::VARR));
     for (const auto& [height, hash] : anchors) {
         UniValue params(UniValue::VARR);
         params.push_back(hash.GetHex());
@@ -966,20 +1007,19 @@ std::vector<bool> AreMainchainAnchorsStaleFresh(const std::vector<std::pair<uint
     bool any_stale = false;
     try {
         const std::vector<UniValue> replies = CallMainChainRPCCalls(calls, deadline_ms);
-        if (replies.size() != anchors.size()) return out;
-        for (size_t i = 0; i < anchors.size(); ++i) {
-            if (!find_value(replies[i], "error").isNull()) continue;
-            const UniValue result = find_value(replies[i], "result");
-            if (!result.isObject()) continue;
-            const UniValue rh = find_value(result.get_obj(), "hash");
-            const UniValue rheight = find_value(result.get_obj(), "height");
-            const UniValue confirmations = find_value(result.get_obj(), "confirmations");
-            if (!IsHexHash64(rh) || uint256S(rh.get_str()) != anchors[i].second) continue;
-            if (!rheight.isNum() || rheight.get_int64() != (int64_t)anchors[i].first) continue;
-            if (confirmations.isNum() && confirmations.get_int64() < 1) {
-                out[i] = true;
-                any_stale = true;
+        if (replies.size() != 1 + anchors.size()) return out;
+        int synced_blocks = -1;
+        {
+            const UniValue info = find_value(replies[0], "result");
+            if (find_value(replies[0], "error").isNull() && info.isObject()) {
+                const UniValue ibd = find_value(info.get_obj(), "initialblockdownload");
+                const UniValue count = find_value(info.get_obj(), "blocks");
+                if (ibd.isBool() && !ibd.get_bool() && count.isNum()) synced_blocks = count.get_int();
             }
+        }
+        for (size_t i = 0; i < anchors.size(); ++i) {
+            out[i] = InterpretAnchorStandingReply(replies[1 + i], anchors[i].first, anchors[i].second, synced_blocks);
+            if (out[i] == AnchorStanding::Stale) any_stale = true;
         }
     } catch (const std::exception&) {
         return out;
