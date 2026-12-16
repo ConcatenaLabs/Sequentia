@@ -1366,11 +1366,21 @@ together. Three things keep that origin common:
 
 A second block from a leader that already has one in the collection is
 equivocation, unless it arrives once the collection has run out (within half a
-round, for clock skew): then it starts the next collection. Tested in
+round, for clock skew) or the Bitcoin daemon confirms that the prior block's
+anchor left Bitcoin's best chain (as when a member restarted the height after
+below-quorum assembly found its anchor replaced): then it starts the next
+collection, while a late copy whose own anchor has already left Bitcoin's best
+chain is ignored without excluding its leader (after one stale proposal at that
+height, further distinct conflicting copies from that leader are ignored before
+asking the parent daemon again). When the parent daemon gives no verdict on
+either anchor, the conflicting proposal is ignored without marking it seen or
+excluding its leader, and a member restarted mid-collection holds its recorded
+proposal from `possigned.dat` while that proposal's anchor stands and its
+collection is still running. Tested in
 `feature_pos_gossip_restart.py`, `feature_pos_gossip_anchor_reorg.py` (every
 proposal left aside), `feature_pos_gossip_anchor_split.py` (members with
-different views of Bitcoin, at the harness's and the testnet's round length)
-and `feature_pos_gossip_backdated_stamp.py`.
+different views of Bitcoin, at the harness's and the testnet's round length),
+`feature_pos_gossip_backdated_stamp.py` and `feature_pos_staggered_reset.py`.
 
 ### The share-lock
 
@@ -1378,8 +1388,8 @@ In the gossip committee a member does not sign a rival of a block it signed at
 the same height until that block has had its chance to be certified. Having
 share-signed block X at height H, a node does not sign a same-height rival Y
 until it has asked its peers for a certificate on X (`getposcert`) and one round
-has passed with no certificate arriving; a certificate that does arrive holds
-the height for X. A certificate is a self-verifying object of a few hundred
+has passed on its monotonic clock with no certificate arriving; a certificate
+that does arrive holds the height for X. A certificate is a self-verifying object of a few hundred
 bytes that travels on its own (`poscert`), so if X was certified anywhere, proof
 of it is one round-trip away, and the node adopts X instead of backing a rival.
 The escape is per block: having signed Y, the node again waits a query and a
@@ -1400,11 +1410,19 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
   X then, whatever Bitcoin does next. A block on the fork, or on any chain that
   still holds the replaced anchor, stays refused, with no timer: were Bitcoin to
   return, it and X would both be valid on one history. The first test reads
-  only the new block's ancestry, so it needs no header the member's daemon may
+  only the candidate's ancestry, so it needs no header the member's daemon may
   never have received; the second reads the replaced anchor's ancestry, so
   while the member's daemon lacks that header a block anchored lower stays
-  refused, however far Bitcoin's chain grows. The member signs again on
-  Bitcoin's new branch once that branch reaches the replaced anchor's height,
+  refused, however far Bitcoin's chain grows. Each ancestry read fetches raw
+  serialized 80-byte Bitcoin headers (`getblockheader` with `verbose=false`),
+  verifies every header's double-SHA256 hash against the expected block hash,
+  and extracts `previousblockhash` directly from bytes `[4..36]` of the verified
+  header down to and including the queried height before caching the walk
+  (falling back to a parent-by-parent raw header walk that also verifies the
+  final header at the queried height if Bitcoin reorganizes mid-batch), so
+  neither a transient tip flip nor a tampered RPC reply can record a
+  non-ancestor (`feature_pos_ancestry_verified_links.py`). The member signs again on
+  Bitcoin's active branch once that branch reaches the replaced anchor's height,
   by the first test;
 - Bitcoin returns to it later: X binds again, so the next rival waits for a new
   query and a new round. An escape counts only while the anchor stood unbroken
@@ -1484,13 +1502,18 @@ Bitcoin anchor stands. Otherwise:
 Invalidating a certified block is the operator's responsibility: if its signers
 then certify a rival, two certified blocks exist at that height.
 
-The quorum arithmetic is what gives the rule its force. For X to be certifiable
-at all, at least a quorum must have signed it. Those members are all locked,
-fewer than a quorum remain free, and so no rival can gather a quorum while the
-lock holds. If too few members signed X for it ever to certify, fewer than a
-quorum are locked and the next leader certifies without waiting. The lock
-therefore delays the chain by one round only when a block was on the verge of
-certifying, and costs nothing otherwise.
+The quorum arithmetic is what gives the rule its force while messages cross the
+network within a round. For X to be certifiable at all, at least a quorum must
+have signed it. While each signer's monotonic one-round grace holds — long
+enough on a connected network for `getposcert` and `poscert` to deliver X's
+certificate — those members stay locked, fewer than a quorum remain free, and
+no rival can gather a quorum. If a partition or delay hides X's certificate past
+that round, locked members release at H so liveness continues, and the
+parent-chain-keyed second arm below bounds what can build on a rival. If too
+few members signed X for it ever to certify, fewer than a quorum are locked and
+the next leader certifies without waiting. The lock therefore delays the chain
+by one round only when a block was on the verge of certifying, and costs
+nothing otherwise.
 
 A partition can outlast any number of rounds: a member cut off from the side
 where X certified can ask its peers indefinitely and hear nothing. So the lock

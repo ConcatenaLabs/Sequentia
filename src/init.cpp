@@ -998,6 +998,14 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 {
     const CChainParams& chainparams = Params();
     // ********************************************************* Step 2: parameter interactions
+    // SelectParams() runs before InitSettings(), so re-verify test-only PoS
+    // fault switches here once settings.json has been loaded into `args`.
+    {
+        std::string fault_error;
+        if (!CheckPosFaultSwitches(args, chainparams.NetworkIDString(), fault_error)) {
+            return InitError(Untranslated(fault_error));
+        }
+    }
 
     // SEQUENTIA: refuse to run real mainnet on the PLACEHOLDER genesis. The
     // -chain=sequentia genesis assigns the entire 400M SEQ supply to a founder
@@ -1422,6 +1430,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 {
     const ArgsManager& args = *Assert(node.args);
     const CChainParams& chainparams = Params();
+    {
+        std::string fault_error;
+        if (!CheckPosFaultSwitches(args, chainparams.NetworkIDString(), fault_error)) {
+            return InitError(Untranslated(fault_error));
+        }
+    }
 
     CBlockIndex::SetNodeContext(&node);
     auto opt_max_upload = ParseByteUnits(args.GetArg("-maxuploadtarget", DEFAULT_MAX_UPLOAD_TARGET), ByteUnit::M);

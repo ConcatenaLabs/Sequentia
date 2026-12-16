@@ -230,16 +230,27 @@ class PosSigningRecordAnchorTest(BitcoinTestFramework):
             gate.shut = True
             dead = [a for a in self.args_for(M) if not a.startswith("-mainchainrpcport=")] + ["-mainchainrpcport=%d" % rpc_port(9)]
             self.start_node(M, extra_args=dead)
+            t_hold = time.time()
             self.connect_nodes(M, 2)
+            pos2 = self.log_size(2)
             col = m.add_p2p_connection(ShareCollector())
-            time.sleep(WAIT_S)
-            text = self.log_since(M, pos)
+            prop_at_h = re.compile(r"PoS gossip: proposing block [0-9a-f]{64} at height %d\b" % h)
             waiting = "holding height %d: signed %s there; waiting for the parent chain to judge its anchor" % (h, x)
+            self.wait_until(
+                lambda: waiting in self.log_since(M, pos)
+                or prop_at_h.search(self.log_since(M, pos)) is not None
+                or prop_at_h.search(self.log_since(2, pos2)) is not None,
+                timeout=60,
+            )
+            self.wait_until(lambda: waiting in self.log_since(M, pos), timeout=15)
+            remain = max(2 * ROUND_MS / 1000.0, t_hold + WAIT_S - time.time())
+            time.sleep(remain)
+            text = self.log_since(M, pos)
             assert waiting in text, "undecided: M did not wait for the anchor's verdict"
             mine = [b for b, pk in col.shares if pk == self.stakers[M - 1][1]]
             assert not mine, "undecided: M signed %s with its anchor unjudged" % mine
             assert "PoS gossip: signed" not in text
-            self.record("undecided", "parent daemon unreachable: M held height %d for %d s and signed nothing" % (h, WAIT_S))
+            self.record("undecided", "parent daemon unreachable: M held height %d for %.1f s and signed nothing" % (h, time.time() - t_hold))
             # The daemon answers again: the wait ends with it, in the same run.
             held_from = pos
             pos = self.log_size(M)

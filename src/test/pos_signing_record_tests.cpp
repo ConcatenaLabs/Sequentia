@@ -1367,4 +1367,88 @@ BOOST_FIXTURE_TEST_CASE(no_number_of_revivals_elsewhere_moves_a_block, TestingSe
     BOOST_CHECK(revivals(x) > revivals(a));
 }
 
+BOOST_AUTO_TEST_CASE(share_lock_grace_uses_monotonic_steady_clock)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    int64_t steady_now = 5000;
+    PosSigningSetSteadyClockForTesting([&] { return steady_now; });
+
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 240, 0x41, 0xd1, 1500)));
+    const PosSigningEntry rival = Anchored(PosSignKind::SHARE, 240, 0x42, 0xd2, 1501);
+
+    // Begin grace at steady_now = 5000.
+    const int64_t wall_t0 = 1700000000000LL;
+    SetMockTime(1700000000);
+    BOOST_CHECK(!PosSigningCheckNow(rival).ok);
+
+    // Advance wall clock forward by +10 rounds (and pass jumped wall_t0 + 10*round)
+    // while monotonic steady clock advances by less than 1 round: grace MUST NOT expire.
+    SetMockTime(1700000000 + 10 * round);
+    steady_now = 5000 + round - 1;
+    BOOST_CHECK(!PosSigningCheckNow(rival).ok);
+    BOOST_CHECK(!PosSigningCheckNow(rival, wall_t0 + 10 * round).ok);
+
+    // Verify PosSigningBoundAt also reports steady-clock grace_start_ms (5000).
+    const auto bound = PosSigningBoundAt(240, Hash32(0x43), Anchored(PosSignKind::SHARE, 241, 0x44, 0xd2, 1501));
+    BOOST_REQUIRE(bound.has_value());
+    BOOST_CHECK_EQUAL(bound->grace_start_ms, 5000);
+
+    // Even if wall clock steps backward, advancing the steady clock past 1 round expires grace.
+    SetMockTime(1600000000);
+    steady_now = 5000 + round;
+    BOOST_CHECK(PosSigningCheckNow(rival).ok);
+
+    SetMockTime(0);
+    PosSigningSetSteadyClockForTesting(nullptr);
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(prior_proposal_from_disk_tracks_anchor_standing)
+{
+    AnchoredChain anchored;
+    Fresh();
+    CKey key_a, key_b;
+    key_a.MakeNewKey(true);
+    key_b.MakeNewKey(true);
+    const uint256 tip_hash = Hash32(0xef);
+
+    PosSigningEntry prop = Anchored(PosSignKind::PROPOSAL, 250, 0x51, 0xe1, 1600);
+    prop.parent_hash = tip_hash;
+    prop.time = 1700001234;
+    prop.signers = {key_a.GetPubKey()};
+    BOOST_CHECK(PosSigningRecordAppend(prop));
+
+    // In-memory entries from the current run are not reported as prior-run disk proposals.
+    BOOST_CHECK(!PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()}).has_value());
+
+    std::string error;
+    BOOST_REQUIRE(Reload(error));
+
+    // After restart, matching height, parent_hash, and signer reports the prior proposal and its anchor standing.
+    BOOST_CHECK(!PosSigningPriorProposalAt(250, Hash32(0xee), {key_a.GetPubKey()}).has_value());
+    BOOST_CHECK(!PosSigningPriorProposalAt(250, tip_hash, {key_b.GetPubKey()}).has_value());
+
+    auto standing = PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()});
+    BOOST_REQUIRE(standing.has_value());
+    BOOST_CHECK(standing->block_hash == prop.block_hash);
+    BOOST_CHECK_EQUAL(standing->time, 1700001234);
+    BOOST_CHECK(standing->standing == PosAnchorStanding::STANDS);
+
+    g_verdicts[Hash32(0xe1)] = PosAnchorStanding::UNDECIDED;
+    standing = PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()});
+    BOOST_REQUIRE(standing.has_value());
+    BOOST_CHECK(standing->standing == PosAnchorStanding::UNDECIDED);
+
+    g_verdicts[Hash32(0xe1)] = PosAnchorStanding::GONE;
+    standing = PosSigningPriorProposalAt(250, tip_hash, {key_a.GetPubKey()});
+    BOOST_REQUIRE(standing.has_value());
+    BOOST_CHECK(standing->standing == PosAnchorStanding::GONE);
+
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

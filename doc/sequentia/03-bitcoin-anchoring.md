@@ -197,10 +197,13 @@ out. A collection lasts one round per seat of the committee cap, so on the
 testnet, with its cap of 250 seats and 9.45 s rounds, that is about 39.5
 minutes after the collection began, whatever the number of members. The run-out,
 not Bitcoin's next block, ends the silence; making the run-out short is
-tracked in #418. One case does not wait for it: a member whose block, assembled
-below quorum at the end of its round, is refused because Bitcoin replaced its
-anchor meanwhile starts the height again at once and proposes on Bitcoin's new
-branch.
+tracked in #418. One case does not wait for the run-out: once the round in which a member signed
+a block has ended without a quorum and a full round has passed since its own
+signature, the member tries to assemble below quorum; if that block is refused
+because Bitcoin replaced its anchor meanwhile, the member starts the height
+again without waiting for the collection to run out and proposes on Bitcoin's
+active branch, and peers still holding the stale proposal join the fresh
+collection once they confirm its anchor left Bitcoin's best chain.
 
 ### The reorg-following watcher
 

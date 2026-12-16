@@ -41,6 +41,7 @@ struct Stored {
     PosSigningEntry entry;
     uint64_t bytes{0};
     bool dropped{false};
+    bool from_disk{false};
 };
 
 //! A block that may bind its height in the signing check: one per block hash.
@@ -91,6 +92,7 @@ PosAnchorAncestorReader g_ancestor GUARDED_BY(g_mutex);
 PosIndexJudge g_index GUARDED_BY(g_mutex);
 std::function<void(const uint256&)> g_query GUARDED_BY(g_mutex);
 std::function<int()> g_peers GUARDED_BY(g_mutex);
+std::function<int64_t()> g_steady_clock GUARDED_BY(g_mutex);
 uint64_t g_file_bytes GUARDED_BY(g_mutex){0};
 uint64_t g_dropped_bytes GUARDED_BY(g_mutex){0};
 bool g_failed GUARDED_BY(g_mutex){false};
@@ -219,6 +221,24 @@ void Fail(const std::string& why) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 int64_t SteadyUs()
 {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int64_t RawSteadyMs()
+{
+    return std::max<int64_t>(
+        1,
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+int64_t EffectiveSteadyMs(int64_t steady_ms)
+{
+    std::function<int64_t()> test_clock;
+    {
+        LOCK(g_mutex);
+        test_clock = g_steady_clock;
+    }
+    if (test_clock) return std::max<int64_t>(1, test_clock());
+    return steady_ms >= 0 ? std::max<int64_t>(1, steady_ms) : RawSteadyMs();
 }
 
 //! The block `hash` at `height` in the check, created if new.
@@ -984,6 +1004,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         Stored st;
         st.entry = std::move(e);
         st.bytes = 12 + len;
+        st.from_disk = true;
         g_file_bytes += st.bytes;
         g_entries.push_back(std::move(st));
         pos += 12 + (size_t)len;
@@ -1172,20 +1193,32 @@ const char* PosCertRouteName(PosCertRoute route)
     return "?";
 }
 
-PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t now_ms, int tip_height, const uint256& tip_hash)
+int64_t PosSigningSteadyMs()
 {
+    return EffectiveSteadyMs(-1);
+}
+
+void PosSigningSetSteadyClockForTesting(std::function<int64_t()> clock)
+{
+    LOCK(g_mutex);
+    g_steady_clock = std::move(clock);
+}
+
+PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms, int tip_height, const uint256& tip_hash)
+{
+    const int64_t now_steady_ms = EffectiveSteadyMs(steady_ms);
     std::vector<uint256> queries;
-    PosSignCheck out = RunCheck(entry, now_ms, tip_height, tip_hash, queries);
+    PosSignCheck out = RunCheck(entry, now_steady_ms, tip_height, tip_hash, queries);
     SendQueries(queries);
     return out;
 }
 
-PosSigningGate::PosSigningGate(PosSigningEntry entry, int64_t now_ms, int tip_height, const uint256& tip_hash)
+PosSigningGate::PosSigningGate(PosSigningEntry entry, int64_t steady_ms, int tip_height, const uint256& tip_hash)
     : m_entry(std::move(entry))
 {
     g_gate_mutex.lock();
     m_locked = true;
-    m_check = PosSigningCheckNow(m_entry, now_ms, tip_height, tip_hash);
+    m_check = PosSigningCheckNow(m_entry, steady_ms, tip_height, tip_hash);
     if (!m_check.ok) {
         LogPrint(BCLog::VALIDATION, "Signing record: not signing %s at height %d: %s\n", m_entry.block_hash.GetHex(),
                  m_entry.height, m_check.why);
@@ -1207,8 +1240,9 @@ bool PosSigningGate::Record()
     return ok;
 }
 
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms)
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t steady_ms)
 {
+    const int64_t now_ms = EffectiveSteadyMs(steady_ms);
     PosAnchorJudge judge;
     PosAnchorAncestorReader ancestor;
     PosIndexJudge index;
@@ -1324,8 +1358,48 @@ bool PosSigningLostAnchorAt(int height)
     return false;
 }
 
-std::vector<uint256> PosSigningRestartGrace(int height, int64_t now_ms)
+std::optional<PosPriorProposal> PosSigningPriorProposalAt(int height, const uint256& parent_hash,
+                                                          const std::set<CPubKey>& signers)
 {
+    PosAnchorJudge judge;
+    std::optional<PosSigningEntry> found;
+    {
+        LOCK(g_mutex);
+        judge = g_judge;
+        for (const Stored& s : g_entries) {
+            if (s.dropped || !s.from_disk) continue;
+            const PosSigningEntry& e = s.entry;
+            if (e.kind != (uint8_t)PosSignKind::PROPOSAL || e.height != height || e.parent_hash != parent_hash) {
+                continue;
+            }
+            if (!signers.empty()) {
+                bool ours = false;
+                for (const CPubKey& pk : e.signers) {
+                    if (signers.count(pk)) {
+                        ours = true;
+                        break;
+                    }
+                }
+                if (!ours) continue;
+            }
+            if (!found || e.time >= found->time) found = e;
+        }
+    }
+    if (!found) return std::nullopt;
+    PosPriorProposal out;
+    out.block_hash = found->block_hash;
+    out.time = found->time;
+    out.standing = PosAnchorStanding::STANDS;
+    if (g_con_bitcoin_anchor && !found->anchor_hash.IsNull() && judge) {
+        const auto ans = judge({{found->anchor_height, found->anchor_hash}});
+        out.standing = (ans && ans->size() == 1) ? (*ans)[0] : PosAnchorStanding::UNDECIDED;
+    }
+    return out;
+}
+
+std::vector<uint256> PosSigningRestartGrace(int height, int64_t steady_ms)
+{
+    const int64_t now_ms = EffectiveSteadyMs(steady_ms);
     std::vector<uint256> out;
     LOCK(g_mutex);
     auto at = g_held.find(height);
@@ -1478,4 +1552,5 @@ void PosSigningRecordResetForTesting()
     g_dropped_bytes = 0;
     g_failed = false;
     g_stats = PosSigningRecordStats{};
+    g_steady_clock = nullptr;
 }

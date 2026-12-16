@@ -84,6 +84,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -275,6 +276,13 @@ struct PosSignCheck {
     std::string why;   //!< the refusal, in words an RPC can return
 };
 
+/** Monotonic steady-clock milliseconds used for share-lock grace and damaged-entry
+ *  hold timing, immune to wall-clock/NTP jumps. */
+int64_t PosSigningSteadyMs();
+
+/** Unit tests only: override `PosSigningSteadyMs()`. */
+void PosSigningSetSteadyClockForTesting(std::function<int64_t()> clock);
+
 /** The gate every signing path passes: it serialises check, signature and
  *  record across every path, so two callers cannot both pass the check for
  *  rivals. Construct it before making any signature; sign only if Allowed();
@@ -283,7 +291,7 @@ struct PosSignCheck {
 class PosSigningGate
 {
 public:
-    PosSigningGate(PosSigningEntry entry, int64_t now_ms, int tip_height = -1, const uint256& tip_hash = uint256());
+    PosSigningGate(PosSigningEntry entry, int64_t steady_ms = -1, int tip_height = -1, const uint256& tip_hash = uint256());
     ~PosSigningGate();
     PosSigningGate(const PosSigningGate&) = delete;
     PosSigningGate& operator=(const PosSigningGate&) = delete;
@@ -301,22 +309,22 @@ private:
 
 /** The signing check alone, with its side effects (a grace started, a query
  *  sent), for a caller that wants to know before it does costly work. The gate
- *  runs it again. */
-PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t now_ms, int tip_height = -1, const uint256& tip_hash = uint256());
+ *  runs it again. `steady_ms < 0` reads `PosSigningSteadyMs()`. */
+PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms = -1, int tip_height = -1, const uint256& tip_hash = uint256());
 
 /** A block this node signed at `height`, other than `except`, that binds the
  *  signing of `to_sign` at the next height now: its anchor stands or is
  *  undecided and it has not escaped, or its anchor was replaced and `to_sign`
  *  can still stand on a Bitcoin history where it stands (the same test as at
  *  its own height). Starts its grace and its certificate query when they have
- *  not started. For the producer's ancestry arm. */
+ *  not started. `grace_start_ms` is on the monotonic steady clock. */
 struct PosBoundBlock {
     uint256 hash;
     int64_t grace_start_ms{0};
     bool undecided{false};
     bool certified{false};
 };
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t now_ms);
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t steady_ms = -1);
 
 /** Whether this node signed a block at `height` whose anchor has not been
  *  replaced (escaped or not): it then never produces alone there. */
@@ -328,11 +336,25 @@ bool PosSigningSignedAt(int height);
  *  in that position anchors its rebuild at the best tip. */
 bool PosSigningLostAnchorAt(int height);
 
+/** A proposal recorded in `possigned.dat` before this run at `height` building
+ *  on `parent_hash` by one of `signers`, together with its Bitcoin anchor's
+ *  standing now. Used by a restarted producer so it does not build and flood a
+ *  conflicting proposal into a still-active collection while its earlier
+ *  proposal's anchor stands. */
+struct PosPriorProposal {
+    uint256 block_hash;
+    int64_t time{0};
+    PosAnchorStanding standing{PosAnchorStanding::STANDS};
+};
+std::optional<PosPriorProposal> PosSigningPriorProposalAt(int height, const uint256& parent_hash,
+                                                          const std::set<CPubKey>& signers);
+
 /** A gossip collection restarted at `height`: the grace of every block that
- *  binds there starts again now, so that every locked member's grace ends
- *  together inside the re-seeded round. Returns the blocks to query again
- *  (PosSigningSendQueries), since the caller holds its own lock. */
-std::vector<uint256> PosSigningRestartGrace(int height, int64_t now_ms);
+ *  binds there starts again now on the monotonic steady clock, so that every
+ *  locked member's grace ends together inside the re-seeded round. Returns the
+ *  blocks to query again (PosSigningSendQueries), since the caller holds its
+ *  own lock. */
+std::vector<uint256> PosSigningRestartGrace(int height, int64_t steady_ms = -1);
 
 /** Ask the peers for these blocks' certificates (outside any producer lock). */
 void PosSigningSendQueries(const std::vector<uint256>& hashes);

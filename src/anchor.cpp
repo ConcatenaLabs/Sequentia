@@ -5,8 +5,10 @@
 #include <anchor.h>
 
 #include <chain.h>
+#include <chainparams.h>
 #include <clientversion.h>
 #include <fs.h>
+#include <hash.h>
 #include <logging.h>
 #include <mainchainrpc.h>
 #include <pos.h>
@@ -737,8 +739,9 @@ AnchorCheckResult InterpretAnchorHeaderReply(const UniValue& reply, uint32_t hei
     const UniValue result = find_value(reply, "result");
     if (!result.isObject()) return AnchorCheckResult::NO_CONNECTION;
     const UniValue confirmations = find_value(result.get_obj(), "confirmations");
+    if (!confirmations.isNum()) return AnchorCheckResult::NO_CONNECTION;
     // confirmations == -1 means the block is not on the best chain
-    if (!confirmations.isNum() || confirmations.get_int64() < 1) return AnchorCheckResult::STALE;
+    if (confirmations.get_int64() < 1) return AnchorCheckResult::STALE;
     const UniValue blockheight = find_value(result.get_obj(), "height");
     if (!blockheight.isNum() || blockheight.get_int64() != (int64_t)height) {
         return AnchorCheckResult::HEIGHT_MISMATCH;
@@ -935,12 +938,152 @@ std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std:
     return out;
 }
 
+static bool IsHexHash64(const UniValue& v)
+{
+    if (!v.isStr()) return false;
+    const std::string& s = v.get_str();
+    return s.size() == 64 && IsHex(s);
+}
+
+static int64_t SteadyAnchorMillis()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+static std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)>
+    g_anchor_standing_judge_for_testing GUARDED_BY(g_anchor_mutex);
+
+void SetAnchorStandingJudgeForTesting(
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> judge)
+{
+    LOCK(g_anchor_mutex);
+    g_anchor_standing_judge_for_testing = std::move(judge);
+}
+
+AnchorStanding InterpretAnchorStandingReply(const UniValue& reply, uint32_t height, const uint256& hash, int synced_blocks)
+{
+    const UniValue errval = find_value(reply, "error");
+    if (!errval.isNull()) {
+        const UniValue code = errval.isObject() ? find_value(errval.get_obj(), "code") : UniValue();
+        if (code.isNum() && code.get_int() == RPC_INVALID_ADDRESS_OR_KEY) {
+            return (synced_blocks >= 0 && (int64_t)height <= synced_blocks)
+                       ? AnchorStanding::Stale
+                       : AnchorStanding::Unknown;
+        }
+        return AnchorStanding::Unknown;
+    }
+    const UniValue result = find_value(reply, "result");
+    if (!result.isObject()) return AnchorStanding::Unknown;
+    const UniValue rh = find_value(result.get_obj(), "hash");
+    const UniValue rheight = find_value(result.get_obj(), "height");
+    const UniValue confirmations = find_value(result.get_obj(), "confirmations");
+    if (!IsHexHash64(rh) || uint256S(rh.get_str()) != hash) return AnchorStanding::Unknown;
+    if (!rheight.isNum() || rheight.get_int64() != (int64_t)height) return AnchorStanding::Unknown;
+    if (!confirmations.isNum()) return AnchorStanding::Unknown;
+    return confirmations.get_int64() < 1 ? AnchorStanding::Stale : AnchorStanding::Standing;
+}
+
+std::vector<AnchorStanding> CheckMainchainAnchorsStandingFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
+                                                               int64_t deadline_ms)
+{
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> test_judge;
+    {
+        LOCK(g_anchor_mutex);
+        test_judge = g_anchor_standing_judge_for_testing;
+    }
+    if (test_judge) return test_judge(anchors);
+
+    std::vector<AnchorStanding> out(anchors.size(), AnchorStanding::Unknown);
+    if (anchors.empty() || deadline_ms <= 0) return out;
+    std::vector<std::pair<std::string, UniValue>> calls;
+    calls.reserve(1 + anchors.size());
+    calls.emplace_back("getblockchaininfo", UniValue(UniValue::VARR));
+    for (const auto& [height, hash] : anchors) {
+        UniValue params(UniValue::VARR);
+        params.push_back(hash.GetHex());
+        calls.emplace_back("getblockheader", std::move(params));
+    }
+    bool any_stale = false;
+    try {
+        const std::vector<UniValue> replies = CallMainChainRPCCalls(calls, deadline_ms);
+        if (replies.size() != 1 + anchors.size()) return out;
+        int synced_blocks = -1;
+        {
+            const UniValue info = find_value(replies[0], "result");
+            if (find_value(replies[0], "error").isNull() && info.isObject()) {
+                const UniValue ibd = find_value(info.get_obj(), "initialblockdownload");
+                const UniValue count = find_value(info.get_obj(), "blocks");
+                if (ibd.isBool() && !ibd.get_bool() && count.isNum()) synced_blocks = count.get_int();
+            }
+        }
+        for (size_t i = 0; i < anchors.size(); ++i) {
+            out[i] = InterpretAnchorStandingReply(replies[1 + i], anchors[i].first, anchors[i].second, synced_blocks);
+            if (out[i] == AnchorStanding::Stale) any_stale = true;
+        }
+    } catch (const std::exception&) {
+        return out;
+    }
+    if (any_stale) g_anchor_watch_wake = true;
+    return out;
+}
+
+static bool VerifyRawParentHeader(const UniValue& reply, const uint256& expected_hash,
+                                  bool allow_elements_standin, uint256& prev_hash_out)
+{
+    if (!find_value(reply, "error").isNull()) return false;
+    const UniValue res = find_value(reply, "result");
+    if (!res.isStr()) return false;
+    const std::string& hex = res.get_str();
+    if (hex.size() == 160) {
+        if (!IsHex(hex)) return false;
+        const std::vector<unsigned char> raw = ParseHex(hex);
+        if (raw.size() != 80 || Hash(raw) != expected_hash) return false;
+        prev_hash_out = uint256(raw.data() + 4, 32);
+        return true;
+    }
+    if (!allow_elements_standin || hex.size() < 156 || (hex.size() % 2) != 0 || !IsHex(hex)) {
+        return false;
+    }
+    // Custom-chain functional tests stand in an Elements-mode daemon for
+    // bitcoind (see g_parent_blocks_are_bitcoin below): verify its serialized
+    // header's double-SHA256 preimage against `expected_hash` and extract
+    // `hashPrevBlock` from bytes [4..36] of that verified preimage.
+    const std::vector<unsigned char> raw = ParseHex(hex);
+    if (raw.size() < 78) return false;
+    try {
+        const bool is_dyna = (raw[3] & 0x80) != 0;
+        CDataStream ss(Span<const uint8_t>(raw.data() + 76, raw.size() - 76), SER_NETWORK, PROTOCOL_VERSION);
+        size_t hashed_len = 0;
+        if (is_dyna) {
+            DynaFedParams dyna;
+            ss >> dyna;
+            hashed_len = raw.size() - ss.size();
+            std::vector<std::vector<unsigned char>> witness_stack;
+            ss >> witness_stack;
+        } else {
+            CScript challenge, solution;
+            ss >> *(CScriptBase*)(&challenge);
+            hashed_len = raw.size() - ss.size();
+            ss >> *(CScriptBase*)(&solution);
+        }
+        if (!ss.empty()) return false;
+        if (Hash(Span<const unsigned char>(raw.data(), hashed_len)) != expected_hash) return false;
+        prev_hash_out = uint256(raw.data() + 4, 32);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms)
 {
     if (hash.IsNull() || ancestor_height > height) return std::nullopt;
     if (ancestor_height == height) return hash;
     // What was walked, per starting block. Ancestry never changes, so nothing
-    // here can go stale; a long walk finishes over several calls.
+    // cryptographically verified here can go stale; a long walk finishes over
+    // several calls.
     static Mutex s_mutex;
     static std::map<uint256, std::map<uint32_t, uint256>> s_walks GUARDED_BY(s_mutex);
     uint32_t at = height;
@@ -957,56 +1100,158 @@ std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& 
             }
         }
     }
-    const int64_t deadline = GetTimeMillis() + deadline_ms;
+    const bool allow_elements_standin =
+        Params().NetworkIDString() != CBaseChainParams::SEQUENTIA &&
+        Params().NetworkIDString() != CBaseChainParams::TESTNET;
+    const int64_t deadline = SteadyAnchorMillis() + deadline_ms;
     const auto remember = [&](uint32_t h, const uint256& b) {
         LOCK(s_mutex);
         if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
         s_walks[hash][h] = b;
     };
+    constexpr uint32_t BATCH = 256;
+    bool try_best_chain = true;
     while (at > ancestor_height) {
-        const int64_t left = deadline - GetTimeMillis();
+        int64_t left = deadline - SteadyAnchorMillis();
         if (left <= 0) return std::nullopt;
-        // One round trip: the block's header, and the best chain's block at the
-        // wanted height between two reads of the best tip. A block on the best
-        // chain has that chain's block there as its ancestor, so when the tip
-        // did not move between the two reads the answer needs no walk at all.
-        // Off the best chain, step to the parent and ask again: only the part of
-        // the ancestry off the best chain is walked.
+
+        // Content-addressed batched read while `cursor` may lie on the daemon's
+        // active chain: fetch `[chunk_low .. at]` via `getblockhash` and then
+        // raw `getblockheader(..., false)`, walking backward from `cursor`
+        // (`at`) down to `chunk_low`, hashing every 80-byte header with
+        // double-SHA256, and extracting `previousblockhash` from bytes [4..36].
+        // Nothing is accepted on tip coincidence or unhashed JSON fields, and
+        // nothing from an incomplete or mismatched batch is ever cached.
+        if (try_best_chain && at - ancestor_height > 1) {
+            const uint32_t chunk_low = (at - ancestor_height > BATCH) ? (at - BATCH) : ancestor_height;
+            const size_t count = static_cast<size_t>(at - chunk_low) + 1;
+            std::vector<std::pair<std::string, UniValue>> hash_calls;
+            hash_calls.reserve(count);
+            for (size_t k = 0; k < count; ++k) {
+                UniValue p(UniValue::VARR);
+                p.push_back((int64_t)(chunk_low + static_cast<uint32_t>(k)));
+                hash_calls.emplace_back("getblockhash", std::move(p));
+            }
+            bool batch_verified = false;
+            std::vector<uint256> hashes(count);
+            try {
+                const std::vector<UniValue> hash_replies = CallMainChainRPCCalls(hash_calls, left);
+                bool hashes_ok = (hash_replies.size() == count);
+                for (size_t k = 0; hashes_ok && k < count; ++k) {
+                    const UniValue res = find_value(hash_replies[k], "result");
+                    if (!find_value(hash_replies[k], "error").isNull() || !IsHexHash64(res)) {
+                        hashes_ok = false;
+                        break;
+                    }
+                    hashes[k] = uint256S(res.get_str());
+                }
+                if (hashes_ok && hashes.back() == cursor) {
+                    left = deadline - SteadyAnchorMillis();
+                    if (left <= 0) return std::nullopt;
+                    std::vector<std::pair<std::string, UniValue>> hdr_calls;
+                    hdr_calls.reserve(count);
+                    for (size_t k = 0; k < count; ++k) {
+                        UniValue p(UniValue::VARR);
+                        p.push_back(hashes[k].GetHex());
+                        p.push_back(false);
+                        hdr_calls.emplace_back("getblockheader", std::move(p));
+                    }
+                    const std::vector<UniValue> hdr_replies = CallMainChainRPCCalls(hdr_calls, left);
+                    bool links_ok = (hdr_replies.size() == count);
+                    for (size_t step = 0; links_ok && step < count; ++step) {
+                        const size_t k = count - 1 - step;
+                        uint256 prev_hash;
+                        if (!VerifyRawParentHeader(hdr_replies[k], hashes[k], allow_elements_standin, prev_hash)) {
+                            links_ok = false;
+                            break;
+                        }
+                        if (k > 0 && prev_hash != hashes[k - 1]) {
+                            links_ok = false;
+                            break;
+                        }
+                        if (k == 0 && chunk_low == 0 && !prev_hash.IsNull()) {
+                            links_ok = false;
+                            break;
+                        }
+                    }
+                    batch_verified = links_ok;
+                }
+            } catch (const std::exception&) {
+                // Fall through to the single-header parent step if budget remains.
+            }
+            if (batch_verified) {
+                {
+                    LOCK(s_mutex);
+                    if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
+                    auto& w = s_walks[hash];
+                    for (size_t k = 0; k < count; ++k) {
+                        const uint32_t h = chunk_low + static_cast<uint32_t>(k);
+                        if (h < height) w[h] = hashes[k];
+                    }
+                }
+                at = chunk_low;
+                cursor = hashes[0];
+                continue;
+            }
+            try_best_chain = false;
+            left = deadline - SteadyAnchorMillis();
+            if (left <= 0) return std::nullopt;
+        }
+
+        // Single-header parent walk: verifies `cursor`'s raw serialized header
+        // and follows bytes [4..36] (`previousblockhash`) one block at a time,
+        // then also fetches and cryptographically verifies the final header at
+        // `ancestor_height` before caching or returning it.
         UniValue header_params(UniValue::VARR);
         header_params.push_back(cursor.GetHex());
-        UniValue hash_params(UniValue::VARR);
-        hash_params.push_back((int64_t)ancestor_height);
+        header_params.push_back(false);
         uint256 previous;
         try {
-            const std::vector<UniValue> replies = CallMainChainRPCCalls({{"getbestblockhash", UniValue(UniValue::VARR)},
-                                                                         {"getblockheader", header_params},
-                                                                         {"getblockhash", hash_params},
-                                                                         {"getbestblockhash", UniValue(UniValue::VARR)}},
-                                                                        left);
-            if (!find_value(replies[1], "error").isNull()) return std::nullopt;
-            const UniValue result = find_value(replies[1], "result");
-            if (!result.isObject()) return std::nullopt;
-            const UniValue reply_height = find_value(result.get_obj(), "height");
-            const UniValue prev = find_value(result.get_obj(), "previousblockhash");
-            const UniValue confirmations = find_value(result.get_obj(), "confirmations");
-            if (!reply_height.isNum() || reply_height.get_int64() != (int64_t)at || !prev.isStr()) return std::nullopt;
-            const UniValue best_before = find_value(replies[0], "result");
-            const UniValue best_after = find_value(replies[3], "result");
-            const UniValue at_height = find_value(replies[2], "result");
-            if (confirmations.isNum() && confirmations.get_int64() >= 1 && best_before.isStr() && best_after.isStr() &&
-                best_before.get_str() == best_after.get_str() && find_value(replies[2], "error").isNull() &&
-                at_height.isStr()) {
-                const uint256 ancestor = uint256S(at_height.get_str());
-                remember(ancestor_height, ancestor);
-                return ancestor;
+            if (at - 1 > ancestor_height) {
+                UniValue hash_params(UniValue::VARR);
+                hash_params.push_back((int64_t)(at - 1));
+                const std::vector<UniValue> replies = CallMainChainRPCCalls(
+                    {{"getblockheader", std::move(header_params)}, {"getblockhash", std::move(hash_params)}},
+                    left);
+                if (replies.size() != 2 ||
+                    !VerifyRawParentHeader(replies[0], cursor, allow_elements_standin, previous)) {
+                    return std::nullopt;
+                }
+                if (at < height) remember(at, cursor);
+                if (find_value(replies[1], "error").isNull()) {
+                    const UniValue best_prev = find_value(replies[1], "result");
+                    if (IsHexHash64(best_prev) && uint256S(best_prev.get_str()) == previous) {
+                        try_best_chain = true;
+                    }
+                }
+            } else {
+                const std::vector<UniValue> replies = CallMainChainRPCCalls(
+                    {{"getblockheader", std::move(header_params)}}, left);
+                if (replies.size() != 1 ||
+                    !VerifyRawParentHeader(replies[0], cursor, allow_elements_standin, previous)) {
+                    return std::nullopt;
+                }
+                if (at < height) remember(at, cursor);
+                left = deadline - SteadyAnchorMillis();
+                if (left <= 0) return std::nullopt;
+                UniValue final_params(UniValue::VARR);
+                final_params.push_back(previous.GetHex());
+                final_params.push_back(false);
+                const std::vector<UniValue> final_replies = CallMainChainRPCCalls(
+                    {{"getblockheader", std::move(final_params)}}, left);
+                uint256 final_prev;
+                if (final_replies.size() != 1 ||
+                    !VerifyRawParentHeader(final_replies[0], previous, allow_elements_standin, final_prev)) {
+                    return std::nullopt;
+                }
+                if (ancestor_height == 0 && !final_prev.IsNull()) return std::nullopt;
             }
-            previous = uint256S(prev.get_str());
         } catch (const std::exception&) {
             return std::nullopt;
         }
         --at;
         cursor = previous;
-        remember(at, cursor);
+        if (at == ancestor_height) remember(at, cursor);
     }
     return cursor;
 }

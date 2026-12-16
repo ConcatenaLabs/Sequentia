@@ -1975,7 +1975,7 @@ static RPCHelpMan musigpartialsign()
             tip_hash = tip->GetBlockHash();
         }
     }
-    PosSigningGate gate(std::move(entry), GetTimeMillis(), tip_height, tip_hash);
+    PosSigningGate gate(std::move(entry), PosSigningSteadyMs(), tip_height, tip_hash);
     if (!gate.Allowed()) throw JSONRPCError(RPC_MISC_ERROR, "not signing: " + gate.Check().why);
     auto partial = MuSigSessionPartialSign(session_id, key, pubkeys, pubnonces, msg, err);
     if (!partial) throw JSONRPCError(RPC_MISC_ERROR, err);
@@ -2437,7 +2437,7 @@ static RPCHelpMan submitposblock()
         LOCK(cs_main);
         if (const CBlockIndex* prev = chainman.m_blockman.LookupBlockIndex(block.hashPrevBlock)) height = prev->nHeight + 1;
     }
-    PosSigningGate gate(PosSigningEntryFor(PosSignKind::LEADER, block, height, {key.GetPubKey()}), GetTimeMillis());
+    PosSigningGate gate(PosSigningEntryFor(PosSignKind::LEADER, block, height, {key.GetPubKey()}), PosSigningSteadyMs());
     if (!gate.Allowed()) throw JSONRPCError(RPC_MISC_ERROR, "not signing: " + gate.Check().why);
     std::vector<unsigned char> leader_sig;
     if (!key.Sign(block.GetHash(), leader_sig)) {
