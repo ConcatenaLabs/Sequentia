@@ -229,10 +229,19 @@ void SendCoinsDialog::setClientModel(ClientModel *_clientModel)
 
 void SendCoinsDialog::setModel(WalletModel *_model)
 {
+    // Stop any fee-estimate worker for the previous model and invalidate any
+    // reply already queued from it before switching models.
+    disconnect(m_btc_fee_hint_model_conn);
+    joinBtcFeeHint();
+    ++m_btc_fee_hint_gen;
+    m_btc_fee_hint_inflight = false;
+
     this->model = _model;
     // The fee estimate's thread uses the node: it is waited for before the
     // wallet's model goes, which shutdown does before it shuts the node down.
-    if (_model) connect(_model, &QObject::destroyed, this, &SendCoinsDialog::joinBtcFeeHint);
+    if (_model) {
+        m_btc_fee_hint_model_conn = connect(_model, &QObject::destroyed, this, &SendCoinsDialog::joinBtcFeeHint);
+    }
 
     if(_model && _model->getOptionsModel())
     {
@@ -410,11 +419,13 @@ void SendCoinsDialog::buildBtcFeeControls()
     box->addWidget(title);
 
     m_btc_fee_recommended = new QRadioButton(tr("Recommended"), m_btc_fee_frame);
+    m_btc_fee_recommended->setObjectName("btcFeeRecommended");
     m_btc_fee_recommended->setChecked(true);
     box->addWidget(m_btc_fee_recommended);
 
     QHBoxLayout* row = new QHBoxLayout();
     m_btc_fee_custom = new QRadioButton(tr("Custom:"), m_btc_fee_frame);
+    m_btc_fee_custom->setObjectName("btcFeeCustom");
     m_btc_fee_spin = new QSpinBox(m_btc_fee_frame);
     m_btc_fee_spin->setObjectName("btcFeeRate");
     m_btc_fee_spin->setRange(1, 5000);
@@ -448,11 +459,12 @@ void SendCoinsDialog::refreshBtcFeeHint()
     if (!model || !m_btc_fee_recommended || m_btc_fee_hint_inflight) return;
     joinBtcFeeHint(); // the previous question's thread, which has answered
     m_btc_fee_hint_inflight = true;
+    const uint64_t gen = m_btc_fee_hint_gen;
     interfaces::Node* node = &model->node();
     const std::string uri = "/wallet/" + model->getWalletName().toStdString();
     const int spin_at_request = m_btc_fee_spin ? m_btc_fee_spin->value() : 0;
     SendCoinsDialog* dialog = this;
-    m_btc_fee_hint_thread = std::thread([dialog, node, uri, spin_at_request]() {
+    m_btc_fee_hint_thread = std::thread([dialog, node, uri, spin_at_request, gen]() {
         int rate = 0;
         bool estimated = false;
         try {
@@ -471,7 +483,8 @@ void SendCoinsDialog::refreshBtcFeeHint()
         // Queued to the tab, which outlives this thread (it joins it); if the tab
         // goes before the answer is applied, the answer goes with it.
         QMetaObject::invokeMethod(dialog, "applyBtcFeeHint", Qt::QueuedConnection,
-            Q_ARG(int, rate), Q_ARG(bool, estimated), Q_ARG(int, spin_at_request));
+            Q_ARG(int, rate), Q_ARG(bool, estimated), Q_ARG(int, spin_at_request),
+            Q_ARG(quint64, static_cast<quint64>(gen)));
     });
 }
 
@@ -480,17 +493,20 @@ void SendCoinsDialog::joinBtcFeeHint()
     if (m_btc_fee_hint_thread.joinable()) m_btc_fee_hint_thread.join();
 }
 
-void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated, int spin_at_request)
+void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated, int spin_at_request, quint64 gen)
 {
+    if (gen != m_btc_fee_hint_gen || !model) return;
     m_btc_fee_hint_inflight = false;
     m_btc_fee_hint = rate;
     if (rate > 0 && m_btc_fee_recommended) {
         m_btc_fee_recommended->setText(estimated
             ? tr("Recommended: %1 sat/vB (the Bitcoin node's estimate)").arg(rate)
-            : tr("Recommended: %1 sat/vB (minimum; Bitcoin gave no estimate)").arg(rate));
-        // Raised to the estimate only if the person has not changed the rate
-        // since the question was asked.
-        if (m_btc_fee_spin && m_btc_fee_spin->value() == spin_at_request && m_btc_fee_spin->value() < rate) {
+            : tr("Recommended: %1 sat/vB (minimum; no Bitcoin estimate)").arg(rate));
+        // Raised to the estimate only while Recommended is active and the
+        // spin box still holds what it held when the question was asked:
+        // a Custom rate (even at 1 sat/vB) or a rate typed meanwhile stays.
+        const bool custom_selected = m_btc_fee_custom && m_btc_fee_custom->isChecked();
+        if (!custom_selected && m_btc_fee_spin && m_btc_fee_spin->value() == spin_at_request && m_btc_fee_spin->value() < rate) {
             m_btc_fee_spin->setValue(rate);
         }
     }

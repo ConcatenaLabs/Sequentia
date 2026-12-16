@@ -37,6 +37,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -312,18 +313,84 @@ void TestGUI(interfaces::Node& node)
     }
 
     // The Bitcoin fee panel's estimate arrives after the question was asked. It
-    // raises the rate only if the person has not changed it meanwhile.
+    // raises the rate only while Recommended is selected and the spin still
+    // holds what it held when asked; a Custom rate (even at 1 sat/vB), a lower
+    // estimate, a stale generation after setModel, or a reply after model
+    // destruction must not change the spin. Also exercise refreshBtcFeeHint()
+    // and joinBtcFeeHint() teardown paths.
     {
         SendCoinsDialog fee_send(platformStyle.get());
+        fee_send.setModel(&walletModel);
+        auto* recommended = fee_send.findChild<QRadioButton*>("btcFeeRecommended");
+        auto* custom = fee_send.findChild<QRadioButton*>("btcFeeCustom");
         auto* spin = fee_send.findChild<QSpinBox*>("btcFeeRate");
-        QVERIFY(spin);
-        spin->setValue(5); // typed while the question was out; it held 3 when asked
+        QVERIFY(recommended && custom && spin);
+
+        // User edited spin while request was in flight (held 3, now 5): stay at 5.
+        recommended->setChecked(true);
+        spin->setValue(5);
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 3)));
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 3), Q_ARG(quint64, 1)));
         QCOMPARE(spin->value(), 5);
+
+        // Unchanged spin under Recommended with higher estimate: raise to 40.
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 5)));
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 5), Q_ARG(quint64, 1)));
         QCOMPARE(spin->value(), 40);
+
+        // Lower estimate than current spin: never lower.
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 10), Q_ARG(bool, true), Q_ARG(int, 40), Q_ARG(quint64, 1)));
+        QCOMPARE(spin->value(), 40);
+
+        // Custom checked at 1 sat/vB (matching spin_at_request): higher estimate must NOT overwrite it.
+        custom->setChecked(true);
+        spin->setValue(1);
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 1), Q_ARG(quint64, 1)));
+        QCOMPARE(spin->value(), 1);
+
+        // Model replacement bumps generation: stale gen=1 reply ignored, current gen=2 applied.
+        auto* second_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        fee_send.setModel(second_model);
+        recommended->setChecked(true);
+        spin->setValue(2);
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 50), Q_ARG(bool, true), Q_ARG(int, 2), Q_ARG(quint64, 1)));
+        QCOMPARE(spin->value(), 2);
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 50), Q_ARG(bool, true), Q_ARG(int, 2), Q_ARG(quint64, 2)));
+        QCOMPARE(spin->value(), 50);
+
+        // Reply after model is destroyed: ignored.
+        spin->setValue(3);
+        delete second_model;
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 60), Q_ARG(bool, true), Q_ARG(int, 3), Q_ARG(quint64, 2)));
+        QCOMPARE(spin->value(), 3);
+
+        // Exercise real refreshBtcFeeHint() worker thread + teardown via
+        // ~SendCoinsDialog, WalletModel::destroyed, and setModel replacement.
+        {
+            SendCoinsDialog dtor_send(platformStyle.get());
+            dtor_send.setModel(&walletModel);
+            QVERIFY(QMetaObject::invokeMethod(&dtor_send, "refreshBtcFeeHint", Qt::DirectConnection));
+        }
+        {
+            auto* transient_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+            SendCoinsDialog model_dtor_send(platformStyle.get());
+            model_dtor_send.setModel(transient_model);
+            QVERIFY(QMetaObject::invokeMethod(&model_dtor_send, "refreshBtcFeeHint", Qt::DirectConnection));
+            delete transient_model;
+            QTest::qWait(50);
+        }
+        {
+            SendCoinsDialog replace_send(platformStyle.get());
+            replace_send.setModel(&walletModel);
+            QVERIFY(QMetaObject::invokeMethod(&replace_send, "refreshBtcFeeHint", Qt::DirectConnection));
+            replace_send.setModel(nullptr);
+            QTest::qWait(50);
+        }
     }
 
     // Check Request Payment button

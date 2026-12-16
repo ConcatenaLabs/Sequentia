@@ -9,9 +9,11 @@
 
 #include <QDialog>
 #include <QMessageBox>
+#include <QPointer>
 #include <QString>
 #include <QTimer>
 
+#include <cstdint>
 #include <thread>
 
 class ClientModel;
@@ -79,7 +81,7 @@ Q_SIGNALS:
 private:
     Ui::SendCoinsDialog *ui;
     ClientModel *clientModel;
-    WalletModel *model;
+    QPointer<WalletModel> model;
     std::unique_ptr<wallet::CCoinControl> m_coin_control;
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
     std::unique_ptr<wallet::BlindDetails> m_current_blind_details;
@@ -133,12 +135,14 @@ private:
     QSpinBox* m_btc_fee_spin{nullptr};
     int m_btc_fee_hint{0};          //!< the parent chain's estimate, in sat/vB
     bool m_btc_fee_hint_inflight{false}; //!< an estimate is being asked for
+    uint64_t m_btc_fee_hint_gen{0}; //!< bumped on setModel to drop stale replies
+    QMetaObject::Connection m_btc_fee_hint_model_conn;
     //! Asks for the estimate. Owned: joined before the wallet's model goes (and so
     //! before the node does) and when this tab goes, never left running.
     std::thread m_btc_fee_hint_thread;
     void joinBtcFeeHint();
     void buildBtcFeeControls();
-    void refreshBtcFeeHint();
+    Q_INVOKABLE void refreshBtcFeeHint();
     int chosenBtcFeeRate() const;   //!< 0 = let the node use its own estimate
 
     /** vsize of the transaction as currently composed, 0 when it cannot be sized
@@ -151,10 +155,10 @@ private:
         assumed. Debounced: it runs coin selection. */
     void refreshTxSize();
 private Q_SLOTS:
-    //! The estimate's answer. The spin box is raised to it only if it still
-    //! holds what it held when the question was asked: a rate the person typed
-    //! meanwhile stays.
-    void applyBtcFeeHint(int rate, bool estimated, int spin_at_request);
+    //! The estimate's answer. The spin box is raised to it only while
+    //! Recommended is active and it still holds what it held when the question
+    //! was asked: a Custom rate or a rate typed meanwhile stays.
+    void applyBtcFeeHint(int rate, bool estimated, int spin_at_request, quint64 gen);
     void sendButtonClicked(bool checked);
     void on_buttonChooseFee_clicked();
     void on_buttonMinimizeFee_clicked();
