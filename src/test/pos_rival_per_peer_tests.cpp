@@ -5,6 +5,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <anchor.h>
+#include <blockencodings.h>
 #include <chainparams.h>
 #include <compat.h>
 #include <consensus/merkle.h>
@@ -21,6 +22,7 @@
 #include <streams.h>
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
+#include <util/time.h>
 #include <validation.h>
 #include <validationinterface.h>
 #include <version.h>
@@ -196,6 +198,24 @@ struct PosRivalPerPeerSetup : public RegTestingSetup {
         stream << *blk;
         std::atomic<bool> interrupt{false};
         peerman.ProcessMessage(peer, NetMsgType::BLOCK, stream, std::chrono::microseconds{0}, interrupt);
+    }
+
+    void EnableCompactBlocks(PeerManager& peerman, CNode& peer)
+    {
+        const CNetMsgMaker msg_maker{PROTOCOL_VERSION};
+        const auto msg_sendcmpct = msg_maker.Make(NetMsgType::SENDCMPCT, /*fAnnounceUsingCMPCTBLOCK=*/true, uint64_t{2});
+        CDataStream sendcmpct_stream{msg_sendcmpct.data, SER_NETWORK, PROTOCOL_VERSION};
+        std::atomic<bool> interrupt{false};
+        peerman.ProcessMessage(peer, NetMsgType::SENDCMPCT, sendcmpct_stream, std::chrono::microseconds{0}, interrupt);
+    }
+
+    void DeliverCmpctBlockFromPeer(PeerManager& peerman, CNode& peer, const std::shared_ptr<const CBlock>& blk)
+    {
+        const CBlockHeaderAndShortTxIDs cmpct{*blk, /*fUseWTXID=*/true};
+        CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
+        stream << cmpct;
+        std::atomic<bool> interrupt{false};
+        peerman.ProcessMessage(peer, NetMsgType::CMPCTBLOCK, stream, std::chrono::microseconds{0}, interrupt);
     }
 
     std::vector<CBlockIndex*> BuildAndStoreBranch(int64_t peer_id, const uint256& fork_hash, int len, bool valid_blocks, bool expect_stored = true)
@@ -749,7 +769,7 @@ BOOST_AUTO_TEST_CASE(cap_full_does_not_discard_active_chain_extension)
     const auto ext1_blk = MakeBlock(next_blk->GetHash(), /*valid=*/true);
     const auto ext2_blk = MakeBlock(ext1_blk->GetHash(), /*valid=*/true);
     {
-        PosP2PBlockSenderScope sender(/*peer_id=*/2);
+        PosP2PBlockSenderScope sender(/*peer_id=*/2, /*explicitly_requested=*/true);
         LOCK(::cs_main);
         BlockValidationState state;
         CBlockIndex* ext2_idx = nullptr;
@@ -1073,6 +1093,101 @@ BOOST_AUTO_TEST_CASE(evicted_rival_block_erases_stale_map_block_source)
     UnregisterValidationInterface(&peerman);
     peerman.FinalizeNode(peer_b);
     peerman.FinalizeNode(peer_a);
+}
+
+BOOST_AUTO_TEST_CASE(cap_full_rejects_unsolicited_cmpctblock_tip_plus_two)
+{
+    struct MockTimeGuard {
+        ~MockTimeGuard() { SetMockTime(0); }
+    } mock_time_guard;
+
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    PeerManager& peerman = *Assert(m_node.peerman);
+    const uint256 fork_hash = ConnectActiveChain(1);       // height 1
+    const uint256 active_tip_hash = ConnectActiveChain(4); // height 5
+
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/3, /*max_total=*/3));
+
+    // Rival peer 5 fills max_total=3 with a 3-block rival branch (heights 2..4).
+    const std::vector<CBlockIndex*> rival =
+        BuildAndStoreBranch(/*peer_id=*/5, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 3U);
+
+    // Prepare header-only tip + 1 and coinbase-only tip + 2 extending ActiveChain().Tip().
+    const auto tip_plus_1_blk = MakeBlock(active_tip_hash, /*valid=*/true);
+    const auto tip_plus_2_blk = MakeBlock(tip_plus_1_blk->GetHash(), /*valid=*/true);
+    BOOST_REQUIRE_EQUAL(tip_plus_1_blk->vtx.size(), 1U);
+    BOOST_REQUIRE_EQUAL(tip_plus_2_blk->vtx.size(), 1U);
+
+    // Set mocktime to the tip timestamp so PeerManagerImpl::CanDirectFetch() returns true
+    // and CMPCTBLOCK enters compact-block reconstruction instead of bailing out early.
+    const int64_t tip_time = WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()->GetBlockTime());
+    SetMockTime(tip_time);
+
+    in_addr addr_raw{};
+    addr_raw.s_addr = htonl(0x7f00001e);
+    const ServiceFlags services{NODE_NETWORK | NODE_WITNESS};
+    CNode peer{
+        /*id=*/30,
+        /*nLocalServicesIn=*/services,
+        /*sock=*/nullptr,
+        /*addrIn=*/CAddress{CService{CNetAddr{addr_raw}, 8333}, services},
+        /*nKeyedNetGroupIn=*/30,
+        /*nLocalHostNonceIn=*/0,
+        /*addrBindIn=*/CAddress{},
+        /*addrNameIn=*/std::string{},
+        /*conn_type_in=*/ConnectionType::INBOUND,
+        /*inbound_onion=*/false};
+
+    HandshakePeer(peerman, peer);
+    EnableCompactBlocks(peerman, peer);
+    RegisterValidationInterface(&peerman);
+
+    // Unsolicited tip + 2 CMPCTBLOCK under a saturated cap must be rejected pre-write
+    // with zero disk growth, no permanent failure mark, and no peer disconnect.
+    const uint64_t usage_before = chainman.m_blockman.CalculateCurrentUsage();
+    const unsigned int blk0_size_before = chainman.m_blockman.GetBlockFileInfo(0)->nSize;
+    DeliverCmpctBlockFromPeer(peerman, peer, tip_plus_2_blk);
+    SyncWithValidationInterfaceQueue();
+    {
+        LOCK(peer.cs_sendProcessing);
+        peerman.SendMessages(&peer);
+    }
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* idx2 = chainman.m_blockman.LookupBlockIndex(tip_plus_2_blk->GetHash());
+        BOOST_REQUIRE(idx2 != nullptr);
+        BOOST_CHECK_EQUAL(idx2->nStatus & BLOCK_HAVE_DATA, 0U);
+        BOOST_CHECK_EQUAL(idx2->nStatus & BLOCK_FAILED_MASK, 0U);
+        BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 3U);
+    }
+    BOOST_CHECK_EQUAL(chainman.m_blockman.CalculateCurrentUsage(), usage_before);
+    BOOST_CHECK_EQUAL(chainman.m_blockman.GetBlockFileInfo(0)->nSize, blk0_size_before);
+    BOOST_CHECK(!peer.fDisconnect);
+
+    // A valid direct tip + 1 CMPCTBLOCK under the same saturated cap must still be
+    // accepted via the direct tip-extension bypass and advance ActiveChain().Tip().
+    DeliverCmpctBlockFromPeer(peerman, peer, tip_plus_1_blk);
+    SyncWithValidationInterfaceQueue();
+    {
+        LOCK(peer.cs_sendProcessing);
+        peerman.SendMessages(&peer);
+    }
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* idx1 = chainman.m_blockman.LookupBlockIndex(tip_plus_1_blk->GetHash());
+        BOOST_REQUIRE(idx1 != nullptr);
+        BOOST_CHECK((idx1->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK_EQUAL(chainman.ActiveChain().Tip(), idx1);
+        BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 3U);
+        for (const CBlockIndex* r : rival) {
+            BOOST_CHECK((r->nStatus & BLOCK_HAVE_DATA) != 0);
+        }
+    }
+    BOOST_CHECK(!peer.fDisconnect);
+
+    UnregisterValidationInterface(&peerman);
+    peerman.FinalizeNode(peer);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

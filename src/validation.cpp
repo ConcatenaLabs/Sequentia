@@ -5084,22 +5084,31 @@ static void PosAnnounceStallEscapeCertificate(const CChainState& chainstate, con
 
 namespace {
 thread_local int64_t g_pos_p2p_block_sender{ChainstateManager::PosRivalPeerTracker::LOCAL_SOURCE};
+thread_local bool g_pos_p2p_block_requested{false};
 } // namespace
 
-PosP2PBlockSenderScope::PosP2PBlockSenderScope(int64_t peer_id)
-    : m_prev(g_pos_p2p_block_sender)
+PosP2PBlockSenderScope::PosP2PBlockSenderScope(int64_t peer_id, bool explicitly_requested)
+    : m_prev(g_pos_p2p_block_sender),
+      m_prev_requested(g_pos_p2p_block_requested)
 {
     g_pos_p2p_block_sender = peer_id;
+    g_pos_p2p_block_requested = explicitly_requested;
 }
 
 PosP2PBlockSenderScope::~PosP2PBlockSenderScope()
 {
     g_pos_p2p_block_sender = m_prev;
+    g_pos_p2p_block_requested = m_prev_requested;
 }
 
 int64_t PosCurrentP2PBlockSender()
 {
     return g_pos_p2p_block_sender;
+}
+
+bool PosCurrentP2PBlockWasRequested()
+{
+    return g_pos_p2p_block_requested;
 }
 
 namespace {
@@ -8322,7 +8331,7 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
         const CBlockIndex* active_tip = m_chain.Tip();
         const bool is_direct_tip_ext = active_tip && pindex->pprev == active_tip;
         static constexpr int POS_REQUESTED_ACTIVE_EXT_WINDOW = 1024;
-        const bool is_requested_active_ext = active_tip && fRequested &&
+        const bool is_requested_active_ext = active_tip && fRequested && PosCurrentP2PBlockWasRequested() &&
             pindex->nHeight > active_tip->nHeight &&
             pindex->nHeight <= active_tip->nHeight + POS_REQUESTED_ACTIVE_EXT_WINDOW &&
             pindex->GetAncestor(active_tip->nHeight) == active_tip;
