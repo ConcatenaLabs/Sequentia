@@ -315,8 +315,15 @@ void TransactionView::setModel(WalletModel *_model)
         QAbstractItemModel* history_source = _model->getTransactionTableModel();
         if (m_parent_chain_model) {
             auto* merged = new QConcatenateTablesProxyModel(this);
-            merged->addSourceModel(_model->getTransactionTableModel());
+            TransactionTableModel* ttm = _model->getTransactionTableModel();
+            merged->addSourceModel(ttm);
             merged->addSourceModel(m_parent_chain_model);
+            // Qt 5's QConcatenateTablesProxyModel does not detach a destroyed
+            // source model; remove ttm when the wallet model begins teardown
+            // (before Qt deletes its child TransactionTableModel).
+            connect(_model, &QObject::destroyed, merged, [merged, ttm]() {
+                merged->removeSourceModel(ttm);
+            });
             history_source = merged;
         }
         transactionProxyModel->setSourceModel(history_source);
@@ -546,14 +553,16 @@ void TransactionView::chooseWatchonly(int idx)
 
 void TransactionView::changedSearch()
 {
-    if(!transactionProxyModel)
+    // The typing delay can run out after shutdown has deleted the wallet's model,
+    // and with it the table the filter reads through.
+    if (!transactionProxyModel || !model)
         return;
     transactionProxyModel->setSearchString(search_widget->text());
 }
 
 void TransactionView::changedAmount()
 {
-    if(!transactionProxyModel)
+    if (!transactionProxyModel || !model)
         return;
     CAmount amount_parsed = 0;
     if (BitcoinUnits::parse(model->getOptionsModel()->getDisplayUnit(), amountWidget->text(), &amount_parsed)) {
@@ -692,7 +701,11 @@ void TransactionView::bumpFee([[maybe_unused]] bool checked)
         transactionView->selectionModel()->clearSelection();
         model->getTransactionTableModel()->updateTransaction(hashQStr, CT_UPDATED, true);
 
+        // The events processed here can start a shutdown or unload the wallet,
+        // which delete the wallet's model, and on unload this view with it.
+        const QPointer<TransactionView> self(this);
         qApp->processEvents();
+        if (!self || !model) return;
         Q_EMIT bumpedFee(newHash);
     }
 }
@@ -723,7 +736,11 @@ void TransactionView::speedUp([[maybe_unused]] bool checked)
     if (model->createChildPaysForParent(hash, req, childHash)) {
         transactionView->selectionModel()->clearSelection();
         model->getTransactionTableModel()->updateTransaction(hashQStr, CT_UPDATED, true);
+        // The events processed here can start a shutdown or unload the wallet,
+        // which delete the wallet's model, and on unload this view with it.
+        const QPointer<TransactionView> self(this);
         qApp->processEvents();
+        if (!self || !model) return;
         Q_EMIT bumpedFee(childHash); // reuse the focus-after-fee-change signal
     }
 }
@@ -750,7 +767,11 @@ void TransactionView::replace([[maybe_unused]] bool checked)
     if (model->replaceTransaction(hash, req, newHash)) {
         transactionView->selectionModel()->clearSelection();
         model->getTransactionTableModel()->updateTransaction(hashQStr, CT_UPDATED, true);
+        // The events processed here can start a shutdown or unload the wallet,
+        // which delete the wallet's model, and on unload this view with it.
+        const QPointer<TransactionView> self(this);
         qApp->processEvents();
+        if (!self || !model) return;
         Q_EMIT bumpedFee(newHash); // reuse the focus-after-fee-change signal
     }
 }
@@ -910,7 +931,7 @@ void TransactionView::focusTransaction(const QModelIndex &idx)
 
 void TransactionView::focusTransaction(const uint256& txid)
 {
-    if (!transactionProxyModel)
+    if (!transactionProxyModel || !model)
         return;
 
     const QModelIndexList results = this->model->getTransactionTableModel()->match(

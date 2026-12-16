@@ -136,7 +136,7 @@ claim that rolls everything forward and pays nobody may withhold nothing.
 The first generation pays every delegator of the swept pots in one transaction.
 A claim therefore grows with the pool, and past roughly 1,500 delegators no
 block could hold one: the pot was locked, and anyone could lock a pool that way
-with dust delegations (audit A11). The hardening fork capped the participants at
+with dust delegations (review A11). The hardening fork capped the participants at
 the 100 heaviest as a stopgap. From `pos_records_v2_height` the cap is gone.
 
 **Rounds.** A pool's pots are grouped by **epoch** (`pos_split_epoch` blocks,

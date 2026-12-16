@@ -3,13 +3,13 @@
 Notes for AI coding agents and new contributors. These are the conventions that
 are not obvious from the code, and where getting them wrong is expensive.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers the parts that are shared with Bitcoin
-Core — commit hygiene, PR titles prefixed by area, squashing, atomic commits —
-plus this project's rules on consensus activation heights. That document is
-authoritative for everything it covers; this one does not repeat it. One thing it
-inherits from upstream does **not** apply here: the Bitcoin Core review and
-"decision making" process in its second half describes the upstream project. See
-below for what actually happens to a pull request in this repository.
+[CONTRIBUTING.md](CONTRIBUTING.md) carries this project's rules on consensus
+activation heights, and points at Bitcoin Core's CONTRIBUTING.md for the
+conventions shared with it: commit hygiene, PR titles prefixed by area,
+squashing, atomic commits. Those documents are authoritative for everything they
+cover; this one does not repeat them. Bitcoin Core's review and "decision
+making" process describes the upstream project; see below for what actually
+happens to a pull request in this repository.
 
 <!-- BEGIN SHARED AGENT CONVENTIONS: identical in every Sequentia repo. Change it in all of them together. -->
 ## Working with git and GitHub here
@@ -18,12 +18,12 @@ These rules are the same in every Sequentia repository. They are repeated in eac
 one because this file is the only thing an agent is guaranteed to read, whatever
 machine it is working from.
 
-**Nothing pushed to GitHub credits Claude, Anthropic, or any AI tool.** No
-`Co-Authored-By: Claude` trailer, no `Claude-Session:` trailer or `claude.ai`
-link, no "Generated with Claude Code" in a commit message or a pull request body,
-no `claude/*` branch names or session ids, and no mention in source, comments,
-docs or issue text. Agent tooling offers several of these by default; compose the
-message without them rather than stripping them afterwards.
+**Commits and pull requests name no tools; the author is the person responsible
+for the change.** A commit message, a pull request body, a branch name, source,
+comments, docs and issue text do not name the tool they were written with, and
+carry no trailer, session link or session id from one. Tooling may add such
+lines by default: compose the message without them rather than stripping them
+afterwards.
 
 **Author every commit as the person the session is working for.** Several people
 commit in these repositories and an agent always runs on behalf of one of them,

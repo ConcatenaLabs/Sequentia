@@ -81,7 +81,9 @@ void ParentChainTxModel::refresh(const QList<GUIUtil::ParentChainUtxo>& utxos, i
             // No sends readable is an empty list, not an error state worth surfacing here.
         }
         QMetaObject::invokeMethod(qApp, [self, utxos, sends]() {
-            if (self) self->rebuild(utxos, sends);
+            if (!self) return;
+            self->rebuild(utxos, sends);
+            Q_EMIT self->sendsApplied();
         });
     }).detach();
 }

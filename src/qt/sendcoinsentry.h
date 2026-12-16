@@ -7,6 +7,7 @@
 
 #include <qt/sendcoinsrecipient.h>
 
+#include <QPointer>
 #include <QStackedWidget>
 
 class WalletModel;
@@ -82,7 +83,8 @@ protected:
 private:
     SendAssetsRecipient recipient;
     Ui::SendCoinsEntry *ui;
-    WalletModel *model;
+    //! Guarded: OptionsModel::displayUnitChanged outlives WalletModel.
+    QPointer<WalletModel> model;
     const PlatformStyle *platformStyle;
 
     bool updateLabel(const QString &address);

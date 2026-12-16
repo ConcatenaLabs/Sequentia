@@ -25,6 +25,7 @@
 #include <QApplication>
 #include <QMessageBox>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QThread>
 #include <QTimer>
 #include <QWindow>
@@ -61,6 +62,21 @@ WalletController::~WalletController()
     m_activity_thread->quit();
     m_activity_thread->wait();
     delete m_activity_worker;
+    // No more wallet loads reach this controller: resetting the hook takes the
+    // node's wallets lock, under which every load notification runs, so it
+    // returns only once a notification in progress, and its getOrCreateWallet,
+    // has finished. The activity thread, the other caller, has stopped above.
+    m_handler_load_wallet.reset();
+    // Nothing else can hold the lock now, and it is taken only after the hook
+    // is gone: a notification takes the wallets lock and then this one, so
+    // taking this one first could wait on it forever.
+    QMutexLocker locker(&m_mutex);
+    // A model whose parent was still to be set from the event loop (see
+    // getOrCreateWallet) is not a child yet, so it is deleted here as the
+    // children are.
+    for (WalletModel* wallet_model : m_wallets) {
+        if (wallet_model->parent() != this) delete wallet_model;
+    }
 }
 
 std::map<std::string, bool> WalletController::listWalletDir() const
@@ -79,18 +95,25 @@ std::map<std::string, bool> WalletController::listWalletDir() const
 
 void WalletController::closeWallet(WalletModel* wallet_model, QWidget* parent)
 {
-    QMessageBox box(parent);
-    box.setWindowTitle(tr("Close wallet"));
-    box.setText(tr("Are you sure you wish to close the wallet <i>%1</i>?").arg(GUIUtil::HtmlEscape(wallet_model->getDisplayName())));
-    box.setInformativeText(tr("Closing the wallet for too long can result in having to resync the entire chain if pruning is enabled."));
-    box.setStandardButtons(QMessageBox::Yes|QMessageBox::Cancel);
-    box.setDefaultButton(QMessageBox::Yes);
-    if (box.exec() != QMessageBox::Yes) return;
+    if (!wallet_model) return;
+    const QPointer<WalletController> self(this);
+    const QPointer<WalletModel> wm(wallet_model);
+    // Heap-allocated with a QPointer guard: if parent is destroyed while exec()
+    // runs, Qt deletes the child box once and delete box below is a no-op.
+    const QPointer<QMessageBox> box = new QMessageBox(parent);
+    box->setWindowTitle(tr("Close wallet"));
+    box->setText(tr("Are you sure you wish to close the wallet <i>%1</i>?").arg(GUIUtil::HtmlEscape(wallet_model->getDisplayName())));
+    box->setInformativeText(tr("Closing the wallet for too long can result in having to resync the entire chain if pruning is enabled."));
+    box->setStandardButtons(QMessageBox::Yes|QMessageBox::Cancel);
+    box->setDefaultButton(QMessageBox::Yes);
+    const int ret = box->exec();
+    delete box;
+    if (ret != QMessageBox::Yes || !self || !wm) return;
 
     // First remove wallet from node.
-    wallet_model->wallet().remove();
+    wm->wallet().remove();
     // Now release the model.
-    removeAndDeleteWallet(wallet_model);
+    self->removeAndDeleteWallet(wm);
 }
 
 void WalletController::closeAllWallets(QWidget* parent)
@@ -101,16 +124,22 @@ void WalletController::closeAllWallets(QWidget* parent)
         QMessageBox::Yes);
     if (button != QMessageBox::Yes) return;
 
-    QMutexLocker locker(&m_mutex);
-    for (WalletModel* wallet_model : m_wallets) {
+    // The list is taken under the lock and the wallets are removed outside
+    // it: removing one takes the node's wallets lock, and a wallet being loaded
+    // meanwhile holds that lock while it waits for this one (getOrCreateWallet).
+    std::vector<WalletModel*> wallets;
+    {
+        QMutexLocker locker(&m_mutex);
+        wallets.swap(m_wallets);
+    }
+    for (WalletModel* wallet_model : wallets) {
         wallet_model->wallet().remove();
         Q_EMIT walletRemoved(wallet_model);
         delete wallet_model;
     }
-    m_wallets.clear();
 }
 
-WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wallet> wallet)
+QPointer<WalletModel> WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wallet> wallet)
 {
     QMutexLocker locker(&m_mutex);
 
@@ -119,7 +148,7 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
         std::string name = wallet->getWalletName();
         for (WalletModel* wallet_model : m_wallets) {
             if (wallet_model->wallet().getWalletName() == name) {
-                return wallet_model;
+                return QPointer<WalletModel>(wallet_model);
             }
         }
     }
@@ -127,6 +156,9 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     // Instantiate model and register it.
     WalletModel* wallet_model = new WalletModel(std::move(wallet), m_client_model, m_platform_style,
                                                 nullptr /* required for the following moveToThread() call */);
+    // Armed while m_mutex is held, before any caller or closeAllWallets can
+    // delete the model once the lock releases.
+    QPointer<WalletModel> guarded(wallet_model);
 
     // Move WalletModel object to the thread that created the WalletController
     // object (GUI main thread), instead of the current thread, which could be
@@ -135,9 +167,21 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     // handled on the GUI event loop.
     wallet_model->moveToThread(thread());
     // setParent(parent) must be called in the thread which created the parent object. More details in #18948.
-    GUIUtil::ObjectInvoke(this, [wallet_model, this] {
+    // Off that thread this runs inside the node's wallet-load notification,
+    // which holds the node's wallets lock, and the GUI thread calls wallet RPCs
+    // that take that lock (the Assets page does, while a wallet's view is
+    // built): waiting here for the GUI thread can deadlock both. So the parent
+    // is set from the event loop instead, before walletAdded below is emitted
+    // (both are posted to the GUI thread, in that order). The call is posted to
+    // the model, so it is dropped if the model is deleted first ("Close all
+    // wallets" can do that), and it checks that this controller still exists.
+    if (QThread::currentThread() == thread()) {
         wallet_model->setParent(this);
-    }, GUIUtil::blockingGUIThreadConnection());
+    } else {
+        QMetaObject::invokeMethod(wallet_model, [wallet_model, controller = QPointer<WalletController>(this)] {
+            if (controller) wallet_model->setParent(controller);
+        }, Qt::QueuedConnection);
+    }
 
     m_wallets.push_back(wallet_model);
 
@@ -147,17 +191,20 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     const bool called = QMetaObject::invokeMethod(wallet_model, "startPollBalance");
     assert(called);
 
-    connect(wallet_model, &WalletModel::unload, this, [this, wallet_model] {
+    // Bound to the model, so that a removal still queued when Close All Wallets
+    // deletes the model is dropped with it.
+    connect(wallet_model, &WalletModel::unload, wallet_model, [controller = QPointer<WalletController>(this), wallet_model] {
+        if (!controller) return;
         // Defer removeAndDeleteWallet when no modal widget is active.
         // TODO: remove this workaround by removing usage of QDialog::exec.
         if (QApplication::activeModalWidget()) {
-            connect(qApp, &QApplication::focusWindowChanged, wallet_model, [this, wallet_model]() {
-                if (!QApplication::activeModalWidget()) {
-                    removeAndDeleteWallet(wallet_model);
+            connect(qApp, &QApplication::focusWindowChanged, wallet_model, [controller, wallet_model]() {
+                if (controller && !QApplication::activeModalWidget()) {
+                    controller->removeAndDeleteWallet(wallet_model);
                 }
             }, Qt::QueuedConnection);
         } else {
-            removeAndDeleteWallet(wallet_model);
+            controller->removeAndDeleteWallet(wallet_model);
         }
     }, Qt::QueuedConnection);
 
@@ -165,17 +212,29 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
     //TODO(stevenroose) fix
     //connect(wallet_model, &WalletModel::coinsSent, this, &WalletController::coinsSent);
 
-    Q_EMIT walletAdded(wallet_model);
+    // Off the GUI thread, the window hears of the wallet from the event loop,
+    // and only if the model still exists then: a shutdown, or an unload, can
+    // delete it before a signal queued from here would arrive.
+    if (QThread::currentThread() == thread()) {
+        Q_EMIT walletAdded(wallet_model);
+    } else {
+        QMetaObject::invokeMethod(this, [this, model = guarded] {
+            if (model) Q_EMIT walletAdded(model);
+        }, Qt::QueuedConnection);
+    }
 
-    return wallet_model;
+    return guarded;
 }
 
 void WalletController::removeAndDeleteWallet(WalletModel* wallet_model)
 {
-    // Unregister wallet model.
+    // Unregister wallet model. A model no longer in the list was taken out, and
+    // deleted, by Close All Wallets: there is nothing left to remove.
     {
         QMutexLocker locker(&m_mutex);
-        m_wallets.erase(std::remove(m_wallets.begin(), m_wallets.end(), wallet_model));
+        const auto it = std::find(m_wallets.begin(), m_wallets.end(), wallet_model);
+        if (it == m_wallets.end()) return;
+        m_wallets.erase(it);
     }
     Q_EMIT walletRemoved(wallet_model);
     // Currently this can trigger the unload since the model can hold the last
