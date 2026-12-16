@@ -259,3 +259,8 @@ void CMainSignals::PosCertificateToRelay(const CBlockHeader& header) {
     LOG_EVENT("%s: block hash=%s", __func__, header.GetHash().ToString());
     m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PosCertificateToRelay(header); });
 }
+
+void CMainSignals::PosBlockDataDiscarded(const uint256& hash) {
+    LOG_EVENT("%s: block hash=%s", __func__, hash.ToString());
+    m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PosBlockDataDiscarded(hash); });
+}

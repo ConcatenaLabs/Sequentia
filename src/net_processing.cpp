@@ -320,6 +320,7 @@ public:
     void BlockChecked(const CBlock& block, const BlockValidationState& state) override;
     void NewPoWValidBlock(const CBlockIndex *pindex, const std::shared_ptr<const CBlock>& pblock) override;
     void PosCertificateToRelay(const CBlockHeader& header) override;
+    void PosBlockDataDiscarded(const uint256& hash) override;
 
     /** Implement NetEventsInterface */
     void InitializeNode(const CNode* pnode) override;
@@ -1644,6 +1645,12 @@ void PeerManagerImpl::PosCertificateToRelay(const CBlockHeader& header)
     m_connman.ForEachNode([&](CNode* pnode) {
         m_connman.PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));
     });
+}
+
+void PeerManagerImpl::PosBlockDataDiscarded(const uint256& hash)
+{
+    LOCK(cs_main);
+    mapBlockSource.erase(hash);
 }
 
 /**

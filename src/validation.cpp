@@ -2244,6 +2244,7 @@ void CChainState::DiscardBlocksData(const std::vector<CBlockIndex*>& blocks)
         PosSetCertified(m_chainman, pindex, false);
         m_blockman.m_dirty_blockindex.insert(pindex);
         m_chainman.PosNoteBlockDiscarded(pindex);
+        GetMainSignals().PosBlockDataDiscarded(pindex->GetBlockHash());
     }
     if (discarded.empty()) return;
 
@@ -5150,6 +5151,37 @@ void ChainstateManager::PosNoteLocalAnnouncement(CBlockIndex* pindex)
     }
 }
 
+bool ChainstateManager::PosAdmitPeerBlockForStorage(CBlockIndex* pindex, int64_t source_id, bool allow_cap_bypass, bool& newly_attributed)
+{
+    AssertLockHeld(::cs_main);
+    newly_attributed = false;
+    if (!pindex || !pindex->pprev || source_id < 0) return true;
+    if (m_active_chainstate && ActiveChain().Contains(pindex)) return true;
+
+    CChainState* cs = m_active_chainstate ? &ActiveChainstate() : nullptr;
+    if (allow_cap_bypass) {
+        const bool already_attributed =
+            m_pos_rival_peers.m_block_peers.count(pindex) > 0 ||
+            m_pos_rival_peers.m_local_blocks.count(pindex) > 0;
+        std::vector<CBlockIndex*> evicted_to_discard;
+        const bool added = AddPeerRivalAttribution(m_pos_rival_peers, source_id, pindex, cs, evicted_to_discard);
+        if (cs && !evicted_to_discard.empty()) cs->DiscardBlocksData(evicted_to_discard);
+        newly_attributed = added && !already_attributed;
+        return true;
+    }
+
+    if (m_pos_rival_peers.m_block_peers.count(pindex) || m_pos_rival_peers.m_local_blocks.count(pindex)) {
+        return true;
+    }
+
+    std::vector<CBlockIndex*> evicted_to_discard;
+    const bool added = AddPeerRivalAttribution(m_pos_rival_peers, source_id, pindex, cs, evicted_to_discard);
+    if (cs && !evicted_to_discard.empty()) cs->DiscardBlocksData(evicted_to_discard);
+    if (!added) return false;
+    newly_attributed = true;
+    return true;
+}
+
 void ChainstateManager::PosNoteBlockStored(CBlockIndex* pindex, int64_t source_id)
 {
     AssertLockHeld(::cs_main);
@@ -5157,29 +5189,10 @@ void ChainstateManager::PosNoteBlockStored(CBlockIndex* pindex, int64_t source_i
     if (m_active_chainstate && ActiveChain().Contains(pindex)) return;
 
     if (source_id >= 0) {
-        CChainState* cs = m_active_chainstate ? &ActiveChainstate() : nullptr;
-        std::vector<CBlockIndex*> evicted_to_discard;
-        if (AddPeerRivalAttribution(m_pos_rival_peers, source_id, pindex, cs, evicted_to_discard)) {
+        auto pq = m_pos_rival_peers.m_peer_blocks.find(source_id);
+        if (pq != m_pos_rival_peers.m_peer_blocks.end() && pq->second.set.count(pindex)) {
             m_pos_rival_peers.m_body_supplier[pindex] = source_id;
-        } else {
-            auto pq = m_pos_rival_peers.m_peer_blocks.find(source_id);
-            if (pq != m_pos_rival_peers.m_peer_blocks.end() && pq->second.set.count(pindex)) {
-                m_pos_rival_peers.m_body_supplier[pindex] = source_id;
-            } else {
-                // Only blocks extending ActiveChain().Tip() bypass rival-cap discard, deliberately
-                // excluding same-height siblings and deeper rival forks so no forged rival branch can bypass the cap.
-                const CBlockIndex* active_tip = cs ? cs->m_chain.Tip() : nullptr;
-                const bool extends_active_tip = active_tip && pindex->GetAncestor(active_tip->nHeight) == active_tip;
-                if (!extends_active_tip &&
-                    !m_pos_rival_peers.m_block_peers.count(pindex) &&
-                    !m_pos_rival_peers.m_local_blocks.count(pindex) &&
-                    (pindex->nStatus & BLOCK_HAVE_DATA) &&
-                    !(pindex->nStatus & BLOCK_HAVE_UNDO)) {
-                    evicted_to_discard.push_back(pindex);
-                }
-            }
         }
-        if (cs && !evicted_to_discard.empty()) cs->DiscardBlocksData(evicted_to_discard);
     } else if (source_id == PosRivalPeerTracker::LOCAL_SOURCE) {
         m_pos_rival_peers.m_body_supplier[pindex] = source_id;
         PosNoteLocalAnnouncement(pindex);
@@ -8167,6 +8180,30 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
         }
     }
 
+    // SEQUENTIA PoS: admit peer-delivered off-chain blocks into the rival
+    // attribution cap BEFORE relay, fork-choice keys, or SaveBlockToDisk so
+    // overflow bodies append zero bytes to blk*.dat and trigger no full-index
+    // discard scan. Only direct tip + 1 extensions and explicitly requested
+    // active-chain extensions within the download window bypass a saturated cap.
+    bool pre_admitted{false};
+    const bool track_rival_storage =
+        dbp == nullptr && !fImporting && !fReindex && m_chainman.m_active_chainstate == this && !m_chain.Contains(pindex);
+    const int64_t source_id = PosCurrentP2PBlockSender();
+    if (track_rival_storage && source_id >= 0) {
+        const CBlockIndex* active_tip = m_chain.Tip();
+        const bool is_direct_tip_ext = active_tip && pindex->pprev == active_tip;
+        static constexpr int POS_REQUESTED_ACTIVE_EXT_WINDOW = 1024;
+        const bool is_requested_active_ext = active_tip && fRequested &&
+            pindex->nHeight > active_tip->nHeight &&
+            pindex->nHeight <= active_tip->nHeight + POS_REQUESTED_ACTIVE_EXT_WINDOW &&
+            pindex->GetAncestor(active_tip->nHeight) == active_tip;
+        if (!m_chainman.PosAdmitPeerBlockForStorage(
+                pindex, source_id, /*allow_cap_bypass=*/is_direct_tip_ext || is_requested_active_ext, pre_admitted)) {
+            state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-rival-cap-full");
+            return error("%s: %s", __func__, state.ToString());
+        }
+    }
+
     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
     // (but if it does not build on our best tip, let the SendMessages loop relay it)
     if (!IsInitialBlockDownload() && m_chain.Tip() == pindex->pprev)
@@ -8182,14 +8219,16 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     try {
         FlatFilePos blockPos{m_blockman.SaveBlockToDisk(block, pindex->nHeight, m_chain, m_params, dbp)};
         if (blockPos.IsNull()) {
+            if (pre_admitted) m_chainman.PosNoteBlockDiscarded(pindex);
             state.Error(strprintf("%s: Failed to find position to write new block to disk", __func__));
             return false;
         }
         ReceivedBlockTransactions(block, pindex, blockPos);
-        if (dbp == nullptr && !fImporting && !fReindex && m_chainman.m_active_chainstate == this && !m_chain.Contains(pindex)) {
-            m_chainman.PosNoteBlockStored(pindex, PosCurrentP2PBlockSender());
+        if (track_rival_storage) {
+            m_chainman.PosNoteBlockStored(pindex, source_id);
         }
     } catch (const std::runtime_error& e) {
+        if (pre_admitted) m_chainman.PosNoteBlockDiscarded(pindex);
         return AbortNode(state, std::string("System error: ") + e.what());
     }
     if (g_con_pos) PosAnnounceStallEscapeCertificate(*this, pindex, block.GetBlockHeader());

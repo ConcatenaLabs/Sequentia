@@ -181,6 +181,11 @@ protected:
      * with fewer signatures; the listener gossips the certificate (poscert).
      * Called synchronously, with cs_main held. */
     virtual void PosCertificateToRelay(const CBlockHeader& header) {};
+    /**
+     * SEQUENTIA PoS: called synchronously with cs_main held after a stored
+     * off-chain block body is discarded so listeners can drop per-block
+     * source attribution for that hash. */
+    virtual void PosBlockDataDiscarded(const uint256& hash) {};
     friend class CMainSignals;
 };
 
@@ -214,6 +219,7 @@ public:
     void BlockChecked(const CBlock&, const BlockValidationState&);
     void NewPoWValidBlock(const CBlockIndex *, const std::shared_ptr<const CBlock>&);
     void PosCertificateToRelay(const CBlockHeader&);
+    void PosBlockDataDiscarded(const uint256& hash);
 };
 
 CMainSignals& GetMainSignals();
