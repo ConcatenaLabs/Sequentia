@@ -334,9 +334,10 @@ private:
     void ResetRound();
     //! The round in which this member signed `block` has ended without a
     //! quorum: assemble it below quorum if the stall release allows it. Returns
-    //! true if the block was accepted. Refused for a provisional anchor reason,
-    //! the height's round is reset so that this member proposes again on
-    //! Bitcoin's chain as it now is. Takes m_gossip_mutex internally.
+    //! true if the block was accepted. Refused because its anchor is confirmed
+    //! off Bitcoin's best chain (`anchor-stale`), the height's round is reset
+    //! so that this member proposes again on Bitcoin's chain as it now is.
+    //! Takes m_gossip_mutex internally.
     bool AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index);
     //! `backed` assembled at quorum from the collected shares and submitted, if
     //! they reach one. Whether a block was submitted. Takes m_gossip_mutex.
@@ -396,6 +397,10 @@ private:
     //! signs at the earliest, as a slow signing check would. Always 0 on a
     //! real node.
     int64_t m_debug_sign_delay_ms{0};
+    //! Test-only gossip switches (-posgossipnobodycheck / -posgossipstaleonce);
+    //! always false on the named Sequentia networks.
+    bool m_gossip_no_body_check{false};
+    bool m_gossip_stale_once{false};
 
     //! One round candidate: a validated proposal and its leader's VRF.
     struct RoundCandidate {
@@ -417,6 +422,7 @@ private:
     // the same failed leaders in lockstep. The leader ships its block signature
     // in the proposal, so any node that gathers a quorum assembles.
     std::mutex m_gossip_mutex;
+    uint64_t m_collection_seq{0};                      //!< monotonic counter across collection resets/restarts
     int m_round_height{0};                             //!< height we are running rounds for
     std::map<CPubKey, RoundCandidate> m_candidates;    //!< leader -> its validated proposal this round
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
@@ -432,8 +438,9 @@ private:
     int m_parent_tip_seen{-1};
     std::map<CPubKey, PosShare> m_collected;           //!< shares for the currently-backed proposal
     uint256 m_backed_hash;                             //!< hash of the proposal we are signing/collecting for
+    std::shared_ptr<const CBlock> m_backed_block;      //!< body of m_backed_hash, kept even if m_candidates changes
     int m_signed_round{-1};                            //!< highest round index we have signed for
-    int64_t m_signed_ms{0};                            //!< when we signed in m_signed_round (round clock)
+    int64_t m_signed_ms{0};                            //!< when we signed in m_signed_round (steady clock, ms)
     int m_refusal_logged_height{0};                    //!< the last refusal by the signing check logged in
     int m_refusal_logged_round{-1};                    //!< DriveRound: at most one line per height and round
     int m_proposed_height{0};                          //!< height we have already proposed our own block at

@@ -747,20 +747,36 @@ static constexpr int64_t POS_PRODUCER_POLL_MS = 1000;
 //! deliberately withheld costs a bounded pause, never a deadlock.
 static constexpr int64_t POS_CERT_HOLD_MS = 30000;
 
+static int64_t SteadyProducerMillis()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
                          const CChainParams& chainparams, CConnman* connman, std::vector<CKey> keys)
     : m_chainman(chainman), m_mempool(mempool), m_chainparams(chainparams),
       m_connman(connman), m_keys(std::move(keys))
 {
-    m_byzantine_equivocate = gArgs.GetBoolArg("-posbyzantineequivocate", false);
-    m_byzantine_invalid = gArgs.GetBoolArg("-posbyzantineinvalid", false);
-    m_byzantine_fake_anchor = std::clamp<int>(gArgs.GetIntArg("-posbyzantinefakeanchor", 0), 0, 1000000);
-    m_byzantine_backdate_s = std::clamp<int64_t>(gArgs.GetIntArg("-posbyzantinebackdate", 0), 0, 1000000000);
-    m_byzantine_stamp_floor_set = gArgs.IsArgSet("-posbyzantinestampfloor");
-    m_byzantine_stamp_floor = std::clamp<int64_t>(gArgs.GetIntArg("-posbyzantinestampfloor", 0), -100000, 100000);
-    m_debug_round_skew_ms = gArgs.GetIntArg("-posdebugroundskewms", 0);
-    m_debug_share_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsharedelayms", 0), 0, 10000);
-    m_debug_sign_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsigndelayms", 0), 0, 10000);
+    // Defense-in-depth: never read test-only fault-injection switches on the
+    // named Sequentia networks (`sequentia` and `test`), whatever loaded them.
+    const bool allow_fault_switches =
+        m_chainparams.NetworkIDString() != CBaseChainParams::SEQUENTIA &&
+        m_chainparams.NetworkIDString() != CBaseChainParams::TESTNET;
+    if (allow_fault_switches) {
+        m_byzantine_equivocate = gArgs.GetBoolArg("-posbyzantineequivocate", false);
+        m_byzantine_invalid = gArgs.GetBoolArg("-posbyzantineinvalid", false);
+        m_byzantine_fake_anchor = std::clamp<int>(gArgs.GetIntArg("-posbyzantinefakeanchor", 0), 0, 1000000);
+        m_byzantine_backdate_s = std::clamp<int64_t>(gArgs.GetIntArg("-posbyzantinebackdate", 0), 0, 1000000000);
+        m_byzantine_stamp_floor_set = gArgs.IsArgSet("-posbyzantinestampfloor");
+        m_byzantine_stamp_floor = std::clamp<int64_t>(gArgs.GetIntArg("-posbyzantinestampfloor", 0), -100000, 100000);
+        m_debug_round_skew_ms = gArgs.GetIntArg("-posdebugroundskewms", 0);
+        m_debug_share_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsharedelayms", 0), 0, 10000);
+        m_debug_sign_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsigndelayms", 0), 0, 10000);
+        m_gossip_no_body_check = gArgs.GetBoolArg("-posgossipnobodycheck", false);
+        m_gossip_stale_once = gArgs.GetBoolArg("-posgossipstaleonce", false);
+    }
     m_recovery_wait_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posanchorrecoverywait", 30), 0, 3600) * 1000;
     // Local liveness timings, NOT consensus rules (every node derives the
     // round index from the same global anchor, so nodes with different
@@ -1141,8 +1157,16 @@ int64_t PosProducer::Step()
             proposed = m_proposed_height >= height;
             if (m_propose_at_height != height && !proposed && connected &&
                 now_ms > propose_ms + WindowMs() / 2) {
+                const std::optional<int64_t> active_origin =
+                    (m_round_height == height) ? ScheduleOriginMs() : std::nullopt;
                 m_propose_at_height = height;
-                m_propose_at_ms = ((now_ms + 999) / 1000) * 1000;
+                // When a peer has just seeded a fresh collection at `height`
+                // (as after an anchor-stale reset) and more than half its
+                // collection window is still open, propose into that open
+                // window rather than sleeping to the next whole second past it.
+                m_propose_at_ms = (active_origin && now_ms <= *active_origin + WindowMs() / 2)
+                                      ? now_ms
+                                      : ((now_ms + 999) / 1000) * 1000;
             }
             if (m_propose_at_height == height) propose_ms = std::max(propose_ms, m_propose_at_ms);
         }
@@ -1334,6 +1358,7 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
     // m_gossip_mutex held. One round set per height.
     if (height < m_round_height) return; // stale
     if (height > m_round_height) {
+        ++m_collection_seq;
         m_round_height = height;
         // SEQUENTIA: the fetch book's entries for proposals that no longer build
         // on the tip go (their collection is over), with the marks pointing at them.
@@ -1351,6 +1376,7 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
         m_anchor_deferred.clear();
         m_collected.clear();
         m_backed_hash.SetNull();
+        m_backed_block.reset();
         m_signed_round = -1;
     }
     // A leader excluded for equivocation (proposing two blocks this height) is
@@ -1514,6 +1540,7 @@ std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
     const std::optional<int64_t> exhausted = RoundsExhaustedAtMs(height);
     LogPrintf("PoS gossip: no certificate at height %d after %d round(s) — restarting collection\n",
               height, RoundsPerCollection());
+    ++m_collection_seq;
     m_propose_at_height = height;
     m_propose_at_ms = ((exhausted.value_or(now) + 999) / 1000) * 1000;
     m_round_height = 0;
@@ -1521,6 +1548,7 @@ std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
     m_anchor_deferred.clear();
     m_collected.clear();
     m_backed_hash.SetNull();
+    m_backed_block.reset();
     m_signed_round = -1;
     // Re-arm our own proposal: restarting collection only helps if producers
     // actually re-seed, and Step()'s once-per-height gate (m_proposed_height)
@@ -1555,6 +1583,8 @@ static int64_t GossipStampFloor(const Consensus::Params& cparams, const CBlockIn
     }
     return floor;
 }
+
+static uint256 PosGossipContentId(const CBlockHeader& header);
 
 bool PosProducer::ProposeGossip(const CKey& leader_key)
 {
@@ -1656,8 +1686,17 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
             if (pr) VrfVerify(leader_key.GetPubKey(), Span<const unsigned char>(seed.begin(), 32), *pr, own_beta);
         }
     }
+    const auto remember_own_proposal = [&](const CBlockHeader& hdr) {
+        const uint256 cid = PosGossipContentId(hdr);
+        m_seen_proposals.insert(cid);
+        if (m_seen_proposals.size() > 20000) {
+            m_seen_proposals.clear();
+            m_seen_proposals.insert(cid);
+        }
+    };
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        remember_own_proposal(*block);
         RecordCandidate(block, leader_key.GetPubKey(), own_beta, height);
     }
 
@@ -1674,6 +1713,10 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
         if (leader_key.Sign(block_b->GetHash(), sig_b)) {
             block_b->proof.solution = CScript() << sig_b;
             if (!record(*block_b)) return true;
+            {
+                std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                remember_own_proposal(*block_b);
+            }
             LogPrintf("PoS gossip: BYZANTINE equivocating %s / %s at height %d\n",
                       hash.GetHex(), block_b->GetHash().GetHex(), height);
             FloodProposalSplit(*block, *block_b);
@@ -1693,6 +1736,10 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
         if (leader_key.Sign(fake->GetHash(), sig_fake)) {
             fake->proof.solution = CScript() << sig_fake;
             if (!record(*fake)) return true;
+            {
+                std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                remember_own_proposal(*fake);
+            }
             LogPrintf("PoS gossip: BYZANTINE proposing block %s at height %d with fake anchor %s at height %u\n",
                       fake->GetHash().GetHex(), height, fake->m_anchor_hash.GetHex(), fake->m_anchor_height);
             FloodCompactProposal(*fake);
@@ -1726,6 +1773,7 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
             if (!record(*bad)) return true;
             {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                remember_own_proposal(*bad);
                 m_candidates.erase(leader_key.GetPubKey());
                 RecordCandidate(bad, leader_key.GetPubKey(), own_beta, height);
             }
@@ -1785,6 +1833,7 @@ std::shared_ptr<CBlock> PosProducer::AssembleCollected(const CBlock& backed, con
     members_n = members.size();
     m_collected.clear();   // assembled; do not re-assemble until the tip advances
     m_backed_hash.SetNull();
+    m_backed_block.reset();
     return final_block;
 }
 
@@ -1795,6 +1844,7 @@ std::shared_ptr<CBlock> PosProducer::AssembleCollected(const CBlock& backed, con
 //! signature. m_gossip_mutex held.
 void PosProducer::ResetRound()
 {
+    ++m_collection_seq;
     m_round_height = 0;
     m_proposed_height = 0;
     m_propose_at_height = 0;
@@ -1803,7 +1853,9 @@ void PosProducer::ResetRound()
     m_excluded.clear();
     m_anchor_deferred.clear();
     m_backed_hash.SetNull();
+    m_backed_block.reset();
     m_signed_round = -1;
+    m_refusal_logged_round = -1;
 }
 
 //! Submit an assembled block and flood its certificate. Whether it was accepted.
@@ -1845,8 +1897,7 @@ bool PosProducer::AssembleAtQuorum(const CBlock& backed, const CBlockIndex* tip,
         }
     }
     if (!final_block) return false;
-    SubmitAssembled(final_block, height, round_index, members_n);
-    return true;
+    return SubmitAssembled(final_block, height, round_index, members_n);
 }
 
 bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index)
@@ -1891,8 +1942,10 @@ bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block,
             }
         }
     }
-    // Its anchor is off Bitcoin's best chain, or not verifiable here yet:
-    // typically Bitcoin replaced it during the round. The block cannot go out,
+    // Its anchor is confirmed off Bitcoin's best chain (`anchor-stale`):
+    // Bitcoin replaced it during the round. (A local daemon outage or lagging
+    // view, `anchor-unverifiable` / `anchor-unknown`, is not a confirmed
+    // replacement and leaves the collection intact.) The block cannot go out,
     // and every other block of this collection was proposed before Bitcoin
     // moved, so waiting for the collection to run out (up to its whole
     // length) gains nothing. Start the height again now, as after a parent-
@@ -1901,7 +1954,7 @@ bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block,
     // frees it only for a block that cannot share a Bitcoin history with the
     // one it signed. Any other refusal changes nothing: the next round's
     // block is backed as before.
-    if (PosAnchorRejectIsProvisional(reason)) {
+    if (reason == "anchor-stale") {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         if (m_round_height == height) {
             LogPrintf("PoS gossip: block %s assembled below quorum at height %d was refused (%s); starting the height again\n",
@@ -1911,8 +1964,6 @@ bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block,
     }
     return false;
 }
-
-static uint256 PosGossipContentId(const CBlockHeader& header);
 
 int64_t PosProducer::DriveRound()
 {
@@ -2020,12 +2071,7 @@ int64_t PosProducer::DriveRound()
         // next one or the collection restarts (either drops the shares), see
         // whether that block may go out below a quorum.
         if (!m_backed_hash.IsNull() && m_signed_round >= 0 && round_index > m_signed_round) {
-            for (const auto& [leader, cand] : m_candidates) {
-                if (cand.block->GetHash() == m_backed_hash) {
-                    ended_round = cand.block;
-                    break;
-                }
-            }
+            ended_round = m_backed_block;
         }
         if (!ended_round) {
             if (round_index >= RoundsPerCollection()) {
@@ -2050,7 +2096,7 @@ int64_t PosProducer::DriveRound()
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
                 signed_ms = m_signed_ms;
             }
-            if (now < signed_ms + ROUND_MS) {
+            if (SteadyProducerMillis() < signed_ms + ROUND_MS) {
                 AssembleAtQuorum(*ended_round, tip, height, round_index);
                 return 150;
             }
@@ -2180,18 +2226,17 @@ int64_t PosProducer::DriveRound()
         bool valid = false;
         bool mutated = false;
         std::string reject_reason;
-        // -posgossipstaleonce (tests only): the first proposal this node is about
-        // to sign is judged as though the tip had just moved to another block,
-        // the race in which its parent is no longer the tip by the time it is
-        // signed (a certified sibling, a reorganization at the same height).
-        static const bool stale_once = gArgs.GetBoolArg("-posgossipstaleonce", false);
-        static bool stale_used = false;
+        // -posgossipstaleonce (tests only, disabled on sequentia/test): the
+        // first proposal this node is about to sign is judged as though the tip
+        // had just moved to another block, the race in which its parent is no
+        // longer the tip by the time it is signed (a certified sibling, a
+        // reorganization at the same height).
         bool stale = false;
         {
             LOCK(cs_main);
             CBlockIndex* tip2 = m_chainman.ActiveChain().Tip();
-            if (stale_once && !stale_used) {
-                stale_used = true;
+            if (m_gossip_stale_once) {
+                m_gossip_stale_once = false;
                 stale = true;
             } else if (!tip2 || backed->hashPrevBlock != tip2->GetBlockHash()) {
                 stale = true;
@@ -2306,11 +2351,12 @@ int64_t PosProducer::DriveRound()
                 still_backed = false;
             } else {
                 m_signed_round = round_index;
-                m_signed_ms = GetTimeMillis() + m_debug_round_skew_ms;
+                m_signed_ms = SteadyProducerMillis();
                 if (m_backed_hash != backed->GetHash()) {
                     m_backed_hash = backed->GetHash();
                     m_collected.clear(); // shares were for the previous backed leader
                 }
+                m_backed_block = backed;
                 // The share-lock now holds what we signed here (the record's
                 // entry, appended above): signing anything ELSE at this height
                 // (or on a rival parent) is gated on the certificate query and
@@ -2561,10 +2607,10 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
     {
         const bool segwit_active = WITH_LOCK(cs_main, return DeploymentActiveAfter(tip, m_chainparams.GetConsensus(),
                                                                                 Consensus::DEPLOYMENT_SEGWIT));
-        // -posgossipnobodycheck (tests only) skips this check, so that the second
-        // lock on the same door, in DriveRound, can be shown to hold alone.
-        static const bool skip_body_check = gArgs.GetBoolArg("-posgossipnobodycheck", false);
-        if (const std::optional<std::string> fault = skip_body_check ? std::nullopt : PosProposalBodyFault(*block, segwit_active)) {
+        // -posgossipnobodycheck (tests only, disabled on sequentia/test) skips
+        // this check, so that the second lock on the same door, in DriveRound,
+        // can be shown to hold alone.
+        if (const std::optional<std::string> fault = m_gossip_no_body_check ? std::nullopt : PosProposalBodyFault(*block, segwit_active)) {
             LogPrintf("PoS gossip: proposal %s refused: its body does not match its header (%s); the sender is at fault, not the leader\n",
                       hash.GetHex(), *fault);
             return PosGossipAction::Invalid;
@@ -2620,12 +2666,11 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
         // the weight limit. Checked before Verify and before anything is marked.
         // (-posgossipnobodycheck, tests only, skips the encoding check too, so
         // that DriveRound's judgement can be shown to hold alone.)
-        static const bool skip_encoding_check = gArgs.GetBoolArg("-posgossipnobodycheck", false);
         if (!block->proof.solution.GetOp(pc, op, leader_sig) || leader_sig.empty() ||
             pc != block->proof.solution.end()) {
             return PosGossipAction::Invalid;
         }
-        if (!skip_encoding_check && !IsStrictLowSEcdsaSignature(leader_sig)) {
+        if (!m_gossip_no_body_check && !IsStrictLowSEcdsaSignature(leader_sig)) {
             LogPrintf("PoS gossip: proposal %s refused: its leader signature is not in its one encoding (%u bytes); the sender is at fault, not the leader\n",
                       hash.GetHex(), (unsigned)leader_sig.size());
             return PosGossipAction::Invalid;
@@ -2633,45 +2678,54 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
         if (!parts->leader.Verify(hash, leader_sig)) return PosGossipAction::Invalid;
     }
     // Every check a sender can fail is behind it: the proposal is the leader's,
-    // as the leader signed it. Marked seen, so a copy costs nothing more, and its
-    // fetch done, so no announcer is asked for it again.
-    {
-        std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        if (!m_seen_proposals.insert(PosGossipContentId(*block)).second) return PosGossipAction::Ignore; // a copy, meanwhile
-        if (m_seen_proposals.size() > 20000) m_seen_proposals.clear();
+    // as the leader signed it. Check collection exhaustion, stale-anchor reset,
+    // and equivocation BEFORE marking `m_seen_proposals`, so a peer's legitimate
+    // re-proposal on Bitcoin's active branch resets a stale collection cleanly
+    // and is recorded rather than dropped as already seen.
+    const uint256 content_id = PosGossipContentId(*block);
+    const auto mark_seen_and_fetched = [&]() {
+        // m_gossip_mutex held.
+        const bool inserted = m_seen_proposals.insert(content_id).second;
+        if (m_seen_proposals.size() > 20000) {
+            m_seen_proposals.clear();
+            m_seen_proposals.insert(content_id);
+        }
         if (auto f = m_fetches.find(hash); f != m_fetches.end()) {
             f->second.done = true;
             f->second.pending.reset();
         }
-    }
+        return inserted;
+    };
+
     // Equivocation handling BEFORE the costly full validation (the leader's
-    // signature already proves authorship of this hash). Two cases, both cheap:
-    //   - The leader is already excluded for equivocation → drop silently.
-    //   - The leader already has a *different* block this round → this is the
-    //     equivocation: exclude the leader (the committee backs neither of its
-    //     blocks, paper Liveness theorem 1) and RELAY this block as evidence, so
-    //     every honest node detects it and converges on the next-lowest valid
-    //     leader instead of splitting on the two. Bounds validation too: an
-    //     equivocator's later blocks never reach TestBlockValidity.
+    // signature already proves authorship of this hash).
     //
-    // "This round" means the current collection. When a collection has run all
-    // its rounds without certifying, DriveRound abandons it, and every member
-    // — honest ones included — builds and proposes a fresh
-    // block at the same height: a new timestamp, so a new hash. A node whose own
-    // restart is still a poll away would see that as a second block from the
-    // same leader, exclude every honest leader in turn, and stall the height for
-    // good. So a second block that arrives once the schedule has run out starts
-    // the new collection instead of convicting its leader. The timing is what
-    // separates the two: the schedule's end is derived from shared data, no
-    // honest member re-proposes before it, and an equivocator's two blocks sent
-    // at the start of a round — the attack, which must split the committee
-    // before anyone signs — are still caught. The margin covers clock skew
-    // between members; a block that only arrives within it opens the next
-    // collection a little early, where its leader is judged afresh.
+    // Two honest cases also produce a second block from the same leader at one
+    // height:
+    //   1. Collection exhaustion: when all rounds of a collection ran without
+    //      certifying, every member builds and proposes a fresh block. Within
+    //      half a round of exhaustion (for clock skew), a second block starts
+    //      the next collection instead of convicting its leader.
+    //   2. Replaced Bitcoin anchor (`anchor-stale`): when a below-quorum block
+    //      is refused because Bitcoin replaced its anchor, or a rolled-back tip
+    //      resets the round on one member before a staggered peer has finished
+    //      its own wait, the resetting leader re-proposes on Bitcoin's active
+    //      branch while the peer still holds the pre-reorg candidate. Asking the
+    //      parent daemon directly (without `g_anchor_ok_cache`) distinguishes
+    //      that confirmed stale candidate from equivocation and resets the
+    //      peer's stale collection into the fresh one. Conversely, an out-of-order
+    //      pre-reorg proposal whose own anchor is already confirmed stale is
+    //      ignored without convicting its leader.
     bool equivocation_evidence = false;
+    bool check_stale_anchors = false;
+    uint64_t seq_before = 0;
+    uint32_t existing_anchor_height = 0;
+    uint256 existing_anchor_hash;
+    uint256 existing_block_hash;
     std::vector<uint256> restart_lock;
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_seen_proposals.count(content_id)) return PosGossipAction::Ignore;
         if (m_round_height == height && (m_excluded.count(parts->leader) || m_candidates.count(parts->leader))) {
             const int64_t now = GetTimeMillis() + m_debug_round_skew_ms;
             const std::optional<int64_t> exhausted = RoundsExhaustedAtMs(height);
@@ -2680,25 +2734,82 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
             }
         }
         if (m_round_height == height) {
-            if (m_excluded.count(parts->leader)) return PosGossipAction::Ignore;
+            if (m_excluded.count(parts->leader)) {
+                mark_seen_and_fetched();
+                return PosGossipAction::Ignore;
+            }
             auto it = m_candidates.find(parts->leader);
             if (it != m_candidates.end()) {
-                if (it->second.block->GetHash() != hash) {
-                    m_excluded.insert(parts->leader); // exclude the equivocator
-                    m_candidates.erase(it);               // drop the block we had backed too
-                    equivocation_evidence = true;
+                if (it->second.block->GetHash() == hash) {
+                    mark_seen_and_fetched();
+                    return PosGossipAction::Ignore; // same block, duplicate
+                }
+                if (g_con_bitcoin_anchor && g_validate_anchor) {
+                    check_stale_anchors = true;
+                    seq_before = m_collection_seq;
+                    existing_block_hash = it->second.block->GetHash();
+                    existing_anchor_height = it->second.block->m_anchor_height;
+                    existing_anchor_hash = it->second.block->m_anchor_hash;
                 } else {
-                    return PosGossipAction::Ignore;       // same block, duplicate
+                    mark_seen_and_fetched();
+                    m_excluded.insert(parts->leader); // exclude the equivocator
+                    m_candidates.erase(it);           // drop the block we had backed too
+                    equivocation_evidence = true;
                 }
             }
         }
     }
     PosSigningSendQueries(restart_lock);
+
+    if (check_stale_anchors) {
+        const std::vector<bool> stale = AreMainchainAnchorsStaleFresh(
+            {{existing_anchor_height, existing_anchor_hash},
+             {block->m_anchor_height, block->m_anchor_hash}},
+            PosSigningDaemonBudgetMs());
+        const bool existing_stale = stale.size() == 2 && stale[0];
+        const bool incoming_stale = stale.size() == 2 && stale[1];
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_seen_proposals.count(content_id)) return PosGossipAction::Ignore;
+        if (existing_stale) {
+            if (m_round_height == height && m_collection_seq == seq_before) {
+                LogPrintf("PoS gossip: candidate %s at height %d lost its Bitcoin anchor; starting the height again\n",
+                          existing_block_hash.GetHex(), height);
+                ResetRound();
+            }
+        }
+        if (incoming_stale) {
+            mark_seen_and_fetched();
+            return PosGossipAction::Ignore;
+        }
+        if (!existing_stale && m_round_height == height) {
+            if (m_excluded.count(parts->leader)) {
+                mark_seen_and_fetched();
+                return PosGossipAction::Ignore;
+            }
+            auto it = m_candidates.find(parts->leader);
+            if (it != m_candidates.end()) {
+                if (it->second.block->GetHash() == hash) {
+                    mark_seen_and_fetched();
+                    return PosGossipAction::Ignore;
+                }
+                mark_seen_and_fetched();
+                m_excluded.insert(parts->leader);
+                m_candidates.erase(it);
+                equivocation_evidence = true;
+            }
+        }
+    }
+
     if (equivocation_evidence) {
         LogPrintf("PoS gossip: leader %s equivocated at height %d — excluding it\n",
                   HexStr(parts->leader).substr(0, 16), height);
         Wake();                              // re-pick the backed leader promptly
         return PosGossipAction::Relay;       // propagate the evidence so all nodes exclude it
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (!mark_seen_and_fetched()) return PosGossipAction::Ignore; // a copy, meanwhile
     }
     // Timestamp sanity (node policy, not consensus): with a clock that agrees
     // with its peers', this member does not back a proposal stamped more than
