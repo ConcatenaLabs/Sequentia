@@ -6,18 +6,28 @@
 
 #include <anchor.h>
 #include <chainparams.h>
+#include <compat.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <net.h>
+#include <net_processing.h>
+#include <netaddress.h>
 #include <node/miner.h>
 #include <pos.h>
 #include <pow.h>
+#include <protocol.h>
 #include <script/script.h>
+#include <streams.h>
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
 #include <validationinterface.h>
+#include <version.h>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <string>
 #include <vector>
 
 using node::BlockAssembler;
@@ -619,16 +629,16 @@ BOOST_AUTO_TEST_CASE(cap_full_discards_unattributed_overflow_rival_bodies)
         BOOST_CHECK((h3->nStatus & BLOCK_HAVE_DATA) != 0);
     }
 
-    // A block on another peer's (peer 5's) announced tip delivered by peer 6 while
-    // max_total is saturated must also be preserved rather than discarded.
+    // Two cooperating peers cannot bypass max_total by having peer 5 announce h4's
+    // header while peer 6 delivers its body: h4 is unattributed and must be discarded.
     const auto h4_blk = MakeBlock(h3_blk->GetHash(), /*valid=*/true);
     CBlockIndex* const h4_hdr = WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(h4_blk->GetHash()));
     BOOST_REQUIRE(h4_hdr != nullptr);
     WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/5, h4_hdr, /*from_requested_block=*/false));
-    CBlockIndex* const h4 = StoreFromPeer(/*peer_id=*/6, h4_blk);
+    CBlockIndex* const h4 = StoreFromPeer(/*peer_id=*/6, h4_blk, /*expect_stored=*/false);
     {
         LOCK(::cs_main);
-        BOOST_CHECK((h4->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK_EQUAL(h4->nStatus & BLOCK_HAVE_DATA, 0U);
         BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 3U);
     }
 
@@ -761,6 +771,112 @@ BOOST_AUTO_TEST_CASE(failed_supplier_pruned_from_later_queued_branch_in_same_pas
     BOOST_CHECK_EQUAL(counter.last_invalid, f_branch.front()->GetBlockHash());
     BOOST_REQUIRE(verdict.certified != nullptr);
     BOOST_CHECK_EQUAL(verdict.certified->GetBlockHash(), h_branch.back()->GetBlockHash());
+}
+
+BOOST_AUTO_TEST_CASE(discarded_overflow_block_erases_map_block_source_and_preserves_last_block_time)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    PeerManager& peerman = *Assert(m_node.peerman);
+    const uint256 fork_hash = ConnectActiveChain(1); // height 1
+    ConnectActiveChain(1);                           // height 2 (active tip)
+
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/3, /*max_total=*/3));
+
+    // Fill max_total=3 with three height-2 rival siblings from peer 5 (equal work to active tip).
+    for (int i = 0; i < 3; ++i) {
+        StoreFromPeer(/*peer_id=*/5, MakeBlock(fork_hash, /*valid=*/true));
+    }
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 3U);
+
+    // Prepare an invalid height-2 rival block ov1 (passes AcceptBlock, fails ConnectBlock)
+    // and its height-3 child ov2 (triggers ActivateBestChain to validate ov1 once retained).
+    const auto ov1_blk = MakeBlock(fork_hash, /*valid=*/false);
+    const auto ov2_blk = MakeBlock(ov1_blk->GetHash(), /*valid=*/true);
+
+    in_addr addr1_raw{}, addr2_raw{};
+    addr1_raw.s_addr = htonl(0x7f00000a);
+    addr2_raw.s_addr = htonl(0x7f00000b);
+    CNode peer_overflow{
+        /*id=*/10,
+        /*nLocalServicesIn=*/NODE_NETWORK,
+        /*sock=*/nullptr,
+        /*addrIn=*/CAddress{CService{CNetAddr{addr1_raw}, 8333}, NODE_NETWORK},
+        /*nKeyedNetGroupIn=*/10,
+        /*nLocalHostNonceIn=*/0,
+        /*addrBindIn=*/CAddress{},
+        /*addrNameIn=*/std::string{},
+        /*conn_type_in=*/ConnectionType::INBOUND,
+        /*inbound_onion=*/false};
+    CNode peer_second{
+        /*id=*/11,
+        /*nLocalServicesIn=*/NODE_NETWORK,
+        /*sock=*/nullptr,
+        /*addrIn=*/CAddress{CService{CNetAddr{addr2_raw}, 8333}, NODE_NETWORK},
+        /*nKeyedNetGroupIn=*/11,
+        /*nLocalHostNonceIn=*/0,
+        /*addrBindIn=*/CAddress{},
+        /*addrNameIn=*/std::string{},
+        /*conn_type_in=*/ConnectionType::INBOUND,
+        /*inbound_onion=*/false};
+    peer_overflow.nVersion = PROTOCOL_VERSION;
+    peer_overflow.fSuccessfullyConnected = true;
+    peer_second.nVersion = PROTOCOL_VERSION;
+    peer_second.fSuccessfullyConnected = true;
+
+    peerman.InitializeNode(&peer_overflow);
+    peerman.InitializeNode(&peer_second);
+    RegisterValidationInterface(&peerman);
+
+    auto deliver_block = [&](CNode& peer, const std::shared_ptr<const CBlock>& blk) {
+        CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
+        stream << *blk;
+        std::atomic<bool> interrupt{false};
+        peerman.ProcessMessage(peer, NetMsgType::BLOCK, stream, std::chrono::microseconds{0}, interrupt);
+    };
+
+    // With max_total saturated, peer_overflow's ov1 body is immediately discarded.
+    // ProcessBlock must not bump peer_overflow.m_last_block_time and must erase mapBlockSource[ov1].
+    BOOST_REQUIRE(peer_overflow.m_last_block_time.load() == std::chrono::seconds{0});
+    deliver_block(peer_overflow, ov1_blk);
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* ov1_idx = chainman.m_blockman.LookupBlockIndex(ov1_blk->GetHash());
+        BOOST_REQUIRE(ov1_idx != nullptr);
+        BOOST_CHECK_EQUAL(ov1_idx->nStatus & BLOCK_HAVE_DATA, 0U);
+    }
+    BOOST_CHECK(peer_overflow.m_last_block_time.load() == std::chrono::seconds{0});
+
+    // Free rival capacity and have peer_second deliver ov1 (retained, equal work so BlockChecked
+    // does not fire yet), then ov2 (triggers ActivateBestChain to connect ov1 and fire BlockChecked).
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/10, /*max_total=*/10));
+    BOOST_REQUIRE(peer_second.m_last_block_time.load() == std::chrono::seconds{0});
+    deliver_block(peer_second, ov1_blk);
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* ov1_idx = chainman.m_blockman.LookupBlockIndex(ov1_blk->GetHash());
+        BOOST_REQUIRE(ov1_idx != nullptr);
+        BOOST_REQUIRE((ov1_idx->nStatus & BLOCK_HAVE_DATA) != 0);
+    }
+    BOOST_CHECK(peer_second.m_last_block_time.load() > std::chrono::seconds{0});
+
+    deliver_block(peer_second, ov2_blk);
+    SyncWithValidationInterfaceQueue();
+
+    {
+        LOCK(peer_overflow.cs_sendProcessing);
+        peerman.SendMessages(&peer_overflow);
+    }
+    {
+        LOCK(peer_second.cs_sendProcessing);
+        peerman.SendMessages(&peer_second);
+    }
+    // If mapBlockSource[ov1] leaked to peer_overflow, peer_overflow is punished instead of peer_second.
+    BOOST_CHECK(!peer_overflow.fDisconnect);
+    BOOST_CHECK(peer_second.fDisconnect);
+
+    UnregisterValidationInterface(&peerman);
+    peerman.FinalizeNode(peer_second);
+    peerman.FinalizeNode(peer_overflow);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
