@@ -550,6 +550,9 @@ private:
     /** Have we requested this block from an outbound peer */
     bool IsBlockRequestedFromOutbound(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Have we requested a full block (not a compact-block partialBlock entry) from this peer */
+    bool IsFullBlockRequestedFromPeer(const uint256& hash, NodeId nodeid) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     /** Remove this block from our tracked requested blocks. Called if:
      *  - the block has been received from a peer
      *  - the request for the block has timed out
@@ -585,7 +588,7 @@ private:
     void ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc) EXCLUSIVE_LOCKS_REQUIRED(peer.m_getdata_requests_mutex) LOCKS_EXCLUDED(::cs_main);
 
     /** Process a new block. Perform any post-processing housekeeping */
-    void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry = true, bool via_full_block = true);
+    void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry = true, bool via_full_block = true, bool explicitly_requested = false);
 
     /** Relay map (txid or wtxid -> CTransactionRef) */
     typedef std::map<uint256, CTransactionRef> MapRelay;
@@ -878,6 +881,17 @@ bool PeerManagerImpl::IsBlockRequestedFromOutbound(const uint256& hash)
         const NodeId node_id = range.first->second.first;
         CNodeState& nodestate = *Assert(State(node_id));
         if (!nodestate.m_is_inbound) return true;
+    }
+
+    return false;
+}
+
+bool PeerManagerImpl::IsFullBlockRequestedFromPeer(const uint256& hash, NodeId nodeid) const
+{
+    for (auto range = mapBlocksInFlight.equal_range(hash); range.first != range.second; ++range.first) {
+        if (range.first->second.first == nodeid && !range.first->second.second->partialBlock) {
+            return true;
+        }
     }
 
     return false;
@@ -2716,12 +2730,12 @@ void PeerManagerImpl::ProcessGetCFCheckPt(CNode& peer, CDataStream& vRecv)
     m_connman.PushMessage(&peer, std::move(msg));
 }
 
-void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry, bool via_full_block)
+void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry, bool via_full_block, bool explicitly_requested)
 {
     bool new_block{false};
     bool block_checked{false};
     {
-        PosP2PBlockSenderScope sender_scope(node.GetId(), /*explicitly_requested=*/via_full_block && force_processing);
+        PosP2PBlockSenderScope sender_scope(node.GetId(), /*explicitly_requested=*/explicitly_requested);
         ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry, &block_checked);
         m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
     }
@@ -4107,6 +4121,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         LogPrint(BCLog::NET, "received block %s peer=%d\n", pblock->GetHash().ToString(), pfrom.GetId());
 
         bool forceProcessing = false;
+        bool full_block_requested = false;
         bool new_source = false;
         const uint256 hash(pblock->GetHash());
         {
@@ -4114,13 +4129,14 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // Always process the block if we requested it, since we may
             // need it even when it's not a candidate for a new best tip.
             forceProcessing = IsBlockRequested(hash);
+            full_block_requested = IsFullBlockRequestedFromPeer(hash, pfrom.GetId());
             RemoveBlockRequest(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and
             // cs_main in ProcessNewBlock is fine.
             new_source = mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true)).second;
         }
-        ProcessBlock(pfrom, pblock, forceProcessing, new_source, /*via_full_block=*/true);
+        ProcessBlock(pfrom, pblock, forceProcessing, new_source, /*via_full_block=*/true, /*explicitly_requested=*/full_block_requested);
         return;
     }
 
