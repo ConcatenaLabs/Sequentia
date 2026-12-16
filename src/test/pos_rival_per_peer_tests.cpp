@@ -120,7 +120,7 @@ struct PosRivalPerPeerSetup : public RegTestingSetup {
         return tip;
     }
 
-    CBlockIndex* StoreFromPeer(int64_t peer_id, const std::shared_ptr<const CBlock>& blk)
+    CBlockIndex* StoreFromPeer(int64_t peer_id, const std::shared_ptr<const CBlock>& blk, bool expect_stored = true)
     {
         ChainstateManager& chainman = *Assert(m_node.chainman);
         PosP2PBlockSenderScope sender(peer_id);
@@ -130,21 +130,25 @@ struct PosRivalPerPeerSetup : public RegTestingSetup {
         bool new_block = false;
         BOOST_REQUIRE(chainman.ActiveChainstate().AcceptBlock(blk, state, &pindex, /*fRequested=*/true, nullptr, &new_block));
         BOOST_REQUIRE(pindex != nullptr);
-        BOOST_REQUIRE(pindex->nStatus & BLOCK_HAVE_DATA);
-        pindex->m_pos_countersigs = 1;
-        if (peer_id >= 0) {
-            chainman.PosNotePeerBlockDelivered(peer_id, pindex, /*was_requested=*/false);
+        if (expect_stored) {
+            BOOST_REQUIRE(pindex->nStatus & BLOCK_HAVE_DATA);
+        }
+        if (pindex->nStatus & BLOCK_HAVE_DATA) {
+            pindex->m_pos_countersigs = 1;
+            if (peer_id >= 0) {
+                chainman.PosNotePeerBlockDelivered(peer_id, pindex, /*was_requested=*/false);
+            }
         }
         return pindex;
     }
 
-    std::vector<CBlockIndex*> BuildAndStoreBranch(int64_t peer_id, const uint256& fork_hash, int len, bool valid_blocks)
+    std::vector<CBlockIndex*> BuildAndStoreBranch(int64_t peer_id, const uint256& fork_hash, int len, bool valid_blocks, bool expect_stored = true)
     {
         std::vector<CBlockIndex*> indices;
         uint256 prev = fork_hash;
         for (int i = 0; i < len; ++i) {
             auto blk = MakeBlock(prev, valid_blocks);
-            indices.push_back(StoreFromPeer(peer_id, blk));
+            indices.push_back(StoreFromPeer(peer_id, blk, expect_stored));
             prev = blk->GetHash();
         }
         return indices;
@@ -449,10 +453,15 @@ BOOST_AUTO_TEST_CASE(max_blocks_total_enforced_with_shared_blocks)
     WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/2, shared.back(), /*from_requested_block=*/false));
     BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 4U);
 
-    // Peer 2 adds 2 unique blocks U1..U2 on a rival branch -> total reaches cap 6.
+    // Peer 2 announces and adds 2 unique blocks U1..U2 on a rival branch -> total reaches cap 6.
     // Peer 2 evicts 2 of its shared entries to stay at max_per_peer=4 while S1..S4 remain tracked via peer 1.
-    const std::vector<CBlockIndex*> p2_unique =
-        BuildAndStoreBranch(/*peer_id=*/2, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    const auto u1_blk = MakeBlock(fork_hash, /*valid=*/true);
+    const auto u2_blk = MakeBlock(u1_blk->GetHash(), /*valid=*/true);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/2, chainman.m_blockman.LookupBlockIndex(u2_blk->GetHash()), /*from_requested_block=*/false));
+    const std::vector<CBlockIndex*> p2_unique{
+        StoreFromPeer(/*peer_id=*/2, u1_blk),
+        StoreFromPeer(/*peer_id=*/2, u2_blk),
+    };
     BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
 
     // Have peer 3 also announce S4 so S1..S4 are all shared between peer 1 and peer 3.
@@ -460,17 +469,34 @@ BOOST_AUTO_TEST_CASE(max_blocks_total_enforced_with_shared_blocks)
     BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
 
     // Now EVERY block attributed to peer 1 (S1..S4) is shared with peer 3.
-    // Peer 1 attempting to add new unique blocks MUST NOT push m_block_peers past max_total=6.
-    BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    // Peer 1 attempting to add new unique blocks MUST NOT push m_block_peers past max_total=6,
+    // and unattributed overflow bodies are discarded.
+    const std::vector<CBlockIndex*> p1_overflow =
+        BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/3, /*valid_blocks=*/true, /*expect_stored=*/false);
     BOOST_CHECK_LE(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+    {
+        LOCK(::cs_main);
+        for (const CBlockIndex* q : p1_overflow) {
+            BOOST_CHECK_EQUAL(q->nStatus & BLOCK_HAVE_DATA, 0U);
+        }
+    }
 
     // A brand-new peer 4 also cannot push m_block_peers past max_total=6.
-    BuildAndStoreBranch(/*peer_id=*/4, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    const std::vector<CBlockIndex*> p4_overflow =
+        BuildAndStoreBranch(/*peer_id=*/4, fork_hash, /*len=*/2, /*valid_blocks=*/true, /*expect_stored=*/false);
     BOOST_CHECK_LE(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+    {
+        LOCK(::cs_main);
+        for (const CBlockIndex* q : p4_overflow) {
+            BOOST_CHECK_EQUAL(q->nStatus & BLOCK_HAVE_DATA, 0U);
+        }
+    }
 
-    // Peer 2 HAS unique off-tip blocks once it switches to a new branch V1:
+    // Peer 2 HAS unique off-tip blocks once it announces and switches to a new branch V1:
     // evicting unique off-tip U1 shrinks m_block_peers so V1 fits within max_total=6.
-    CBlockIndex* const v1 = StoreFromPeer(/*peer_id=*/2, MakeBlock(fork_hash, /*valid=*/true));
+    const auto v1_blk = MakeBlock(fork_hash, /*valid=*/true);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/2, chainman.m_blockman.LookupBlockIndex(v1_blk->GetHash()), /*from_requested_block=*/false));
+    CBlockIndex* const v1 = StoreFromPeer(/*peer_id=*/2, v1_blk);
     BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
     {
         LOCK(::cs_main);
@@ -512,15 +538,166 @@ BOOST_AUTO_TEST_CASE(max_blocks_per_peer_prefers_off_tip_and_never_orphans_tip_b
     }
 
     // Extending T4 with T5 when all 4 tracked blocks are on peer 1's current branch
-    // stops attributing excess blocks rather than silently evicting/orphaning T1.
-    StoreFromPeer(/*peer_id=*/1, MakeBlock(t4->GetBlockHash(), /*valid=*/true));
+    // stops attributing excess blocks rather than silently evicting/orphaning T1,
+    // and discards the unattributed overflow body so disk storage stays bounded.
+    CBlockIndex* const tip5 = StoreFromPeer(/*peer_id=*/1, MakeBlock(t4->GetBlockHash(), /*valid=*/true), /*expect_stored=*/false);
     {
         LOCK(::cs_main);
+        BOOST_CHECK_EQUAL(tip5->nStatus & BLOCK_HAVE_DATA, 0U);
+        BOOST_CHECK((t_prefix[0]->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((t_prefix[1]->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((t3->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((t4->nStatus & BLOCK_HAVE_DATA) != 0);
         BOOST_CHECK_EQUAL(chainman.PosPeerTrackedBlockCountForTesting(1), 4U);
         BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 4U);
         chainman.PosForgetPeer(/*peer_id=*/1);
         BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 0U);
     }
+}
+
+BOOST_AUTO_TEST_CASE(cap_full_discards_unattributed_overflow_rival_bodies)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);   // height 1
+    const uint256 final_hash = ConnectActiveChain(1);  // height 2
+
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/3, /*max_total=*/3));
+
+    // Honest peer 5 stores a valid 3-block rival tip branch (fills max_total=3).
+    const auto h1_blk = MakeBlock(fork_hash, /*valid=*/true);
+    const auto h2_blk = MakeBlock(h1_blk->GetHash(), /*valid=*/true);
+    const auto h3_blk = MakeBlock(h2_blk->GetHash(), /*valid=*/true);
+    CBlockIndex* const h1 = StoreFromPeer(/*peer_id=*/5, h1_blk);
+    CBlockIndex* const h2 = StoreFromPeer(/*peer_id=*/5, h2_blk);
+    CBlockIndex* const h3 = StoreFromPeer(/*peer_id=*/5, h3_blk);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 3U);
+
+    // Attacker peer 1 stores multiple invalid 3-block rival branches: first
+    // without announcing a tip header beforehand, then after announcing its
+    // branch tip via PosNotePeerAnnouncement. Neither path may keep bodies.
+    std::vector<CBlockIndex*> attacker_blocks;
+    for (int i = 0; i < 2; ++i) {
+        const auto branch =
+            BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/3, /*valid_blocks=*/false, /*expect_stored=*/false);
+        attacker_blocks.insert(attacker_blocks.end(), branch.begin(), branch.end());
+    }
+    for (int i = 0; i < 2; ++i) {
+        std::vector<std::shared_ptr<const CBlock>> blks;
+        uint256 prev = fork_hash;
+        for (int j = 0; j < 3; ++j) {
+            auto blk = MakeBlock(prev, /*valid=*/false);
+            prev = blk->GetHash();
+            blks.push_back(std::move(blk));
+        }
+        CBlockIndex* const announced_tip =
+            WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(blks.back()->GetHash()));
+        BOOST_REQUIRE(announced_tip != nullptr);
+        WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/1, announced_tip, /*from_requested_block=*/false));
+        for (const auto& blk : blks) {
+            attacker_blocks.push_back(StoreFromPeer(/*peer_id=*/1, blk, /*expect_stored=*/false));
+        }
+    }
+
+    size_t stored = 0;
+    {
+        LOCK(::cs_main);
+        for (const CBlockIndex* q : attacker_blocks) {
+            if (q->nStatus & BLOCK_HAVE_DATA) ++stored;
+        }
+        BOOST_CHECK_EQUAL(stored, 0U);
+        BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 3U);
+    }
+
+    // Re-delivering a block already attributed to peer 5 from another peer (peer 6)
+    // must never discard peer 5's body.
+    StoreFromPeer(/*peer_id=*/6, h3_blk);
+    WITH_LOCK(::cs_main, chainman.PosNoteBlockStored(h3, /*source_id=*/6));
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK((h1->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((h2->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((h3->nStatus & BLOCK_HAVE_DATA) != 0);
+    }
+
+    // A block on another peer's (peer 5's) announced tip delivered by peer 6 while
+    // max_total is saturated must also be preserved rather than discarded.
+    const auto h4_blk = MakeBlock(h3_blk->GetHash(), /*valid=*/true);
+    CBlockIndex* const h4_hdr = WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(h4_blk->GetHash()));
+    BOOST_REQUIRE(h4_hdr != nullptr);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/5, h4_hdr, /*from_requested_block=*/false));
+    CBlockIndex* const h4 = StoreFromPeer(/*peer_id=*/6, h4_blk);
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK((h4->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 3U);
+    }
+
+    // PosVerifyRivalBranches still certifies peer 5's honest branch with zero failures.
+    InvalidCheckCounter counter;
+    RegisterValidationInterface(&counter);
+    const PosRivalVerdict verdict =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    SyncWithValidationInterfaceQueue();
+    UnregisterValidationInterface(&counter);
+
+    BOOST_CHECK_EQUAL(counter.invalid_count, 0);
+    BOOST_REQUIRE(verdict.certified != nullptr);
+    BOOST_CHECK_EQUAL(verdict.certified->GetBlockHash(), h3->GetBlockHash());
+}
+
+BOOST_AUTO_TEST_CASE(cap_full_does_not_discard_active_chain_extension)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);       // height 1
+    const uint256 active_tip_hash = ConnectActiveChain(4); // height 5
+
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/3, /*max_total=*/3));
+
+    // Rival peer 5 fills max_total=3 with a 3-block rival branch (heights 2..4).
+    const std::vector<CBlockIndex*> rival =
+        BuildAndStoreBranch(/*peer_id=*/5, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 3U);
+
+    // Peer 2 delivers a valid block extending ActiveChain().Tip() while the rival
+    // cap is completely saturated: it must keep BLOCK_HAVE_DATA and connect cleanly.
+    const auto next_blk = MakeBlock(active_tip_hash, /*valid=*/true);
+    bool new_block = false;
+    {
+        PosP2PBlockSenderScope sender(/*peer_id=*/2);
+        BOOST_REQUIRE(chainman.ProcessNewBlock(Params(), next_blk, /*force_processing=*/true, &new_block));
+    }
+    BOOST_CHECK(new_block);
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* next_idx = chainman.m_blockman.LookupBlockIndex(next_blk->GetHash());
+        BOOST_REQUIRE(next_idx != nullptr);
+        BOOST_CHECK((next_idx->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK_EQUAL(chainman.ActiveChain().Tip(), next_idx);
+        BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 3U);
+        for (const CBlockIndex* r : rival) {
+            BOOST_CHECK((r->nStatus & BLOCK_HAVE_DATA) != 0);
+        }
+    }
+
+    // Out-of-order block extending ActiveChain().Tip() by 2 blocks must also keep
+    // BLOCK_HAVE_DATA so connecting its parent advances the active tip through both.
+    const auto ext1_blk = MakeBlock(next_blk->GetHash(), /*valid=*/true);
+    const auto ext2_blk = MakeBlock(ext1_blk->GetHash(), /*valid=*/true);
+    {
+        PosP2PBlockSenderScope sender(/*peer_id=*/2);
+        LOCK(::cs_main);
+        BlockValidationState state;
+        CBlockIndex* ext2_idx = nullptr;
+        bool ext2_new = false;
+        BOOST_REQUIRE(chainman.ActiveChainstate().AcceptBlock(ext2_blk, state, &ext2_idx, /*fRequested=*/true, nullptr, &ext2_new));
+        BOOST_REQUIRE(ext2_idx != nullptr);
+        BOOST_CHECK((ext2_idx->nStatus & BLOCK_HAVE_DATA) != 0);
+    }
+    {
+        PosP2PBlockSenderScope sender(/*peer_id=*/2);
+        BOOST_REQUIRE(chainman.ProcessNewBlock(Params(), ext1_blk, /*force_processing=*/true, nullptr));
+    }
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()->GetBlockHash()), ext2_blk->GetHash());
 }
 
 BOOST_AUTO_TEST_CASE(non_local_gossip_scope_does_not_populate_local_blocks)
