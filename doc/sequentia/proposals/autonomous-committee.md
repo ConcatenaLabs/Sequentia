@@ -576,7 +576,8 @@ The committee is built from four layers, each independently testable.
      liveness reason above: it would force anchor-gated escaping-stalls
      whenever participation dipped toward two-thirds. Beyond this, a finalized
      block changes only if Bitcoin reorganizes its anchor, or, on a node the
-     committee has left behind, through finality reconciliation (doc 04 §6).
+     committee has left behind, through finality reconciliation on a rival
+     branch validated per peer (doc 04 §6).
 
    The margin against a dishonest coalition comes from the size of the
    committee rather than from the quorum fraction: the committee is a

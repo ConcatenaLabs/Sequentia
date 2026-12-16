@@ -2203,38 +2203,62 @@ void CChainState::InvalidBlockFound(CBlockIndex* pindex, const BlockValidationSt
 void CChainState::DiscardBlockData(CBlockIndex* pindex)
 {
     AssertLockHeld(cs_main);
-    assert(pindex->pprev && !m_chain.Contains(pindex));
+    DiscardBlocksData({pindex});
+}
 
-    // Return the block to the state of a header whose body never arrived, so
-    // every invariant CheckBlockIndex holds for such a header holds again. The
-    // bytes stay in the block file, unreferenced, as after a reorg.
-    setBlockIndexCandidates.erase(pindex);
-    auto range = m_blockman.m_blocks_unlinked.equal_range(pindex->pprev);
-    for (auto it = range.first; it != range.second;) {
-        it = it->second == pindex ? m_blockman.m_blocks_unlinked.erase(it) : std::next(it);
+void CChainState::DiscardBlocksData(const std::vector<CBlockIndex*>& blocks)
+{
+    AssertLockHeld(cs_main);
+    if (blocks.empty()) return;
+
+    std::set<const CBlockIndex*> discarded;
+    int min_height = std::numeric_limits<int>::max();
+    for (CBlockIndex* pindex : blocks) {
+        if (!pindex || !(pindex->nStatus & BLOCK_HAVE_DATA)) continue;
+        assert(pindex->pprev && !m_chain.Contains(pindex));
+        if (!discarded.insert(pindex).second) continue;
+        min_height = std::min(min_height, pindex->nHeight);
+
+        // Return the block to the state of a header whose body never arrived, so
+        // every invariant CheckBlockIndex holds for such a header holds again. The
+        // bytes stay in the block file, unreferenced, as after a reorg.
+        setBlockIndexCandidates.erase(pindex);
+        auto range = m_blockman.m_blocks_unlinked.equal_range(pindex->pprev);
+        for (auto it = range.first; it != range.second;) {
+            it = it->second == pindex ? m_blockman.m_blocks_unlinked.erase(it) : std::next(it);
+        }
+        pindex->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO | BLOCK_OPT_WITNESS |
+                             BLOCK_POS_CERT_DECIDED | BLOCK_POS_CERTIFIED);
+        pindex->nStatus = (pindex->nStatus & ~BLOCK_VALID_MASK) | BLOCK_VALID_TREE;
+        pindex->nTx = 0;
+        pindex->nChainTx = 0;
+        if (pindex->nSequenceId > 0) pindex->nSequenceId = 0;
+        pindex->nFile = 0;
+        pindex->nDataPos = 0;
+        pindex->nUndoPos = 0;
+        // The fork-choice keys were measured on the discarded certificate; the
+        // next body measures them again (SetPosForkChoiceKeys). Until then the
+        // block names nobody, like any header.
+        pindex->m_pos_countersigs = 0;
+        pindex->m_pos_vrf_score = std::numeric_limits<uint64_t>::max();
+        PosSetCertified(m_chainman, pindex, false);
+        m_blockman.m_dirty_blockindex.insert(pindex);
+        m_chainman.PosNoteBlockDiscarded(pindex);
     }
-    pindex->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO | BLOCK_OPT_WITNESS |
-                         BLOCK_POS_CERT_DECIDED | BLOCK_POS_CERTIFIED);
-    pindex->nStatus = (pindex->nStatus & ~BLOCK_VALID_MASK) | BLOCK_VALID_TREE;
-    pindex->nTx = 0;
-    pindex->nChainTx = 0;
-    if (pindex->nSequenceId > 0) pindex->nSequenceId = 0;
-    pindex->nFile = 0;
-    pindex->nDataPos = 0;
-    pindex->nUndoPos = 0;
-    // The fork-choice keys were measured on the discarded certificate; the
-    // next body measures them again (SetPosForkChoiceKeys). Until then the
-    // block names nobody, like any header.
-    pindex->m_pos_countersigs = 0;
-    pindex->m_pos_vrf_score = std::numeric_limits<uint64_t>::max();
-    PosSetCertified(m_chainman, pindex, false);
-    m_blockman.m_dirty_blockindex.insert(pindex);
+    if (discarded.empty()) return;
 
-    // Descendants we hold bodies for wait for this one, exactly as blocks that
-    // arrived before their parent: out of the candidate sets, unlinked, and
-    // relinked by ReceivedBlockTransactions when the parent's body arrives.
+    // Descendants we still hold bodies for wait for the missing ancestor in one
+    // single pass over the block index, out of the candidate sets and unlinked.
     for (const auto& [hash, entry] : m_blockman.m_block_index) {
-        if (entry->nHeight <= pindex->nHeight || entry->GetAncestor(pindex->nHeight) != pindex) continue;
+        if (entry->nHeight <= min_height || discarded.count(entry)) continue;
+        bool descends_from_discarded = false;
+        for (const CBlockIndex* anc = entry->pprev; anc && anc->nHeight >= min_height && !m_chain.Contains(anc); anc = anc->pprev) {
+            if (discarded.count(anc)) {
+                descends_from_discarded = true;
+                break;
+            }
+        }
+        if (!descends_from_discarded) continue;
         setBlockIndexCandidates.erase(entry);
         entry->nChainTx = 0;
         if (entry->nSequenceId > 0) entry->nSequenceId = 0;
@@ -4937,28 +4961,337 @@ static void PosAnnounceStallEscapeCertificate(const CChainState& chainstate, con
     GetMainSignals().PosCertificateToRelay(header);
 }
 
+namespace {
+thread_local int64_t g_pos_p2p_block_sender{ChainstateManager::PosRivalPeerTracker::LOCAL_SOURCE};
+} // namespace
+
+PosP2PBlockSenderScope::PosP2PBlockSenderScope(int64_t peer_id)
+    : m_prev(g_pos_p2p_block_sender)
+{
+    g_pos_p2p_block_sender = peer_id;
+}
+
+PosP2PBlockSenderScope::~PosP2PBlockSenderScope()
+{
+    g_pos_p2p_block_sender = m_prev;
+}
+
+int64_t PosCurrentP2PBlockSender()
+{
+    return g_pos_p2p_block_sender;
+}
+
+namespace {
+bool AddPeerRivalAttribution(ChainstateManager::PosRivalPeerTracker& tracker, int64_t peer_id, CBlockIndex* pindex,
+                             CChainState* active_cs, std::vector<CBlockIndex*>& evicted_to_discard)
+{
+    if (peer_id < 0 || !pindex || !pindex->pprev) return false;
+    auto& peers = tracker.m_block_peers[pindex];
+    if (!peers.insert(peer_id).second) return false;
+
+    auto& pq = tracker.m_peer_blocks[peer_id];
+    pq.set.insert(pindex);
+    pq.order.push_back(pindex);
+
+    auto evict_one_from = [&](int64_t evict_peer, ChainstateManager::PosRivalPeerTracker::PeerBlockQueue& q) {
+        while (q.head < q.order.size()) {
+            CBlockIndex* old_q = q.order[q.head++];
+            if (!q.set.erase(old_q)) continue;
+            auto bp = tracker.m_block_peers.find(old_q);
+            if (bp != tracker.m_block_peers.end()) {
+                bp->second.erase(evict_peer);
+                if (bp->second.empty()) {
+                    tracker.m_block_peers.erase(bp);
+                    auto sup = tracker.m_body_supplier.find(old_q);
+                    if (sup != tracker.m_body_supplier.end() && sup->second == evict_peer) {
+                        tracker.m_body_supplier.erase(sup);
+                        if (active_cs && !active_cs->m_chain.Contains(old_q) &&
+                            !(old_q->nStatus & BLOCK_HAVE_UNDO) && (old_q->nStatus & BLOCK_HAVE_DATA)) {
+                            const auto tip_it = tracker.m_peer_tip.find(evict_peer);
+                            const CBlockIndex* ptip = tip_it != tracker.m_peer_tip.end() ? tip_it->second : nullptr;
+                            if (!ptip || ptip->nHeight < old_q->nHeight || ptip->GetAncestor(old_q->nHeight) != old_q) {
+                                evicted_to_discard.push_back(old_q);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if (q.head > 1024 && q.head * 2 >= q.order.size()) {
+            q.order.erase(q.order.begin(), q.order.begin() + q.head);
+            q.head = 0;
+        }
+    };
+
+    while (pq.set.size() > ChainstateManager::PosRivalPeerTracker::MAX_BLOCKS_PER_PEER) {
+        evict_one_from(peer_id, pq);
+    }
+    if (tracker.m_block_peers.size() > ChainstateManager::PosRivalPeerTracker::MAX_BLOCKS_TOTAL) {
+        evict_one_from(peer_id, pq);
+    }
+    return true;
+}
+} // namespace
+
+void ChainstateManager::PosNotePeerAnnouncement(int64_t peer_id, CBlockIndex* pindex, bool from_requested_block)
+{
+    AssertLockHeld(::cs_main);
+    if (peer_id < 0 || !pindex || (pindex->nStatus & BLOCK_FAILED_MASK)) return;
+
+    CBlockIndex*& cur = m_pos_rival_peers.m_peer_tip[peer_id];
+    if (!cur || (cur->nStatus & BLOCK_FAILED_MASK) || pindex->nChainWork >= cur->nChainWork) {
+        cur = pindex;
+    } else if (!from_requested_block && cur->GetAncestor(pindex->nHeight) != pindex) {
+        cur = pindex;
+    } else if (!cur->HaveTxsDownloaded() && pindex->HaveTxsDownloaded() && cur->GetAncestor(pindex->nHeight) != pindex) {
+        cur = pindex;
+    }
+
+    if (!m_active_chainstate) return;
+    CChainState& cs = ActiveChainstate();
+    std::vector<CBlockIndex*> evicted_to_discard;
+    size_t walked = 0;
+    for (CBlockIndex* w = pindex;
+         w && w->pprev && !cs.m_chain.Contains(w) && walked < PosRivalPeerTracker::MAX_BLOCKS_PER_PEER;
+         w = w->pprev, ++walked) {
+        if (w->nStatus & BLOCK_HAVE_DATA) {
+            if (!AddPeerRivalAttribution(m_pos_rival_peers, peer_id, w, &cs, evicted_to_discard)) break;
+        }
+    }
+    if (!evicted_to_discard.empty()) cs.DiscardBlocksData(evicted_to_discard);
+}
+
+void ChainstateManager::PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested)
+{
+    AssertLockHeld(::cs_main);
+    if (peer_id < 0 || !pindex || !pindex->pprev || (pindex->nStatus & BLOCK_FAILED_MASK)) return;
+    PosNotePeerAnnouncement(peer_id, pindex, was_requested);
+}
+
+void ChainstateManager::PosNoteLocalAnnouncement(CBlockIndex* pindex)
+{
+    AssertLockHeld(::cs_main);
+    if (!pindex || !pindex->pprev || (pindex->nStatus & BLOCK_FAILED_MASK)) return;
+    if (m_active_chainstate && ActiveChain().Contains(pindex)) return;
+    m_pos_rival_peers.m_local_blocks.insert(pindex);
+    m_pos_rival_peers.m_local_order.push_back(pindex);
+    if (m_pos_rival_peers.m_local_order.size() > PosRivalPeerTracker::MAX_BLOCKS_PER_PEER * 2) {
+        std::vector<CBlockIndex*> compact;
+        std::set<CBlockIndex*> seen;
+        for (auto it = m_pos_rival_peers.m_local_order.rbegin();
+             it != m_pos_rival_peers.m_local_order.rend() && compact.size() < PosRivalPeerTracker::MAX_BLOCKS_PER_PEER;
+             ++it) {
+            if (m_pos_rival_peers.m_local_blocks.count(*it) && seen.insert(*it).second) {
+                compact.push_back(*it);
+            }
+        }
+        std::reverse(compact.begin(), compact.end());
+        m_pos_rival_peers.m_local_order = std::move(compact);
+        m_pos_rival_peers.m_local_blocks = std::move(seen);
+    }
+}
+
+void ChainstateManager::PosNoteBlockStored(CBlockIndex* pindex, int64_t source_id)
+{
+    AssertLockHeld(::cs_main);
+    if (!pindex || !pindex->pprev) return;
+    if (m_active_chainstate && ActiveChain().Contains(pindex)) return;
+
+    m_pos_rival_peers.m_body_supplier[pindex] = source_id;
+    if (source_id >= 0) {
+        CChainState* cs = m_active_chainstate ? &ActiveChainstate() : nullptr;
+        std::vector<CBlockIndex*> evicted_to_discard;
+        AddPeerRivalAttribution(m_pos_rival_peers, source_id, pindex, cs, evicted_to_discard);
+        if (cs && !evicted_to_discard.empty()) cs->DiscardBlocksData(evicted_to_discard);
+    } else if (source_id == PosRivalPeerTracker::LOCAL_SOURCE) {
+        PosNoteLocalAnnouncement(pindex);
+    }
+}
+
+void ChainstateManager::PosNoteBlockConnected(CBlockIndex* pindex)
+{
+    AssertLockHeld(::cs_main);
+    PosNoteBlockDiscarded(pindex);
+}
+
+void ChainstateManager::PosNoteBlockDiscarded(CBlockIndex* pindex)
+{
+    AssertLockHeld(::cs_main);
+    if (!pindex) return;
+    m_pos_rival_peers.m_body_supplier.erase(pindex);
+    auto bp = m_pos_rival_peers.m_block_peers.find(pindex);
+    if (bp != m_pos_rival_peers.m_block_peers.end()) {
+        for (int64_t peer_id : bp->second) {
+            auto pq = m_pos_rival_peers.m_peer_blocks.find(peer_id);
+            if (pq != m_pos_rival_peers.m_peer_blocks.end()) {
+                pq->second.set.erase(pindex);
+                if (pq->second.set.empty()) m_pos_rival_peers.m_peer_blocks.erase(pq);
+            }
+        }
+        m_pos_rival_peers.m_block_peers.erase(bp);
+    }
+    m_pos_rival_peers.m_local_blocks.erase(pindex);
+}
+
+void ChainstateManager::PosForgetPeer(int64_t peer_id, const std::function<void(const uint256&)>& on_block_forgotten)
+{
+    AssertLockHeld(::cs_main);
+    m_pos_rival_peers.m_peer_tip.erase(peer_id);
+    auto it = m_pos_rival_peers.m_peer_blocks.find(peer_id);
+    if (it != m_pos_rival_peers.m_peer_blocks.end()) {
+        for (CBlockIndex* q : it->second.set) {
+            if (on_block_forgotten) on_block_forgotten(q->GetBlockHash());
+            auto bp = m_pos_rival_peers.m_block_peers.find(q);
+            if (bp != m_pos_rival_peers.m_block_peers.end()) {
+                bp->second.erase(peer_id);
+                if (bp->second.empty()) m_pos_rival_peers.m_block_peers.erase(bp);
+            }
+            auto sup = m_pos_rival_peers.m_body_supplier.find(q);
+            if (sup != m_pos_rival_peers.m_body_supplier.end() && sup->second == peer_id) {
+                m_pos_rival_peers.m_body_supplier.erase(sup);
+            }
+        }
+        m_pos_rival_peers.m_peer_blocks.erase(it);
+    }
+}
+
+int64_t ChainstateManager::PosGetBlockBodySupplier(const CBlockIndex* pindex) const
+{
+    AssertLockHeld(::cs_main);
+    auto it = m_pos_rival_peers.m_body_supplier.find(pindex);
+    return it != m_pos_rival_peers.m_body_supplier.end() ? it->second : PosRivalPeerTracker::DISCONNECTED_SOURCE;
+}
+
+CBlockIndex* ChainstateManager::PosGetLocalRivalTip()
+{
+    AssertLockHeld(::cs_main);
+    if (!m_active_chainstate || m_pos_rival_peers.m_local_blocks.empty()) return nullptr;
+    const CChain& active = ActiveChain();
+    for (auto it = m_pos_rival_peers.m_local_order.begin(); it != m_pos_rival_peers.m_local_order.end();) {
+        CBlockIndex* p = *it;
+        if (!m_pos_rival_peers.m_local_blocks.count(p) || active.Contains(p) || !(p->nStatus & BLOCK_HAVE_DATA)) {
+            m_pos_rival_peers.m_local_blocks.erase(p);
+            it = m_pos_rival_peers.m_local_order.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    CBlockIndex* chosen = nullptr;
+    for (auto it = m_pos_rival_peers.m_local_order.rbegin(); it != m_pos_rival_peers.m_local_order.rend(); ++it) {
+        CBlockIndex* p = *it;
+        if ((p->nStatus & BLOCK_FAILED_MASK) || !p->HaveTxsDownloaded()) continue;
+        chosen = p;
+        break;
+    }
+    if (!chosen) return nullptr;
+    // If an ancestor was re-submitted after a descendant, prefer the highest
+    // valid downloaded descendant in the local set along that same branch.
+    for (CBlockIndex* p : m_pos_rival_peers.m_local_blocks) {
+        if ((p->nStatus & BLOCK_FAILED_MASK) || !p->HaveTxsDownloaded()) continue;
+        if (p->nHeight > chosen->nHeight && p->GetAncestor(chosen->nHeight) == chosen) {
+            chosen = p;
+        }
+    }
+    return chosen;
+}
+
+std::vector<CBlockIndex*> ChainstateManager::PosDropFailedSourcesBlocks(
+    CChainState& chainstate,
+    CBlockIndex* failed_block,
+    const std::vector<int64_t>& culpable_sources,
+    const std::set<int64_t>& failed_in_pass,
+    const std::set<const CBlockIndex*>& validated_in_pass)
+{
+    AssertLockHeld(::cs_main);
+    std::set<CBlockIndex*> candidates;
+    for (int64_t src : culpable_sources) {
+        if (src >= 0) {
+            auto it = m_pos_rival_peers.m_peer_blocks.find(src);
+            if (it != m_pos_rival_peers.m_peer_blocks.end()) {
+                for (CBlockIndex* q : it->second.set) {
+                    candidates.insert(q);
+                    auto bp = m_pos_rival_peers.m_block_peers.find(q);
+                    if (bp != m_pos_rival_peers.m_block_peers.end()) {
+                        bp->second.erase(src);
+                        if (bp->second.empty()) m_pos_rival_peers.m_block_peers.erase(bp);
+                    }
+                    auto sup = m_pos_rival_peers.m_body_supplier.find(q);
+                    if (sup != m_pos_rival_peers.m_body_supplier.end() && sup->second == src) {
+                        m_pos_rival_peers.m_body_supplier.erase(sup);
+                    }
+                }
+                m_pos_rival_peers.m_peer_blocks.erase(it);
+            }
+        } else if (src == PosRivalPeerTracker::LOCAL_SOURCE) {
+            for (CBlockIndex* q : m_pos_rival_peers.m_local_blocks) {
+                candidates.insert(q);
+                auto sup = m_pos_rival_peers.m_body_supplier.find(q);
+                if (sup != m_pos_rival_peers.m_body_supplier.end() && sup->second == PosRivalPeerTracker::LOCAL_SOURCE) {
+                    m_pos_rival_peers.m_body_supplier.erase(sup);
+                }
+            }
+            m_pos_rival_peers.m_local_blocks.clear();
+            m_pos_rival_peers.m_local_order.clear();
+        }
+    }
+
+    std::vector<const CBlockIndex*> surviving_tips;
+    for (const auto& [peer_id, ptip] : m_pos_rival_peers.m_peer_tip) {
+        if (ptip && !failed_in_pass.count(peer_id)) surviving_tips.push_back(ptip);
+    }
+    if (!failed_in_pass.count(PosRivalPeerTracker::LOCAL_SOURCE)) {
+        if (CBlockIndex* ltip = PosGetLocalRivalTip()) surviving_tips.push_back(ltip);
+    }
+
+    std::vector<CBlockIndex*> to_discard;
+    if (failed_block && failed_block->pprev && !chainstate.m_chain.Contains(failed_block) &&
+        (failed_block->nStatus & BLOCK_HAVE_DATA)) {
+        to_discard.push_back(failed_block);
+    }
+
+    for (CBlockIndex* q : candidates) {
+        if (q == failed_block) continue;
+        if (!q || !q->pprev || !(q->nStatus & BLOCK_HAVE_DATA)) continue;
+        if (chainstate.m_chain.Contains(q) || (q->nStatus & BLOCK_HAVE_UNDO)) continue;
+        if (validated_in_pass.count(q)) continue;
+        auto bp = m_pos_rival_peers.m_block_peers.find(q);
+        if (bp != m_pos_rival_peers.m_block_peers.end() && !bp->second.empty()) continue;
+        bool on_surviving_branch = false;
+        for (const CBlockIndex* stip : surviving_tips) {
+            if (stip->nHeight >= q->nHeight && stip->GetAncestor(q->nHeight) == q) {
+                on_surviving_branch = true;
+                break;
+            }
+        }
+        if (on_surviving_branch) continue;
+        to_discard.push_back(q);
+    }
+    return to_discard;
+}
+
 //! SEQUENTIA PoS: finds the evidence a finality reconciliation may release on
 //! (anchor.h). A certificate is judged against the stake state its parent
 //! leaves, and that state is what the blocks below it make it, so the whole
 //! branch from the fork up to the counted block goes through ConnectBlock, on
 //! scratch coins and scratch registries: there is no second copy of any rule.
 //!
-//! One pass takes the rival branches present when it starts, highest fork
-//! first, so the base state only moves down the active chain and the active
-//! blocks are undone once per pass. Each branch is then walked from its fork.
-//! cs_main is held for one step at a time: one block, or one scan of the block
-//! index. Runs in the watcher thread. It only proposes evidence; the release is
+//! An honest node relays only branches whose certificates it has verified, so a
+//! forged branch comes from the peer that forged it. Each pass therefore walks
+//! by peer rather than by stored branch: at most one branch per connected peer
+//! (the branch of the tip that peer currently announces as its own, plus at most
+//! one locally submitted branch), highest fork first so active blocks are undone
+//! at most once per pass. If a peer's branch fails, every stored non-active
+//! branch attributed solely to that peer is dropped without dropping shared
+//! honest prefixes, the peer is punished as at connect and skipped for the rest
+//! of the pass, and the walk moves on to the next peer; the next pass starts
+//! again from each connected peer's current tip. cs_main is held for one step at
+//! a time. Runs in the watcher thread. It only proposes evidence; the release is
 //! decided in PosTryReconcileRelease.
-//!
-//! A peer with no stake can delay a heal, by what it has stored: a forged block
-//! on a real prefix costs one walk of that prefix, and a branch sent with bad
-//! certificates costs one pass per block, since each real body has to arrive
-//! before the next bad one is reached. It cannot make a release happen.
 class PosRivalVerifier
 {
     static constexpr int64_t RESCAN_SECONDS{5};
     static constexpr int64_t OVER_MEMORY_BACKOFF_SECONDS{300};
-    static constexpr size_t MAX_BLOCKS_PER_PASS{4096};
 
     struct ScratchScope {
         ScratchScope(StakeRegistry& stake, SupervisionRegistry& supervision)
@@ -4975,12 +5308,16 @@ class PosRivalVerifier
     struct Branch {
         CBlockIndex* tip;
         const CBlockIndex* fork;
+        std::vector<int64_t> announcers;
     };
 
     // The pass.
+    const ChainstateManager* m_chainman{nullptr};
     const CBlockIndex* m_active_tip{nullptr};
     uint256 m_final_hash;
     std::deque<Branch> m_queue;
+    std::set<int64_t> m_failed_sources;
+    std::set<const CBlockIndex*> m_validated_in_pass;
     std::unique_ptr<CCoinsViewCache> m_base;  //!< the coins m_base_at leaves
     const CBlockIndex* m_base_at{nullptr};
     StakeRegistry m_base_stake;
@@ -4993,7 +5330,6 @@ class PosRivalVerifier
     // What outlives a pass.
     const CBlockIndex* m_verified{nullptr};
     std::vector<std::pair<const CBlockIndex*, FlatFilePos>> m_verified_path;
-    size_t m_scan_skip{0};             //!< where the next scan resumes when one pass cannot take them all
     int64_t m_next_scan{0};
     bool m_rival_seen{false};
     std::string m_why;
@@ -5016,6 +5352,8 @@ class PosRivalVerifier
     void DropPass()
     {
         m_queue.clear();
+        m_failed_sources.clear();
+        m_validated_in_pass.clear();
         DropWalk();
         m_base.reset();
         m_base_at = nullptr;
@@ -5041,25 +5379,63 @@ class PosRivalVerifier
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
         const CBlockIndex* const finalized = chainman.m_blockman.LookupBlockIndex(final_hash);
-        std::vector<CBlockIndex*> found;
-        std::set<const CBlockIndex*> parents;
-        size_t seen{0};
+        m_failed_sources.clear();
+        m_validated_in_pass.clear();
         m_rival_seen = false;
-        for (const auto& [hash, p] : chainman.m_blockman.m_block_index) {
-            if (p->nHeight < required_height || (p->nStatus & BLOCK_FAILED_MASK) || !p->HaveTxsDownloaded()) continue;
-            if (chainstate.m_chain.Contains(p) || p->GetAncestor(final_height) == finalized) continue;
-            if (!PosAboveCheckpointFloor(chainman.m_blockman, p)) continue;
+
+        std::vector<std::pair<int64_t, CBlockIndex*>> announced;
+        announced.reserve(chainman.m_pos_rival_peers.m_peer_tip.size() + 1);
+        for (const auto& [peer_id, ptip] : chainman.m_pos_rival_peers.m_peer_tip) {
+            if (ptip) announced.emplace_back(peer_id, ptip);
+        }
+        if (CBlockIndex* local_tip = chainman.PosGetLocalRivalTip()) {
+            announced.emplace_back(ChainstateManager::PosRivalPeerTracker::LOCAL_SOURCE, local_tip);
+        }
+
+        std::map<CBlockIndex*, size_t> by_tip;
+        for (const auto& [source_id, raw_tip] : announced) {
+            if (!raw_tip || raw_tip->nHeight < required_height) continue;
+            CBlockIndex* const at_req = raw_tip->GetAncestor(required_height);
+            if (!at_req || (at_req->nStatus & BLOCK_FAILED_MASK)) continue;
+            if (chainstate.m_chain.Contains(at_req) || (finalized && at_req->GetAncestor(final_height) == finalized)) continue;
+            if (!PosAboveCheckpointFloor(chainman.m_blockman, at_req)) continue;
             m_rival_seen = true;
-            if (seen++ < m_scan_skip || found.size() >= MAX_BLOCKS_PER_PASS) continue;
-            found.push_back(p);
-            parents.insert(p->pprev);
+            if (!at_req->HaveTxsDownloaded()) continue;
+
+            CBlockIndex* walk_tip = nullptr;
+            if (raw_tip->HaveTxsDownloaded() && !(raw_tip->nStatus & BLOCK_FAILED_MASK)) {
+                walk_tip = raw_tip;
+            } else {
+                int lo = required_height;
+                int hi = raw_tip->nHeight - 1;
+                while (lo < hi) {
+                    const int mid = lo + (hi - lo + 1) / 2;
+                    CBlockIndex* const anc = raw_tip->GetAncestor(mid);
+                    if (anc && anc->HaveTxsDownloaded() && !(anc->nStatus & BLOCK_FAILED_MASK)) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                walk_tip = raw_tip->GetAncestor(lo);
+            }
+            if (!walk_tip) continue;
+
+            auto [it, inserted] = by_tip.emplace(walk_tip, m_queue.size());
+            if (inserted) {
+                m_queue.push_back({walk_tip, chainstate.m_chain.FindFork(walk_tip), {source_id}});
+            } else {
+                auto& anns = m_queue[it->second].announcers;
+                if (std::find(anns.begin(), anns.end(), source_id) == anns.end()) {
+                    anns.push_back(source_id);
+                }
+            }
         }
-        // A peer can store more than a pass takes: the next scan goes on from here.
-        m_scan_skip = found.size() < MAX_BLOCKS_PER_PASS ? 0 : m_scan_skip + found.size();
-        for (CBlockIndex* p : found) {
-            if (!parents.count(p)) m_queue.push_back({p, chainstate.m_chain.FindFork(p)});
-        }
-        std::sort(m_queue.begin(), m_queue.end(), [](const Branch& a, const Branch& b) { return a.fork->nHeight > b.fork->nHeight; });
+
+        std::sort(m_queue.begin(), m_queue.end(), [](const Branch& a, const Branch& b) {
+            if (a.fork->nHeight != b.fork->nHeight) return a.fork->nHeight > b.fork->nHeight;
+            return a.announcers.front() < b.announcers.front();
+        });
         if (!m_queue.empty()) {
             m_base = std::make_unique<CCoinsViewCache>(&chainstate.CoinsTip());
             m_base_at = chainstate.m_chain.Tip();
@@ -5137,17 +5513,52 @@ class PosRivalVerifier
         UncacheBlockCoins(chainstate.CoinsTip(), block);
         if (!connected) {
             m_why = strprintf("block %s at height %d: %s", hash.ToString(), p->nHeight, state.ToString());
-            // Refused: the body goes, as ConnectTip drops a bad certificate, so
-            // the branch stops being a candidate and nothing needs remembering.
-            // The hash is not marked failed: this walk decides no block's
-            // validity. The peer that sent it answers for it, as at connect.
+            // Refused: punish the sender as at connect, drop the failing body
+            // and every stored non-active branch attributed solely to the
+            // culpable source(s) without dropping any shared honest prefix, and
+            // skip those source(s) for the rest of this pass. No block hash is
+            // marked failed.
             if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE) {
-                chainstate.DiscardBlockData(p);
                 GetMainSignals().BlockChecked(block, state);
+
+                const int64_t supplier = chainstate.m_chainman.PosGetBlockBodySupplier(p);
+                const std::vector<int64_t> announcers = m_queue.front().announcers;
+                std::vector<int64_t> culpable;
+                auto add_culpable = [&](int64_t src) {
+                    if (src == ChainstateManager::PosRivalPeerTracker::DISCONNECTED_SOURCE) return;
+                    if (std::find(culpable.begin(), culpable.end(), src) == culpable.end()) culpable.push_back(src);
+                };
+                add_culpable(supplier);
+                for (int64_t ann : announcers) {
+                    if (state.GetResult() != BlockValidationResult::BLOCK_MUTATED ||
+                        supplier == ChainstateManager::PosRivalPeerTracker::DISCONNECTED_SOURCE || ann == supplier) {
+                        add_culpable(ann);
+                    }
+                }
+                for (int64_t src : culpable) m_failed_sources.insert(src);
+
+                const std::vector<CBlockIndex*> to_discard =
+                    chainstate.m_chainman.PosDropFailedSourcesBlocks(chainstate, p, culpable, m_failed_sources, m_validated_in_pass);
+                chainstate.DiscardBlocksData(to_discard);
+
+                NextBranch();
+                for (auto it = m_queue.begin(); it != m_queue.end();) {
+                    auto& anns = it->announcers;
+                    anns.erase(std::remove_if(anns.begin(), anns.end(),
+                                              [&](int64_t s) { return m_failed_sources.count(s) > 0; }),
+                               anns.end());
+                    if (anns.empty() || !it->tip->HaveTxsDownloaded()) {
+                        it = m_queue.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                return nullptr;
             }
             NextBranch();
             return nullptr;
         }
+        m_validated_in_pass.insert(p);
         // Out-ranking the tip as well, by fork choice's own comparator: the
         // release then moves the node at once.
         const int signers = PosCertificateMembers(block);
@@ -5163,12 +5574,17 @@ class PosRivalVerifier
     bool Step(ChainstateManager& chainman, int final_height, const uint256& final_hash, int required_height, PosRivalVerdict& out)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
+        if (m_chainman != &chainman) {
+            Reset();
+            m_chainman = &chainman;
+        }
         CChainState& chainstate = chainman.ActiveChainstate();
         const Consensus::Params& consensus = Params().GetConsensus();
         if (m_final_hash != final_hash) {
             DropPass();
             m_final_hash = final_hash;
             m_verified = nullptr;
+            m_verified_path.clear();
             m_next_scan = 0;
         }
         if (m_verified) {
@@ -5183,6 +5599,7 @@ class PosRivalVerifier
                 return false;
             }
             m_verified = nullptr;
+            m_verified_path.clear();
         }
         if (m_active_tip != chainstate.m_chain.Tip()) {
             DropPass();
@@ -5233,6 +5650,19 @@ class PosRivalVerifier
     }
 
 public:
+    void Reset()
+    {
+        DropPass();
+        m_chainman = nullptr;
+        m_active_tip = nullptr;
+        m_final_hash.SetNull();
+        m_verified = nullptr;
+        m_verified_path.clear();
+        m_next_scan = 0;
+        m_rival_seen = false;
+        m_why.clear();
+    }
+
     PosRivalVerdict Run(ChainstateManager& chainman, int final_height, const uint256& final_hash, int required_height, int64_t budget_ms)
         LOCKS_EXCLUDED(::cs_main)
     {
@@ -5262,13 +5692,22 @@ public:
     }
 };
 
+namespace {
+Mutex g_pos_rival_verifier_mutex;
+PosRivalVerifier g_pos_rival_verifier GUARDED_BY(g_pos_rival_verifier_mutex);
+} // namespace
+
 PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_height, const uint256& final_hash,
                                        int required_height, int64_t budget_ms)
 {
-    static Mutex s_mutex;
-    static PosRivalVerifier s_verifier GUARDED_BY(s_mutex);
-    LOCK(s_mutex);
-    return s_verifier.Run(chainman, final_height, final_hash, required_height, budget_ms);
+    LOCK(g_pos_rival_verifier_mutex);
+    return g_pos_rival_verifier.Run(chainman, final_height, final_hash, required_height, budget_ms);
+}
+
+void PosResetRivalVerifierForTesting()
+{
+    LOCK(g_pos_rival_verifier_mutex);
+    g_pos_rival_verifier.Reset();
 }
 
 // Recompute the immediate-finality point from `tip`: the highest active-chain
@@ -5880,6 +6319,7 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     }
     // Update m_chain & related variables.
     m_chain.SetTip(pindexNew);
+    if (m_chainman.m_active_chainstate == this) m_chainman.PosNoteBlockConnected(pindexNew);
     // SEQUENTIA: ConnectBlock has just verified this block's certificate, so
     // the signing check holds it as certified if it carries its parent's
     // quorum. Every block route (a peer, submitblock, submitposblock,
@@ -7554,7 +7994,13 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
 
     // TODO: deal better with return value and error conditions for duplicate
     // and unrequested blocks.
-    if (fAlreadyHave) return true;
+    if (fAlreadyHave) {
+        if (dbp == nullptr && !fImporting && !fReindex && m_chainman.m_active_chainstate == this &&
+            PosCurrentP2PBlockSender() == ChainstateManager::PosRivalPeerTracker::LOCAL_SOURCE && !m_chain.Contains(pindex)) {
+            m_chainman.PosNoteLocalAnnouncement(pindex);
+        }
+        return true;
+    }
     if (!fRequested) {  // If we didn't ask for it:
         if (pindex->nTx != 0) return true;    // This is a previously-processed block that was pruned
         if (!fHasMoreOrSameWork) return true; // Don't process less-work chains
@@ -7640,6 +8086,9 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
             return false;
         }
         ReceivedBlockTransactions(block, pindex, blockPos);
+        if (dbp == nullptr && !fImporting && !fReindex && m_chainman.m_active_chainstate == this && !m_chain.Contains(pindex)) {
+            m_chainman.PosNoteBlockStored(pindex, PosCurrentP2PBlockSender());
+        }
     } catch (const std::runtime_error& e) {
         return AbortNode(state, std::string("System error: ") + e.what());
     }
@@ -9037,6 +9486,7 @@ void ChainstateManager::Unload()
         chainstate->UnloadBlockIndex();
     }
 
+    m_pos_rival_peers.Clear();
     m_failed_blocks.clear();
     m_blockman.Unload();
     m_best_invalid = nullptr;

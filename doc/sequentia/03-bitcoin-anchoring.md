@@ -6,7 +6,8 @@ reorganizes *if and only if* Bitcoin reorganizes away a referenced block.
 Outside of that one condition, a committee-certified Sequentia block is final.
 The one exception is local to a node the committee has left behind: finality
 reconciliation ([`04-proof-of-stake.md`](04-proof-of-stake.md) §6) lets such a
-node give up its finalized branch for a rival branch it has validated itself.
+node give up its finalized branch for a rival branch it has validated itself,
+walking at most one announced tip branch per connected peer per pass.
 Binding Sequentia's reorg risk to Bitcoin's in this way is what makes real-time
 cross-chain atomic swaps against native BTC possible with no extra
 reorg-protection timelock. This chapter specifies the anchor commitment, how

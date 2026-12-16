@@ -1001,19 +1001,30 @@ are not invalidated - they become valid-but-inactive history.
 
 A seat count in a header proves nothing, and a certificate means something only
 against the stake state its parent leaves, which the blocks below it determine.
-So the monitor first runs the ordinary block validation, peg-in ripeness
-included, over the rival branch on scratch copies of the coins and the stake and
-supervision registries, from the fork up to the first block at the required
-depth that carries a full quorum and out-ranks the node's tip by fork choice's
-own comparator: the *evidence*. How far the rival is ahead of the evidence costs
-the walk nothing. The walk holds the main lock for one step at a time - one
-block's validation (which for a block below quorum asks the Bitcoin daemon for
-two median times, as ordinary connection does) or one scan of the block index -
-starts no new step once a poll has spent a second on it, and takes the coins it
-reads back out of the node's own coins cache (clean entries only; peg-in
-spentness entries stay, one per peg-in read, which needs a chain with a parent
-chain and so never arises on `test` or `sequentia`). A refused body is dropped,
-and can arrive again with its real certificate; the block is not marked invalid.
+An honest node relays only branches whose certificates it has verified, so a
+forged branch can only come from the peer that forged it. Each walk pass
+therefore proceeds by peer rather than by stored branch: for each connected
+peer it walks only the branch of the tip that peer currently announces as its
+own (plus at most one locally submitted branch), running the ordinary block
+validation, peg-in ripeness included, on scratch copies of the coins and the
+stake and supervision registries from the fork up to the first block at the
+required depth that carries a full quorum and out-ranks the node's tip by fork
+choice's own comparator: the *evidence*. How far the rival is ahead of the
+evidence costs the walk nothing. The walk holds the main lock for one step at a
+time - one block's validation (which for a block below quorum asks the Bitcoin
+daemon for two median times, as ordinary connection does) or one snapshot of
+the peers' announced tips - starts no new step once a poll has spent a second
+on it, and takes the coins it reads back out of the node's own coins cache
+(clean entries only; peg-in spentness entries stay, one per peg-in read, which
+needs a chain with a parent chain and so never arises on `test` or
+`sequentia`). If a peer's announced branch fails validation, that peer is
+punished as at connection, skipped for the rest of the pass, and every stored
+non-active branch attributed solely to that peer has its block data dropped
+without dropping any shared honest prefix announced or supplied by another peer
+(or already validated in the pass), before moving on to the next peer; the next
+pass starts again from each connected peer's current tip. No block is marked
+invalid, so a block whose body carried a bad certificate can still arrive with
+its real certificate.
 
 The settled-anchor conditions are then asked about the evidence's own anchor,
 with no lock held, and every other condition is evaluated again from current
@@ -1044,8 +1055,12 @@ Because the anchors are judged on the evidence, blocks above it may still sit on
 contested Bitcoin heights; those answer to ordinary fork choice and the anchor
 watcher.
 
-A peer with no stake cannot cause a release, but it can delay a heal in
-proportion to the forged or corrupted blocks it has stored. A branch the monitor
+A peer with no stake cannot cause a release, and because each pass walks at most
+one branch per connected peer and drops a failing peer's exclusively stored
+branches while preserving shared honest prefixes, the delay from forged branches
+is bounded by the number of connected peers rather than by how many branches one
+peer sends; the remaining limit is a node whose connections are almost all held
+by the attacker. A branch the monitor
 cannot judge (a body or undo data missing, as on a node pruned below the fork,
 or more coins to hold than `-dbcache` allows) releases nothing, and the node
 stays where it is. Forging the release evidence therefore requires a committee
