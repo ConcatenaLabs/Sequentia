@@ -183,17 +183,18 @@ WalletModel* WalletController::getOrCreateWallet(std::unique_ptr<interfaces::Wal
 
     // Bound to the model, so that a removal still queued when Close All Wallets
     // deletes the model is dropped with it.
-    connect(wallet_model, &WalletModel::unload, wallet_model, [this, wallet_model] {
+    connect(wallet_model, &WalletModel::unload, wallet_model, [controller = QPointer<WalletController>(this), wallet_model] {
+        if (!controller) return;
         // Defer removeAndDeleteWallet when no modal widget is active.
         // TODO: remove this workaround by removing usage of QDialog::exec.
         if (QApplication::activeModalWidget()) {
-            connect(qApp, &QApplication::focusWindowChanged, wallet_model, [this, wallet_model]() {
-                if (!QApplication::activeModalWidget()) {
-                    removeAndDeleteWallet(wallet_model);
+            connect(qApp, &QApplication::focusWindowChanged, wallet_model, [controller, wallet_model]() {
+                if (controller && !QApplication::activeModalWidget()) {
+                    controller->removeAndDeleteWallet(wallet_model);
                 }
             }, Qt::QueuedConnection);
         } else {
-            removeAndDeleteWallet(wallet_model);
+            controller->removeAndDeleteWallet(wallet_model);
         }
     }, Qt::QueuedConnection);
 

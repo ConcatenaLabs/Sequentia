@@ -547,7 +547,9 @@ bool SendCoinsDialog::trySendParentBtc()
         + QStringLiteral("</span>");
     auto confirmationDialog = new SendConfirmationDialog(tr("Confirm Bitcoin Send"), question, QString(), QString(), SEND_CONFIRM_DELAY, true, false, this);
     confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
+    const QPointer<SendCoinsDialog> self(this);
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    if (!self || !model) return true;
     if (retval != QMessageBox::Yes) return true;
 
     UniValue params(UniValue::VARR);
@@ -565,6 +567,7 @@ bool SendCoinsDialog::trySendParentBtc()
             tr("Broadcast on the parent chain.") + QStringLiteral("<br><br>")
             + tr("Transaction id: %1").arg(QStringLiteral("<span style='font-family:monospace;'>") + txid.toHtmlEscaped() + QStringLiteral("</span>"))
             + (fee.isEmpty() ? QString() : QStringLiteral("<br>") + tr("Fee: %1 %2").arg(fee, GUIUtil::parentBtcTicker())));
+        if (!self) return true;
         m_coin_control->UnSelectAll();
         accept();
         coinControlUpdateLabels();
@@ -838,8 +841,12 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
     msgBox.setInformativeText("The PSBT has been copied to the clipboard. You can also save it.");
     msgBox.setStandardButtons(QMessageBox::Save | QMessageBox::Discard);
     msgBox.setDefaultButton(QMessageBox::Discard);
-    switch (msgBox.exec()) {
+    const QPointer<SendCoinsDialog> self(this);
+    const int choice = msgBox.exec();
+    if (!self || !model) return;
+    switch (choice) {
     case QMessageBox::Save: {
+        if (!model->getOptionsModel() || !m_current_transaction) return;
         int bitcoin_unit = model->getOptionsModel()->getDisplayUnit();
         QString selectedFilter;
         QString fileNameSuggestion = "";
@@ -858,7 +865,7 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
             tr("Save Transaction Data"), fileNameSuggestion,
             //: Expanded name of the binary PSBT file format. See: BIP 174.
             tr("Partially Signed Transaction (Binary)") + QLatin1String(" (*.psbt)"), &selectedFilter);
-        if (filename.isEmpty()) {
+        if (!self || filename.isEmpty()) {
             return;
         }
         std::ofstream out{filename.toLocal8Bit().data(), std::ofstream::out | std::ofstream::binary};
@@ -870,7 +877,7 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
     case QMessageBox::Discard:
         break;
     default:
-        assert(false);
+        break;
     } // msgBox.exec()
 }
 
@@ -923,8 +930,10 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     const bool always_show_unsigned{model->getOptionsModel()->getEnablePSBTControls()};
     auto confirmationDialog = new SendConfirmationDialog(confirmation, question_string, informative_text, detailed_text, SEND_CONFIRM_DELAY, enable_send, always_show_unsigned, this);
     confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
+    const QPointer<SendCoinsDialog> self(this);
     // TODO: Replace QDialog::exec() with safer QDialog::show().
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    if (!self || !model) return;
 
     if(retval != QMessageBox::Yes && retval != QMessageBox::Save)
     {
@@ -945,6 +954,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
 
         // Copy PSBT to clipboard and offer to save
         presentPSBT(psbtx);
+        if (!self || !model) return;
     } else {
         // "Send" clicked
         assert(!model->wallet().privateKeysDisabled() || model->wallet().hasExternalSigner());
@@ -970,6 +980,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
                     m_current_transaction->setWtx(tx);
                 } else {
                     presentPSBT(psbtx);
+                    if (!self || !model) return;
                 }
             }
         }

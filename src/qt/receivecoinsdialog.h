@@ -13,6 +13,7 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QPoint>
+#include <QPointer>
 #include <QVariant>
 
 class PlatformStyle;
@@ -54,11 +55,9 @@ public Q_SLOTS:
 
 private:
     Ui::ReceiveCoinsDialog *ui;
-    WalletModel *model;
-    QMenu *contextMenu;
-    QAction* copyLabelAction;
-    QAction* copyMessageAction;
-    QAction* copyAmountAction;
+    //! Guarded: shutdown deletes the wallet's model while this tab can still
+    //! receive a display-unit update or copy-slot call.
+    QPointer<WalletModel> model;
     const PlatformStyle *platformStyle;
     QCheckBox* m_reqConfidential = nullptr; // SEQUENTIA: opt-in confidential (blinded) receive address
 

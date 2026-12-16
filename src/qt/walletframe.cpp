@@ -23,6 +23,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPointer>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -250,10 +251,11 @@ void WalletFrame::gotoLoadPSBT(bool from_clipboard)
             return;
         }
     } else {
+        const QPointer<WalletFrame> self(this);
         QString filename = GUIUtil::getOpenFileName(this,
             tr("Load Transaction Data"), QString(),
             tr("Partially Signed Transaction (*.psbt)"), nullptr);
-        if (filename.isEmpty()) return;
+        if (filename.isEmpty() || !self || !clientModel || !currentWalletModel()) return;
         if (GetFileSize(filename.toLocal8Bit().data(), MAX_FILE_SIZE_PSBT) == MAX_FILE_SIZE_PSBT) {
             Q_EMIT message(tr("Error"), tr("PSBT file must be smaller than 100 MiB"), CClientUIInterface::MSG_ERROR);
             return;
@@ -261,6 +263,8 @@ void WalletFrame::gotoLoadPSBT(bool from_clipboard)
         std::ifstream in{filename.toLocal8Bit().data(), std::ios::binary};
         data = std::string(std::istreambuf_iterator<char>{in}, {});
     }
+
+    if (!clientModel || !currentWalletModel()) return;
 
     std::string error;
     PartiallySignedTransaction psbtx;
