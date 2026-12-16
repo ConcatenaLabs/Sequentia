@@ -6,7 +6,7 @@ through the channels below.
 
 ## Reporting a vulnerability
 
-Report privately, through either channel:
+Report privately through any of these channels:
 
 - **GitHub private vulnerability reporting** on this repository
   (Security tab, "Report a vulnerability"). The report is visible only to the
@@ -16,6 +16,9 @@ Report privately, through either channel:
   is visible only to you and the reviewers, and accepted reports are rewarded
   in Sequence tokens by severity tier (up to the top tier for a
   consensus-breaking or funds-loss bug with a working proof of concept).
+- **Email** at `security@sequentiatestnet.com` (encrypt with the team PGP key
+  at https://sequentiatestnet.com/emissio/static/security-pgp.asc,
+  fingerprint `175E 5689 7EFA 18DF 9D6A E5BD 8A92 51CD 2A22 27AF`).
 
 Do not open a public issue or pull request for a vulnerability, and do not
 post it in a public chat.
@@ -42,7 +45,7 @@ say so in the report; we report it to that project under its own security
 policy.
 
 The other Sequentia ecosystem repositories (wallets, SeqDEX, SeqLN, OpenAMP,
-bridges) have their own code; report a bug there through the same two
+bridges) have their own code; report a bug there through the same
 channels and name the repository.
 
 ## Considerations
