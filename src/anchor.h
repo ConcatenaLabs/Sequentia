@@ -147,14 +147,17 @@ AnchorCheckResult CheckMainchainAnchor(uint32_t height, const uint256& hash);
 /** The hash of the block at `ancestor_height` on the chain ending at the
  *  parent-chain block `hash` (at `height`): a fact of the block tree whichever
  *  chain is best. Reads `[chunk_low .. at]` in two batched round trips
- *  (`getblockhash`, then `getblockheader`) and verifies every
- *  `previousblockhash` link backward from `hash` down to `ancestor_height`,
- *  caching only cryptographically verified links; off the best chain, or if any
- *  batched link fails (as across a reorganization during the read), follows
- *  `previousblockhash` one header at a time until the walk meets the best
- *  chain. Nothing when the daemon does not know a header on the way or gives
- *  no answer within `deadline_ms` (what was verified is kept, so the next call
- *  goes on from there). */
+ *  (`getblockhash`, then `getblockheader` with `verbose=false`), verifies each
+ *  serialized header's double-SHA256 hash against the requested block hash, and
+ *  extracts every `previousblockhash` link directly from the verified header
+ *  bytes down to `ancestor_height`, caching only cryptographically verified
+ *  headers; off the best chain, or if any batched link fails (as across a
+ *  reorganization during the read), follows verified raw headers one parent at
+ *  a time (including verifying the final header at `ancestor_height`) until the
+ *  walk meets the best chain or reaches `ancestor_height`. Nothing when the
+ *  daemon does not know a header on the way, returns a malformed/tampered
+ *  header, or gives no answer within `deadline_ms` (what was verified is kept,
+ *  so the next call goes on from there). */
 std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms);
 
 /** Ask the parent-chain daemon directly, within `deadline_ms` and without
