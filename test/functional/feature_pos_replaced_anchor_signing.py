@@ -17,8 +17,9 @@ once when the replaced anchor's own chain holds another block there.
 
 Last, Bitcoin replaces an anchor with a branch hundreds of blocks long. The
 member's rebuild at the best tip must tell that its anchor's chain holds another
-block at the replaced anchor's height: that block is read from Bitcoin's best
-chain in one request, not by walking the new branch block by block.
+block at the replaced anchor's height: the intermediate headers are fetched in
+chunked batched round trips and every previousblockhash link is verified down to
+the replaced anchor's height.
 
 Topology: node0 = parent ("Bitcoin"); node1 = the member, holding the three
 stakers; node2 = a builder that never saw X and anchors one block behind the tip.
@@ -215,7 +216,7 @@ class PosReplacedAnchorSigningTest(BitcoinTestFramework):
         self.mine_parent(DEEP)
         self.wait_until(lambda: member.getblockcount() == h3 - 1, timeout=60)
 
-        self.log.info("Positive: the rebuild at the best tip reads its ancestry at A3's height from the best chain, not by a walk")
+        self.log.info("Positive: the rebuild at the best tip verifies every header link down to A3's height in batched requests")
         headers_before = member.getmainchainrpcstats()["bymethod"].get("getblockheader", 0)
         t0 = time.monotonic()
         y3 = self.mint(member)
@@ -225,7 +226,7 @@ class PosReplacedAnchorSigningTest(BitcoinTestFramework):
         assert_equal(self.anchor(member, y3), (parent.getblockcount(), parent.getbestblockhash()))
         assert member.getblockheader(y3)["poscertified"]
         assert not self.on_one_history(self.anchor(member, x3), self.anchor(member, y3))
-        assert headers < DEEP // 4, "the member walked the new branch block by block (%d header reads)" % headers
+        assert headers >= DEEP, "the member did not verify every header link along the new branch (%d < %d)" % (headers, DEEP)
 
 
 if __name__ == '__main__':

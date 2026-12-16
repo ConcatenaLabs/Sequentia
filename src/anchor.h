@@ -146,15 +146,24 @@ AnchorCheckResult CheckMainchainAnchor(uint32_t height, const uint256& hash);
  *  waited do not each wait again. Replies in the order of `anchors`. */
 /** The hash of the block at `ancestor_height` on the chain ending at the
  *  parent-chain block `hash` (at `height`): a fact of the block tree whichever
- *  chain is best. While the block walked from is on the daemon's best chain,
- *  that chain's block at `ancestor_height` is the answer, read in the same
- *  round trip as the header and between two reads of the best tip that must
- *  agree; off the best chain the block's own previous-block links are walked,
- *  one block per round trip, until the walk meets the best chain. Nothing when
- *  the daemon does not know a header on the way or gives no answer within
- *  `deadline_ms` (what was walked is kept, so the next call goes on from
- *  there). */
+ *  chain is best. Reads `[chunk_low .. at]` in two batched round trips
+ *  (`getblockhash`, then `getblockheader`) and verifies every
+ *  `previousblockhash` link backward from `hash` down to `ancestor_height`,
+ *  caching only cryptographically verified links; off the best chain, or if any
+ *  batched link fails (as across a reorganization during the read), follows
+ *  `previousblockhash` one header at a time until the walk meets the best
+ *  chain. Nothing when the daemon does not know a header on the way or gives
+ *  no answer within `deadline_ms` (what was verified is kept, so the next call
+ *  goes on from there). */
 std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms);
+
+/** Ask the parent-chain daemon directly, within `deadline_ms` and without
+ *  reading `g_anchor_ok_cache`, whether each `(height, hash)` in `anchors` is
+ *  confirmed off the best chain (`confirmations < 1` at `height`). Wakes the
+ *  anchor watcher if any anchor is found stale. Returns `false` for every
+ *  entry on timeout or connection failure. */
+std::vector<bool> AreMainchainAnchorsStaleFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
+                                                int64_t deadline_ms);
 
 std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
                                                           int64_t deadline_ms);
