@@ -135,6 +135,9 @@ class ParentGate:
         self.shut = False
         self.header_batches = 0
         self.header_batches_by_hash = {}
+        self.header_calls_by_hash = {}
+        self.rpc_calls_by_method = {}
+        self.total_calls = 0
         self.pause_on_hash = None
         self.paused_event = threading.Event()
         self.release_event = threading.Event()
@@ -155,8 +158,13 @@ class ParentGate:
                 except ValueError:
                     req = None
                 calls = req if isinstance(req, list) else [req]
-                methods = {c.get("method", "") for c in calls if isinstance(c, dict)}
-                header_hashes = {
+                method_list = [
+                    c.get("method", "")
+                    for c in calls
+                    if isinstance(c, dict) and isinstance(c.get("method"), str)
+                ]
+                methods = set(method_list)
+                header_hash_calls = [
                     c["params"][0]
                     for c in calls
                     if isinstance(c, dict)
@@ -164,14 +172,19 @@ class ParentGate:
                     and isinstance(c.get("params"), list)
                     and c["params"]
                     and isinstance(c["params"][0], str)
-                }
+                ]
                 with gate.lock:
                     shut = gate.shut
                     pause_hash = gate.pause_on_hash
+                    gate.total_calls += len(method_list)
+                    for method_name in method_list:
+                        gate.rpc_calls_by_method[method_name] = gate.rpc_calls_by_method.get(method_name, 0) + 1
                     if "getblockheader" in methods:
                         gate.header_batches += 1
-                        for h_param in header_hashes:
+                        for h_param in set(header_hash_calls):
                             gate.header_batches_by_hash[h_param] = gate.header_batches_by_hash.get(h_param, 0) + 1
+                        for h_param in header_hash_calls:
+                            gate.header_calls_by_hash[h_param] = gate.header_calls_by_hash.get(h_param, 0) + 1
                 if shut and methods & {"getblockheader", "getblock"}:
                     self.close_connection = True
                     return
@@ -754,6 +767,9 @@ class PosStaggeredResetTest(BitcoinTestFramework):
             to_m1.sync_with_ping()
             with gate.lock:
                 before_batches = gate.header_batches_by_hash.get(a_hash, 0)
+                before_a_hash_calls = gate.header_calls_by_hash.get(a_hash, 0)
+                before_total_calls = gate.total_calls
+                before_method_calls = dict(gate.rpc_calls_by_method)
 
             for raw_s in stale_variants:
                 to_m1.send_message(_RAW_POS["posproposal"](raw_s))
@@ -761,13 +777,30 @@ class PosStaggeredResetTest(BitcoinTestFramework):
 
             with gate.lock:
                 rpc_batches_used = gate.header_batches_by_hash.get(a_hash, 0) - before_batches
+                a_hash_calls = gate.header_calls_by_hash.get(a_hash, 0) - before_a_hash_calls
+                window_total_calls = gate.total_calls - before_total_calls
+                window_method_calls = {
+                    m: cnt - before_method_calls.get(m, 0)
+                    for m, cnt in gate.rpc_calls_by_method.items()
+                    if cnt > before_method_calls.get(m, 0)
+                }
 
             assert "equivocated at height" not in self.log_since(1, pos1)
+            assert a_hash_calls <= 1, (
+                f"5 distinct stale proposals from one leader triggered {a_hash_calls} parent getblockheader({a_hash[:12]}) calls (expected <= 1; window RPCs: {window_method_calls})"
+            )
             assert rpc_batches_used <= 1, (
-                f"5 distinct stale proposals from one leader triggered {rpc_batches_used} parent getblockheader RPC batches (expected <= 1)"
+                f"5 distinct stale proposals from one leader triggered {rpc_batches_used} parent getblockheader RPC batches for {a_hash[:12]} (expected <= 1; window RPCs: {window_method_calls})"
             )
             to_m1.peer_disconnect()
-            self.log.info("Case stale_proposal_rpc_cap used %d parent RPC batch for 5 stale proposals", rpc_batches_used)
+            self.log.info(
+                "Case stale_proposal_rpc_cap used %d getblockheader(%s) call in %d batch for 5 stale proposals (window total calls: %d, by method: %s)",
+                a_hash_calls,
+                a_hash[:12],
+                rpc_batches_used,
+                window_total_calls,
+                window_method_calls,
+            )
         finally:
             gate.close()
 

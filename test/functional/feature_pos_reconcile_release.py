@@ -263,8 +263,12 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
                 return
         raise AssertionError("the block's body is not on disk")
 
-    def sample_tips(self, node, seconds):
-        """Every tip an RPC can see for `seconds`, in the background."""
+    def sample_tips(self, node, seconds, release_check=None):
+        """Every tip an RPC can see for `seconds`, in the background.
+
+        When `release_check` is given, record `(tip, bool(release_check()))` tuples
+        with `release_check()` evaluated immediately after `getbestblockhash()`.
+        """
         seen, stop = [], threading.Event()
         url = node.url or rpc_url(node.datadir, node.index, node.chain, node.rpchost)
         rpc = get_rpc_proxy(url, node.index, timeout=node.rpc_timeout)
@@ -273,9 +277,14 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
             end = time.time() + seconds
             while time.time() < end and not stop.is_set():
                 try:
-                    seen.append(rpc.getbestblockhash())
+                    tip = rpc.getbestblockhash()
                 except Exception:
                     pass
+                else:
+                    if release_check is None:
+                        seen.append(tip)
+                    else:
+                        seen.append((tip, bool(release_check())))
                 time.sleep(0.05)
         th = threading.Thread(target=run)
         th.start()
@@ -421,7 +430,11 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         assert stalled.submitblock(x["hex"]) in (None, "inconclusive")
         assert stalled.submitblock(with_corrupt_aggregate(builder.getblock(c, 0))) in (None, "inconclusive")
         self.wait_until(lambda: "validated from the fork" in self.log_since(stalled, m), timeout=PATIENCE + 60)
-        seen, stop, th = self.sample_tips(stalled, RELEASE_DELAY_MS / 1000 + 20)
+        samples, stop, th = self.sample_tips(
+            stalled,
+            RELEASE_DELAY_MS / 1000 + 20,
+            release_check=lambda: RELEASE in self.log_since(stalled, m),
+        )
         self.wait_until(lambda: RELEASE in self.log_since(stalled, m), timeout=RELEASE_DELAY_MS / 1000 + 10)
         self.wait_until(lambda: stalled.getbestblockhash() == evidence and self.chaintip_status(stalled, x["hash"]) == "invalid",
                         timeout=60)
@@ -431,12 +444,19 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         log = self.log_since(stalled, m)
         assert "bad-txns-in-ne-out" in log
         assert "withdrawing the release" not in log
+        seen = [tip for tip, _ in samples]
         # Never on a bad block above the evidence, even transiently.
         assert not (set(seen) & {x["hash"], c}), seen
-        # ActivateBestChain releases cs_main between blocks whose chainwork advances,
-        # so a 50 ms poll may catch at most one transient sample per intermediate block
-        # during the reorg, but the node must never rest on rival[:3] or leave evidence.
-        assert all(seen.count(h) <= 1 for h in rival[:3]), seen
+        # Finality must not move off `own` before RELEASE is logged.
+        pre_release_moves = [(tip, released) for tip, released in samples if tip != own and not released]
+        assert not pre_release_moves, pre_release_moves
+        # ActivateBestChain releases cs_main between chainwork-advancing steps, so
+        # samples after RELEASE may catch intermediate blocks along the valid rival
+        # branch, but progression to `evidence` must be monotonic and never regress.
+        order = [own, rival[0], rival[1], rival[2], evidence]
+        assert set(seen) <= set(order), seen
+        positions = [order.index(h) for h in seen]
+        assert positions == sorted(positions), seen
         assert evidence in seen, seen
         after_evidence = seen[seen.index(evidence):]
         assert set(after_evidence) == {evidence}, after_evidence
