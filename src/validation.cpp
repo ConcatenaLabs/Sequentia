@@ -5165,6 +5165,29 @@ void ChainstateManager::PosNoteBlockStored(CBlockIndex* pindex, int64_t source_i
             auto pq = m_pos_rival_peers.m_peer_blocks.find(source_id);
             if (pq != m_pos_rival_peers.m_peer_blocks.end() && pq->second.set.count(pindex)) {
                 m_pos_rival_peers.m_body_supplier[pindex] = source_id;
+            } else {
+                // Keep blocks extending the active tip even when rival attribution caps
+                // are saturated so normal sync and next-slot reception stay live.
+                // Discard unattributed rival overflow bodies unless tracked for another
+                // peer, local, or on another peer's announced tip.
+                const CBlockIndex* active_tip = cs ? cs->m_chain.Tip() : nullptr;
+                const bool extends_active_tip = active_tip && pindex->GetAncestor(active_tip->nHeight) == active_tip;
+                if (!extends_active_tip &&
+                    !m_pos_rival_peers.m_block_peers.count(pindex) &&
+                    !m_pos_rival_peers.m_local_blocks.count(pindex) &&
+                    (pindex->nStatus & BLOCK_HAVE_DATA) &&
+                    !(pindex->nStatus & BLOCK_HAVE_UNDO)) {
+                    bool on_other_peer_tip = false;
+                    for (const auto& [pid, tip] : m_pos_rival_peers.m_peer_tip) {
+                        if (pid != source_id && IsOnBranch(tip, pindex)) {
+                            on_other_peer_tip = true;
+                            break;
+                        }
+                    }
+                    if (!on_other_peer_tip) {
+                        evicted_to_discard.push_back(pindex);
+                    }
+                }
             }
         }
         if (cs && !evicted_to_discard.empty()) cs->DiscardBlocksData(evicted_to_discard);
