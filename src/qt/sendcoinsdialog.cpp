@@ -885,6 +885,7 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
     case QMessageBox::Discard:
         break;
     default:
+        // Closed without a choice: nothing more to do.
         break;
     } // msgBox.exec()
 }

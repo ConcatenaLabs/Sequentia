@@ -683,6 +683,15 @@ namespace GUIUtil
      */
     void ShowModalDialogAsynchronously(QDialog* dialog);
 
+    /**
+     * For a shutdown that was requested while the window may still have popups or
+     * modal dialogs open: closes the topmost one, as a person closing its window
+     * would (a progress dialog, and a message box that cannot be closed, stay),
+     * and returns whether shutdown may start now, that is, whether no popup or
+     * modal dialog is open and only the main event loop is running.
+     */
+    bool PrepareForShutdown();
+
     inline bool IsEscapeOrBack(int key)
     {
         if (key == Qt::Key_Escape) return true;
