@@ -21,6 +21,7 @@
 #include <interfaces/handler.h>
 #include <key_io.h>
 #include <policy/policy.h>
+#include <psbt.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
 #include <wallet/wallet.h>
@@ -266,6 +267,54 @@ void TestUnloadOvertakenByCloseAll(interfaces::Node& node, ClientModel& clientMo
     }
 }
 
+//! Direct calls to WalletController::removeAndDeleteWallet with an unknown
+//! model or a model already being removed must be no-ops: no walletRemoved
+//! signal, no erase of end(), and no double delete.
+void TestRemoveAndDeleteWalletUnknownAndDuplicate(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle, WalletContext& context, const std::shared_ptr<CWallet>& wallet)
+{
+    WalletController controller(clientModel, platformStyle, nullptr);
+    const auto create = [&node](const std::string& name) {
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        return node.walletLoader().createWallet(name, {}, wallet::WALLET_FLAG_BLANK_WALLET, error, warnings);
+    };
+    WalletModel* tracked_model{nullptr};
+    QObject::connect(&controller, &WalletController::walletAdded, [&](WalletModel* model) {
+        if (model->wallet().getWalletName() == "rem_tracked") tracked_model = model;
+    });
+    std::unique_ptr<interfaces::Wallet> w_tracked = create("rem_tracked");
+    QVERIFY(w_tracked);
+    QTRY_VERIFY(tracked_model != nullptr);
+    const QPointer<WalletModel> tracked_alive(tracked_model);
+
+    int removed{0};
+    bool reentered{false};
+    QObject::connect(&controller, &WalletController::walletRemoved, [&](WalletModel* model) {
+        ++removed;
+        // Re-enter removeAndDeleteWallet for the same model after it has been
+        // erased from m_wallets and before delete runs: must be a no-op.
+        if (!reentered && model == tracked_model) {
+            reentered = true;
+            QVERIFY(QMetaObject::invokeMethod(&controller, "removeAndDeleteWallet", Qt::DirectConnection, Q_ARG(WalletModel*, model)));
+        }
+    });
+
+    // Unknown model (never added to controller): must not emit walletRemoved or delete it.
+    auto* unknown_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle);
+    const QPointer<WalletModel> unknown_alive(unknown_model);
+    QVERIFY(QMetaObject::invokeMethod(&controller, "removeAndDeleteWallet", Qt::DirectConnection, Q_ARG(WalletModel*, unknown_model)));
+    QCOMPARE(removed, 0);
+    QVERIFY(unknown_alive);
+    delete unknown_model;
+
+    // Duplicate removal of tracked_model (re-entered inside walletRemoved): emitted once and deleted once.
+    tracked_model->wallet().remove();
+    QVERIFY(QMetaObject::invokeMethod(&controller, "removeAndDeleteWallet", Qt::DirectConnection, Q_ARG(WalletModel*, tracked_model)));
+    QVERIFY(reentered);
+    QCOMPARE(removed, 1);
+    QVERIFY(!tracked_alive);
+}
+
 void TestLoadWhileGuiTakesWalletsLock(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle)
 {
     std::atomic<bool> second_announced{false};
@@ -505,14 +554,60 @@ void TestGUI(interfaces::Node& node)
         auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
         SendCoinsDialog handlers_send(platformStyle.get());
         handlers_send.setModel(late_model);
+        ReceiveCoinsDialog handlers_receive(platformStyle.get());
+        handlers_receive.setModel(late_model);
         QVBoxLayout* entries = handlers_send.findChild<QVBoxLayout*>("entries");
         SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
         auto* fee_widget = handlers_send.findChild<FeeSelectionWidget*>();
         QVERIFY(fee_widget);
         delete late_model;
+        Q_EMIT optionsModel.displayUnitChanged(optionsModel.getDisplayUnit());
         QVERIFY(QMetaObject::invokeMethod(&handlers_send, "updateDisplayUnit", Qt::DirectConnection));
         Q_EMIT entry->useAvailableBalance(entry);
         Q_EMIT fee_widget->feeRateEdited(1000);
+    }
+
+    // Closing/rejecting presentPSBT's dialog (as happens on window hide or quit)
+    // must return cleanly instead of hitting assert(false), and deleting the
+    // model while its modal dialog runs must not dereference the gone model.
+    {
+        CMutableTransaction mtx;
+        PartiallySignedTransaction psbtx(mtx);
+
+        SendCoinsDialog psbt_send(platformStyle.get());
+        psbt_send.setModel(&walletModel);
+        bool psbt_box_rejected{false};
+        QObject timers;
+        QTimer::singleShot(0, &timers, [&]() {
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                auto* box = qobject_cast<QMessageBox*>(w);
+                if (box && box->text() == QStringLiteral("Unsigned Transaction")) {
+                    psbt_box_rejected = true;
+                    box->done(QDialog::Rejected);
+                }
+            }
+        });
+        QVERIFY(QMetaObject::invokeMethod(&psbt_send, "presentPSBT", Qt::DirectConnection,
+                                          QGenericArgument("PartiallySignedTransaction&", &psbtx)));
+        QVERIFY(psbt_box_rejected);
+
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        SendCoinsDialog late_psbt_send(platformStyle.get());
+        late_psbt_send.setModel(late_model);
+        bool save_clicked_after_delete{false};
+        QTimer::singleShot(0, &timers, [&]() {
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                auto* box = qobject_cast<QMessageBox*>(w);
+                if (box && box->text() == QStringLiteral("Unsigned Transaction")) {
+                    delete late_model;
+                    save_clicked_after_delete = true;
+                    box->button(QMessageBox::Save)->click();
+                }
+            }
+        });
+        QVERIFY(QMetaObject::invokeMethod(&late_psbt_send, "presentPSBT", Qt::DirectConnection,
+                                          QGenericArgument("PartiallySignedTransaction&", &psbtx)));
+        QVERIFY(save_clicked_after_delete);
     }
 
     // For a person, the new row is scrolled into view, as it was.
@@ -704,6 +799,41 @@ void TestGUI(interfaces::Node& node)
     QCOMPARE(entry.recipient.sPaymentRequest, std::string{});
     QCOMPARE(entry.recipient.authenticatedMerchant, QString{});
 
+    // ReceiveCoinsDialog context menu must be a non-modal popup (no nested
+    // exec() loop where an unload or stop can delete the dialog under exec()),
+    // and its copy/edit slots must do nothing after the wallet model is gone.
+    {
+        auto* doomed_receive = new ReceiveCoinsDialog(platformStyle.get());
+        const QPointer<ReceiveCoinsDialog> receive_alive(doomed_receive);
+        doomed_receive->setModel(&walletModel);
+        QTableView* doomed_table = doomed_receive->findChild<QTableView*>("recentRequestsView");
+        QVERIFY(doomed_table && doomed_table->model()->rowCount({}) > 0);
+        doomed_table->selectRow(0);
+        bool timer_ran_inside_show_menu{false};
+        QObject timers;
+        QTimer::singleShot(0, &timers, [&] {
+            timer_ran_inside_show_menu = true;
+            delete doomed_receive;
+        });
+        QVERIFY(QMetaObject::invokeMethod(doomed_receive, "showMenu", Qt::DirectConnection, Q_ARG(QPoint, QPoint{})));
+        QVERIFY2(!timer_ran_inside_show_menu, "ReceiveCoinsDialog::showMenu ran a nested event loop");
+        QTest::qWait(50);
+        QVERIFY(!receive_alive);
+
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        ReceiveCoinsDialog late_receive(platformStyle.get());
+        late_receive.setModel(late_model);
+        QTableView* late_table = late_receive.findChild<QTableView*>("recentRequestsView");
+        QVERIFY(late_table && late_table->model()->rowCount({}) > 0);
+        late_table->selectRow(0);
+        delete late_model;
+        QVERIFY(QMetaObject::invokeMethod(&late_receive, "copyAddress", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&late_receive, "copyLabel", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&late_receive, "copyMessage", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&late_receive, "copyAmount", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&late_receive, "editLabel", Qt::DirectConnection));
+    }
+
     // Check Remove button
     QTableView* table = receiveCoinsDialog.findChild<QTableView*>("recentRequestsView");
     table->selectRow(currentRowCount-1);
@@ -716,6 +846,7 @@ void TestGUI(interfaces::Node& node)
 
     TestLoadWhileGuiTakesWalletsLock(node, clientModel, platformStyle.get());
     TestUnloadOvertakenByCloseAll(node, clientModel, platformStyle.get());
+    TestRemoveAndDeleteWalletUnknownAndDuplicate(node, clientModel, platformStyle.get(), context, wallet);
 }
 
 } // namespace
