@@ -241,6 +241,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "listpools", 3, "include_undeclared"},
     { "listrewardswaps", 0, "include_finished"},
     { "getbtcfeerate", 0, "conf_target"},
+    { "getbtcfeerate", 1, "timeout"},
     { "getpayoutscript", 1, "activation"},
     { "getpayoutscript", 4, "commission_bp"},
     { "getposblocktemplate", 1, "members"},

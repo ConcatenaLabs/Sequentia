@@ -4762,9 +4762,10 @@ RPCHelpMan getbtcfeerate()
         "fee nobody was shown is a fee nobody agreed to.\n",
         {
             {"conf_target", RPCArg::Type::NUM, RPCArg::Default{6}, "Blocks to target."},
+            {"timeout", RPCArg::Type::NUM, RPCArg::Default{0}, "Wall-clock HTTP deadline in milliseconds after which the 1 sat/vB floor is returned with estimated=false (0: wait up to -mainchainrpctimeout; must be non-negative; positive values are bounded by min(timeout, -mainchainrpctimeout * 1000), clamped to MAX_MAINCHAIN_RPC_TIMEOUT * 1000; hostname lookup for -mainchainrpchost, default 127.0.0.1, remains synchronous before the HTTP deadline starts)."},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
-            {RPCResult::Type::NUM, "sat_vb", "the rate a send would use, in sat/vB"},
+            {RPCResult::Type::NUM, "sat_vb", "estimated fee rate in sat/vB, or the 1 sat/vB floor when unavailable or timed out (sendbtctoaddress without an explicit rate waits up to -mainchainrpctimeout)"},
             {RPCResult::Type::BOOL, "estimated", "true if the parent chain answered; false if this is the 1 sat/vB floor"},
         }},
         RPCExamples{HelpExampleCli("getbtcfeerate", "") + HelpExampleRpc("getbtcfeerate", "")},
@@ -4773,13 +4774,25 @@ RPCHelpMan getbtcfeerate()
     int conf_target = 6;
     if (!request.params[0].isNull()) conf_target = request.params[0].get_int();
     if (conf_target < 1) conf_target = 1;
+    int64_t timeout_ms = request.params[1].isNull() ? 0 : request.params[1].get_int64();
+    if (timeout_ms < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "timeout must be non-negative");
+    }
+    const int64_t max_timeout_ms = static_cast<int64_t>(MAX_MAINCHAIN_RPC_TIMEOUT) * 1000;
+    if (timeout_ms > max_timeout_ms) {
+        timeout_ms = max_timeout_ms;
+    }
 
     CAmount sat_per_vb = 0;
     bool estimated = false;
     try {
         UniValue p(UniValue::VARR);
         p.push_back(conf_target);
-        UniValue r = CallMainChainRPC("estimatesmartfee", p);
+        // With a timeout, one exchange that ends by then whatever the daemon does
+        // (an interactive caller, the desktop wallet's fee panel, must not wait
+        // on a daemon that accepts and never answers).
+        UniValue r = timeout_ms > 0 ? CallMainChainRPCCalls({{"estimatesmartfee", p}}, timeout_ms).at(0)
+                                    : CallMainChainRPC("estimatesmartfee", p);
         if (r.exists("result") && r["result"].isObject() && r["result"].exists("feerate")) {
             const CAmount per_kvb = AmountFromValue(r["result"]["feerate"]);
             sat_per_vb = per_kvb / 1000;
@@ -4788,6 +4801,9 @@ RPCHelpMan getbtcfeerate()
     } catch (const std::exception&) {
         // Unreachable parent: the floor is still a usable answer, and the caller
         // learns it was not an estimate.
+    } catch (const UniValue&) {
+        // Malformed feerate from the parent (e.g. AmountFromValue rejection):
+        // fall back to the floor and mark as not estimated.
     }
     if (sat_per_vb < 1) sat_per_vb = 1;
 
