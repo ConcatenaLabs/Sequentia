@@ -4762,10 +4762,10 @@ RPCHelpMan getbtcfeerate()
         "fee nobody was shown is a fee nobody agreed to.\n",
         {
             {"conf_target", RPCArg::Type::NUM, RPCArg::Default{6}, "Blocks to target."},
-            {"timeout", RPCArg::Type::NUM, RPCArg::Default{0}, "Give up on the parent chain after this many milliseconds and answer with the floor (0: wait as long as -mainchainrpctimeout allows)."},
+            {"timeout", RPCArg::Type::NUM, RPCArg::Default{0}, "Give up on the parent chain after this many milliseconds and return the 1 sat/vB floor with estimated=false (0: wait up to -mainchainrpctimeout; must be non-negative, clamped to the maximum mainchain RPC timeout)."},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
-            {RPCResult::Type::NUM, "sat_vb", "the rate a send would use, in sat/vB"},
+            {RPCResult::Type::NUM, "sat_vb", "estimated fee rate in sat/vB, or the 1 sat/vB floor when unavailable or timed out (sendbtctoaddress without an explicit rate waits up to -mainchainrpctimeout)"},
             {RPCResult::Type::BOOL, "estimated", "true if the parent chain answered; false if this is the 1 sat/vB floor"},
         }},
         RPCExamples{HelpExampleCli("getbtcfeerate", "") + HelpExampleRpc("getbtcfeerate", "")},
@@ -4774,7 +4774,14 @@ RPCHelpMan getbtcfeerate()
     int conf_target = 6;
     if (!request.params[0].isNull()) conf_target = request.params[0].get_int();
     if (conf_target < 1) conf_target = 1;
-    const int64_t timeout_ms = request.params[1].isNull() ? 0 : request.params[1].get_int64();
+    int64_t timeout_ms = request.params[1].isNull() ? 0 : request.params[1].get_int64();
+    if (timeout_ms < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "timeout must be non-negative");
+    }
+    const int64_t max_timeout_ms = static_cast<int64_t>(MAX_MAINCHAIN_RPC_TIMEOUT) * 1000;
+    if (timeout_ms > max_timeout_ms) {
+        timeout_ms = max_timeout_ms;
+    }
 
     CAmount sat_per_vb = 0;
     bool estimated = false;
@@ -4794,6 +4801,9 @@ RPCHelpMan getbtcfeerate()
     } catch (const std::exception&) {
         // Unreachable parent: the floor is still a usable answer, and the caller
         // learns it was not an estimate.
+    } catch (const UniValue&) {
+        // Malformed feerate from the parent (e.g. AmountFromValue rejection):
+        // fall back to the floor and mark as not estimated.
     }
     if (sat_per_vb < 1) sat_per_vb = 1;
 

@@ -227,6 +227,7 @@ BASE_SCRIPTS = [
     'feature_bitcoin_anchoring_reconsider.py',
     'feature_anchor_stale_parent.py',
     'feature_parent_coin_record.py',
+    'wallet_getbtcfeerate.py',
     'feature_anchor_unreachable_parent.py',
     'feature_anchor_lagging_daemon.py',
     'feature_anchor_swap_consistency.py',
