@@ -739,8 +739,9 @@ AnchorCheckResult InterpretAnchorHeaderReply(const UniValue& reply, uint32_t hei
     const UniValue result = find_value(reply, "result");
     if (!result.isObject()) return AnchorCheckResult::NO_CONNECTION;
     const UniValue confirmations = find_value(result.get_obj(), "confirmations");
+    if (!confirmations.isNum()) return AnchorCheckResult::NO_CONNECTION;
     // confirmations == -1 means the block is not on the best chain
-    if (!confirmations.isNum() || confirmations.get_int64() < 1) return AnchorCheckResult::STALE;
+    if (confirmations.get_int64() < 1) return AnchorCheckResult::STALE;
     const UniValue blockheight = find_value(result.get_obj(), "height");
     if (!blockheight.isNum() || blockheight.get_int64() != (int64_t)height) {
         return AnchorCheckResult::HEIGHT_MISMATCH;

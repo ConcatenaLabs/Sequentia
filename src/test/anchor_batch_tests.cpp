@@ -155,13 +155,25 @@ BOOST_AUTO_TEST_CASE(one_headers_reply_yields_one_verdict)
     empty.pushKV("error", NullUniValue);
     BOOST_CHECK(InterpretAnchorHeaderReply(empty, 800000) == AnchorCheckResult::NO_CONNECTION);
 
-    // Missing fields must not read as canonical either.
+    // Missing or non-numeric confirmations are malformed replies from the
+    // daemon (indeterminate NO_CONNECTION), never a definitive STALE verdict
+    // that tears down valid anchored history.
     UniValue no_conf(UniValue::VOBJ);
     UniValue h(UniValue::VOBJ);
     h.pushKV("height", (int64_t)800000);
     no_conf.pushKV("result", h);
     no_conf.pushKV("error", NullUniValue);
-    BOOST_CHECK(InterpretAnchorHeaderReply(no_conf, 800000) == AnchorCheckResult::STALE);
+    BOOST_CHECK(InterpretAnchorHeaderReply(no_conf, 800000) == AnchorCheckResult::NO_CONNECTION);
+
+    for (const UniValue& bad_conf : {UniValue("6"), UniValue(true), NullUniValue, UniValue(UniValue::VOBJ), UniValue(UniValue::VARR)}) {
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("height", (int64_t)800000);
+        obj.pushKV("confirmations", bad_conf);
+        UniValue rep(UniValue::VOBJ);
+        rep.pushKV("result", obj);
+        rep.pushKV("error", NullUniValue);
+        BOOST_CHECK(InterpretAnchorHeaderReply(rep, 800000) == AnchorCheckResult::NO_CONNECTION);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(an_answer_asked_before_a_parent_move_is_not_cached_after_it)
