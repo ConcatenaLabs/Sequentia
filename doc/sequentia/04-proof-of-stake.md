@@ -1173,9 +1173,75 @@ accept time to activation time, `FindMostWorkChain`), and a monitor in the
 watcher thread releases the finalized point only for a rival that carries a
 full-quorum certificate strictly above the local finalized height (never a
 same-height comparison), anchored at/below the currently uncontested parent
-height, after the local branch has received no certified extension for
-`-posreconcilepatience`. The local blocks are not invalidated - they become
-valid-but-inactive history. Forging the release evidence requires a committee
+height and above the Bitcoin checkpoint floor, after the local branch has
+received no certified extension for `-posreconcilepatience`. The local blocks
+are not invalidated - they become valid-but-inactive history.
+
+A seat count in a header proves nothing, and a certificate means something only
+against the stake state its parent leaves, which the blocks below it determine.
+An honest node relays only branches whose certificates it has verified, so a
+forged branch can only come from the peer that forged it. Each walk pass
+therefore proceeds by peer rather than by stored branch: for each connected
+peer it walks only the branch of the tip that peer currently announces as its
+own (plus at most one locally submitted branch), running the ordinary block
+validation, peg-in ripeness included, on scratch copies of the coins and the
+stake and supervision registries from the fork up to the first block at the
+required depth that carries a full quorum and out-ranks the node's tip by fork
+choice's own comparator: the *evidence*. How far the rival is ahead of the
+evidence costs the walk nothing. The walk holds the main lock for one step at a
+time - one block's validation (which for a block below quorum asks the Bitcoin
+daemon for two median times, as ordinary connection does) or one snapshot of
+the peers' announced tips - starts no new step once a poll has spent a second
+on it, and takes the coins it reads back out of the node's own coins cache
+(clean entries only; peg-in spentness entries stay, one per peg-in read, which
+needs a chain with a parent chain and so never arises on `test` or
+`sequentia`). If a peer's announced branch fails validation, that peer is
+punished as at connection, skipped for the rest of the pass, and every stored
+non-active branch attributed solely to that peer has its block data dropped
+without dropping any shared honest prefix announced or supplied by another peer
+(or already validated in the pass), before moving on to the next peer; the next
+pass starts again from each connected peer's current tip. No block is marked
+invalid, so a block whose body carried a bad certificate can still arrive with
+its real certificate.
+
+The settled-anchor conditions are then asked about the evidence's own anchor,
+with no lock held, and every other condition is evaluated again from current
+state in the one lock hold that sets the release. The Bitcoin answers can go
+stale in between: if Bitcoin replaces the evidence's anchor then, the node leaves
+its finalized block for the evidence anyway and can end final on a rival block,
+until the anchor watcher's next pass drops whatever lost its anchor.
+The conditions read in the hold are: the finalized point is still the block
+judged; the patience has run; every block from the fork to the
+evidence is the body that was validated, still present and not failed; the
+evidence lies above the checkpoint floor as it is now; it out-ranks the tip. The
+release names the finalized block and the evidence. It lets fork choice leave the
+finalized block for a branch through the evidence only while finality has not
+moved off that block's own history and the floor has not risen above the fork,
+and it is withdrawn as soon as either changes, or when the activation it
+triggers does not reach the evidence; the monitor withdraws it on every exit
+from the call that set it. The gate does not read the path's failure flags:
+candidate selection refuses a failed block on the path, and the release is
+refused if one is failed when it is set. When the activation stops short of the
+evidence, fork choice settles under the restored gate. Once the reorganization
+has disconnected the released block, finality has fallen with it, so the node
+may go back to its own branch (which re-finalizes it and restarts the
+patience), stay on the part of the rival already connected, or take another
+valid branch that out-ranks both; a rival block that became final meanwhile
+holds like any finalized block. Above the evidence, ordinary fork choice and
+block validation decide.
+Because the anchors are judged on the evidence, blocks above it may still sit on
+contested Bitcoin heights; those answer to ordinary fork choice and the anchor
+watcher.
+
+A peer with no stake cannot cause a release, and because each pass walks at most
+one branch per connected peer and drops a failing peer's exclusively stored
+branches while preserving shared honest prefixes, the delay from forged branches
+is bounded by the number of connected peers rather than by how many branches one
+peer sends; the remaining limit is a node whose connections are almost all held
+by the attacker. A branch the monitor
+cannot judge (a body or undo data missing, as on a node pruned below the fork,
+or more coins to hold than `-dbcache` allows) releases nothing, and the node
+stays where it is. Forging the release evidence therefore requires a committee
 quorum (a stake majority), so no new attacker class; the majority side never
 releases, so convergence is one-way. Relatedly, the escaping-stall relaxation
 now also requires one parent-chain block interval of *median-time-past*

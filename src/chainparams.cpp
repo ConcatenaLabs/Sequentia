@@ -3070,7 +3070,7 @@ bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, st
     for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
                              "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
                              "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck",
-                             "-posgossipstaleonce"}) {
+                             "-posgossipstaleonce", "-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
         if (args.IsArgSet(flag)) {
             error = strprintf("%s is a test-only fault injection and is refused on the %s", flag, net_label);
             return false;

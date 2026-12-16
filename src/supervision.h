@@ -472,8 +472,19 @@ private:
 public:
     static SupervisionRegistry& GetInstance()
     {
+        if (t_scratch) return *t_scratch;
         static SupervisionRegistry instance;
         return instance;
+    }
+
+    //! While set, GetInstance() on this thread answers with this copy (see
+    //! StakeRegistry::t_scratch).
+    static inline thread_local SupervisionRegistry* t_scratch{nullptr};
+
+    void CopyStateFrom(const SupervisionRegistry& other)
+    {
+        LOCK2(m_mutex, other.m_mutex);
+        m_assets = other.m_assets;
     }
 
     void Clear()

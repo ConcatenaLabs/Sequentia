@@ -81,17 +81,24 @@ class PosSettingsFaultGuardTest(BitcoinTestFramework):
             ("posbyzantineequivocate", True),
             ("posgossipnobodycheck", True),
             ("posgossipstaleonce", True),
+            ("posreconcilestepsperpoll", 1),
+            ("posreconcilereleasedelayms", 100),
         ):
             self.check_refused(f"test_{sw}", "test", "testnet3", sw, val)
 
-        self.check_refused(
-            "sequentia_signdelay",
-            "sequentia",
-            "sequentia",
-            "posdebugsigndelayms",
-            500,
-            extra_cli=["-allowplaceholdergenesis=1"],
-        )
+        for sw, val in (
+            ("posdebugsigndelayms", 500),
+            ("posreconcilestepsperpoll", 1),
+            ("posreconcilereleasedelayms", 100),
+        ):
+            self.check_refused(
+                f"sequentia_{sw}",
+                "sequentia",
+                "sequentia",
+                sw,
+                val,
+                extra_cli=["-allowplaceholdergenesis=1"],
+            )
 
 
 if __name__ == "__main__":

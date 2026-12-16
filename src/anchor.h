@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+class ArgsManager;
 class CBlockIndex;
 class ChainstateManager;
 
@@ -451,18 +452,28 @@ static const int64_t DEFAULT_POS_ESCAPE_STALL_MTP_GAP = 600;
 // break that tie, and each node's immediate-finality gate freezes it on the
 // side it finalized first. The reconciliation rule is the node-local release:
 // a node abandons its finalized point ONLY for a rival branch that
-//   (1) carries a full-quorum-certified block STRICTLY ABOVE the local
-//       finalized height (never a same-height certificate comparison, which
-//       would reopen the posterior-corruption channel),
-//   (2) is anchor-valid on the local parent best chain, with the certifying
-//       block anchored at/below the currently uncontested parent height (so a
+//   (1) carries a full-quorum-certified block, the evidence, at least
+//       -posreconcilemindepth ABOVE the local finalized height (never a
+//       same-height certificate comparison, which would reopen the
+//       posterior-corruption channel), that block and every block from the
+//       fork up to it having passed ConnectBlock here against the state its
+//       own parent leaves (PosVerifyRivalBranches), never read from a
+//       header's seat count, and the evidence out-ranking the local tip,
+//   (2) is anchor-valid on the local parent best chain, with the evidence
+//       anchored at/below the currently uncontested parent height (so a
 //       release can never fire into a live parent-chain fork),
-//   (3) forks no lower than the Bitcoin checkpoint floor (enforced at accept
-//       time by the checkpoint gates), and
+//   (3) forks no lower than the Bitcoin checkpoint floor as it stands at the
+//       release (a branch stored before the floor rose included), and
 //   (4) has provably superseded the local branch: no quorum-certified block
 //       has extended the local chain for -posreconcilepatience seconds.
-// Forging that evidence requires a committee quorum (a stake majority), which
-// already controls the chain going forward — no new attack surface. The
+// (2) is asked of the daemon first, with no lock held, and can go stale
+// before the release is set (the anchor watcher repairs that on its next
+// pass); (1), (3), (4) and the identity of the finalized block are then
+// evaluated together in the one cs_main hold that sets the release
+// (PosTryReconcileRelease). The monitor withdraws the release on every exit
+// from the call that set it.
+// Forging that evidence therefore requires a committee quorum (a stake
+// majority), which already controls the chain going forward. The
 // majority side never releases (a minority branch cannot quorum-advance), so
 // convergence is one-way. This is fork-choice/release behavior, not block
 // validity: local clocks are fine and nodes may release at different moments.
@@ -476,6 +487,15 @@ static const int64_t DEFAULT_POS_RECONCILE_PATIENCE = 600;
 /** The rival's certified block must be at least this many heights above the
  *  local finalized height (-posreconcilemindepth). */
 extern int g_pos_reconcile_min_depth;
+/** Test only: the walk takes at most this many steps per poll (0: no limit). */
+extern int g_pos_reconcile_steps_per_poll;
+/** Test only: milliseconds to wait between the Bitcoin checks and the release.
+ *  It sleeps the anchor watcher, so no anchor-driven invalidation runs meanwhile. */
+extern int64_t g_pos_reconcile_release_delay_ms;
+/** The two test-only reconciliation options are honoured on regtest and on
+ *  custom chains only. Returns the start-up error when either is set on a
+ *  named public chain (test, sequentia, main, signet, liquid*), else nothing. */
+std::optional<std::string> PosReconcileTestOptionsRefused(const ArgsManager& args, const std::string& chain);
 static const int DEFAULT_POS_RECONCILE_MIN_DEPTH = 3;
 
 /** Snapshot of the reconciliation monitor for getanchorstatus. */

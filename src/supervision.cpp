@@ -598,14 +598,14 @@ void SupervisionApplyBlock(const CBlock& block, const CBlockUndo& undo)
         for (const CTxOut& out : tx->vout) {
             if (auto decl = ParseSupervisionScript(out.scriptPubKey)) {
                 registry.AddAsset(*decl);
-                LogPrintf("Supervision: asset %s is supervised\n", decl->asset.GetHex());
+                if (!SupervisionRegistry::t_scratch) LogPrintf("Supervision: asset %s is supervised\n", decl->asset.GetHex());
                 continue;
             }
             if (auto record = ParseSupervisionRecordScript(out.scriptPubKey)) {
                 switch (record->kind) {
                 case SupervisionRecordKind::FREEZE:
                     registry.AddFreeze(record->asset, record->target);
-                    LogPrintf("Supervision: %s freezes script %s\n", record->asset.GetHex(),
+                    if (!SupervisionRegistry::t_scratch) LogPrintf("Supervision: %s freezes script %s\n", record->asset.GetHex(),
                               record->target.GetHex());
                     break;
                 case SupervisionRecordKind::ROTATE_OPERATIONAL:
@@ -613,7 +613,7 @@ void SupervisionApplyBlock(const CBlock& block, const CBlockUndo& undo)
                     registry.Rotate(record->asset,
                                     record->kind == SupervisionRecordKind::ROTATE_OPERATIONAL,
                                     record->old_key, record->NewKey());
-                    LogPrintf("Supervision: %s rotates a key\n", record->asset.GetHex());
+                    if (!SupervisionRegistry::t_scratch) LogPrintf("Supervision: %s rotates a key\n", record->asset.GetHex());
                     break;
                 }
             }
@@ -625,7 +625,7 @@ void SupervisionApplyBlock(const CBlock& block, const CBlockUndo& undo)
             if (auto record = ParseSupervisionRecordScript(coin.out.scriptPubKey)) {
                 if (record->kind == SupervisionRecordKind::FREEZE) {
                     registry.SubFreeze(record->asset, record->target);
-                    LogPrintf("Supervision: %s unfreezes script %s\n", record->asset.GetHex(),
+                    if (!SupervisionRegistry::t_scratch) LogPrintf("Supervision: %s unfreezes script %s\n", record->asset.GetHex(),
                               record->target.GetHex());
                 }
             }

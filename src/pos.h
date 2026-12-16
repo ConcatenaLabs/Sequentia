@@ -376,8 +376,32 @@ private:
 public:
     static StakeRegistry& GetInstance()
     {
+        if (t_scratch) return *t_scratch;
         static StakeRegistry instance;
         return instance;
+    }
+
+    //! While set, GetInstance() on this thread answers with this copy, so the
+    //! ordinary validation code can judge a block off the active chain against
+    //! the stake state its own parent leaves (PosVerifyRivalBranches).
+    static inline thread_local StakeRegistry* t_scratch{nullptr};
+
+    //! Become a copy of `other`'s state, under an election version of its own
+    //! (derived results are cached per version, so a scratch copy that then
+    //! moves never shares one with the registry it came from).
+    void CopyStateFrom(const StakeRegistry& other)
+    {
+        LOCK2(m_mutex, other.m_mutex);
+        TouchElectionLocked();
+        m_config = other.m_config;
+        m_utxo = other.m_utxo;
+        m_bls = other.m_bls;
+        m_bls_utxo = other.m_bls_utxo;
+        m_deleg_utxo = other.m_deleg_utxo;
+        m_payout_utxo = other.m_payout_utxo;
+        m_utxo_tranches = other.m_utxo_tranches;
+        m_deleg_height = other.m_deleg_height;
+        m_pot_utxo = other.m_pot_utxo;
     }
 
     //! Clear the configuration layer (chain parameter (re)load).

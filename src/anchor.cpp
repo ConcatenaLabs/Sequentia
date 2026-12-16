@@ -6,6 +6,7 @@
 
 #include <chain.h>
 #include <chainparams.h>
+#include <chainparamsbase.h>
 #include <clientversion.h>
 #include <fs.h>
 #include <hash.h>
@@ -632,6 +633,20 @@ int64_t g_pos_escape_stall_mtp_gap = DEFAULT_POS_ESCAPE_STALL_MTP_GAP;
 bool g_pos_reconcile = true;
 int64_t g_pos_reconcile_patience = DEFAULT_POS_RECONCILE_PATIENCE;
 int g_pos_reconcile_min_depth = DEFAULT_POS_RECONCILE_MIN_DEPTH;
+int g_pos_reconcile_steps_per_poll = 0;
+int64_t g_pos_reconcile_release_delay_ms = 0;
+
+std::optional<std::string> PosReconcileTestOptionsRefused(const ArgsManager& args, const std::string& chain)
+{
+    static const std::set<std::string> named{CBaseChainParams::MAIN, CBaseChainParams::SEQUENTIA, CBaseChainParams::TESTNET,
+                                             CBaseChainParams::SIGNET, CBaseChainParams::LIQUID1, CBaseChainParams::LIQUID1TEST,
+                                             CBaseChainParams::LIQUIDTESTNET};
+    if (!named.count(chain)) return std::nullopt;
+    for (const char* option : {"-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
+        if (args.IsArgSet(option)) return strprintf("%s is for tests on regtest and custom chains; it is not allowed on the %s chain", option, chain);
+    }
+    return std::nullopt;
+}
 
 EscapeStallTimeVerdict CheckEscapingStallMtpGap(const uint256& parent_anchor_hash,
                                                 const uint256& block_anchor_hash,
@@ -1560,44 +1575,73 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
             if (!pf || (pf->nStatus & BLOCK_FAILED_MASK) || !chainman.ActiveChain().Contains(pf)) {
                 inactive = true; // the Bitcoin valve (sections 1-2) owns this case
             } else {
+                // What the best header's branch claims, for the status only:
+                // the seat count in a header proves nothing.
                 const CBlockIndex* best = pindexBestHeader;
-                if (!best || best->nHeight <= final_height) {
-                    inactive = true;
-                } else {
-                    const CBlockIndex* anc = best->GetAncestor(final_height);
-                    if (anc && anc->GetBlockHash() == final_hash) {
-                        inactive = true; // best known header extends our own finalized chain
-                    } else {
-                        // Rival branch: its highest quorum-certified, non-failed
-                        // block strictly above our finalized height, each judged
-                        // against its own parent's quorum, as finality judges.
-                        for (const CBlockIndex* p = best; p && p->nHeight > final_height; p = p->pprev) {
-                            if ((p->nStatus & BLOCK_FAILED_MASK) || !p->PosCarriesQuorum()) continue;
-                            cert_height = p->nHeight;
-                            cert_hash = p->GetBlockHash();
-                            cert_anchor_height = p->m_anchor_height;
-                            cert_anchor_hash = p->m_anchor_hash;
-                            break;
-                        }
+                if (best && best->nHeight > final_height && best->GetAncestor(final_height) != pf) {
+                    for (const CBlockIndex* p = best; p && p->nHeight > final_height; p = p->pprev) {
+                        if ((p->nStatus & BLOCK_FAILED_MASK) || !p->PosCarriesQuorum()) continue;
+                        cert_height = p->nHeight;
+                        cert_hash = p->GetBlockHash();
+                        break;
                     }
                 }
             }
         }
     }
-    if (inactive || cert_height < final_height + g_pos_reconcile_min_depth) {
+    if (inactive) {
         set_status("inactive", -1, uint256(), 0);
         return;
     }
+    const bool claimed = cert_height >= final_height + g_pos_reconcile_min_depth;
     // Condition 4: our branch is provably abandoned — no quorum-certified
     // block has extended it for the whole patience window.
     const int64_t elapsed = steady_now() - PosGetFinalAdvanceSteadyTime();
     if (elapsed < g_pos_reconcile_patience) {
-        set_status("tracking", cert_height, cert_hash, g_pos_reconcile_patience - elapsed);
+        if (claimed) {
+            set_status("tracking", cert_height, cert_hash, g_pos_reconcile_patience - elapsed);
+        } else {
+            set_status("inactive", -1, uint256(), 0);
+        }
         return;
     }
-    // Condition 2, outside cs_main: the rival's certifying block must be
-    // anchored on OUR parent best chain, at/below the currently uncontested
-    // parent height — a release can never fire into a live parent-chain fork.
+    // Condition 1: a full-quorum certificate at the required depth, verified
+    // here with the rules that accept blocks, against the stake state its own
+    // parent leaves. The best header is not where to look: a forged branch can
+    // be made the best header, or to extend our own block, for as long as a
+    // peer likes.
+    const PosRivalVerdict verdict = PosVerifyRivalBranches(chainman, final_height, final_hash,
+                                                           final_height + g_pos_reconcile_min_depth, POS_RECONCILE_TICK_MS);
+    if (!verdict.certified) {
+        static std::string s_logged;
+        if (!verdict.why.empty() && verdict.why != s_logged) {
+            s_logged = verdict.why;
+            LogPrintf("PoS finality reconciliation: no verified rival certificate yet: %s\n", verdict.why);
+        }
+        if (verdict.rival_seen || claimed) {
+            set_status("tracking", cert_height, cert_hash, 0);
+        } else {
+            set_status("inactive", -1, uint256(), 0);
+        }
+        return;
+    }
+    {
+        LOCK(cs_main);
+        cert_height = verdict.certified->nHeight;
+        cert_hash = verdict.certified->GetBlockHash();
+        cert_anchor_height = verdict.certified->m_anchor_height;
+        cert_anchor_hash = verdict.certified->m_anchor_hash;
+    }
+    // Condition 2, outside cs_main, about the evidence's own anchor (fixed by
+    // its hash): anchored on OUR parent best chain, at/below the currently
+    // uncontested parent height. Judged on the evidence, the block the release
+    // rests on; blocks above it may anchor at contested heights and then answer
+    // to ordinary fork choice and the anchor watcher. These answers are read
+    // BEFORE the hold that sets the release, and Bitcoin can reorganize in
+    // between. The node then leaves its finalized block for the evidence on a
+    // stale answer and may end final on a rival block; the anchor watcher's
+    // next pass, on this thread once this call returns, drops whatever lost
+    // its anchor.
     if (CheckMainchainAnchor(cert_anchor_height, cert_anchor_hash) != AnchorCheckResult::OK) {
         set_status("tracking", cert_height, cert_hash, 0);
         return;
@@ -1618,17 +1662,46 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
         set_status("tracking", cert_height, cert_hash, 0);
         return;
     }
+    // Test only (-posreconcilereleasedelayms): widen the gap between the
+    // answers above and the release, as a slow daemon would.
+    if (g_pos_reconcile_release_delay_ms > 0) UninterruptibleSleep(std::chrono::milliseconds{g_pos_reconcile_release_delay_ms});
+    // Every other condition, again, from current state, in the one cs_main hold
+    // that sets the release (PosTryReconcileRelease).
+    std::string refused;
+    if (!WITH_LOCK(cs_main, return PosTryReconcileRelease(chainman, final_hash, verdict, refused))) {
+        static std::string s_refused;
+        if (refused != s_refused) {
+            s_refused = refused;
+            LogPrintf("PoS finality reconciliation: not releasing for %s (height %d): %s\n", cert_hash.ToString(), cert_height, refused);
+        }
+        set_status("tracking", cert_height, cert_hash, 0);
+        return;
+    }
+    // The release must not outlive this call on any exit, an exception
+    // included: withdraw it when the scope ends (a no-op once consumed or
+    // withdrawn below).
+    struct WithdrawOnExit {
+        ChainstateManager& m_chainman;
+        ~WithdrawOnExit() { WITH_LOCK(cs_main, PosReconcileReleaseUnfinished(m_chainman)); }
+    } withdraw_on_exit{chainman};
     LogPrintf("PoS finality reconciliation: local finalized branch (height %d, %s) received no quorum-certified extension for %d s while a rival quorum-certified branch reached height %d (%s) with settled anchors; releasing local finality for the rival branch\n",
               final_height, final_hash.ToString(), (int)elapsed, cert_height, cert_hash.ToString());
-    {
-        LOCK(cs_main);
-        PosSetReconcileRelease(cert_height, cert_hash);
-        chainman.ActiveChainstate().ReaddBlockIndexCandidates();
-    }
     set_status("released", cert_height, cert_hash, 0);
     BlockValidationState state;
     if (!chainman.ActiveChainstate().ActivateBestChain(state)) {
         LogPrintf("WARNING: ActivateBestChain failed after finality reconciliation release: %s\n", state.ToString());
+    }
+    // The release outlives PosTryReconcileRelease, which set it, but not this
+    // call. If the activation did not reach the evidence (a stall, a failure on
+    // the way), withdraw it now and let fork choice settle again under the
+    // restored gate (PosReconcileReleaseUnfinished says where that can leave
+    // the node); the next poll decides afresh.
+    if (WITH_LOCK(cs_main, return PosReconcileReleaseUnfinished(chainman))) {
+        set_status("tracking", cert_height, cert_hash, 0);
+        BlockValidationState back;
+        if (!chainman.ActiveChainstate().ActivateBestChain(back)) {
+            LogPrintf("WARNING: ActivateBestChain failed after withdrawing a finality reconciliation release: %s\n", back.ToString());
+        }
     }
 }
 

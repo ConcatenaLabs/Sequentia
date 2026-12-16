@@ -349,7 +349,82 @@ void PosStampFinalAdvanceNow();
  *  block. Set by the reconciliation monitor once every release condition
  *  holds; cleared by UpdateTip when the active chain adopts the released
  *  branch (the finalized point then recomputes on the new chain). */
-void PosSetReconcileRelease(int height, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+/** The most time one call of PosVerifyRivalBranches spends. */
+static constexpr int64_t POS_RECONCILE_TICK_MS = 1000;
+
+/** What PosVerifyRivalBranches has established so far. */
+struct PosRivalVerdict {
+    //! The lowest block at or above the required height, on a branch off the
+    //! finalized block and above the checkpoint floor, that carries a full
+    //! quorum and out-ranks the active tip, with every block from the fork up
+    //! to it having passed ConnectBlock. nullptr until there is one. A
+    //! candidate only: PosTryReconcileRelease decides.
+    const CBlockIndex* certified{nullptr};
+    //! The blocks validated, from `certified` down to the fork, each with the
+    //! position of the body that was read.
+    std::vector<std::pair<const CBlockIndex*, FlatFilePos>> path;
+    //! A rival branch exists at the required height, verified or not.
+    bool rival_seen{false};
+    //! Why there is no answer yet, for the log.
+    std::string why;
+};
+
+/** Look for the evidence a finality reconciliation may release on, by running
+ *  the ordinary block validation over rival branches on scratch copies of the
+ *  coins and of the stake and supervision registries. Each pass walks at most
+ *  one branch per connected peer (the tip that peer currently announces as its
+ *  own, plus at most one locally submitted branch); when a peer's branch fails,
+ *  every stored non-active branch attributed solely to that peer is dropped
+ *  without dropping shared honest prefixes, and that peer is skipped for the
+ *  rest of the pass. Resumes where the last call stopped and starts no new step
+ *  once `budget_ms` has passed. A refused body is dropped and its sender
+ *  punished, as at connect; no block is marked invalid. */
+PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_height, const uint256& final_hash,
+                                       int required_height, int64_t budget_ms) LOCKS_EXCLUDED(::cs_main);
+
+/** Reset the static reconciliation verifier state between unit tests. */
+void PosResetRivalVerifierForTesting();
+
+/** Tag blocks processed on the current thread with the delivering P2P peer's
+ *  NodeId (non-P2P callers leave it at PosRivalPeerTracker::LOCAL_SOURCE). */
+class PosP2PBlockSenderScope
+{
+    int64_t m_prev;
+public:
+    explicit PosP2PBlockSenderScope(int64_t peer_id);
+    ~PosP2PBlockSenderScope();
+    PosP2PBlockSenderScope(const PosP2PBlockSenderScope&) = delete;
+    PosP2PBlockSenderScope& operator=(const PosP2PBlockSenderScope&) = delete;
+};
+int64_t PosCurrentP2PBlockSender();
+
+/** The one place a finality reconciliation release is set. In this cs_main
+ *  hold it evaluates every condition again from current state: the finalized
+ *  point is still `judged_final`, active and not failed; the patience has run;
+ *  the evidence is a rival at the required depth; every block from the fork to
+ *  it is the body the walk validated, here and not failed; it is above the
+ *  checkpoint floor as it is now; it out-ranks the tip. The Bitcoin conditions
+ *  on the evidence's anchor are asked before, with no lock held, and can be
+ *  stale by now: the node may then leave its finalized block for the evidence
+ *  and end final on a rival block until the anchor watcher's next pass drops
+ *  what lost its anchor. On success the release
+ *  names (finalized block, evidence); false is never returned with a release
+ *  set. The release outlives this function but not its caller's call
+ *  (MaybeReconcileFinality withdraws it on every exit). A failed block on the
+ *  path is refused here and by candidate selection, not by the gate. */
+bool PosTryReconcileRelease(ChainstateManager& chainman, const uint256& judged_final, const PosRivalVerdict& verdict,
+                            std::string& why) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+/** After the activation a release triggered: if it did not reach the evidence
+ *  (a stall included), withdraw the release and return true, so the caller
+ *  activates again under the restored gate. Fork choice then picks among what
+ *  lies above the current finalized point. Once the reorganization has
+ *  disconnected the released block that is no longer it, so the node may
+ *  return to its own branch (which re-finalizes it and restarts the patience),
+ *  stay on the part of the rival already connected, or take another valid
+ *  branch that out-ranks both; a rival block that became final meanwhile holds
+ *  like any finalized block. */
+bool PosReconcileReleaseUnfinished(ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** Documentation for argument 'checklevel'. */
 extern const std::vector<std::string> CHECKLEVEL_DOC;
@@ -870,11 +945,16 @@ public:
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! scratch_undo: judge the block as a real connect does, certificate
+    //! included, on a view and registries that are not the node's. Writes no
+    //! undo data, index entry or chain state; like TestBlockValidity it fills
+    //! the shared script and signature caches. The undo is handed back here.
     //! check_pos_rules: enforce the SEQUENTIA PoS stake-registry rules; false
     //! only for VerifyDB's reconnect pass, where the registry is still at the
     //! tip rather than the reconnected block's parent.
     bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                      CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck = false, bool check_pos_rules = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+                      CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck = false, bool check_pos_rules = true,
+                      CBlockUndo* scratch_undo = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // Apply the effects of a block disconnection on the UTXO set.
     bool DisconnectTip(BlockValidationState& state, DisconnectedBlockTransactions* disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
@@ -986,9 +1066,12 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool, bool& fStall, bool reorg_pending) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
     void InvalidBlockFound(CBlockIndex* pindex, const BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    //! Forget a stored block body that turned out not to match its hash (a bad
-    //! PoS certificate), so the block is downloaded again instead of failed.
+    //! Forget stored block bodies that turned out not to match their hashes (a
+    //! bad PoS certificate) or came solely from a peer whose rival branch failed,
+    //! so any valid hash can still be fetched again instead of marked failed.
     void DiscardBlockData(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    void DiscardBlocksData(const std::vector<CBlockIndex*>& blocks) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    friend class PosRivalVerifier;
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** SEQUENTIA: does the immediate-finality gate refuse to ACTIVATE this
@@ -1164,6 +1247,60 @@ public:
     //! deep parent reorg the window lasts seconds: InvalidateBlock disconnects
     //! one block per cs_main hold.
     const CBlockIndex* m_anchor_invalidating GUARDED_BY(::cs_main){nullptr};
+
+    /** SEQUENTIA: per-peer announced tip and bounded stored-rival-block
+     *  attribution for finality reconciliation. */
+    struct PosRivalPeerTracker {
+        static constexpr int64_t LOCAL_SOURCE = -1;
+        static constexpr int64_t DISCONNECTED_SOURCE = -2;
+        static constexpr size_t MAX_BLOCKS_PER_PEER = 16384;
+        static constexpr size_t MAX_BLOCKS_TOTAL = 131072;
+
+        struct PeerBlockQueue {
+            std::vector<CBlockIndex*> order;
+            size_t head{0};
+            std::set<CBlockIndex*> set;
+        };
+
+        std::map<int64_t, CBlockIndex*> m_peer_tip;
+        std::map<const CBlockIndex*, int64_t> m_body_supplier;
+        std::map<const CBlockIndex*, std::set<int64_t>> m_block_peers;
+        std::map<int64_t, PeerBlockQueue> m_peer_blocks;
+        std::set<CBlockIndex*> m_local_blocks;
+        std::vector<CBlockIndex*> m_local_order;
+
+        void Clear()
+        {
+            m_peer_tip.clear();
+            m_body_supplier.clear();
+            m_block_peers.clear();
+            m_peer_blocks.clear();
+            m_local_blocks.clear();
+            m_local_order.clear();
+        }
+    };
+    PosRivalPeerTracker m_pos_rival_peers GUARDED_BY(::cs_main);
+
+    void PosNotePeerAnnouncement(int64_t peer_id, CBlockIndex* pindex, bool from_requested_block) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteBlockStored(CBlockIndex* pindex, int64_t source_id) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteLocalAnnouncement(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteBlockConnected(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteBlockDiscarded(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosForgetPeer(int64_t peer_id, const std::function<void(const uint256&)>& on_block_forgotten = {}) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    int64_t PosGetBlockBodySupplier(const CBlockIndex* pindex) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    CBlockIndex* PosGetLocalRivalTip() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    std::vector<CBlockIndex*> PosDropFailedSourcesBlocks(
+        CChainState& chainstate,
+        CBlockIndex* failed_block,
+        const std::vector<int64_t>& culpable_sources,
+        const std::set<int64_t>& failed_in_pass,
+        const std::set<const CBlockIndex*>& validated_in_pass) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    size_t PosTrackedRivalBlocksForTesting() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return m_pos_rival_peers.m_block_peers.size(); }
+    size_t PosTrackedPeerCountForTesting() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        return m_pos_rival_peers.m_peer_tip.size() + m_pos_rival_peers.m_peer_blocks.size();
+    }
 
     /** SEQUENTIA: whether failed block pindex is failed only because the anchor
      *  watcher orphaned it, or an ancestor, after a parent-chain reorganization
