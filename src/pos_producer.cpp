@@ -2658,9 +2658,12 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
             }
             auto full = std::make_shared<CBlock>(*block);
             full->proof.solution = cert_header.proof.solution;
-            if (m_chainman.ProcessNewBlock(m_chainparams, full, /*force_processing=*/true, nullptr)) {
-                LogPrintf("PoS gossip: adopted certified block %s at height %d (body fetched after certificate)\n",
-                          hash.GetHex(), (int)full->block_height);
+            {
+                PosP2PBlockSenderScope sender_scope(ChainstateManager::PosRivalPeerTracker::PRODUCER_GOSSIP_SOURCE);
+                if (m_chainman.ProcessNewBlock(m_chainparams, full, /*force_processing=*/true, nullptr)) {
+                    LogPrintf("PoS gossip: adopted certified block %s at height %d (body fetched after certificate)\n",
+                              hash.GetHex(), (int)full->block_height);
+                }
             }
             return PosGossipAction::Ignore;
         }
@@ -3132,10 +3135,13 @@ bool PosProducer::TryConnectCertified()
     if (!body) return false;
     auto full = std::make_shared<CBlock>(*body);
     full->proof.solution = header.proof.solution;
-    if (m_chainman.ProcessNewBlock(m_chainparams, full, /*force_processing=*/true, nullptr)) {
-        LogPrintf("PoS gossip: adopted certified block %s at height %d from certificate gossip\n",
-                  hash.GetHex(), (int)full->block_height);
-        return true;
+    {
+        PosP2PBlockSenderScope sender_scope(ChainstateManager::PosRivalPeerTracker::PRODUCER_GOSSIP_SOURCE);
+        if (m_chainman.ProcessNewBlock(m_chainparams, full, /*force_processing=*/true, nullptr)) {
+            LogPrintf("PoS gossip: adopted certified block %s at height %d from certificate gossip\n",
+                      hash.GetHex(), (int)full->block_height);
+            return true;
+        }
     }
     return false;
 }

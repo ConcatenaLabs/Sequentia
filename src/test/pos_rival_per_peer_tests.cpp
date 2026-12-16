@@ -292,4 +292,298 @@ BOOST_AUTO_TEST_CASE(disconnect_cleans_tracking_without_leaking_to_local_slot)
     BOOST_CHECK_EQUAL(counter.invalid_count, 0);
 }
 
+BOOST_AUTO_TEST_CASE(block_mutated_with_disconnected_supplier_does_not_blame_announcer)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    const uint256 final_hash = ConnectActiveChain(1);
+
+    // Attacker peer 1 stores a mutated body T1 (bad merkle root -> BLOCK_MUTATED
+    // in ConnectBlock) extended by T2 -> T3, then disconnects.
+    const auto t1_valid = MakeBlock(fork_hash, /*valid=*/true);
+    CBlock t1_mut(*t1_valid);
+    CMutableTransaction cb(*t1_mut.vtx[0]);
+    cb.nVersion ^= 1;
+    t1_mut.vtx[0] = MakeTransactionRef(std::move(cb));
+    BOOST_REQUIRE_EQUAL(t1_mut.GetHash(), t1_valid->GetHash());
+
+    CBlockIndex* const t1 = StoreFromPeer(/*peer_id=*/1, t1_valid);
+    {
+        LOCK(::cs_main);
+        const FlatFilePos pos =
+            chainman.m_blockman.SaveBlockToDisk(t1_mut, t1->nHeight, chainman.ActiveChain(), Params(), nullptr);
+        BOOST_REQUIRE(!pos.IsNull());
+        t1->nFile = pos.nFile;
+        t1->nDataPos = pos.nPos;
+    }
+    CBlockIndex* const t2 = StoreFromPeer(/*peer_id=*/1, MakeBlock(t1->GetBlockHash(), /*valid=*/true));
+    CBlockIndex* const t3 = StoreFromPeer(/*peer_id=*/1, MakeBlock(t2->GetBlockHash(), /*valid=*/true));
+    WITH_LOCK(::cs_main, chainman.PosForgetPeer(/*peer_id=*/1));
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosGetBlockBodySupplier(t1)),
+                      ChainstateManager::PosRivalPeerTracker::DISCONNECTED_SOURCE);
+
+    // Honest peer 2 holds another stored rival branch, then announces T3.
+    const std::vector<CBlockIndex*> h_other =
+        BuildAndStoreBranch(/*peer_id=*/2, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/2, t3, /*from_requested_block=*/false));
+
+    const PosRivalVerdict verdict =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    BOOST_CHECK(verdict.certified == nullptr);
+
+    // T1's mutated body is discarded, while honest peer 2 is not blamed and
+    // keeps all of its other stored rival blocks.
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK_EQUAL(t1->nStatus & BLOCK_HAVE_DATA, 0U);
+        for (const CBlockIndex* h : h_other) {
+            BOOST_CHECK((h->nStatus & BLOCK_HAVE_DATA) != 0);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(disconnect_mid_pass_prunes_queued_branch_next_step)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    const uint256 final_hash = ConnectActiveChain(1);
+
+    // Peer 1 (walked first) has valid B1 followed by invalid F2 -> F3.
+    CBlockIndex* const b1 = StoreFromPeer(/*peer_id=*/1, MakeBlock(fork_hash, /*valid=*/true));
+    CBlockIndex* const f2 = StoreFromPeer(/*peer_id=*/1, MakeBlock(b1->GetBlockHash(), /*valid=*/false));
+    StoreFromPeer(/*peer_id=*/1, MakeBlock(f2->GetBlockHash(), /*valid=*/false));
+
+    // Honest peer 2 (walked second) has a valid 3-block rival branch.
+    const std::vector<CBlockIndex*> honest =
+        BuildAndStoreBranch(/*peer_id=*/2, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+
+    // Step mid-pass: Scan (1) -> LowerBase (2) -> init view (3) -> ConnectNext B1 (4).
+    g_pos_reconcile_steps_per_poll = 1;
+    InvalidCheckCounter counter;
+    RegisterValidationInterface(&counter);
+    for (int i = 0; i < 4; ++i) {
+        const PosRivalVerdict partial =
+            PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+        BOOST_CHECK(partial.certified == nullptr);
+    }
+    SyncWithValidationInterfaceQueue();
+    BOOST_CHECK_EQUAL(counter.invalid_count, 0);
+
+    // Peer 1 disconnects mid-walk before F2 is ever stepped.
+    WITH_LOCK(::cs_main, chainman.PosForgetPeer(/*peer_id=*/1));
+
+    g_pos_reconcile_steps_per_poll = 0;
+    const PosRivalVerdict verdict =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    SyncWithValidationInterfaceQueue();
+    UnregisterValidationInterface(&counter);
+
+    // Peer 1's remaining branch was dropped on the very next step without
+    // walking F2, and peer 2's branch validated immediately.
+    BOOST_CHECK_EQUAL(counter.invalid_count, 0);
+    BOOST_REQUIRE(verdict.certified != nullptr);
+    BOOST_CHECK_EQUAL(verdict.certified->GetBlockHash(), honest.back()->GetBlockHash());
+}
+
+BOOST_AUTO_TEST_CASE(unload_resets_rival_verifier_without_stale_deref)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    const uint256 final_hash = ConnectActiveChain(1);
+
+    const std::vector<CBlockIndex*> honest =
+        BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    const PosRivalVerdict verified =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    BOOST_REQUIRE(verified.certified != nullptr);
+    BOOST_CHECK_EQUAL(verified.certified->GetBlockHash(), honest.back()->GetBlockHash());
+
+    // Unloading destroys all CBlockIndex* objects; the next verifier call must
+    // drop cached m_verified / m_queue safely via the unload generation counter.
+    SyncWithValidationInterfaceQueue();
+    WITH_LOCK(::cs_main, chainman.Unload());
+
+    const PosRivalVerdict after_unload =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    BOOST_CHECK(after_unload.certified == nullptr);
+    BOOST_CHECK(!after_unload.rival_seen);
+}
+
+BOOST_AUTO_TEST_CASE(unload_mid_pass_drops_queue_without_stale_deref)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    const uint256 final_hash = ConnectActiveChain(1);
+
+    BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    BuildAndStoreBranch(/*peer_id=*/2, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+
+    // Populate m_queue and m_base mid-pass, then unload before the walk finishes.
+    g_pos_reconcile_steps_per_poll = 1;
+    const PosRivalVerdict step1 =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    BOOST_CHECK(step1.certified == nullptr);
+    BOOST_CHECK(step1.rival_seen);
+
+    SyncWithValidationInterfaceQueue();
+    WITH_LOCK(::cs_main, chainman.Unload());
+
+    g_pos_reconcile_steps_per_poll = 0;
+    const PosRivalVerdict after_unload =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    BOOST_CHECK(after_unload.certified == nullptr);
+    BOOST_CHECK(!after_unload.rival_seen);
+}
+
+BOOST_AUTO_TEST_CASE(max_blocks_total_enforced_with_shared_blocks)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    ConnectActiveChain(1);
+
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/4, /*max_total=*/6));
+
+    // Peer 1 stores 4 blocks S1..S4; peer 2 announces S4 so all 4 are shared.
+    const std::vector<CBlockIndex*> shared =
+        BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/4, /*valid_blocks=*/true);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/2, shared.back(), /*from_requested_block=*/false));
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 4U);
+
+    // Peer 2 adds 2 unique blocks U1..U2 on a rival branch -> total reaches cap 6.
+    // Peer 2 evicts 2 of its shared entries to stay at max_per_peer=4 while S1..S4 remain tracked via peer 1.
+    const std::vector<CBlockIndex*> p2_unique =
+        BuildAndStoreBranch(/*peer_id=*/2, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+
+    // Have peer 3 also announce S4 so S1..S4 are all shared between peer 1 and peer 3.
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/3, shared.back(), /*from_requested_block=*/false));
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+
+    // Now EVERY block attributed to peer 1 (S1..S4) is shared with peer 3.
+    // Peer 1 attempting to add new unique blocks MUST NOT push m_block_peers past max_total=6.
+    BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    BOOST_CHECK_LE(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+
+    // A brand-new peer 4 also cannot push m_block_peers past max_total=6.
+    BuildAndStoreBranch(/*peer_id=*/4, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    BOOST_CHECK_LE(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+
+    // Peer 2 HAS unique off-tip blocks once it switches to a new branch V1:
+    // evicting unique off-tip U1 shrinks m_block_peers so V1 fits within max_total=6.
+    CBlockIndex* const v1 = StoreFromPeer(/*peer_id=*/2, MakeBlock(fork_hash, /*valid=*/true));
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK_EQUAL(p2_unique.front()->nStatus & BLOCK_HAVE_DATA, 0U);
+        BOOST_CHECK((v1->nStatus & BLOCK_HAVE_DATA) != 0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(max_blocks_per_peer_prefers_off_tip_and_never_orphans_tip_branch)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    ConnectActiveChain(1);
+
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/4, /*max_total=*/16));
+
+    // Peer 1 stores T1 -> T2 first, then 2 off-tip blocks O1 -> O2, then switches
+    // its tip back to T2 and extends with T3 -> T4.
+    const std::vector<CBlockIndex*> t_prefix =
+        BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    const std::vector<CBlockIndex*> off_tip =
+        BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosPeerTrackedBlockCountForTesting(1)), 4U);
+
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/1, t_prefix.back(), /*from_requested_block=*/false));
+    CBlockIndex* const t3 = StoreFromPeer(/*peer_id=*/1, MakeBlock(t_prefix.back()->GetBlockHash(), /*valid=*/true));
+    CBlockIndex* const t4 = StoreFromPeer(/*peer_id=*/1, MakeBlock(t3->GetBlockHash(), /*valid=*/true));
+
+    // Eviction preferred off-tip O1, O2 (discarding their bodies) over older on-tip T1, T2.
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK_EQUAL(chainman.PosPeerTrackedBlockCountForTesting(1), 4U);
+        BOOST_CHECK_EQUAL(off_tip[0]->nStatus & BLOCK_HAVE_DATA, 0U);
+        BOOST_CHECK_EQUAL(off_tip[1]->nStatus & BLOCK_HAVE_DATA, 0U);
+        BOOST_CHECK((t_prefix[0]->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((t_prefix[1]->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((t3->nStatus & BLOCK_HAVE_DATA) != 0);
+        BOOST_CHECK((t4->nStatus & BLOCK_HAVE_DATA) != 0);
+    }
+
+    // Extending T4 with T5 when all 4 tracked blocks are on peer 1's current branch
+    // stops attributing excess blocks rather than silently evicting/orphaning T1.
+    StoreFromPeer(/*peer_id=*/1, MakeBlock(t4->GetBlockHash(), /*valid=*/true));
+    {
+        LOCK(::cs_main);
+        BOOST_CHECK_EQUAL(chainman.PosPeerTrackedBlockCountForTesting(1), 4U);
+        BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 4U);
+        chainman.PosForgetPeer(/*peer_id=*/1);
+        BOOST_CHECK_EQUAL(chainman.PosTrackedRivalBlocksForTesting(), 0U);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(non_local_gossip_scope_does_not_populate_local_blocks)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    ConnectActiveChain(1);
+
+    // Storing a block under PRODUCER_GOSSIP_SOURCE must not populate m_local_blocks.
+    const auto gossip_blk1 = MakeBlock(fork_hash, /*valid=*/true);
+    StoreFromPeer(ChainstateManager::PosRivalPeerTracker::PRODUCER_GOSSIP_SOURCE, gossip_blk1);
+    BOOST_CHECK(WITH_LOCK(::cs_main, return chainman.PosGetLocalRivalTip()) == nullptr);
+
+    // A locally submitted rival populates m_local_blocks.
+    const auto local_blk = MakeBlock(fork_hash, /*valid=*/true);
+    CBlockIndex* const local_idx = StoreFromPeer(ChainstateManager::PosRivalPeerTracker::LOCAL_SOURCE, local_blk);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosGetLocalRivalTip()), local_idx);
+
+    // Further fresh or duplicate AcceptBlock calls under PRODUCER_GOSSIP_SOURCE
+    // must never displace the local rival.
+    const auto gossip_blk2 = MakeBlock(fork_hash, /*valid=*/true);
+    StoreFromPeer(ChainstateManager::PosRivalPeerTracker::PRODUCER_GOSSIP_SOURCE, gossip_blk2);
+    StoreFromPeer(ChainstateManager::PosRivalPeerTracker::PRODUCER_GOSSIP_SOURCE, gossip_blk1);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosGetLocalRivalTip()), local_idx);
+}
+
+BOOST_AUTO_TEST_CASE(failed_supplier_pruned_from_later_queued_branch_in_same_pass)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1);
+    const uint256 final_hash = ConnectActiveChain(1);
+
+    // Peer 3 stores bad branch G1 -> G2 -> G3, then switches its tip to valid H1 -> H2 -> H3.
+    // G1..G3 stay attributed to peer 3 in m_block_peers, so failing peer 2 does not discard them.
+    const std::vector<CBlockIndex*> g_branch =
+        BuildAndStoreBranch(/*peer_id=*/3, fork_hash, /*len=*/3, /*valid_blocks=*/false);
+    const std::vector<CBlockIndex*> h_branch =
+        BuildAndStoreBranch(/*peer_id=*/3, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+
+    // Peer 2 supplies bad branch F1 -> F2 -> F3, peer 1 announces F3 (queued 1st),
+    // and peer 2 switches its own announced tip to G3 (queued 2nd).
+    const std::vector<CBlockIndex*> f_branch =
+        BuildAndStoreBranch(/*peer_id=*/2, fork_hash, /*len=*/3, /*valid_blocks=*/false);
+    {
+        LOCK(::cs_main);
+        chainman.PosNotePeerAnnouncement(/*peer_id=*/1, f_branch.back(), /*from_requested_block=*/false);
+        chainman.PosNotePeerAnnouncement(/*peer_id=*/2, g_branch.back(), /*from_requested_block=*/false);
+    }
+
+    InvalidCheckCounter counter;
+    RegisterValidationInterface(&counter);
+    const PosRivalVerdict verdict =
+        PosVerifyRivalBranches(chainman, /*final_height=*/2, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    SyncWithValidationInterfaceQueue();
+    UnregisterValidationInterface(&counter);
+
+    // Failing F1 marks supplier peer 2 in m_failed_sources, which must prune
+    // peer 2's later queued G3 entry even though G3 still has data on disk.
+    // Only F1 is walked (1 failure), never G1, and peer 3's H3 validates.
+    BOOST_CHECK_EQUAL(counter.invalid_count, 1);
+    BOOST_CHECK_EQUAL(counter.last_invalid, f_branch.front()->GetBlockHash());
+    BOOST_REQUIRE(verdict.certified != nullptr);
+    BOOST_CHECK_EQUAL(verdict.certified->GetBlockHash(), h_branch.back()->GetBlockHash());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

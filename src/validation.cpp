@@ -4982,22 +4982,62 @@ int64_t PosCurrentP2PBlockSender()
 }
 
 namespace {
+bool IsOnBranch(const CBlockIndex* tip, const CBlockIndex* block)
+{
+    return tip && block && tip->nHeight >= block->nHeight && tip->GetAncestor(block->nHeight) == block;
+}
+
 bool AddPeerRivalAttribution(ChainstateManager::PosRivalPeerTracker& tracker, int64_t peer_id, CBlockIndex* pindex,
                              CChainState* active_cs, std::vector<CBlockIndex*>& evicted_to_discard)
 {
     if (peer_id < 0 || !pindex || !pindex->pprev) return false;
-    auto& peers = tracker.m_block_peers[pindex];
-    if (!peers.insert(peer_id).second) return false;
+    auto existing_pq = tracker.m_peer_blocks.find(peer_id);
+    if (existing_pq != tracker.m_peer_blocks.end() && existing_pq->second.set.count(pindex)) return false;
 
-    auto& pq = tracker.m_peer_blocks[peer_id];
-    pq.set.insert(pindex);
-    pq.order.push_back(pindex);
+    const size_t max_per_peer = tracker.m_max_blocks_per_peer;
+    const size_t max_total = tracker.m_max_blocks_total;
+    if (max_per_peer == 0 || max_total == 0) return false;
 
-    auto evict_one_from = [&](int64_t evict_peer, ChainstateManager::PosRivalPeerTracker::PeerBlockQueue& q) {
-        while (q.head < q.order.size()) {
-            CBlockIndex* old_q = q.order[q.head++];
-            if (!q.set.erase(old_q)) continue;
+    const auto peer_tip_it = tracker.m_peer_tip.find(peer_id);
+    const CBlockIndex* const peer_tip = peer_tip_it != tracker.m_peer_tip.end() ? peer_tip_it->second : nullptr;
+
+    auto compact_queue = [](ChainstateManager::PosRivalPeerTracker::PeerBlockQueue& q) {
+        while (q.head < q.order.size() && !q.set.count(q.order[q.head])) {
+            ++q.head;
+        }
+        if (q.head > 1024 && q.head * 2 >= q.order.size()) {
+            q.order.erase(q.order.begin(), q.order.begin() + q.head);
+            q.head = 0;
+        } else if (q.order.size() > 1024 && q.order.size() > q.set.size() * 4) {
+            std::vector<CBlockIndex*> compacted;
+            compacted.reserve(q.set.size());
+            for (size_t i = q.head; i < q.order.size(); ++i) {
+                if (q.set.count(q.order[i])) compacted.push_back(q.order[i]);
+            }
+            q.order = std::move(compacted);
+            q.head = 0;
+        }
+    };
+
+    auto is_on_any_tip = [&](const CBlockIndex* q) {
+        for (const auto& [pid, tip] : tracker.m_peer_tip) {
+            if (IsOnBranch(tip, q)) return true;
+        }
+        return false;
+    };
+
+    auto evict_one_from = [&](int64_t evict_peer, ChainstateManager::PosRivalPeerTracker::PeerBlockQueue& q,
+                              bool require_unique) -> bool {
+        compact_queue(q);
+        for (size_t i = q.head; i < q.order.size(); ++i) {
+            CBlockIndex* old_q = q.order[i];
+            if (!q.set.count(old_q)) continue;
+            if (IsOnBranch(peer_tip, old_q)) continue;
             auto bp = tracker.m_block_peers.find(old_q);
+            if (require_unique && (bp == tracker.m_block_peers.end() || bp->second.size() != 1)) continue;
+
+            q.set.erase(old_q);
+            if (i == q.head) ++q.head;
             if (bp != tracker.m_block_peers.end()) {
                 bp->second.erase(evict_peer);
                 if (bp->second.empty()) {
@@ -5005,31 +5045,43 @@ bool AddPeerRivalAttribution(ChainstateManager::PosRivalPeerTracker& tracker, in
                     auto sup = tracker.m_body_supplier.find(old_q);
                     if (sup != tracker.m_body_supplier.end() && sup->second == evict_peer) {
                         tracker.m_body_supplier.erase(sup);
-                        if (active_cs && !active_cs->m_chain.Contains(old_q) &&
-                            !(old_q->nStatus & BLOCK_HAVE_UNDO) && (old_q->nStatus & BLOCK_HAVE_DATA)) {
-                            const auto tip_it = tracker.m_peer_tip.find(evict_peer);
-                            const CBlockIndex* ptip = tip_it != tracker.m_peer_tip.end() ? tip_it->second : nullptr;
-                            if (!ptip || ptip->nHeight < old_q->nHeight || ptip->GetAncestor(old_q->nHeight) != old_q) {
-                                evicted_to_discard.push_back(old_q);
-                            }
-                        }
+                    }
+                    if (active_cs && !active_cs->m_chain.Contains(old_q) &&
+                        !(old_q->nStatus & BLOCK_HAVE_UNDO) && (old_q->nStatus & BLOCK_HAVE_DATA) &&
+                        !tracker.m_local_blocks.count(old_q) && !is_on_any_tip(old_q)) {
+                        evicted_to_discard.push_back(old_q);
                     }
                 }
             }
-            break;
+            compact_queue(q);
+            return true;
         }
-        if (q.head > 1024 && q.head * 2 >= q.order.size()) {
-            q.order.erase(q.order.begin(), q.order.begin() + q.head);
-            q.head = 0;
-        }
+        return false;
     };
 
-    while (pq.set.size() > ChainstateManager::PosRivalPeerTracker::MAX_BLOCKS_PER_PEER) {
-        evict_one_from(peer_id, pq);
+    const bool is_new_unique = tracker.m_block_peers.find(pindex) == tracker.m_block_peers.end();
+    if (is_new_unique && tracker.m_block_peers.size() >= max_total) {
+        if (existing_pq == tracker.m_peer_blocks.end()) return false;
+        while (tracker.m_block_peers.size() >= max_total) {
+            if (!evict_one_from(peer_id, existing_pq->second, /*require_unique=*/true)) {
+                if (existing_pq->second.set.empty()) tracker.m_peer_blocks.erase(existing_pq);
+                return false;
+            }
+        }
     }
-    if (tracker.m_block_peers.size() > ChainstateManager::PosRivalPeerTracker::MAX_BLOCKS_TOTAL) {
-        evict_one_from(peer_id, pq);
+
+    if (existing_pq != tracker.m_peer_blocks.end()) {
+        while (existing_pq->second.set.size() >= max_per_peer) {
+            if (!evict_one_from(peer_id, existing_pq->second, /*require_unique=*/false)) {
+                return false;
+            }
+        }
     }
+
+    tracker.m_block_peers[pindex].insert(peer_id);
+    auto& pq = tracker.m_peer_blocks[peer_id];
+    pq.set.insert(pindex);
+    pq.order.push_back(pindex);
     return true;
 }
 } // namespace
@@ -5053,7 +5105,7 @@ void ChainstateManager::PosNotePeerAnnouncement(int64_t peer_id, CBlockIndex* pi
     std::vector<CBlockIndex*> evicted_to_discard;
     size_t walked = 0;
     for (CBlockIndex* w = pindex;
-         w && w->pprev && !cs.m_chain.Contains(w) && walked < PosRivalPeerTracker::MAX_BLOCKS_PER_PEER;
+         w && w->pprev && !cs.m_chain.Contains(w) && walked < m_pos_rival_peers.m_max_blocks_per_peer;
          w = w->pprev, ++walked) {
         if (w->nStatus & BLOCK_HAVE_DATA) {
             if (!AddPeerRivalAttribution(m_pos_rival_peers, peer_id, w, &cs, evicted_to_discard)) break;
@@ -5062,11 +5114,17 @@ void ChainstateManager::PosNotePeerAnnouncement(int64_t peer_id, CBlockIndex* pi
     if (!evicted_to_discard.empty()) cs.DiscardBlocksData(evicted_to_discard);
 }
 
-void ChainstateManager::PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested)
+void ChainstateManager::PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested, bool stored_by_peer)
 {
     AssertLockHeld(::cs_main);
     if (peer_id < 0 || !pindex || !pindex->pprev || (pindex->nStatus & BLOCK_FAILED_MASK)) return;
     PosNotePeerAnnouncement(peer_id, pindex, was_requested);
+    if (stored_by_peer) {
+        auto pq = m_pos_rival_peers.m_peer_blocks.find(peer_id);
+        if (pq != m_pos_rival_peers.m_peer_blocks.end() && pq->second.set.count(pindex)) {
+            m_pos_rival_peers.m_body_supplier.emplace(pindex, peer_id);
+        }
+    }
 }
 
 void ChainstateManager::PosNoteLocalAnnouncement(CBlockIndex* pindex)
@@ -5098,13 +5156,20 @@ void ChainstateManager::PosNoteBlockStored(CBlockIndex* pindex, int64_t source_i
     if (!pindex || !pindex->pprev) return;
     if (m_active_chainstate && ActiveChain().Contains(pindex)) return;
 
-    m_pos_rival_peers.m_body_supplier[pindex] = source_id;
     if (source_id >= 0) {
         CChainState* cs = m_active_chainstate ? &ActiveChainstate() : nullptr;
         std::vector<CBlockIndex*> evicted_to_discard;
-        AddPeerRivalAttribution(m_pos_rival_peers, source_id, pindex, cs, evicted_to_discard);
+        if (AddPeerRivalAttribution(m_pos_rival_peers, source_id, pindex, cs, evicted_to_discard)) {
+            m_pos_rival_peers.m_body_supplier[pindex] = source_id;
+        } else {
+            auto pq = m_pos_rival_peers.m_peer_blocks.find(source_id);
+            if (pq != m_pos_rival_peers.m_peer_blocks.end() && pq->second.set.count(pindex)) {
+                m_pos_rival_peers.m_body_supplier[pindex] = source_id;
+            }
+        }
         if (cs && !evicted_to_discard.empty()) cs->DiscardBlocksData(evicted_to_discard);
     } else if (source_id == PosRivalPeerTracker::LOCAL_SOURCE) {
+        m_pos_rival_peers.m_body_supplier[pindex] = source_id;
         PosNoteLocalAnnouncement(pindex);
     }
 }
@@ -5288,6 +5353,10 @@ std::vector<CBlockIndex*> ChainstateManager::PosDropFailedSourcesBlocks(
 //! again from each connected peer's current tip. cs_main is held for one step at
 //! a time. Runs in the watcher thread. It only proposes evidence; the release is
 //! decided in PosTryReconcileRelease.
+namespace {
+std::atomic<uint64_t> g_pos_rival_unload_gen{0};
+} // namespace
+
 class PosRivalVerifier
 {
     static constexpr int64_t RESCAN_SECONDS{5};
@@ -5333,6 +5402,7 @@ class PosRivalVerifier
     int64_t m_next_scan{0};
     bool m_rival_seen{false};
     std::string m_why;
+    uint64_t m_unload_gen{0};
 
     static int64_t SteadySeconds()
     {
@@ -5530,8 +5600,7 @@ class PosRivalVerifier
                 };
                 add_culpable(supplier);
                 for (int64_t ann : announcers) {
-                    if (state.GetResult() != BlockValidationResult::BLOCK_MUTATED ||
-                        supplier == ChainstateManager::PosRivalPeerTracker::DISCONNECTED_SOURCE || ann == supplier) {
+                    if (state.GetResult() != BlockValidationResult::BLOCK_MUTATED || ann == supplier) {
                         add_culpable(ann);
                     }
                 }
@@ -5574,6 +5643,11 @@ class PosRivalVerifier
     bool Step(ChainstateManager& chainman, int final_height, const uint256& final_hash, int required_height, PosRivalVerdict& out)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
+        const uint64_t unload_gen = g_pos_rival_unload_gen.load(std::memory_order_acquire);
+        if (m_unload_gen != unload_gen) {
+            Reset();
+            m_unload_gen = unload_gen;
+        }
         if (m_chainman != &chainman) {
             Reset();
             m_chainman = &chainman;
@@ -5605,8 +5679,21 @@ class PosRivalVerifier
             DropPass();
             m_active_tip = chainstate.m_chain.Tip();
         }
+        while (!m_queue.empty()) {
+            auto& anns = m_queue.front().announcers;
+            const bool had_p2p = std::any_of(anns.begin(), anns.end(), [](int64_t s) { return s >= 0; });
+            anns.erase(std::remove_if(anns.begin(), anns.end(), [&](int64_t s) {
+                return s >= 0 && !chainman.PosIsPeerTracked(s);
+            }), anns.end());
+            if (had_p2p && anns.empty()) {
+                NextBranch();
+                continue;
+            }
+            break;
+        }
         if (m_queue.empty()) {
             m_base.reset();
+            m_base_at = nullptr;
             const int64_t now = SteadySeconds();
             if (now < m_next_scan) return false;
             m_next_scan = now + RESCAN_SECONDS;
@@ -5661,6 +5748,7 @@ public:
         m_next_scan = 0;
         m_rival_seen = false;
         m_why.clear();
+        m_unload_gen = g_pos_rival_unload_gen.load(std::memory_order_acquire);
     }
 
     PosRivalVerdict Run(ChainstateManager& chainman, int final_height, const uint256& final_hash, int required_height, int64_t budget_ms)
@@ -9487,6 +9575,7 @@ void ChainstateManager::Unload()
     }
 
     m_pos_rival_peers.Clear();
+    g_pos_rival_unload_gen.fetch_add(1, std::memory_order_release);
     m_failed_blocks.clear();
     m_blockman.Unload();
     m_best_invalid = nullptr;
