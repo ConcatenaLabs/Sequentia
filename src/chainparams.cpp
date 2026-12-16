@@ -572,12 +572,10 @@ public:
                 throw std::runtime_error(strprintf("%s is a consensus rule of the Sequentia network and cannot be overridden; remove it from the configuration", flag));
             }
         }
-        for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
-                                 "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
-                                 "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck",
-                                 "-posgossipstaleonce"}) {
-            if (args.IsArgSet(flag)) {
-                throw std::runtime_error(strprintf("%s is a test-only fault injection and is refused on the Sequentia network", flag));
+        {
+            std::string fault_error;
+            if (!CheckPosFaultSwitches(args, strNetworkID, fault_error)) {
+                throw std::runtime_error(fault_error);
             }
         }
         // Parsed only on custom chains. Ignoring it here would leave an operator
@@ -1201,12 +1199,10 @@ public:
         }
         // Fault injection for the functional tests. On a real network it turns
         // the node into an attacker of the network it serves.
-        for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
-                                 "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
-                                 "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck",
-                                 "-posgossipstaleonce"}) {
-            if (args.IsArgSet(flag)) {
-                throw std::runtime_error(strprintf("%s is a test-only fault injection and is refused on the Sequentia testnet", flag));
+        {
+            std::string fault_error;
+            if (!CheckPosFaultSwitches(args, strNetworkID, fault_error)) {
+                throw std::runtime_error(fault_error);
             }
         }
         // Parsed only on custom chains. Ignoring it here would leave an operator
@@ -3057,6 +3053,22 @@ static_assert(std::has_virtual_destructor_v<CChainParams>,
 const CChainParams &Params() {
     assert(globalChainParams);
     return *globalChainParams;
+}
+
+bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, std::string& error)
+{
+    if (chain != CBaseChainParams::SEQUENTIA && chain != CBaseChainParams::TESTNET) return true;
+    const char* const net_label = (chain == CBaseChainParams::SEQUENTIA) ? "Sequentia network" : "Sequentia testnet";
+    for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
+                             "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
+                             "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck",
+                             "-posgossipstaleonce"}) {
+        if (args.IsArgSet(flag)) {
+            error = strprintf("%s is a test-only fault injection and is refused on the %s", flag, net_label);
+            return false;
+        }
+    }
+    return true;
 }
 
 std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, const std::string& chain)

@@ -201,6 +201,15 @@ protected:
 };
 
 /**
+ * Refuse test-only PoS fault-injection switches on the named Sequentia
+ * networks (`sequentia` and `test`), whether supplied on the command line, in
+ * the configuration file, or in `settings.json` (which `InitSettings` loads
+ * after `SelectParams`). Returns false with `error` populated when a refused
+ * switch is set.
+ */
+bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, std::string& error);
+
+/**
  * Creates and returns a std::unique_ptr<CChainParams> of the chosen chain.
  * @returns a CChainParams* of the chosen chain.
  * @throws a std::runtime_error if the chain is not supported.
