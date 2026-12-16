@@ -1764,4 +1764,29 @@ void ShowModalDialogAsynchronously(QDialog* dialog)
     dialog->show();
 }
 
+bool PrepareForShutdown()
+{
+    // A popup menu or a modal dialog runs an event loop of its own, and the code
+    // waiting on it would resume with the window, models and wallets torn down
+    // under it if shutdown started inside that loop. So the topmost one is closed,
+    // as a person closing its window would: a dialog then answers as it does for
+    // that (a message box with the answer of its escape button, so "Cancel" where
+    // there is one), and its caller returns, and may open another, which a later
+    // call closes. A message box with no way to be closed ignores the close and
+    // stays, and so does a progress dialog, whose operation runs to its end: the
+    // shutdown waits for them.
+    if (QWidget* popup = QApplication::activePopupWidget()) {
+        popup->close();
+        return false;
+    }
+    if (QWidget* modal = QApplication::activeModalWidget()) {
+        if (!qobject_cast<QProgressDialog*>(modal)) modal->close();
+        return false;
+    }
+    // Any other loop still running (a dialog that has just closed and whose exec()
+    // has not returned yet, or one that was never modal) has its caller still
+    // waiting on it.
+    return QThread::currentThread()->loopLevel() <= 1;
+}
+
 } // namespace GUIUtil

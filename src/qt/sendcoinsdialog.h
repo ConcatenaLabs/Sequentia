@@ -9,8 +9,12 @@
 
 #include <QDialog>
 #include <QMessageBox>
+#include <QPointer>
 #include <QString>
 #include <QTimer>
+
+#include <cstdint>
+#include <thread>
 
 class ClientModel;
 QT_BEGIN_NAMESPACE
@@ -77,7 +81,9 @@ Q_SIGNALS:
 private:
     Ui::SendCoinsDialog *ui;
     ClientModel *clientModel;
-    WalletModel *model;
+    //! Guarded: shutdown deletes the wallet's model while this tab, which
+    //! outlives it, can still have a timer or a handler due to run.
+    QPointer<WalletModel> model;
     std::unique_ptr<wallet::CCoinControl> m_coin_control;
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
     std::unique_ptr<wallet::BlindDetails> m_current_blind_details;
@@ -86,7 +92,7 @@ private:
     const PlatformStyle *platformStyle;
 
     // Copy PSBT to clipboard and offer to save it.
-    void presentPSBT(PartiallySignedTransaction& psbt);
+    Q_INVOKABLE void presentPSBT(PartiallySignedTransaction& psbt);
     // Process WalletModel::SendCoinsReturn and generate a pair consisting
     // of a message and message flags for use in Q_EMIT message().
     // Additional parameter msgArg can be used via .arg(msgArg).
@@ -130,8 +136,16 @@ private:
     QRadioButton* m_btc_fee_custom{nullptr};
     QSpinBox* m_btc_fee_spin{nullptr};
     int m_btc_fee_hint{0};          //!< the parent chain's estimate, in sat/vB
+    bool m_btc_fee_hint_inflight{false}; //!< an estimate is being asked for
+    uint64_t m_btc_fee_hint_gen{0}; //!< bumped on setModel to drop stale replies
+    uint64_t m_btc_fee_edit_gen{0}; //!< bumped on user edits to m_btc_fee_spin
+    QMetaObject::Connection m_btc_fee_hint_model_conn;
+    //! Asks for the estimate. Owned: joined before the wallet's model goes (and so
+    //! before the node does) and when this tab goes, never left running.
+    std::thread m_btc_fee_hint_thread;
+    void joinBtcFeeHint();
     void buildBtcFeeControls();
-    void refreshBtcFeeHint();
+    Q_INVOKABLE void refreshBtcFeeHint();
     int chosenBtcFeeRate() const;   //!< 0 = let the node use its own estimate
 
     /** vsize of the transaction as currently composed, 0 when it cannot be sized
@@ -144,6 +158,10 @@ private:
         assumed. Debounced: it runs coin selection. */
     void refreshTxSize();
 private Q_SLOTS:
+    //! The estimate's answer. The spin box is raised to it only while
+    //! Recommended is active and the user has not edited the spin box since
+    //! the question was asked: a Custom rate or a rate edited meanwhile stays.
+    void applyBtcFeeHint(int rate, bool estimated, quint64 edit_gen_at_request, quint64 gen);
     void sendButtonClicked(bool checked);
     void on_buttonChooseFee_clicked();
     void on_buttonMinimizeFee_clicked();

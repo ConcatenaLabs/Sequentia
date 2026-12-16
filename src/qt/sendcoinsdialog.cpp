@@ -44,12 +44,16 @@
 #include <fstream>
 #include <memory>
 
+#include <thread>
+
 #include <QDoubleValidator>
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QRadioButton>
 #include <QSpinBox>
 #include <QFrame>
@@ -70,6 +74,9 @@ static constexpr std::array confTargets{1, 2, 5, 10, 30, 60};
 //! before it goes. Not a limit -- there is none -- just the point past which an
 //! amount is far likelier to be a slip than an intention.
 static constexpr double HIGH_FEE_WARNING_VALUE = 30.0;
+//! How long the Bitcoin fee estimate may take before the panel gives up on it:
+//! it bounds how long a wallet's close, or a stop, waits for the question.
+static constexpr int BTC_FEE_HINT_DEADLINE_MS = 2000;
 int getConfTargetForIndex(int index) {
     if (index+1 > static_cast<int>(confTargets.size())) {
         return confTargets.back();
@@ -113,6 +120,7 @@ SendCoinsDialog::SendCoinsDialog(const PlatformStyle *_platformStyle, QWidget *p
     // ever -- which reads, on screen, as a "Total for this transaction" that
     // shows an em dash and refuses to be typed into even under Custom.
     m_size_timer = new QTimer(this);
+    m_size_timer->setObjectName("sizeTimer");
     m_size_timer->setSingleShot(true);
     m_size_timer->setInterval(400);
     connect(m_size_timer, &QTimer::timeout, this, &SendCoinsDialog::refreshTxSize);
@@ -223,7 +231,19 @@ void SendCoinsDialog::setClientModel(ClientModel *_clientModel)
 
 void SendCoinsDialog::setModel(WalletModel *_model)
 {
+    // Stop any fee-estimate worker for the previous model and invalidate any
+    // reply already queued from it before switching models.
+    disconnect(m_btc_fee_hint_model_conn);
+    joinBtcFeeHint();
+    ++m_btc_fee_hint_gen;
+    m_btc_fee_hint_inflight = false;
+
     this->model = _model;
+    // The fee estimate's thread uses the node: it is waited for before the
+    // wallet's model goes, which shutdown does before it shuts the node down.
+    if (_model) {
+        m_btc_fee_hint_model_conn = connect(_model, &QObject::destroyed, this, &SendCoinsDialog::joinBtcFeeHint);
+    }
 
     if(_model && _model->getOptionsModel())
     {
@@ -374,6 +394,7 @@ void SendCoinsDialog::setModel(WalletModel *_model)
 
 SendCoinsDialog::~SendCoinsDialog()
 {
+    joinBtcFeeHint();
     QSettings settings;
     settings.setValue("fFeeSectionMinimized", fFeeMinimized);
     settings.setValue("nFeeRadio", ui->groupFee->checkedId());
@@ -400,12 +421,15 @@ void SendCoinsDialog::buildBtcFeeControls()
     box->addWidget(title);
 
     m_btc_fee_recommended = new QRadioButton(tr("Recommended"), m_btc_fee_frame);
+    m_btc_fee_recommended->setObjectName("btcFeeRecommended");
     m_btc_fee_recommended->setChecked(true);
     box->addWidget(m_btc_fee_recommended);
 
     QHBoxLayout* row = new QHBoxLayout();
     m_btc_fee_custom = new QRadioButton(tr("Custom:"), m_btc_fee_frame);
+    m_btc_fee_custom->setObjectName("btcFeeCustom");
     m_btc_fee_spin = new QSpinBox(m_btc_fee_frame);
+    m_btc_fee_spin->setObjectName("btcFeeRate");
     m_btc_fee_spin->setRange(1, 5000);
     m_btc_fee_spin->setSuffix(tr(" sat/vB"));
     m_btc_fee_spin->setEnabled(false);
@@ -417,6 +441,9 @@ void SendCoinsDialog::buildBtcFeeControls()
     connect(m_btc_fee_custom, &QRadioButton::toggled, this, [this](bool on) {
         if (m_btc_fee_spin) m_btc_fee_spin->setEnabled(on);
     });
+    connect(m_btc_fee_spin, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+        ++m_btc_fee_edit_gen;
+    });
 
     const int idx = host->indexOf(ui->frameFee);
     if (idx >= 0) host->insertWidget(idx + 1, m_btc_fee_frame); else host->addWidget(m_btc_fee_frame);
@@ -425,26 +452,72 @@ void SendCoinsDialog::buildBtcFeeControls()
 
 void SendCoinsDialog::refreshBtcFeeHint()
 {
-    if (!model || !m_btc_fee_recommended) return;
-    int rate = 0;
-    bool estimated = false;
-    try {
-        UniValue r = model->node().executeRpc("getbtcfeerate", UniValue(UniValue::VARR),
-                                              "/wallet/" + model->getWalletName().toStdString());
-        if (r.isObject() && r.exists("sat_vb") && r["sat_vb"].isNum()) {
-            rate = (int)r["sat_vb"].get_int64();
-            estimated = r.exists("estimated") && r["estimated"].get_bool();
+    // Asking for the estimate asks the Bitcoin node, which can take as long as
+    // its RPC timeout when it is busy or gone: off the GUI thread, so the window
+    // never waits for it. The panel says nothing new until the answer arrives,
+    // and one question is asked at a time. The thread is this tab's own: it is
+    // joined when the wallet's model goes (shutdown deletes the models before
+    // it shuts the node down) and when the tab goes, and its question gives up
+    // after BTC_FEE_HINT_DEADLINE_MS, so that a join waits that long at most.
+    // It answers through the tab's own event queue, never through anything
+    // that can outlive the tab.
+    if (!model || !m_btc_fee_recommended || m_btc_fee_hint_inflight) return;
+    joinBtcFeeHint(); // the previous question's thread, which has answered
+    m_btc_fee_hint_inflight = true;
+    const uint64_t gen = m_btc_fee_hint_gen;
+    const uint64_t edit_gen_at_request = m_btc_fee_edit_gen;
+    interfaces::Node* node = &model->node();
+    const std::string uri = "/wallet/" + model->getWalletName().toStdString();
+    SendCoinsDialog* dialog = this;
+    m_btc_fee_hint_thread = std::thread([dialog, node, uri, edit_gen_at_request, gen]() {
+        int rate = 0;
+        bool estimated = false;
+        try {
+            UniValue params(UniValue::VARR);
+            params.push_back(6);
+            params.push_back(BTC_FEE_HINT_DEADLINE_MS);
+            UniValue r = node->executeRpc("getbtcfeerate", params, uri);
+            if (r.isObject() && r.exists("sat_vb") && r["sat_vb"].isNum()) {
+                rate = (int)r["sat_vb"].get_int64();
+                estimated = r.exists("estimated") && r["estimated"].get_bool();
+            }
+        } catch (...) {
+            // Leave the label generic: an unreachable parent is reported by the send
+            // itself, and a fee panel is not the place to explain it.
         }
-    } catch (...) {
-        // Leave the label generic: an unreachable parent is reported by the send
-        // itself, and a fee panel is not the place to explain it.
-    }
+        // Queued to the tab, which outlives this thread (it joins it); if the tab
+        // goes before the answer is applied, the answer goes with it.
+        QMetaObject::invokeMethod(dialog, "applyBtcFeeHint", Qt::QueuedConnection,
+            Q_ARG(int, rate), Q_ARG(bool, estimated),
+            Q_ARG(quint64, static_cast<quint64>(edit_gen_at_request)),
+            Q_ARG(quint64, static_cast<quint64>(gen)));
+    });
+}
+
+void SendCoinsDialog::joinBtcFeeHint()
+{
+    if (m_btc_fee_hint_thread.joinable()) m_btc_fee_hint_thread.join();
+}
+
+void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated, quint64 edit_gen_at_request, quint64 gen)
+{
+    if (gen != m_btc_fee_hint_gen || !model) return;
+    m_btc_fee_hint_inflight = false;
     m_btc_fee_hint = rate;
-    if (rate > 0) {
+    if (rate > 0 && m_btc_fee_recommended) {
         m_btc_fee_recommended->setText(estimated
             ? tr("Recommended: %1 sat/vB (the Bitcoin node's estimate)").arg(rate)
-            : tr("Recommended: %1 sat/vB (minimum; Bitcoin gave no estimate)").arg(rate));
-        if (m_btc_fee_spin && m_btc_fee_spin->value() < rate) m_btc_fee_spin->setValue(rate);
+            : tr("Recommended: %1 sat/vB (minimum; no Bitcoin estimate)").arg(rate));
+        // Raised to the estimate only while Recommended is active and the user
+        // has not edited the spin box since the question was asked: a Custom
+        // rate (even at 1 sat/vB) or a rate edited meanwhile stays.
+        const bool custom_selected = m_btc_fee_custom && m_btc_fee_custom->isChecked();
+        if (!custom_selected && m_btc_fee_spin && m_btc_fee_edit_gen == edit_gen_at_request && m_btc_fee_spin->value() < rate) {
+            const QSignalBlocker blocker(m_btc_fee_spin);
+            m_btc_fee_spin->setValue(rate);
+        }
+    } else if (m_btc_fee_recommended) {
+        m_btc_fee_recommended->setText(tr("Recommended"));
     }
 }
 
@@ -505,11 +578,12 @@ bool SendCoinsDialog::trySendParentBtc()
     // it: same selection, same fee math, nothing signed or spent. A fee the
     // user never saw is a fee they never agreed to.
     QString fee_line;
+    const int chosen_rate = chosenBtcFeeRate();
+    int64_t confirmed_rate = chosen_rate > 0 ? chosen_rate : 0;
     {
         UniValue est_params(UniValue::VARR);
         est_params.push_back(destinations);
         est_params.push_back(UniValue(UniValue::VNULL)); // amounts ride with the destinations
-        const int chosen_rate = chosenBtcFeeRate();
         if (chosen_rate > 0) est_params.push_back(UniValue(chosen_rate));
         else est_params.push_back(UniValue(UniValue::VNULL));
         est_params.push_back(UniValue(subtract_fee));
@@ -517,11 +591,19 @@ bool SendCoinsDialog::trySendParentBtc()
         const std::string uri_est = "/wallet/" + model->getWalletName().toStdString();
         try {
             UniValue est = model->node().executeRpc("sendbtctoaddress", est_params, uri_est);
+            if (confirmed_rate <= 0 && est.isObject() && est.exists("fee_rate") && est["fee_rate"].isNum()) {
+                const int64_t est_rate = est["fee_rate"].get_int64();
+                if (est_rate > 0) confirmed_rate = est_rate;
+            }
             if (est.isObject() && est.exists("fee")) {
                 const QString fee_btc = QString::fromStdString(est["fee"].getValStr());
                 const QString rate = est.exists("fee_rate") ? QString::fromStdString(est["fee_rate"].getValStr()) : QString();
                 fee_line = tr("Network fee: %1 %2").arg(fee_btc, GUIUtil::parentBtcTicker());
-                if (!rate.isEmpty()) fee_line += QStringLiteral(" ") + tr("(%1 sat/vB, the parent chain's estimate)").arg(rate);
+                if (!rate.isEmpty()) {
+                    fee_line += QStringLiteral(" ") + (chosen_rate > 0
+                        ? tr("(%1 sat/vB, your custom rate)").arg(rate)
+                        : tr("(%1 sat/vB, the parent chain's estimate)").arg(rate));
+                }
             }
         } catch (const UniValue& e) {
             // The estimate failing IS the answer to show; the real send would fail the same way.
@@ -546,13 +628,16 @@ bool SendCoinsDialog::trySendParentBtc()
         + QStringLiteral("</span>");
     auto confirmationDialog = new SendConfirmationDialog(tr("Confirm Bitcoin Send"), question, QString(), QString(), SEND_CONFIRM_DELAY, true, false, this);
     confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
+    const QPointer<SendCoinsDialog> self(this);
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    if (!self || !model) return true;
     if (retval != QMessageBox::Yes) return true;
 
     UniValue params(UniValue::VARR);
     params.push_back(destinations);
     params.push_back(UniValue(UniValue::VNULL)); // amounts ride with the destinations
-    params.push_back(UniValue(UniValue::VNULL)); // fee_rate: the parent chain's own estimate
+    if (confirmed_rate > 0) params.push_back(UniValue(confirmed_rate));
+    else params.push_back(UniValue(UniValue::VNULL));
     params.push_back(UniValue(subtract_fee));
     const std::string uri = "/wallet/" + model->getWalletName().toStdString();
     try {
@@ -564,6 +649,7 @@ bool SendCoinsDialog::trySendParentBtc()
             tr("Broadcast on the parent chain.") + QStringLiteral("<br><br>")
             + tr("Transaction id: %1").arg(QStringLiteral("<span style='font-family:monospace;'>") + txid.toHtmlEscaped() + QStringLiteral("</span>"))
             + (fee.isEmpty() ? QString() : QStringLiteral("<br>") + tr("Fee: %1 %2").arg(fee, GUIUtil::parentBtcTicker())));
+        if (!self) return true;
         m_coin_control->UnSelectAll();
         accept();
         coinControlUpdateLabels();
@@ -604,7 +690,15 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
     }
 
     fNewRecipientAllowed = false;
+    // A locked wallet asks for its passphrase in a dialog with an event loop of
+    // its own. Should this dialog or its wallet model be deleted while that
+    // loop runs, neither may be touched afterwards.
+    const QPointer<SendCoinsDialog> self(this);
+    const QPointer<WalletModel> wm(model);
     WalletModel::UnlockContext ctx(model->requestUnlock());
+    if (!self || !wm || !model) {
+        return false;
+    }
     if(!ctx.isValid())
     {
         // Unlock wallet was cancelled
@@ -837,8 +931,12 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
     msgBox.setInformativeText("The PSBT has been copied to the clipboard. You can also save it.");
     msgBox.setStandardButtons(QMessageBox::Save | QMessageBox::Discard);
     msgBox.setDefaultButton(QMessageBox::Discard);
-    switch (msgBox.exec()) {
+    const QPointer<SendCoinsDialog> self(this);
+    const int choice = msgBox.exec();
+    if (!self || !model) return;
+    switch (choice) {
     case QMessageBox::Save: {
+        if (!model->getOptionsModel() || !m_current_transaction) return;
         int bitcoin_unit = model->getOptionsModel()->getDisplayUnit();
         QString selectedFilter;
         QString fileNameSuggestion = "";
@@ -857,7 +955,7 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
             tr("Save Transaction Data"), fileNameSuggestion,
             //: Expanded name of the binary PSBT file format. See: BIP 174.
             tr("Partially Signed Transaction (Binary)") + QLatin1String(" (*.psbt)"), &selectedFilter);
-        if (filename.isEmpty()) {
+        if (!self || filename.isEmpty()) {
             return;
         }
         std::ofstream out{filename.toLocal8Bit().data(), std::ofstream::out | std::ofstream::binary};
@@ -869,7 +967,8 @@ void SendCoinsDialog::presentPSBT(PartiallySignedTransaction& psbtx)
     case QMessageBox::Discard:
         break;
     default:
-        assert(false);
+        // Closed without a choice: nothing more to do.
+        break;
     } // msgBox.exec()
 }
 
@@ -912,8 +1011,10 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     // picker, amount, address — treated it exactly like any asset.
     if (trySendParentBtc()) return;
 
+    const QPointer<SendCoinsDialog> self(this);
     QString question_string, informative_text, detailed_text;
     if (!PrepareSendText(question_string, informative_text, detailed_text)) return;
+    if (!self || !model) return;
     assert(m_current_transaction);
     assert(!g_con_elementsmode || m_current_blind_details);
 
@@ -924,6 +1025,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
     // TODO: Replace QDialog::exec() with safer QDialog::show().
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    if (!self || !model) return;
 
     if(retval != QMessageBox::Yes && retval != QMessageBox::Save)
     {
@@ -944,6 +1046,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
 
         // Copy PSBT to clipboard and offer to save
         presentPSBT(psbtx);
+        if (!self || !model) return;
     } else {
         // "Send" clicked
         assert(!model->wallet().privateKeysDisabled() || model->wallet().hasExternalSigner());
@@ -958,6 +1061,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
             assert(!complete);
             assert(err == TransactionError::OK);
             send_failure = !signWithExternalSigner(psbtx, mtx, complete);
+            if (!self || !model) return;
             // Don't broadcast when user rejects it on the device or there's a failure:
             broadcast = complete && !send_failure;
             if (!send_failure) {
@@ -969,6 +1073,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
                     m_current_transaction->setWtx(tx);
                 } else {
                     presentPSBT(psbtx);
+                    if (!self || !model) return;
                 }
             }
         }
@@ -1065,10 +1170,13 @@ SendCoinsEntry *SendCoinsDialog::addEntry()
     entry->clear();
     entry->setFocus();
     ui->scrollAreaWidgetContents->resize(ui->scrollAreaWidgetContents->sizeHint());
-    qApp->processEvents();
-    QScrollBar* bar = ui->scrollArea->verticalScrollBar();
-    if(bar)
-        bar->setSliderPosition(bar->maximum());
+    // Scroll to the new row once the layout has taken it in. From the event
+    // loop rather than by processing events here: whatever those events do
+    // (a shutdown, a wallet unload) would have to be survived by the rest of
+    // this function and by every caller.
+    QTimer::singleShot(0, this, [this] {
+        if (QScrollBar* bar = ui->scrollArea->verticalScrollBar()) bar->setSliderPosition(bar->maximum());
+    });
 
     updateTabsAndLabels();
     return entry;
@@ -1182,6 +1290,8 @@ void SendCoinsDialog::setBalance(const interfaces::WalletBalances& balances)
 
 void SendCoinsDialog::updateDisplayUnit()
 {
+    // Connected to the options model, which outlives the wallet's model.
+    if (!model) return;
     setBalance(model->wallet().getBalances());
     ui->customFee->setDisplayUnit(model->getOptionsModel()->getDisplayUnit());
     updateSmartFeeLabel();
@@ -1259,6 +1369,7 @@ void SendCoinsDialog::on_buttonMinimizeFee_clicked()
 
 void SendCoinsDialog::useAvailableBalance(SendCoinsEntry* entry)
 {
+    if (!model) return;
     // Include watch-only for wallets without private key
     m_coin_control->fAllowWatchOnly = model->wallet().privateKeysDisabled() && !model->wallet().hasExternalSigner();
 
@@ -1379,6 +1490,7 @@ void SendCoinsDialog::updateFeeMinimizedLabel()
 
 void SendCoinsDialog::updateCoinControlState()
 {
+    if (!model) return;
     if (ui->radioCustomFee->isChecked()) {
         m_coin_control->m_feerate = CFeeRate(ui->customFee->value());
     } else {

@@ -93,7 +93,7 @@ The chapters build from design through operation to review:
 | [`04-proof-of-stake.md`](04-proof-of-stake.md) | The full consensus: stake registry, VRF sortition and leader election, committee certification with BLS aggregation (including the public fixed-size committee), liveness (escaping-stall), fork choice and the finality gate, checkpoints, and the production layer. |
 | [`05-operating-sequentia.md`](05-operating-sequentia.md) | The operator and wallet manual: joining the public testnet, configuration, the fee market and price server, anchoring, running a producer, the stake lifecycle, monitoring, and the bundled tooling. |
 | [`06-tokenomics-and-launch.md`](06-tokenomics-and-launch.md) | Sequence token (SEQ) supply and distribution, the genesis-seeded bootstrap, the bundled chains, and what is a governance decision versus fixed in code. |
-| [`07-security-and-audit.md`](07-security-and-audit.md) | The security model, the audits and their resolved findings, features beyond the implemented scope, and implementation status. |
+| [`07-security-and-audit.md`](07-security-and-audit.md) | The security model, the internal reviews and their resolved findings, features beyond the implemented scope, and implementation status. |
 
 The directory-level [`README.md`](README.md) indexes everything else here:
 runbooks, design documents (with per-document status), and the historical

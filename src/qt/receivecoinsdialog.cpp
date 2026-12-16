@@ -63,12 +63,6 @@ ReceiveCoinsDialog::ReceiveCoinsDialog(const PlatformStyle *_platformStyle, QWid
     }
 
     // context menu
-    contextMenu = new QMenu(this);
-    contextMenu->addAction(tr("&Copy address"), this, &ReceiveCoinsDialog::copyAddress);
-    copyLabelAction = contextMenu->addAction(tr("Copy &label"), this, &ReceiveCoinsDialog::copyLabel);
-    contextMenu->addAction(tr("&Edit label"), this, &ReceiveCoinsDialog::editLabel);
-    copyMessageAction = contextMenu->addAction(tr("Copy &message"), this, &ReceiveCoinsDialog::copyMessage);
-    copyAmountAction = contextMenu->addAction(tr("Copy &amount"), this, &ReceiveCoinsDialog::copyAmount);
     connect(ui->recentRequestsView, &QWidget::customContextMenuRequested, this, &ReceiveCoinsDialog::showMenu);
 
     connect(ui->clearButton, &QPushButton::clicked, this, &ReceiveCoinsDialog::clear);
@@ -137,8 +131,8 @@ void ReceiveCoinsDialog::setModel(WalletModel *_model)
         ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
 
         // Enable/disable the receive button if the wallet is now able/unable to give out new addresses.
-        connect(model, &WalletModel::canGetAddressesChanged, [this] {
-            ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
+        connect(model, &WalletModel::canGetAddressesChanged, this, [this] {
+            if (model) ui->receiveButton->setEnabled(model->wallet().canGetAddresses());
         });
     }
 }
@@ -209,16 +203,26 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
         model->getRecentRequestsTableModel()->addNewRequest(info);
         break;
     }
-    case AddressTableModel::EditStatus::WALLET_UNLOCK_FAILURE:
-        QMessageBox::critical(this, windowTitle(),
+    case AddressTableModel::EditStatus::WALLET_UNLOCK_FAILURE: {
+        const QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Critical, windowTitle(),
             tr("Could not unlock wallet."),
-            QMessageBox::Ok, QMessageBox::Ok);
+            QMessageBox::Ok, this);
+        box->setDefaultButton(QMessageBox::Ok);
+        box->exec();
+        delete box;
+        if (!self) return;
         break;
-    case AddressTableModel::EditStatus::KEY_GENERATION_FAILURE:
-        QMessageBox::critical(this, windowTitle(),
+    }
+    case AddressTableModel::EditStatus::KEY_GENERATION_FAILURE: {
+        const QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Critical, windowTitle(),
             tr("Could not generate new %1 address").arg(QString::fromStdString(FormatOutputType(address_type))),
-            QMessageBox::Ok, QMessageBox::Ok);
+            QMessageBox::Ok, this);
+        box->setDefaultButton(QMessageBox::Ok);
+        box->exec();
+        delete box;
+        if (!self) return;
         break;
+    }
     // These aren't valid return values for our action
     case AddressTableModel::EditStatus::INVALID_ADDRESS:
     case AddressTableModel::EditStatus::DUPLICATE_ADDRESS:
@@ -233,6 +237,7 @@ void ReceiveCoinsDialog::on_recentRequestsView_doubleClicked(const QModelIndex &
     // A double click on the label edits it in place (the view opens the editor
     // itself); opening the request popup on top of that would fight the editor.
     if (index.column() == RecentRequestsTableModel::Label) return;
+    if (!model || !model->getRecentRequestsTableModel()) return;
     const RecentRequestsTableModel *submodel = model->getRecentRequestsTableModel();
     ReceiveRequestDialog *dialog = new ReceiveRequestDialog(this);
     dialog->setModel(model);
@@ -287,6 +292,9 @@ QModelIndex ReceiveCoinsDialog::selectedRow()
 // copy column of selected row to clipboard
 void ReceiveCoinsDialog::copyColumnToClipboard(int column)
 {
+    if (!model || !model->getRecentRequestsTableModel()) {
+        return;
+    }
     QModelIndex firstIndex = selectedRow();
     if (!firstIndex.isValid()) {
         return;
@@ -298,23 +306,50 @@ void ReceiveCoinsDialog::copyColumnToClipboard(int column)
 void ReceiveCoinsDialog::showMenu(const QPoint &point)
 {
     const QModelIndex sel = selectedRow();
-    if (!sel.isValid()) {
+    if (!sel.isValid() || !model) {
         return;
     }
 
-    // disable context menu actions when appropriate
     const RecentRequestsTableModel* const submodel = model->getRecentRequestsTableModel();
+    if (!submodel) {
+        return;
+    }
     const RecentRequestEntry& req = submodel->entry(sel.row());
-    copyLabelAction->setDisabled(req.recipient.label.isEmpty());
-    copyMessageAction->setDisabled(req.recipient.message.isEmpty());
-    copyAmountAction->setDisabled(req.recipient.amount == 0);
+    const QString address = req.recipient.address;
+    const QString label = req.recipient.label;
+    const QString message = req.recipient.message;
+    const CAmount amount = req.recipient.amount;
+    const QString amount_text = (amount != 0 && model->getOptionsModel())
+        ? BitcoinUnits::format(model->getOptionsModel()->getDisplayUnit(), amount, false, BitcoinUnits::SeparatorStyle::NEVER)
+        : QString();
 
-    contextMenu->exec(QCursor::pos());
+    // A popup menu is not modal, so a wallet unload or shutdown arriving while
+    // it is open can delete this dialog and its model: keep copies of the texts,
+    // belong to no widget of the dialog, and run no nested event loop.
+    auto* menu = new QMenu;
+    menu->setObjectName(QStringLiteral("receiveContextMenu"));
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    connect(this, &QObject::destroyed, menu, &QWidget::close);
+    menu->addAction(tr("&Copy address"), [address] { GUIUtil::setClipboard(address); });
+    QAction* copy_label = menu->addAction(tr("Copy &label"), [label] { GUIUtil::setClipboard(label); });
+    copy_label->setDisabled(label.isEmpty());
+    menu->addAction(tr("&Edit label"), [self = QPointer<ReceiveCoinsDialog>(this)] {
+        if (self) self->editLabel();
+    });
+    QAction* copy_message = menu->addAction(tr("Copy &message"), [message] { GUIUtil::setClipboard(message); });
+    copy_message->setDisabled(message.isEmpty());
+    QAction* copy_amount = menu->addAction(tr("Copy &amount"), [amount_text] { GUIUtil::setClipboard(amount_text); });
+    copy_amount->setDisabled(amount_text.isEmpty());
+
+    menu->popup(QCursor::pos());
 }
 
 // context menu action: copy address
 void ReceiveCoinsDialog::copyAddress()
 {
+    if (!model || !model->getRecentRequestsTableModel()) {
+        return;
+    }
     const QModelIndex sel = selectedRow();
     if (!sel.isValid()) {
         return;
@@ -334,6 +369,7 @@ void ReceiveCoinsDialog::copyLabel()
 // context menu action: copy message
 void ReceiveCoinsDialog::copyMessage()
 {
+    if (!model || !model->getRecentRequestsTableModel()) return;
     const QModelIndex sel = selectedRow();
     if (!sel.isValid()) return;
     GUIUtil::setClipboard(model->getRecentRequestsTableModel()->entry(sel.row()).recipient.message);
@@ -342,6 +378,7 @@ void ReceiveCoinsDialog::copyMessage()
 // context menu action: copy amount
 void ReceiveCoinsDialog::copyAmount()
 {
+    if (!model || !model->getRecentRequestsTableModel() || !model->getOptionsModel()) return;
     const QModelIndex sel = selectedRow();
     if (!sel.isValid()) return;
     const CAmount amount = model->getRecentRequestsTableModel()->entry(sel.row()).recipient.amount;
@@ -351,6 +388,7 @@ void ReceiveCoinsDialog::copyAmount()
 // context menu action: edit the label in place
 void ReceiveCoinsDialog::editLabel()
 {
+    if (!model || !model->getRecentRequestsTableModel()) return;
     const QModelIndex sel = selectedRow();
     if (!sel.isValid()) return;
     const QModelIndex idx = model->getRecentRequestsTableModel()->index(sel.row(), RecentRequestsTableModel::Label);

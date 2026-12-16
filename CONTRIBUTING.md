@@ -120,3 +120,9 @@ is ever carried onto another chain, and is empty by default everywhere else.
 
 Do not add entries to it. A second accident is a reason to fix the process that
 caused the first, not to run this again.
+
+### Copyright
+
+By contributing to this repository, you agree to license your work under the MIT
+license unless specified otherwise in `contrib/debian/copyright` or at the top of
+the file itself.

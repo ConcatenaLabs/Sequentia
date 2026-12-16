@@ -17,6 +17,7 @@
 
 #include <QMessageBox>
 #include <QMutex>
+#include <QPointer>
 #include <QProgressDialog>
 #include <QThread>
 #include <QTimer>
@@ -46,13 +47,13 @@ class WalletController : public QObject
 {
     Q_OBJECT
 
-    void removeAndDeleteWallet(WalletModel* wallet_model);
+    Q_INVOKABLE void removeAndDeleteWallet(WalletModel* wallet_model);
 
 public:
     WalletController(ClientModel& client_model, const PlatformStyle* platform_style, QObject* parent);
     ~WalletController();
 
-    WalletModel* getOrCreateWallet(std::unique_ptr<interfaces::Wallet> wallet);
+    QPointer<WalletModel> getOrCreateWallet(std::unique_ptr<interfaces::Wallet> wallet);
 
     //! Returns all wallet names in the wallet dir mapped to whether the wallet
     //! is loaded.
@@ -100,7 +101,7 @@ protected:
 
     WalletController* const m_wallet_controller;
     QWidget* const m_parent_widget;
-    WalletModel* m_wallet_model{nullptr};
+    QPointer<WalletModel> m_wallet_model;
     bilingual_str m_error_message;
     std::vector<bilingual_str> m_warning_message;
 };
