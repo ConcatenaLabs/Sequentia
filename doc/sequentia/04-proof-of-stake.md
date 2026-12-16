@@ -1188,11 +1188,15 @@ together. Three things keep that origin common:
 
 A second block from a leader that already has one in the collection is
 equivocation, unless it arrives once the collection has run out (within half a
-round, for clock skew): then it starts the next collection. Tested in
+round, for clock skew) or the Bitcoin daemon confirms that the prior block's
+anchor left Bitcoin's best chain (as when a member restarted the height after
+below-quorum assembly found its anchor replaced): then it starts the next
+collection, while a late copy whose own anchor has already left Bitcoin's best
+chain is ignored without excluding its leader. Tested in
 `feature_pos_gossip_restart.py`, `feature_pos_gossip_anchor_reorg.py` (every
 proposal left aside), `feature_pos_gossip_anchor_split.py` (members with
-different views of Bitcoin, at the harness's and the testnet's round length)
-and `feature_pos_gossip_backdated_stamp.py`.
+different views of Bitcoin, at the harness's and the testnet's round length),
+`feature_pos_gossip_backdated_stamp.py` and `feature_pos_staggered_reset.py`.
 
 ### The share-lock
 
@@ -1222,11 +1226,15 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
   X then, whatever Bitcoin does next. A block on the fork, or on any chain that
   still holds the replaced anchor, stays refused, with no timer: were Bitcoin to
   return, it and X would both be valid on one history. The first test reads
-  only the new block's ancestry, so it needs no header the member's daemon may
+  only the candidate's ancestry, so it needs no header the member's daemon may
   never have received; the second reads the replaced anchor's ancestry, so
   while the member's daemon lacks that header a block anchored lower stays
-  refused, however far Bitcoin's chain grows. The member signs again on
-  Bitcoin's new branch once that branch reaches the replaced anchor's height,
+  refused, however far Bitcoin's chain grows. Each ancestry read verifies every
+  `previousblockhash` header link down to the queried height before caching the
+  walk (falling back to a parent-by-parent header walk if Bitcoin reorganizes
+  mid-batch), so a transient tip flip can never record a non-ancestor
+  (`feature_pos_ancestry_verified_links.py`). The member signs again on
+  Bitcoin's active branch once that branch reaches the replaced anchor's height,
   by the first test;
 - Bitcoin returns to it later: X binds again, so the next rival waits for a new
   query and a new round. An escape counts only while the anchor stood unbroken

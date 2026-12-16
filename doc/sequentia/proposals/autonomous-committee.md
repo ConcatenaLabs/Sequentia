@@ -227,12 +227,17 @@ the block. Competing assemblies share the block hash and duplicates are
 dropped. A leader that proposes and then withholds or crashes is covered by
 whichever node completes the quorum first. A node collects shares only for the
 block it signed, so only a node that signed a block can assemble it, at quorum
-or, once its round has ended, below it.
+or, once its round has ended and a full round has passed since its signature,
+below it.
 
 **Exhaustion.** If the round index runs past the last candidate, collection
 restarts and the node re-arms its own proposal. A node whose block, assembled
-below quorum, is refused because Bitcoin replaced its anchor during the round
-does the same at once, without waiting for the collection to run out.
+below quorum after that full-round wait, is refused because Bitcoin replaced
+its anchor meanwhile restarts the collection without waiting for it to run
+out; a peer that receives the leader's re-proposal while still in the old
+collection checks the prior proposal's anchor against the Bitcoin daemon and,
+once confirmed off Bitcoin's best chain, restarts the collection instead of
+treating the re-proposal as equivocation.
 
 ## 4. P2P messages
 
