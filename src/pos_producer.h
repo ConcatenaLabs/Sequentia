@@ -270,6 +270,10 @@ private:
     //! first block seen from a given leader wins, so an equivocating leader's
     //! later blocks are dropped. m_gossip_mutex held.
     void RecordCandidate(const std::shared_ptr<const CBlock>& block, const CPubKey& leader, const uint256& leader_beta, int height);
+    //! Remove `leader` from m_candidates, keeping its schedule origin in
+    //! m_empty_origin_ms if the collection now has no candidates left so the
+    //! collection still runs out and restarts. m_gossip_mutex held.
+    void DropCandidate(const CPubKey& leader);
 
 public:
     //! Make `block` a round candidate without the checks OnProposal applies, so
@@ -425,6 +429,7 @@ private:
     uint64_t m_collection_seq{0};                      //!< monotonic counter across collection resets/restarts
     int m_round_height{0};                             //!< height we are running rounds for
     std::map<CPubKey, RoundCandidate> m_candidates;    //!< leader -> its validated proposal this round
+    std::optional<int64_t> m_empty_origin_ms;          //!< collection origin kept when its last candidate is dropped
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
     //! Leaders whose proposal this height could not be validated YET because
     //! its anchor is not (yet) on this node's view of the parent chain

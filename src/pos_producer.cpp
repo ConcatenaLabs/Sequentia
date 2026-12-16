@@ -1372,6 +1372,7 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
             it = marks.empty() ? m_source_marks.erase(it) : std::next(it);
         }
         m_candidates.clear();
+        m_empty_origin_ms.reset();
         m_excluded.clear();
         m_anchor_deferred.clear();
         m_collected.clear();
@@ -1387,6 +1388,17 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
     if (m_candidates.size() >= (size_t)MAX_POS_AGG_COMMITTEE_SIZE) return;
     m_candidates.emplace(leader, RoundCandidate{block, leader_beta,
                                                 PosRoundOriginMs(block->GetBlockTime(), GetTimeMillis() + m_debug_round_skew_ms)});
+    m_empty_origin_ms.reset();
+}
+
+void PosProducer::DropCandidate(const CPubKey& leader)
+{
+    // m_gossip_mutex held.
+    auto it = m_candidates.find(leader);
+    if (it == m_candidates.end()) return;
+    const int64_t origin_ms = it->second.origin_ms;
+    m_candidates.erase(it);
+    if (m_candidates.empty()) m_empty_origin_ms = origin_ms;
 }
 
 std::shared_ptr<const CBlock> PosProducer::BackedForRound(int r) const
@@ -1527,8 +1539,8 @@ std::optional<int64_t> PosProducer::ScheduleOriginMs() const
     // round-0 leader split the schedule by the gap between its two blocks'
     // stamps, as each member would keep whichever block reached it first.
     const std::vector<const RoundCandidate*> ordered = RankedCandidates(/*include_deferred=*/true);
-    if (ordered.empty()) return std::nullopt; // no candidate at all: nothing is scheduled yet
-    return ordered.front()->origin_ms;
+    if (!ordered.empty()) return ordered.front()->origin_ms;
+    return m_empty_origin_ms; // collection whose last candidate was dropped still runs out and restarts
 }
 
 std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
@@ -1545,6 +1557,7 @@ std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
     m_propose_at_ms = ((exhausted.value_or(now) + 999) / 1000) * 1000;
     m_round_height = 0;
     m_candidates.clear();
+    m_empty_origin_ms.reset();
     m_anchor_deferred.clear();
     m_collected.clear();
     m_backed_hash.SetNull();
@@ -1849,6 +1862,7 @@ void PosProducer::ResetRound()
     m_proposed_height = 0;
     m_propose_at_height = 0;
     m_candidates.clear();
+    m_empty_origin_ms.reset();
     m_collected.clear();
     m_excluded.clear();
     m_anchor_deferred.clear();
@@ -2268,7 +2282,7 @@ int64_t PosProducer::DriveRound()
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
             LogPrintf("PoS gossip: proposal %s at height %d no longer builds on the tip; dropped as stale\n",
                       backed->GetHash().GetHex(), height);
-            if (auto parts = ParsePosBlockChallenge(backed->proof.challenge)) m_candidates.erase(parts->leader);
+            if (auto parts = ParsePosBlockChallenge(backed->proof.challenge)) DropCandidate(parts->leader);
             return 150;
         }
         if (!valid && mutated) {
@@ -2282,7 +2296,7 @@ int64_t PosProducer::DriveRound()
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
                 LogPrintf("PoS gossip: proposal %s at height %d has a body its header does not bind (%s); dropped, to be fetched again\n",
                           bhash.GetHex(), height, reject_reason);
-                if (auto parts = ParsePosBlockChallenge(backed->proof.challenge)) m_candidates.erase(parts->leader);
+                if (auto parts = ParsePosBlockChallenge(backed->proof.challenge)) DropCandidate(parts->leader);
                 m_seen_proposals.erase(PosGossipContentId(*backed));
                 if (auto f = m_fetches.find(bhash); f != m_fetches.end()) {
                     f->second.done = false;
@@ -2314,7 +2328,7 @@ int64_t PosProducer::DriveRound()
                     LogPrintf("PoS gossip: proposal %s at height %d is invalid (%s); excluding its leader\n",
                               backed->GetHash().GetHex(), height, reject_reason);
                     m_excluded.insert(parts->leader);
-                    m_candidates.erase(parts->leader);
+                    DropCandidate(parts->leader);
                 }
             }
             return 150; // re-pick the next-lowest valid leader promptly
@@ -2753,7 +2767,7 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                 } else {
                     mark_seen_and_fetched();
                     m_excluded.insert(parts->leader); // exclude the equivocator
-                    m_candidates.erase(it);           // drop the block we had backed too
+                    DropCandidate(parts->leader);     // drop the block we had backed too
                     equivocation_evidence = true;
                 }
             }
@@ -2794,7 +2808,7 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                 }
                 mark_seen_and_fetched();
                 m_excluded.insert(parts->leader);
-                m_candidates.erase(it);
+                DropCandidate(parts->leader);
                 equivocation_evidence = true;
             }
         }

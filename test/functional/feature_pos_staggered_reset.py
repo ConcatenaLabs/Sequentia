@@ -15,16 +15,101 @@ new branch's block — with 0 exclusions, 0 double-signatures on one Bitcoin
 history, both online signatures on the rebuilt block, and fast convergence.
 """
 
+import http.client
+import http.server
 import itertools
+import json
 import os
 import re
 import shutil
+import threading
 import time
 
 from test_framework.address import byte_to_base58
 from test_framework.key import ECKey
+from test_framework.p2p import MESSAGEMAP, P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
+
+
+def _raw_pos_msg(name):
+    class Raw:
+        msgtype = name.encode()
+
+        def __init__(self, payload=b""):
+            self.payload = payload
+
+        def deserialize(self, f):
+            self.payload = f.read()
+
+        def serialize(self):
+            return self.payload
+
+    return Raw
+
+
+_RAW_POS = {m: _raw_pos_msg(m) for m in ("posproposal", "poscmpctprop", "getposprop", "posshare", "poscert", "getposcert")}
+for _m, _cls in _RAW_POS.items():
+    MESSAGEMAP[_m.encode()] = _cls
+
+
+class ProposalTap(P2PInterface):
+    def __init__(self, forward_to=None):
+        super().__init__()
+        self.forward_to = forward_to
+
+    def on_posproposal(self, message):
+        if self.forward_to is not None:
+            self.forward_to.send_message(_RAW_POS["posproposal"](message.payload))
+
+
+for _m in ("poscmpctprop", "getposprop", "posshare", "poscert", "getposcert"):
+    setattr(ProposalTap, "on_" + _m, lambda self, message: None)
+
+
+class ParentGate:
+    def __init__(self, port, upstream_port):
+        gate = self
+        self.shut = False
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                try:
+                    req = json.loads(body)
+                except ValueError:
+                    req = None
+                calls = req if isinstance(req, list) else [req]
+                methods = {c.get("method", "") for c in calls if isinstance(c, dict)}
+                if gate.shut and methods & {"getblockheader", "getblock"}:
+                    self.close_connection = True
+                    return
+                c = http.client.HTTPConnection("127.0.0.1", upstream_port, timeout=30)
+                c.request(
+                    "POST",
+                    self.path,
+                    body,
+                    {k: v for k, v in self.headers.items() if k.lower() in ("authorization", "content-type")},
+                )
+                r = c.getresponse()
+                data = r.read()
+                self.send_response(r.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                c.close()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
 
 PARENT_BLOCK_SECONDS = 600
 CAP = 6
@@ -223,6 +308,56 @@ class PosStaggeredResetTest(BitcoinTestFramework):
                     f"R1 VIOLATED on member {i} at height {H}: signed two blocks on one history ({a1}, {a2})"
                 )
 
+    def run_empty_after_exclusion_case(self):
+        """When a member's own proposal fails transiently (`anchor-unverifiable`) and it then
+        drops/excludes the sole candidate in m_candidates, the empty collection must still run out
+        and call RestartCollection rather than leaving the height deadlocked."""
+        m1, m2 = self.nodes[1], self.nodes[2]
+        self.sync_blocks([m1, m2], timeout=60)
+        h = m1.getblockcount() + 1
+        self.stop_node(1)
+        self.stop_node(2)
+        self.mine_parent(2)
+
+        gate = ParentGate(rpc_port(9), rpc_port(0))
+        gate.shut = True
+        try:
+            m1_args = [a for a in self.member_args(1) if not a.startswith("-mainchainrpcport=")] + [
+                f"-mainchainrpcport={rpc_port(9)}"
+            ]
+            self.start_node(1, extra_args=m1_args)
+            pos1 = os.path.getsize(m1.debug_log_path)
+            to_m1 = m1.add_p2p_connection(ProposalTap())
+            self.wait_until(
+                lambda: "failed to build a proposal" in self.log_since(1, pos1),
+                timeout=SPACING_S + 20,
+            )
+
+            self.start_node(2, extra_args=self.member_args(2, ["-posbyzantineequivocate=1"]))
+            from_m2 = m2.add_p2p_connection(ProposalTap(forward_to=to_m1))
+            self.connect_nodes(1, 2)
+            self.wait_until(
+                lambda: f"equivocated at height {h} — excluding it" in self.log_since(1, pos1),
+                timeout=SPACING_S + 20,
+            )
+            from_m2.peer_disconnect()
+            to_m1.peer_disconnect()
+
+            self.restart_node(2, extra_args=self.member_args(2))
+            pos1_after = os.path.getsize(m1.debug_log_path)
+            gate.shut = False
+            self.connect_nodes(1, 2)
+
+            collection_s = (WINDOW_MS + CAP * ROUND_MS) / 1000.0
+            signed_re = re.compile(rf"PoS gossip: signed ([0-9a-f]{{64}}) at height {h}\b")
+            self.wait_until(
+                lambda: signed_re.search(self.log_since(1, pos1_after)) is not None,
+                timeout=collection_s + SPACING_S + 10,
+            )
+            self.log.info("Case empty_after_exclusion recovered and signed at height %d", h)
+        finally:
+            gate.close()
+
     def run_test(self):
         m1 = self.nodes[1]
         self.wait_until(
@@ -238,6 +373,8 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         self.run_stagger_case("skew_50pct", f"-posdebugroundskewms={-(ROUND_MS // 2)}", ROUND_MS // 2)
         # 50% sign delay
         self.run_stagger_case("sign_50pct", f"-posdebugsigndelayms={ROUND_MS // 2}", ROUND_MS // 2)
+        # Empty-candidate collection exhaustion after excluding sole candidate
+        self.run_empty_after_exclusion_case()
 
 
 if __name__ == "__main__":
