@@ -608,7 +608,15 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
     }
 
     fNewRecipientAllowed = false;
+    // A locked wallet asks for its passphrase in a dialog with an event loop of
+    // its own. Should this dialog or its wallet model be deleted while that
+    // loop runs, neither may be touched afterwards.
+    const QPointer<SendCoinsDialog> self(this);
+    const QPointer<WalletModel> wm(model);
     WalletModel::UnlockContext ctx(model->requestUnlock());
+    if (!self || !wm || !model) {
+        return false;
+    }
     if(!ctx.isValid())
     {
         // Unlock wallet was cancelled
@@ -920,8 +928,10 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     // picker, amount, address — treated it exactly like any asset.
     if (trySendParentBtc()) return;
 
+    const QPointer<SendCoinsDialog> self(this);
     QString question_string, informative_text, detailed_text;
     if (!PrepareSendText(question_string, informative_text, detailed_text)) return;
+    if (!self || !model) return;
     assert(m_current_transaction);
     assert(!g_con_elementsmode || m_current_blind_details);
 
@@ -930,7 +940,6 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     const bool always_show_unsigned{model->getOptionsModel()->getEnablePSBTControls()};
     auto confirmationDialog = new SendConfirmationDialog(confirmation, question_string, informative_text, detailed_text, SEND_CONFIRM_DELAY, enable_send, always_show_unsigned, this);
     confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
-    const QPointer<SendCoinsDialog> self(this);
     // TODO: Replace QDialog::exec() with safer QDialog::show().
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
     if (!self || !model) return;
@@ -969,6 +978,7 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
             assert(!complete);
             assert(err == TransactionError::OK);
             send_failure = !signWithExternalSigner(psbtx, mtx, complete);
+            if (!self || !model) return;
             // Don't broadcast when user rejects it on the device or there's a failure:
             broadcast = complete && !send_failure;
             if (!send_failure) {

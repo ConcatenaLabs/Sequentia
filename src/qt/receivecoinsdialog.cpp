@@ -203,16 +203,26 @@ void ReceiveCoinsDialog::on_receiveButton_clicked()
         model->getRecentRequestsTableModel()->addNewRequest(info);
         break;
     }
-    case AddressTableModel::EditStatus::WALLET_UNLOCK_FAILURE:
-        QMessageBox::critical(this, windowTitle(),
+    case AddressTableModel::EditStatus::WALLET_UNLOCK_FAILURE: {
+        const QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Critical, windowTitle(),
             tr("Could not unlock wallet."),
-            QMessageBox::Ok, QMessageBox::Ok);
+            QMessageBox::Ok, this);
+        box->setDefaultButton(QMessageBox::Ok);
+        box->exec();
+        delete box;
+        if (!self) return;
         break;
-    case AddressTableModel::EditStatus::KEY_GENERATION_FAILURE:
-        QMessageBox::critical(this, windowTitle(),
+    }
+    case AddressTableModel::EditStatus::KEY_GENERATION_FAILURE: {
+        const QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Critical, windowTitle(),
             tr("Could not generate new %1 address").arg(QString::fromStdString(FormatOutputType(address_type))),
-            QMessageBox::Ok, QMessageBox::Ok);
+            QMessageBox::Ok, this);
+        box->setDefaultButton(QMessageBox::Ok);
+        box->exec();
+        delete box;
+        if (!self) return;
         break;
+    }
     // These aren't valid return values for our action
     case AddressTableModel::EditStatus::INVALID_ADDRESS:
     case AddressTableModel::EditStatus::DUPLICATE_ADDRESS:

@@ -32,6 +32,7 @@
 #include <qt/replacetxdialog.h>
 #include <qt/feeselectionwidget.h>
 #include <qt/guiutil.h>
+#include <qt/walletframe.h>
 #include <qt/walletview.h>
 #include <qt/parentchaintxmodel.h>
 
@@ -40,11 +41,14 @@
 #include <thread>
 #include <algorithm>
 #include <atomic>
+#include <type_traits>
 
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QFile>
+#include <QFileDialog>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QPointer>
@@ -53,6 +57,7 @@
 #include <QLineEdit>
 #include <QScopeGuard>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QTextEdit>
@@ -364,6 +369,260 @@ void TestLoadWhileGuiTakesWalletsLock(interfaces::Node& node, ClientModel& clien
     for (auto& wallet : node.walletLoader().getWallets()) {
         const std::string name = wallet->getWalletName();
         if (name == "load_a" || name == "load_b") wallet->remove();
+    }
+}
+
+//! Deleting ReceiveCoinsDialog while its modal failure QMessageBox runs
+//! (KEY_GENERATION_FAILURE or WALLET_UNLOCK_FAILURE) must not double-free
+//! the dialog box or call clear() on the freed dialog.
+void TestReceiveFailureDialogDeletion(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle, WalletContext& context)
+{
+    // KEY_GENERATION_FAILURE: unlocked blank wallet cannot generate an address.
+    {
+        const std::shared_ptr<CWallet> blank_wallet = std::make_shared<CWallet>(node.context()->chain.get(), "blank_recv_keygen", gArgs, CreateMockWalletDatabase());
+        blank_wallet->LoadWallet();
+        blank_wallet->SetWalletFlag(wallet::WALLET_FLAG_BLANK_WALLET);
+        WalletModel blank_model(interfaces::MakeWallet(context, blank_wallet), clientModel, platformStyle);
+        auto* doomed_receive = new ReceiveCoinsDialog(platformStyle);
+        const QPointer<ReceiveCoinsDialog> recv_alive(doomed_receive);
+        doomed_receive->setModel(&blank_model);
+        bool box_seen{false};
+        QObject timers;
+        QTimer::singleShot(0, &timers, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                box_seen = true;
+                delete doomed_receive;
+            }
+        });
+        QVERIFY(QMetaObject::invokeMethod(doomed_receive, "on_receiveButton_clicked", Qt::DirectConnection));
+        QVERIFY(box_seen);
+        QVERIFY(!recv_alive);
+    }
+
+    // WALLET_UNLOCK_FAILURE: locked blank wallet fails getNewDestination and
+    // requestUnlock() returns invalid when nothing unlocks it.
+    {
+        const std::shared_ptr<CWallet> locked_blank = std::make_shared<CWallet>(node.context()->chain.get(), "blank_recv_unlock", gArgs, CreateMockWalletDatabase());
+        locked_blank->LoadWallet();
+        locked_blank->SetWalletFlag(wallet::WALLET_FLAG_BLANK_WALLET);
+        QVERIFY(locked_blank->EncryptWallet("passphrase"));
+        WalletModel locked_model(interfaces::MakeWallet(context, locked_blank), clientModel, platformStyle);
+        auto* doomed_receive = new ReceiveCoinsDialog(platformStyle);
+        const QPointer<ReceiveCoinsDialog> recv_alive(doomed_receive);
+        doomed_receive->setModel(&locked_model);
+        bool box_seen{false};
+        QObject timers;
+        QTimer::singleShot(0, &timers, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                box_seen = true;
+                delete doomed_receive;
+            }
+        });
+        QVERIFY(QMetaObject::invokeMethod(doomed_receive, "on_receiveButton_clicked", Qt::DirectConnection));
+        QVERIFY(box_seen);
+        QVERIFY(!recv_alive);
+    }
+}
+
+//! Deleting the parent widget and/or WalletModel while WalletController::closeWallet
+//! runs its confirmation QMessageBox must not double-free the box or dereference
+//! the gone WalletModel.
+void TestCloseWalletModalDeletion(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle)
+{
+    static_assert(std::is_same_v<decltype(std::declval<WalletController&>().getOrCreateWallet(nullptr)), QPointer<WalletModel>>,
+                  "getOrCreateWallet must return a QPointer<WalletModel> armed under m_mutex");
+    WalletController controller(clientModel, platformStyle, nullptr);
+    const auto create = [&node](const std::string& name) {
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        return node.walletLoader().createWallet(name, {}, wallet::WALLET_FLAG_BLANK_WALLET, error, warnings);
+    };
+
+    // Case 1: both WalletModel and parent widget deleted while box->exec() runs.
+    {
+        WalletModel* wm{nullptr};
+        auto conn = QObject::connect(&controller, &WalletController::walletAdded, [&](WalletModel* m) {
+            if (m->wallet().getWalletName() == "close_modal_a") wm = m;
+        });
+        std::unique_ptr<interfaces::Wallet> w = create("close_modal_a");
+        QVERIFY(w);
+        QTRY_VERIFY(wm != nullptr);
+        QObject::disconnect(conn);
+
+        const QPointer<WalletModel> wm_alive(wm);
+        auto* parent_widget = new QWidget();
+        const QPointer<QWidget> parent_alive(parent_widget);
+        bool box_seen{false};
+        QObject timers;
+        QTimer::singleShot(0, &timers, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                box_seen = true;
+                wm->wallet().remove();
+                QVERIFY(QMetaObject::invokeMethod(&controller, "removeAndDeleteWallet", Qt::DirectConnection, Q_ARG(WalletModel*, wm)));
+                delete parent_widget;
+            }
+        });
+        controller.closeWallet(wm, parent_widget);
+        QVERIFY(box_seen);
+        QVERIFY(!parent_alive);
+        QVERIFY(!wm_alive);
+    }
+
+    // Case 2: WalletModel deleted while box->exec() runs and user clicks Yes.
+    {
+        WalletModel* wm{nullptr};
+        auto conn = QObject::connect(&controller, &WalletController::walletAdded, [&](WalletModel* m) {
+            if (m->wallet().getWalletName() == "close_modal_b") wm = m;
+        });
+        std::unique_ptr<interfaces::Wallet> w = create("close_modal_b");
+        QVERIFY(w);
+        QTRY_VERIFY(wm != nullptr);
+        QObject::disconnect(conn);
+
+        const QPointer<WalletModel> wm_alive(wm);
+        QWidget parent_widget;
+        bool box_seen{false};
+        QObject timers;
+        QTimer::singleShot(0, &timers, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                box_seen = true;
+                wm->wallet().remove();
+                QVERIFY(QMetaObject::invokeMethod(&controller, "removeAndDeleteWallet", Qt::DirectConnection, Q_ARG(WalletModel*, wm)));
+                box->button(QMessageBox::Yes)->click();
+            }
+        });
+        controller.closeWallet(wm, &parent_widget);
+        QVERIFY(box_seen);
+        QVERIFY(!wm_alive);
+    }
+}
+
+//! Deleting WalletModel while WalletFrame::gotoLoadPSBT runs its file dialog
+//! must not open PSBTOperationsDialog with a dangling WalletModel*.
+void TestGotoLoadPsbtModelDeletion(ClientModel& clientModel, const PlatformStyle* platformStyle, WalletContext& context, const std::shared_ptr<CWallet>& wallet)
+{
+    QTemporaryDir tmp_dir;
+    QVERIFY(tmp_dir.isValid());
+    CMutableTransaction mtx;
+    PartiallySignedTransaction psbtx(mtx);
+    CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
+    ssTx << psbtx;
+    const std::string psbt_bytes = ssTx.str();
+    const QString psbt_path = tmp_dir.filePath("test.psbt");
+    {
+        QFile f(psbt_path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QCOMPARE(f.write(psbt_bytes.data(), psbt_bytes.size()), static_cast<qint64>(psbt_bytes.size()));
+    }
+
+    const bool prev_non_native = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
+    const auto restore_attr = qScopeGuard([&] {
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, prev_non_native);
+    });
+
+    WalletFrame frame(platformStyle, nullptr);
+    frame.setClientModel(&clientModel);
+    auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle);
+    const QPointer<WalletModel> model_alive(late_model);
+    auto* view = new WalletView(late_model, platformStyle, &frame);
+    QVERIFY(frame.addView(view));
+    frame.setCurrentWallet(late_model);
+
+    bool fd_seen{false};
+    QObject timers;
+    QTimer::singleShot(0, &timers, [&] {
+        QFileDialog* fd = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+        if (!fd) {
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                if ((fd = qobject_cast<QFileDialog*>(w))) break;
+            }
+        }
+        if (fd) {
+            fd_seen = true;
+            fd->setDirectory(tmp_dir.path());
+            if (QLineEdit* edit = fd->findChild<QLineEdit*>("fileNameEdit")) {
+                edit->setText(psbt_path);
+            }
+            fd->selectFile(psbt_path);
+            delete late_model;
+            QVERIFY(QMetaObject::invokeMethod(fd, "accept", Qt::DirectConnection));
+        }
+    });
+
+    frame.gotoLoadPSBT(/*from_clipboard=*/false);
+    QVERIFY(fd_seen);
+    QVERIFY(!model_alive);
+    for (QWidget* w : QApplication::topLevelWidgets()) {
+        QVERIFY2(!w->inherits("PSBTOperationsDialog"), "PSBTOperationsDialog opened after WalletModel deletion");
+    }
+}
+
+//! Deleting SendCoinsDialog (and/or WalletModel) while PrepareSendText runs
+//! model->requestUnlock() must return early without touching freed this/model.
+void TestSendDialogDeletionAcrossUnlock(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle, WalletContext& context)
+{
+    // Case 1: wallet unlocks during requireUnlock(), and SendCoinsDialog is deleted.
+    {
+        const std::shared_ptr<CWallet> locked_wallet = std::make_shared<CWallet>(node.context()->chain.get(), "locked_send_a", gArgs, CreateMockWalletDatabase());
+        locked_wallet->LoadWallet();
+        locked_wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        {
+            LOCK(locked_wallet->cs_wallet);
+            locked_wallet->SetupDescriptorScriptPubKeyMans();
+        }
+        QVERIFY(locked_wallet->EncryptWallet("passphrase"));
+        auto* locked_model = new WalletModel(interfaces::MakeWallet(context, locked_wallet), clientModel, platformStyle);
+        auto* doomed_send = new SendCoinsDialog(platformStyle);
+        const QPointer<SendCoinsDialog> send_alive(doomed_send);
+        doomed_send->setModel(locked_model);
+        QVBoxLayout* entries = doomed_send->findChild<QVBoxLayout*>("entries");
+        SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+        entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(PKHash())));
+        entry->findChild<BitcoinAmountField*>("payAmount")->setValue(1 * COIN);
+
+        bool unlock_called{false};
+        QObject::connect(locked_model, &WalletModel::requireUnlock, [&] {
+            unlock_called = true;
+            QVERIFY(locked_wallet->Unlock("passphrase"));
+            delete doomed_send;
+        });
+        QVERIFY(QMetaObject::invokeMethod(doomed_send, "sendButtonClicked", Qt::DirectConnection, Q_ARG(bool, false)));
+        QVERIFY(unlock_called);
+        QVERIFY(!send_alive);
+        delete locked_model;
+    }
+
+    // Case 2: both SendCoinsDialog and WalletModel are deleted during requireUnlock().
+    {
+        const std::shared_ptr<CWallet> locked_wallet = std::make_shared<CWallet>(node.context()->chain.get(), "locked_send_b", gArgs, CreateMockWalletDatabase());
+        locked_wallet->LoadWallet();
+        locked_wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        {
+            LOCK(locked_wallet->cs_wallet);
+            locked_wallet->SetupDescriptorScriptPubKeyMans();
+        }
+        QVERIFY(locked_wallet->EncryptWallet("passphrase"));
+        auto* locked_model = new WalletModel(interfaces::MakeWallet(context, locked_wallet), clientModel, platformStyle);
+        const QPointer<WalletModel> model_alive(locked_model);
+        auto* doomed_send = new SendCoinsDialog(platformStyle);
+        const QPointer<SendCoinsDialog> send_alive(doomed_send);
+        doomed_send->setModel(locked_model);
+        QVBoxLayout* entries = doomed_send->findChild<QVBoxLayout*>("entries");
+        SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+        entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(PKHash())));
+        entry->findChild<BitcoinAmountField*>("payAmount")->setValue(1 * COIN);
+
+        bool unlock_called{false};
+        QObject::connect(locked_model, &WalletModel::requireUnlock, [&] {
+            unlock_called = true;
+            delete doomed_send;
+            delete locked_model;
+        });
+        QVERIFY(QMetaObject::invokeMethod(doomed_send, "sendButtonClicked", Qt::DirectConnection, Q_ARG(bool, false)));
+        QVERIFY(unlock_called);
+        QVERIFY(!send_alive);
+        QVERIFY(!model_alive);
     }
 }
 
@@ -847,6 +1106,10 @@ void TestGUI(interfaces::Node& node)
     TestLoadWhileGuiTakesWalletsLock(node, clientModel, platformStyle.get());
     TestUnloadOvertakenByCloseAll(node, clientModel, platformStyle.get());
     TestRemoveAndDeleteWalletUnknownAndDuplicate(node, clientModel, platformStyle.get(), context, wallet);
+    TestReceiveFailureDialogDeletion(node, clientModel, platformStyle.get(), context);
+    TestCloseWalletModalDeletion(node, clientModel, platformStyle.get());
+    TestGotoLoadPsbtModelDeletion(clientModel, platformStyle.get(), context, wallet);
+    TestSendDialogDeletionAcrossUnlock(node, clientModel, platformStyle.get(), context);
 }
 
 } // namespace

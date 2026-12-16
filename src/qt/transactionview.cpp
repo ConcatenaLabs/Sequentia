@@ -315,8 +315,15 @@ void TransactionView::setModel(WalletModel *_model)
         QAbstractItemModel* history_source = _model->getTransactionTableModel();
         if (m_parent_chain_model) {
             auto* merged = new QConcatenateTablesProxyModel(this);
-            merged->addSourceModel(_model->getTransactionTableModel());
+            TransactionTableModel* ttm = _model->getTransactionTableModel();
+            merged->addSourceModel(ttm);
             merged->addSourceModel(m_parent_chain_model);
+            // Qt 5's QConcatenateTablesProxyModel does not detach a destroyed
+            // source model; remove ttm when the wallet model begins teardown
+            // (before Qt deletes its child TransactionTableModel).
+            connect(_model, &QObject::destroyed, merged, [merged, ttm]() {
+                merged->removeSourceModel(ttm);
+            });
             history_source = merged;
         }
         transactionProxyModel->setSourceModel(history_source);

@@ -7,6 +7,7 @@
 #include <fs.h>
 #include <node/ui_interface.h>
 #include <psbt.h>
+#include <qt/clientmodel.h>
 #include <qt/guiutil.h>
 #include <qt/overviewpage.h>
 #include <qt/psbtoperationsdialog.h>
@@ -241,6 +242,9 @@ void WalletFrame::gotoVerifyMessageTab(QString addr)
 void WalletFrame::gotoLoadPSBT(bool from_clipboard)
 {
     std::string data;
+    const QPointer<WalletFrame> self(this);
+    const QPointer<ClientModel> cm(clientModel);
+    const QPointer<WalletModel> wm(currentWalletModel());
 
     if (from_clipboard) {
         std::string raw = QApplication::clipboard()->text().toStdString();
@@ -251,11 +255,10 @@ void WalletFrame::gotoLoadPSBT(bool from_clipboard)
             return;
         }
     } else {
-        const QPointer<WalletFrame> self(this);
         QString filename = GUIUtil::getOpenFileName(this,
             tr("Load Transaction Data"), QString(),
             tr("Partially Signed Transaction (*.psbt)"), nullptr);
-        if (filename.isEmpty() || !self || !clientModel || !currentWalletModel()) return;
+        if (filename.isEmpty() || !self || !cm || !wm) return;
         if (GetFileSize(filename.toLocal8Bit().data(), MAX_FILE_SIZE_PSBT) == MAX_FILE_SIZE_PSBT) {
             Q_EMIT message(tr("Error"), tr("PSBT file must be smaller than 100 MiB"), CClientUIInterface::MSG_ERROR);
             return;
@@ -264,7 +267,7 @@ void WalletFrame::gotoLoadPSBT(bool from_clipboard)
         data = std::string(std::istreambuf_iterator<char>{in}, {});
     }
 
-    if (!clientModel || !currentWalletModel()) return;
+    if (!self || !cm || !wm) return;
 
     std::string error;
     PartiallySignedTransaction psbtx;
@@ -273,7 +276,7 @@ void WalletFrame::gotoLoadPSBT(bool from_clipboard)
         return;
     }
 
-    auto dlg = new PSBTOperationsDialog(this, currentWalletModel(), clientModel);
+    auto dlg = new PSBTOperationsDialog(this, wm, cm);
     dlg->openWithPSBT(psbtx);
     GUIUtil::ShowModalDialogAsynchronously(dlg);
 }
