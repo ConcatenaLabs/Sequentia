@@ -125,15 +125,18 @@ static UniValue MainChainHttpJson(const std::string& strRequest, int64_t deadlin
     // Never 0: libevent reads that as "use my own defaults", not "no timeout".
     const int64_t timeout_s = std::clamp<int64_t>(gArgs.GetIntArg("-mainchainrpctimeout", DEFAULT_MAINCHAIN_RPC_TIMEOUT),
                                                   1, MAX_MAINCHAIN_RPC_TIMEOUT);
-    // A deadline shorter than the timeout bounds the whole exchange, not each
-    // wait: the connection's timeout covers one idle read or write, so it is
-    // set to the deadline too, and the event loop itself stops at the
-    // deadline (a reply still incomplete then counts as none).
-    const bool deadline = deadline_ms > 0 && deadline_ms < timeout_s * 1000;
+    // A positive deadline bounds the whole exchange, not just each idle wait:
+    // the connection's timeout covers one idle read or write, so it is set to
+    // the effective deadline too, and the event loop itself stops at that
+    // deadline (a reply still incomplete then counts as none). Bounded by
+    // -mainchainrpctimeout so a larger caller timeout never exceeds the node
+    // timeout.
+    const bool deadline = deadline_ms > 0;
+    const int64_t effective_ms = deadline ? std::min<int64_t>(deadline_ms, timeout_s * 1000) : 0;
     if (deadline) {
         struct timeval tv;
-        tv.tv_sec = deadline_ms / 1000;
-        tv.tv_usec = (deadline_ms % 1000) * 1000;
+        tv.tv_sec = effective_ms / 1000;
+        tv.tv_usec = (effective_ms % 1000) * 1000;
         evhttp_connection_set_timeout_tv(evcon.get(), &tv);
     } else {
         // Never 0: libevent reads that as "use my own defaults", not "no timeout".
@@ -184,8 +187,8 @@ static UniValue MainChainHttpJson(const std::string& strRequest, int64_t deadlin
         // connection below, without their callback, so `response` stays as
         // it was: status 0, which is read as no connection.
         struct timeval tv;
-        tv.tv_sec = deadline_ms / 1000;
-        tv.tv_usec = (deadline_ms % 1000) * 1000;
+        tv.tv_sec = effective_ms / 1000;
+        tv.tv_usec = (effective_ms % 1000) * 1000;
         event_base_loopexit(base.get(), &tv);
     }
     event_base_dispatch(base.get());

@@ -56,6 +56,39 @@ class MockParentRPCServer:
                 pass
             return
 
+        if mode == "trickle":
+            with self._lock:
+                self._held_sockets.append(conn)
+            try:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Length: 100000\r\n\r\n"
+                )
+                # Write 1 byte every 100 ms and never complete the response
+                # (bounded at 8 s so a missing wall-clock deadline fails clearly
+                # rather than hanging forever).
+                for _ in range(80):
+                    if self._stop.wait(0.1):
+                        break
+                    conn.sendall(b" ")
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            return
+
         try:
             conn.settimeout(2.0)
             buf = b""
@@ -137,7 +170,7 @@ class GetBtcFeeRateTest(BitcoinTestFramework):
             f"-mainchainrpcport={self.mock_parent.port}",
             "-mainchainrpcuser=testuser",
             "-mainchainrpcpassword=testpass",
-            "-mainchainrpctimeout=10",
+            "-mainchainrpctimeout=2",
         ]]
         self.setup_nodes()
 
@@ -171,13 +204,30 @@ class GetBtcFeeRateTest(BitcoinTestFramework):
             res_bad = node.getbtcfeerate(6, 2000)
             assert_equal(res_bad, {"sat_vb": 1, "estimated": False})
 
-            # Stalled parent bounded by small positive timeout (well below -mainchainrpctimeout=10s).
+            # Stalled parent bounded by small positive timeout (well below -mainchainrpctimeout=2s).
             self.mock_parent.mode = "stall"
             t0 = time.monotonic()
             res_stall = node.getbtcfeerate(6, 300)
             elapsed = time.monotonic() - t0
             assert_equal(res_stall, {"sat_vb": 1, "estimated": False})
-            assert elapsed < 3.0, f"expected bounded timeout (<3s), took {elapsed:.2f}s"
+            assert elapsed < 2.0, f"expected bounded timeout (<2.0s), took {elapsed:.2f}s"
+
+            # Trickle server: writes 1 byte every 100 ms and never completes the response.
+            # Proves a positive timeout enforces a wall-clock deadline, not just an idle timeout.
+            self.mock_parent.mode = "trickle"
+            t0 = time.monotonic()
+            res_trickle_short = node.getbtcfeerate(6, 300)
+            elapsed_short = time.monotonic() - t0
+            assert_equal(res_trickle_short, {"sat_vb": 1, "estimated": False})
+            assert elapsed_short < 2.0, f"expected trickle deadline (<2.0s), took {elapsed_short:.2f}s"
+
+            # Positive timeout >= -mainchainrpctimeout*1000 must still enforce the
+            # wall-clock deadline and clamp it to -mainchainrpctimeout (2 s).
+            t0 = time.monotonic()
+            res_trickle_clamped = node.getbtcfeerate(6, 15000)
+            elapsed_clamped = time.monotonic() - t0
+            assert_equal(res_trickle_clamped, {"sat_vb": 1, "estimated": False})
+            assert elapsed_clamped < 4.0, f"expected clamped trickle deadline (<4.0s), took {elapsed_clamped:.2f}s"
         finally:
             self.mock_parent.close()
 

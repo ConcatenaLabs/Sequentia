@@ -4762,7 +4762,7 @@ RPCHelpMan getbtcfeerate()
         "fee nobody was shown is a fee nobody agreed to.\n",
         {
             {"conf_target", RPCArg::Type::NUM, RPCArg::Default{6}, "Blocks to target."},
-            {"timeout", RPCArg::Type::NUM, RPCArg::Default{0}, "Give up on the parent chain after this many milliseconds and return the 1 sat/vB floor with estimated=false (0: wait up to -mainchainrpctimeout; must be non-negative, clamped to the maximum mainchain RPC timeout)."},
+            {"timeout", RPCArg::Type::NUM, RPCArg::Default{0}, "Wall-clock HTTP deadline in milliseconds after which the 1 sat/vB floor is returned with estimated=false (0: wait up to -mainchainrpctimeout; must be non-negative; positive values are bounded by min(timeout, -mainchainrpctimeout * 1000), clamped to MAX_MAINCHAIN_RPC_TIMEOUT * 1000; hostname lookup for -mainchainrpchost, default 127.0.0.1, remains synchronous before the HTTP deadline starts)."},
         },
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::NUM, "sat_vb", "estimated fee rate in sat/vB, or the 1 sat/vB floor when unavailable or timed out (sendbtctoaddress without an explicit rate waits up to -mainchainrpctimeout)"},

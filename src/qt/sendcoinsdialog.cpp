@@ -53,6 +53,7 @@
 #include <QLineEdit>
 #include <QPointer>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QRadioButton>
 #include <QSpinBox>
 #include <QFrame>
@@ -439,6 +440,9 @@ void SendCoinsDialog::buildBtcFeeControls()
     connect(m_btc_fee_custom, &QRadioButton::toggled, this, [this](bool on) {
         if (m_btc_fee_spin) m_btc_fee_spin->setEnabled(on);
     });
+    connect(m_btc_fee_spin, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+        ++m_btc_fee_edit_gen;
+    });
 
     const int idx = host->indexOf(ui->frameFee);
     if (idx >= 0) host->insertWidget(idx + 1, m_btc_fee_frame); else host->addWidget(m_btc_fee_frame);
@@ -460,11 +464,11 @@ void SendCoinsDialog::refreshBtcFeeHint()
     joinBtcFeeHint(); // the previous question's thread, which has answered
     m_btc_fee_hint_inflight = true;
     const uint64_t gen = m_btc_fee_hint_gen;
+    const uint64_t edit_gen_at_request = m_btc_fee_edit_gen;
     interfaces::Node* node = &model->node();
     const std::string uri = "/wallet/" + model->getWalletName().toStdString();
-    const int spin_at_request = m_btc_fee_spin ? m_btc_fee_spin->value() : 0;
     SendCoinsDialog* dialog = this;
-    m_btc_fee_hint_thread = std::thread([dialog, node, uri, spin_at_request, gen]() {
+    m_btc_fee_hint_thread = std::thread([dialog, node, uri, edit_gen_at_request, gen]() {
         int rate = 0;
         bool estimated = false;
         try {
@@ -483,7 +487,8 @@ void SendCoinsDialog::refreshBtcFeeHint()
         // Queued to the tab, which outlives this thread (it joins it); if the tab
         // goes before the answer is applied, the answer goes with it.
         QMetaObject::invokeMethod(dialog, "applyBtcFeeHint", Qt::QueuedConnection,
-            Q_ARG(int, rate), Q_ARG(bool, estimated), Q_ARG(int, spin_at_request),
+            Q_ARG(int, rate), Q_ARG(bool, estimated),
+            Q_ARG(quint64, static_cast<quint64>(edit_gen_at_request)),
             Q_ARG(quint64, static_cast<quint64>(gen)));
     });
 }
@@ -493,7 +498,7 @@ void SendCoinsDialog::joinBtcFeeHint()
     if (m_btc_fee_hint_thread.joinable()) m_btc_fee_hint_thread.join();
 }
 
-void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated, int spin_at_request, quint64 gen)
+void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated, quint64 edit_gen_at_request, quint64 gen)
 {
     if (gen != m_btc_fee_hint_gen || !model) return;
     m_btc_fee_hint_inflight = false;
@@ -502,13 +507,16 @@ void SendCoinsDialog::applyBtcFeeHint(int rate, bool estimated, int spin_at_requ
         m_btc_fee_recommended->setText(estimated
             ? tr("Recommended: %1 sat/vB (the Bitcoin node's estimate)").arg(rate)
             : tr("Recommended: %1 sat/vB (minimum; no Bitcoin estimate)").arg(rate));
-        // Raised to the estimate only while Recommended is active and the
-        // spin box still holds what it held when the question was asked:
-        // a Custom rate (even at 1 sat/vB) or a rate typed meanwhile stays.
+        // Raised to the estimate only while Recommended is active and the user
+        // has not edited the spin box since the question was asked: a Custom
+        // rate (even at 1 sat/vB) or a rate edited meanwhile stays.
         const bool custom_selected = m_btc_fee_custom && m_btc_fee_custom->isChecked();
-        if (!custom_selected && m_btc_fee_spin && m_btc_fee_spin->value() == spin_at_request && m_btc_fee_spin->value() < rate) {
+        if (!custom_selected && m_btc_fee_spin && m_btc_fee_edit_gen == edit_gen_at_request && m_btc_fee_spin->value() < rate) {
+            const QSignalBlocker blocker(m_btc_fee_spin);
             m_btc_fee_spin->setValue(rate);
         }
+    } else if (m_btc_fee_recommended) {
+        m_btc_fee_recommended->setText(tr("Recommended"));
     }
 }
 
@@ -569,11 +577,12 @@ bool SendCoinsDialog::trySendParentBtc()
     // it: same selection, same fee math, nothing signed or spent. A fee the
     // user never saw is a fee they never agreed to.
     QString fee_line;
+    const int chosen_rate = chosenBtcFeeRate();
+    int64_t confirmed_rate = chosen_rate > 0 ? chosen_rate : 0;
     {
         UniValue est_params(UniValue::VARR);
         est_params.push_back(destinations);
         est_params.push_back(UniValue(UniValue::VNULL)); // amounts ride with the destinations
-        const int chosen_rate = chosenBtcFeeRate();
         if (chosen_rate > 0) est_params.push_back(UniValue(chosen_rate));
         else est_params.push_back(UniValue(UniValue::VNULL));
         est_params.push_back(UniValue(subtract_fee));
@@ -581,11 +590,19 @@ bool SendCoinsDialog::trySendParentBtc()
         const std::string uri_est = "/wallet/" + model->getWalletName().toStdString();
         try {
             UniValue est = model->node().executeRpc("sendbtctoaddress", est_params, uri_est);
+            if (confirmed_rate <= 0 && est.isObject() && est.exists("fee_rate") && est["fee_rate"].isNum()) {
+                const int64_t est_rate = est["fee_rate"].get_int64();
+                if (est_rate > 0) confirmed_rate = est_rate;
+            }
             if (est.isObject() && est.exists("fee")) {
                 const QString fee_btc = QString::fromStdString(est["fee"].getValStr());
                 const QString rate = est.exists("fee_rate") ? QString::fromStdString(est["fee_rate"].getValStr()) : QString();
                 fee_line = tr("Network fee: %1 %2").arg(fee_btc, GUIUtil::parentBtcTicker());
-                if (!rate.isEmpty()) fee_line += QStringLiteral(" ") + tr("(%1 sat/vB, the parent chain's estimate)").arg(rate);
+                if (!rate.isEmpty()) {
+                    fee_line += QStringLiteral(" ") + (chosen_rate > 0
+                        ? tr("(%1 sat/vB, your custom rate)").arg(rate)
+                        : tr("(%1 sat/vB, the parent chain's estimate)").arg(rate));
+                }
             }
         } catch (const UniValue& e) {
             // The estimate failing IS the answer to show; the real send would fail the same way.
@@ -616,7 +633,8 @@ bool SendCoinsDialog::trySendParentBtc()
     UniValue params(UniValue::VARR);
     params.push_back(destinations);
     params.push_back(UniValue(UniValue::VNULL)); // amounts ride with the destinations
-    params.push_back(UniValue(UniValue::VNULL)); // fee_rate: the parent chain's own estimate
+    if (confirmed_rate > 0) params.push_back(UniValue(confirmed_rate));
+    else params.push_back(UniValue(UniValue::VNULL));
     params.push_back(UniValue(subtract_fee));
     const std::string uri = "/wallet/" + model->getWalletName().toStdString();
     try {

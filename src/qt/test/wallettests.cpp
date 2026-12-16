@@ -6,7 +6,9 @@
 #include <qt/test/util.h>
 
 #include <interfaces/chain.h>
+#include <interfaces/handler.h>
 #include <interfaces/node.h>
+#include <interfaces/wallet.h>
 #include <qt/bitcoinamountfield.h>
 #include <qt/clientmodel.h>
 #include <qt/optionsmodel.h>
@@ -18,8 +20,10 @@
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
 #include <key_io.h>
+#include <policy/feerate.h>
 #include <policy/policy.h>
 #include <test/util/setup_common.h>
+#include <univalue.h>
 #include <validation.h>
 #include <wallet/wallet.h>
 #include <qt/overviewpage.h>
@@ -29,15 +33,23 @@
 #include <qt/replacetxdialog.h>
 #include <qt/guiutil.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScopeGuard>
 #include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -57,6 +69,88 @@ using wallet::WalletRescanReserver;
 
 namespace
 {
+//! Delegating interfaces::Node wrapper that lets tests intercept executeRpc()
+//! while forwarding all other operations to the underlying test node.
+class RpcInterceptingNode final : public interfaces::Node
+{
+public:
+    using RpcHook = std::function<UniValue(const std::string&, const UniValue&, const std::string&)>;
+
+    RpcInterceptingNode(interfaces::Node& inner, RpcHook hook) : m_inner(inner), m_hook(std::move(hook)) {}
+
+    void initLogging() override { m_inner.initLogging(); }
+    void initParameterInteraction() override { m_inner.initParameterInteraction(); }
+    bilingual_str getWarnings() override { return m_inner.getWarnings(); }
+    uint32_t getLogCategories() override { return m_inner.getLogCategories(); }
+    bool baseInitialize() override { return m_inner.baseInitialize(); }
+    bool appInitMain(interfaces::BlockAndHeaderTipInfo* tip_info) override { return m_inner.appInitMain(tip_info); }
+    void appShutdown() override { m_inner.appShutdown(); }
+    void startShutdown() override { m_inner.startShutdown(); }
+    bool shutdownRequested() override { return m_inner.shutdownRequested(); }
+    void mapPort(bool use_upnp, bool use_natpmp) override { m_inner.mapPort(use_upnp, use_natpmp); }
+    bool getProxy(Network net, Proxy& proxy_info) override { return m_inner.getProxy(net, proxy_info); }
+    size_t getNodeCount(ConnectionDirection flags) override { return m_inner.getNodeCount(flags); }
+    bool getNodesStats(NodesStats& stats) override { return m_inner.getNodesStats(stats); }
+    bool getBanned(banmap_t& banmap) override { return m_inner.getBanned(banmap); }
+    bool ban(const CNetAddr& net_addr, int64_t ban_time_offset) override { return m_inner.ban(net_addr, ban_time_offset); }
+    bool unban(const CSubNet& ip) override { return m_inner.unban(ip); }
+    bool disconnectByAddress(const CNetAddr& net_addr) override { return m_inner.disconnectByAddress(net_addr); }
+    bool disconnectById(NodeId id) override { return m_inner.disconnectById(id); }
+    std::vector<std::unique_ptr<interfaces::ExternalSigner>> listExternalSigners() override { return m_inner.listExternalSigners(); }
+    int64_t getTotalBytesRecv() override { return m_inner.getTotalBytesRecv(); }
+    int64_t getTotalBytesSent() override { return m_inner.getTotalBytesSent(); }
+    size_t getMempoolSize() override { return m_inner.getMempoolSize(); }
+    size_t getMempoolDynamicUsage() override { return m_inner.getMempoolDynamicUsage(); }
+    bool getHeaderTip(int& height, int64_t& block_time) override { return m_inner.getHeaderTip(height, block_time); }
+    int getNumBlocks() override { return m_inner.getNumBlocks(); }
+    uint256 getBestBlockHash() override { return m_inner.getBestBlockHash(); }
+    int64_t getLastBlockTime() override { return m_inner.getLastBlockTime(); }
+    double getVerificationProgress() override { return m_inner.getVerificationProgress(); }
+    bool isInitialBlockDownload() override { return m_inner.isInitialBlockDownload(); }
+    bool getReindex() override { return m_inner.getReindex(); }
+    bool getImporting() override { return m_inner.getImporting(); }
+    void setNetworkActive(bool active) override { m_inner.setNetworkActive(active); }
+    bool getNetworkActive() override { return m_inner.getNetworkActive(); }
+    CFeeRate getDustRelayFee() override { return m_inner.getDustRelayFee(); }
+    interfaces::AnchorTipState getAnchorTipState() override { return m_inner.getAnchorTipState(); }
+    bool getAnchorNotWatchingBitcoin() override { return m_inner.getAnchorNotWatchingBitcoin(); }
+    FeeAssetInfo getFeeAssetInfo(const CAsset& asset) override { return m_inner.getFeeAssetInfo(asset); }
+    std::vector<FeeAssetInfo> listFeeAssetInfo() override { return m_inner.listFeeAssetInfo(); }
+    MempoolCongestion getMempoolCongestion() override { return m_inner.getMempoolCongestion(); }
+    interfaces::PosFinality getPosFinality() override { return m_inner.getPosFinality(); }
+    UniValue executeRpc(const std::string& command, const UniValue& params, const std::string& uri) override
+    {
+        if (m_hook) return m_hook(command, params, uri);
+        return m_inner.executeRpc(command, params, uri);
+    }
+    std::vector<std::string> listRpcCommands() override { return m_inner.listRpcCommands(); }
+    void rpcSetTimerInterfaceIfUnset(RPCTimerInterface* iface) override { m_inner.rpcSetTimerInterfaceIfUnset(iface); }
+    void rpcUnsetTimerInterface(RPCTimerInterface* iface) override { m_inner.rpcUnsetTimerInterface(iface); }
+    bool getUnspentOutput(const COutPoint& output, Coin& coin) override { return m_inner.getUnspentOutput(output, coin); }
+    TransactionError broadcastTransaction(CTransactionRef tx, CAmount max_tx_fee, std::string& err_string) override
+    {
+        return m_inner.broadcastTransaction(std::move(tx), max_tx_fee, err_string);
+    }
+    interfaces::WalletLoader& walletLoader() override { return m_inner.walletLoader(); }
+    std::unique_ptr<interfaces::Handler> handleInitMessage(InitMessageFn fn) override { return m_inner.handleInitMessage(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleMessageBox(MessageBoxFn fn) override { return m_inner.handleMessageBox(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleQuestion(QuestionFn fn) override { return m_inner.handleQuestion(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleShowProgress(ShowProgressFn fn) override { return m_inner.handleShowProgress(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleInitWallet(InitWalletFn fn) override { return m_inner.handleInitWallet(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleNotifyNumConnectionsChanged(NotifyNumConnectionsChangedFn fn) override { return m_inner.handleNotifyNumConnectionsChanged(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleNotifyNetworkActiveChanged(NotifyNetworkActiveChangedFn fn) override { return m_inner.handleNotifyNetworkActiveChanged(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleNotifyAlertChanged(NotifyAlertChangedFn fn) override { return m_inner.handleNotifyAlertChanged(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleBannedListChanged(BannedListChangedFn fn) override { return m_inner.handleBannedListChanged(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleNotifyBlockTip(NotifyBlockTipFn fn) override { return m_inner.handleNotifyBlockTip(std::move(fn)); }
+    std::unique_ptr<interfaces::Handler> handleNotifyHeaderTip(NotifyHeaderTipFn fn) override { return m_inner.handleNotifyHeaderTip(std::move(fn)); }
+    node::NodeContext* context() override { return m_inner.context(); }
+    void setContext(node::NodeContext* context) override { m_inner.setContext(context); }
+
+private:
+    interfaces::Node& m_inner;
+    RpcHook m_hook;
+};
+
 //! Press "Yes" or "Cancel" buttons in modal send confirmation dialog.
 void ConfirmSend(QString* text = nullptr, bool cancel = false)
 {
@@ -326,28 +420,29 @@ void TestGUI(interfaces::Node& node)
         auto* spin = fee_send.findChild<QSpinBox*>("btcFeeRate");
         QVERIFY(recommended && custom && spin);
 
-        // User edited spin while request was in flight (held 3, now 5): stay at 5.
+        // User edited spin while request was in flight (edit_gen was 0, now 1): stay at 5.
         recommended->setChecked(true);
         spin->setValue(5);
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 3), Q_ARG(quint64, 1)));
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(quint64, 0), Q_ARG(quint64, 1)));
         QCOMPARE(spin->value(), 5);
 
-        // Unchanged spin under Recommended with higher estimate: raise to 40.
+        // Unchanged spin (matching edit_gen=1) under Recommended with higher estimate: raise to 40
+        // without bumping edit_gen (QSignalBlocker).
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 5), Q_ARG(quint64, 1)));
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(quint64, 1), Q_ARG(quint64, 1)));
         QCOMPARE(spin->value(), 40);
 
         // Lower estimate than current spin: never lower.
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 10), Q_ARG(bool, true), Q_ARG(int, 40), Q_ARG(quint64, 1)));
+                                          Q_ARG(int, 10), Q_ARG(bool, true), Q_ARG(quint64, 1), Q_ARG(quint64, 1)));
         QCOMPARE(spin->value(), 40);
 
-        // Custom checked at 1 sat/vB (matching spin_at_request): higher estimate must NOT overwrite it.
+        // Custom checked at 1 sat/vB (matching edit_gen=2): higher estimate must NOT overwrite it.
         custom->setChecked(true);
         spin->setValue(1);
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(int, 1), Q_ARG(quint64, 1)));
+                                          Q_ARG(int, 40), Q_ARG(bool, true), Q_ARG(quint64, 2), Q_ARG(quint64, 1)));
         QCOMPARE(spin->value(), 1);
 
         // Model replacement bumps generation: stale gen=1 reply ignored, current gen=2 applied.
@@ -356,17 +451,22 @@ void TestGUI(interfaces::Node& node)
         recommended->setChecked(true);
         spin->setValue(2);
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 50), Q_ARG(bool, true), Q_ARG(int, 2), Q_ARG(quint64, 1)));
+                                          Q_ARG(int, 50), Q_ARG(bool, true), Q_ARG(quint64, 3), Q_ARG(quint64, 1)));
         QCOMPARE(spin->value(), 2);
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 50), Q_ARG(bool, true), Q_ARG(int, 2), Q_ARG(quint64, 2)));
+                                          Q_ARG(int, 50), Q_ARG(bool, true), Q_ARG(quint64, 3), Q_ARG(quint64, 2)));
         QCOMPARE(spin->value(), 50);
+
+        // Failed reply (rate == 0) resets the Recommended label.
+        QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
+                                          Q_ARG(int, 0), Q_ARG(bool, false), Q_ARG(quint64, 3), Q_ARG(quint64, 2)));
+        QCOMPARE(recommended->text(), QObject::tr("Recommended"));
 
         // Reply after model is destroyed: ignored.
         spin->setValue(3);
         delete second_model;
         QVERIFY(QMetaObject::invokeMethod(&fee_send, "applyBtcFeeHint", Qt::DirectConnection,
-                                          Q_ARG(int, 60), Q_ARG(bool, true), Q_ARG(int, 3), Q_ARG(quint64, 2)));
+                                          Q_ARG(int, 60), Q_ARG(bool, true), Q_ARG(quint64, 4), Q_ARG(quint64, 2)));
         QCOMPARE(spin->value(), 3);
 
         // Exercise real refreshBtcFeeHint() worker thread + teardown via
@@ -390,6 +490,251 @@ void TestGUI(interfaces::Node& node)
             QVERIFY(QMetaObject::invokeMethod(&replace_send, "refreshBtcFeeHint", Qt::DirectConnection));
             replace_send.setModel(nullptr);
             QTest::qWait(50);
+        }
+
+        // End-to-end Bitcoin fee hint + trySendParentBtc checks via intercepted executeRpc:
+        // 1) trySendParentBtc passes the confirmed Custom rate (and confirmed Recommended rate)
+        //    to the broadcast sendbtctoaddress RPC (never null), and labels custom rate honestly.
+        // 2) User editing m_btc_fee_spin 1 -> 5 -> 1 while a hint is in flight bumps
+        //    m_btc_fee_edit_gen and stops the stale hint from overwriting 1.
+        // 3) Failed reply (rate == 0) resets m_btc_fee_recommended back to "Recommended".
+        // 4) Real in-flight refreshBtcFeeHint() worker stalled inside executeRpc lets a GUI
+        //    QTimer fire while the worker is still blocked, and tears down cleanly when joined.
+        {
+            struct RecordedRpc {
+                std::string command;
+                UniValue params;
+            };
+            std::mutex rpc_mu;
+            std::condition_variable rpc_cv;
+            std::vector<RecordedRpc> calls;
+            bool block_hint{false};
+            bool hint_entered{false};
+            bool release_hint{false};
+            bool fail_hint{false};
+            int mock_hint_rate{40};
+            std::atomic<bool> worker_finished{false};
+
+            RpcInterceptingNode intercept_node(node, [&](const std::string& command, const UniValue& params, const std::string& uri) -> UniValue {
+                if (command == "sendbtctoaddress") {
+                    {
+                        std::lock_guard<std::mutex> lock(rpc_mu);
+                        calls.push_back({command, params});
+                    }
+                    const bool estimate_only = params.size() > 4 && params[4].isBool() && params[4].get_bool();
+                    UniValue out(UniValue::VOBJ);
+                    const int64_t used_rate = (params.size() > 2 && params[2].isNum()) ? params[2].get_int64() : 17;
+                    out.pushKV("fee", 0.0001);
+                    out.pushKV("inputs", 1);
+                    out.pushKV("fee_rate", used_rate);
+                    if (!estimate_only) {
+                        out.pushKV("txid", std::string(64, 'a'));
+                    }
+                    return out;
+                }
+                if (command == "getbtcfeerate") {
+                    std::unique_lock<std::mutex> lock(rpc_mu);
+                    if (block_hint) {
+                        hint_entered = true;
+                        rpc_cv.notify_all();
+                        rpc_cv.wait(lock, [&] { return release_hint; });
+                    }
+                    const bool should_fail = fail_hint;
+                    const int rate_to_return = mock_hint_rate;
+                    lock.unlock();
+                    worker_finished.store(true);
+                    if (should_fail) throw std::runtime_error("mock parent unreachable");
+                    UniValue out(UniValue::VOBJ);
+                    out.pushKV("sat_vb", rate_to_return);
+                    out.pushKV("estimated", true);
+                    return out;
+                }
+                return node.executeRpc(command, params, uri);
+            });
+            ClientModel intercept_client(intercept_node, &optionsModel);
+            WalletModel intercept_wallet(interfaces::MakeWallet(context, wallet), intercept_client, platformStyle.get());
+
+            // (1) trySendParentBtc: Custom rate (42 sat/vB) and Recommended rate (17 sat/vB).
+            // TestGUI runs in Bitcoin-mode regtest where ::policyAsset is null; give it a
+            // non-null policy asset for this scope so GUIUtil::isParentBtc() engages.
+            {
+                const CAsset saved_policy = ::policyAsset;
+                ::policyAsset = CAsset(uint256::ONE);
+                const auto restore_policy = qScopeGuard([&] { ::policyAsset = saved_policy; });
+
+                SendCoinsDialog btc_send(platformStyle.get());
+                btc_send.setModel(&intercept_wallet);
+                auto* rec_btn = btc_send.findChild<QRadioButton*>("btcFeeRecommended");
+                auto* cust_btn = btc_send.findChild<QRadioButton*>("btcFeeCustom");
+                auto* rate_spin = btc_send.findChild<QSpinBox*>("btcFeeRate");
+                QVERIFY(rec_btn && cust_btn && rate_spin);
+
+                auto run_btc_send = [&](bool use_custom, int custom_val, QString& confirm_text_out) {
+                    {
+                        std::lock_guard<std::mutex> lock(rpc_mu);
+                        calls.clear();
+                    }
+                    QVBoxLayout* entries = btc_send.findChild<QVBoxLayout*>("entries");
+                    SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+                    entry->findChild<QValidatedLineEdit*>("payTo")->setText(QString::fromStdString(EncodeDestination(WitnessV0KeyHash(PKHash()))));
+                    auto* amount_field = entry->findChild<BitcoinAmountField*>("payAmount");
+                    amount_field->setAllowedAssets({::policyAsset, GUIUtil::parentBtcAsset()});
+                    amount_field->setFullValue(GUIUtil::parentBtcAsset(), 1 * COIN);
+                    if (use_custom) {
+                        cust_btn->setChecked(true);
+                        rate_spin->setValue(custom_val);
+                    } else {
+                        rec_btn->setChecked(true);
+                    }
+
+                    // Dismiss confirmation ("Send") and subsequent "Bitcoin sent" info box.
+                    QObject timers;
+                    QTimer* dismiss_timer = new QTimer(&timers);
+                    dismiss_timer->setInterval(10);
+                    QObject::connect(dismiss_timer, &QTimer::timeout, &timers, [&]() {
+                        for (QWidget* w : QApplication::topLevelWidgets()) {
+                            if (w->inherits("SendConfirmationDialog")) {
+                                auto* dlg = qobject_cast<SendConfirmationDialog*>(w);
+                                if (dlg && dlg->isVisible()) {
+                                    confirm_text_out = dlg->text();
+                                    QAbstractButton* yes = dlg->button(QMessageBox::Yes);
+                                    yes->setEnabled(true);
+                                    yes->click();
+                                }
+                            } else if (auto* box = qobject_cast<QMessageBox*>(w)) {
+                                if (box->isVisible() && box->windowTitle() == QObject::tr("Bitcoin sent")) {
+                                    box->accept();
+                                }
+                            }
+                        }
+                    });
+                    dismiss_timer->start();
+                    QVERIFY(QMetaObject::invokeMethod(&btc_send, "sendButtonClicked", Qt::DirectConnection, Q_ARG(bool, false)));
+                    dismiss_timer->stop();
+                };
+
+                // Custom 42 sat/vB
+                QString custom_confirm;
+                run_btc_send(/*use_custom=*/true, 42, custom_confirm);
+                QCOMPARE(calls.size(), size_t{2});
+                QVERIFY2(custom_confirm.contains(QStringLiteral("42 sat/vB, your custom rate")),
+                         qPrintable("unexpected custom confirm text: " + custom_confirm));
+                QVERIFY(calls[0].params[2].isNum());
+                QCOMPARE(calls[0].params[2].get_int64(), int64_t{42});
+                QVERIFY2(calls[1].params[2].isNum(), "broadcast sendbtctoaddress passed null instead of confirmed custom fee_rate");
+                QCOMPARE(calls[1].params[2].get_int64(), int64_t{42});
+
+                // Recommended (estimate returns 17 sat/vB -> broadcast must pass 17, not null)
+                QString rec_confirm;
+                run_btc_send(/*use_custom=*/false, 0, rec_confirm);
+                QCOMPARE(calls.size(), size_t{2});
+                QVERIFY2(rec_confirm.contains(QStringLiteral("17 sat/vB, the parent chain's estimate")),
+                         qPrintable("unexpected recommended confirm text: " + rec_confirm));
+                QVERIFY(calls[0].params[2].isNull());
+                QVERIFY2(calls[1].params[2].isNum(), "broadcast sendbtctoaddress passed null instead of confirmed estimated fee_rate");
+                QCOMPARE(calls[1].params[2].get_int64(), int64_t{17});
+            }
+
+            // (2) In-flight hint stalled in executeRpc: GUI QTimer fires while worker is blocked,
+            //     user editing spin 1 -> 5 -> 1 prevents stale hint (40) from overwriting 1,
+            //     and teardown joins cleanly.
+            {
+                SendCoinsDialog stalled_send(platformStyle.get());
+                stalled_send.setModel(&intercept_wallet);
+                auto* rec_btn = stalled_send.findChild<QRadioButton*>("btcFeeRecommended");
+                auto* rate_spin = stalled_send.findChild<QSpinBox*>("btcFeeRate");
+                QVERIFY(rec_btn && rate_spin);
+                rec_btn->setChecked(true);
+                rate_spin->setValue(1);
+
+                {
+                    std::lock_guard<std::mutex> lock(rpc_mu);
+                    block_hint = true;
+                    hint_entered = false;
+                    release_hint = false;
+                    fail_hint = false;
+                    mock_hint_rate = 40;
+                    worker_finished.store(false);
+                }
+                const auto unblock_guard = qScopeGuard([&] {
+                    std::lock_guard<std::mutex> lock(rpc_mu);
+                    release_hint = true;
+                    rpc_cv.notify_all();
+                });
+
+                QVERIFY(QMetaObject::invokeMethod(&stalled_send, "refreshBtcFeeHint", Qt::DirectConnection));
+                {
+                    std::unique_lock<std::mutex> lock(rpc_mu);
+                    QVERIFY(rpc_cv.wait_for(lock, std::chrono::seconds{5}, [&] { return hint_entered; }));
+                }
+
+                // Prove GUI event loop stays responsive while worker is stalled in executeRpc.
+                bool gui_timer_fired{false};
+                QObject timer_owner;
+                QTimer::singleShot(10, &timer_owner, [&] {
+                    QVERIFY2(!worker_finished.load(), "worker finished before GUI timer ran");
+                    gui_timer_fired = true;
+                });
+                QTRY_VERIFY_WITH_TIMEOUT(gui_timer_fired, 2000);
+                QVERIFY(!worker_finished.load());
+
+                // User edits spin 1 -> 5 -> 1 while the hint is in flight.
+                rate_spin->setValue(5);
+                rate_spin->setValue(1);
+
+                // Release worker; wait for queued applyBtcFeeHint to update label.
+                {
+                    std::lock_guard<std::mutex> lock(rpc_mu);
+                    release_hint = true;
+                    rpc_cv.notify_all();
+                }
+                QTRY_VERIFY_WITH_TIMEOUT(rec_btn->text().contains(QStringLiteral("40 sat/vB")), 5000);
+                QCOMPARE(rate_spin->value(), 1);
+
+                // (3) Failed reply (rate == 0) must reset label back to "Recommended".
+                {
+                    std::lock_guard<std::mutex> lock(rpc_mu);
+                    block_hint = false;
+                    fail_hint = true;
+                }
+                QVERIFY(QMetaObject::invokeMethod(&stalled_send, "refreshBtcFeeHint", Qt::DirectConnection));
+                QTRY_COMPARE_WITH_TIMEOUT(rec_btn->text(), QObject::tr("Recommended"), 5000);
+            }
+
+            // (4) Teardown while a real refreshBtcFeeHint() worker is still stalled inside executeRpc.
+            {
+                std::thread releaser;
+                const auto join_releaser = qScopeGuard([&] {
+                    if (releaser.joinable()) releaser.join();
+                });
+                {
+                    SendCoinsDialog teardown_send(platformStyle.get());
+                    teardown_send.setModel(&intercept_wallet);
+                    {
+                        std::lock_guard<std::mutex> lock(rpc_mu);
+                        block_hint = true;
+                        hint_entered = false;
+                        release_hint = false;
+                        fail_hint = false;
+                        mock_hint_rate = 33;
+                        worker_finished.store(false);
+                    }
+                    QVERIFY(QMetaObject::invokeMethod(&teardown_send, "refreshBtcFeeHint", Qt::DirectConnection));
+                    {
+                        std::unique_lock<std::mutex> lock(rpc_mu);
+                        QVERIFY(rpc_cv.wait_for(lock, std::chrono::seconds{5}, [&] { return hint_entered; }));
+                    }
+                    // Release the stalled worker shortly after ~SendCoinsDialog() begins joining it.
+                    releaser = std::thread([&] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds{30});
+                        std::lock_guard<std::mutex> lock(rpc_mu);
+                        release_hint = true;
+                        rpc_cv.notify_all();
+                    });
+                }
+                QVERIFY(worker_finished.load());
+                QTest::qWait(50);
+            }
         }
     }
 
