@@ -1253,8 +1253,12 @@ public:
     struct PosRivalPeerTracker {
         static constexpr int64_t LOCAL_SOURCE = -1;
         static constexpr int64_t DISCONNECTED_SOURCE = -2;
+        static constexpr int64_t PRODUCER_GOSSIP_SOURCE = -3;
         static constexpr size_t MAX_BLOCKS_PER_PEER = 16384;
         static constexpr size_t MAX_BLOCKS_TOTAL = 131072;
+
+        size_t m_max_blocks_per_peer{MAX_BLOCKS_PER_PEER};
+        size_t m_max_blocks_total{MAX_BLOCKS_TOTAL};
 
         struct PeerBlockQueue {
             std::vector<CBlockIndex*> order;
@@ -1282,12 +1286,16 @@ public:
     PosRivalPeerTracker m_pos_rival_peers GUARDED_BY(::cs_main);
 
     void PosNotePeerAnnouncement(int64_t peer_id, CBlockIndex* pindex, bool from_requested_block) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    void PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested, bool stored_by_peer = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNoteBlockStored(CBlockIndex* pindex, int64_t source_id) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNoteLocalAnnouncement(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNoteBlockConnected(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNoteBlockDiscarded(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosForgetPeer(int64_t peer_id, const std::function<void(const uint256&)>& on_block_forgotten = {}) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool PosIsPeerTracked(int64_t peer_id) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        return m_pos_rival_peers.m_peer_tip.count(peer_id) > 0;
+    }
     int64_t PosGetBlockBodySupplier(const CBlockIndex* pindex) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     CBlockIndex* PosGetLocalRivalTip() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     std::vector<CBlockIndex*> PosDropFailedSourcesBlocks(
@@ -1296,7 +1304,17 @@ public:
         const std::vector<int64_t>& culpable_sources,
         const std::set<int64_t>& failed_in_pass,
         const std::set<const CBlockIndex*>& validated_in_pass) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosSetRivalTrackingCapsForTesting(size_t max_per_peer, size_t max_total) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        m_pos_rival_peers.m_max_blocks_per_peer = max_per_peer;
+        m_pos_rival_peers.m_max_blocks_total = max_total;
+    }
     size_t PosTrackedRivalBlocksForTesting() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return m_pos_rival_peers.m_block_peers.size(); }
+    size_t PosPeerTrackedBlockCountForTesting(int64_t peer_id) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        auto it = m_pos_rival_peers.m_peer_blocks.find(peer_id);
+        return it != m_pos_rival_peers.m_peer_blocks.end() ? it->second.set.size() : 0;
+    }
     size_t PosTrackedPeerCountForTesting() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
         return m_pos_rival_peers.m_peer_tip.size() + m_pos_rival_peers.m_peer_blocks.size();

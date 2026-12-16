@@ -584,7 +584,7 @@ private:
     void ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc) EXCLUSIVE_LOCKS_REQUIRED(peer.m_getdata_requests_mutex) LOCKS_EXCLUDED(::cs_main);
 
     /** Process a new block. Perform any post-processing housekeeping */
-    void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry = true);
+    void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry = true, bool via_full_block = true);
 
     /** Relay map (txid or wtxid -> CTransactionRef) */
     typedef std::map<uint256, CTransactionRef> MapRelay;
@@ -1733,6 +1733,37 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
     m_connman.WakeMessageHandler();
 }
 
+namespace {
+struct ActiveBlockDelivery {
+    const PeerManager* manager;
+    uint256 hash;
+    NodeId peer;
+    bool via_full_block;
+    bool new_source_entry;
+};
+thread_local const ActiveBlockDelivery* g_active_block_delivery{nullptr};
+
+class ActiveBlockDeliveryScope
+{
+    ActiveBlockDelivery m_delivery;
+    const ActiveBlockDelivery* m_prev;
+public:
+    ActiveBlockDeliveryScope(const PeerManager* manager, const uint256& hash, NodeId peer,
+                             bool via_full_block, bool new_source_entry)
+        : m_delivery{manager, hash, peer, via_full_block, new_source_entry},
+          m_prev(g_active_block_delivery)
+    {
+        g_active_block_delivery = &m_delivery;
+    }
+    ~ActiveBlockDeliveryScope()
+    {
+        g_active_block_delivery = m_prev;
+    }
+    ActiveBlockDeliveryScope(const ActiveBlockDeliveryScope&) = delete;
+    ActiveBlockDeliveryScope& operator=(const ActiveBlockDeliveryScope&) = delete;
+};
+} // namespace
+
 /**
  * Handle invalid block rejection and consequent peer discouragement, maintain which
  * peers announce compact blocks.
@@ -1742,6 +1773,27 @@ void PeerManagerImpl::BlockChecked(const CBlock& block, const BlockValidationSta
     LOCK(cs_main);
 
     const uint256 hash(block.GetHash());
+    // When validation fails or completes synchronously during PeerManagerImpl::ProcessBlock,
+    // bind punishment/compact-block promotion directly to the currently delivering peer so a
+    // duplicate mutated BLOCK cannot blame or clear an earlier honest supplier in mapBlockSource.
+    if (g_active_block_delivery &&
+        g_active_block_delivery->manager == this &&
+        g_active_block_delivery->hash == hash) {
+        const NodeId sender = g_active_block_delivery->peer;
+        const bool via_full_block = g_active_block_delivery->via_full_block;
+        if (state.IsInvalid() && State(sender)) {
+            MaybePunishNodeForBlock(/*nodeid=*/sender, state, /*via_compact_block=*/!via_full_block);
+        } else if (state.IsValid() &&
+                   !m_chainman.ActiveChainstate().IsInitialBlockDownload() &&
+                   mapBlocksInFlight.count(hash) == mapBlocksInFlight.size()) {
+            MaybeSetPeerAsAnnouncingHeaderAndIDs(sender);
+        }
+        if (g_active_block_delivery->new_source_entry || state.IsValid()) {
+            mapBlockSource.erase(hash);
+        }
+        return;
+    }
+
     std::map<uint256, std::pair<NodeId, bool>>::iterator it = mapBlockSource.find(hash);
 
     // If the block failed validation, we know where it came from and we're still connected
@@ -2653,11 +2705,12 @@ void PeerManagerImpl::ProcessGetCFCheckPt(CNode& peer, CDataStream& vRecv)
     m_connman.PushMessage(&peer, std::move(msg));
 }
 
-void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry)
+void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry, bool via_full_block)
 {
     bool new_block{false};
     {
         PosP2PBlockSenderScope sender_scope(node.GetId());
+        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry);
         m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
     }
     if (new_block) {
@@ -2680,7 +2733,7 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
                 pindex->nChainWork >= state->pindexBestKnownBlock->nChainWork) {
                 UpdateBlockAvailability(node.GetId(), block->GetHash());
             }
-            m_chainman.PosNotePeerBlockDelivered(node.GetId(), pindex, /*was_requested=*/force_processing);
+            m_chainman.PosNotePeerBlockDelivered(node.GetId(), pindex, /*was_requested=*/force_processing, /*stored_by_peer=*/new_block);
         }
     }
 }
@@ -3872,7 +3925,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // we have a chain with at least nMinimumChainWork), and we ignore
             // compact blocks with less work than our tip, it is safe to treat
             // reconstructed compact blocks as having been requested.
-            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source);
+            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false);
             LOCK(cs_main); // hold cs_main for CBlockIndex::IsValid()
             if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS)) {
                 // Clear download state for this block, which is in
@@ -3990,7 +4043,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // disk-space attacks), but this should be safe due to the
             // protections in the compact block handler -- see related comment
             // in compact block optimistic reconstruction handling.
-            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source);
+            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false);
         }
         return;
     }
@@ -4047,7 +4100,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // cs_main in ProcessNewBlock is fine.
             new_source = mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true)).second;
         }
-        ProcessBlock(pfrom, pblock, forceProcessing, new_source);
+        ProcessBlock(pfrom, pblock, forceProcessing, new_source, /*via_full_block=*/true);
         return;
     }
 

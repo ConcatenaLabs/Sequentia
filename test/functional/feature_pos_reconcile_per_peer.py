@@ -25,6 +25,13 @@ that peer currently announces as its own):
   4. Reconciliation test-only hooks (-posreconcilestepsperpoll and
      -posreconcilereleasedelayms) are refused on test and sequentia via CLI,
      elements.conf, and settings.json.
+  5. When an honest peer supplies a rival block and an attacker later sends a
+     mutated full BLOCK with the same hash, immediate CheckBlock failure
+     punishes only the attacker while leaving the honest peer unpunished and
+     connected so its rival reconciles.
+  6. When an attacker sends a forged rival block followed by repeated duplicate
+     BLOCK messages of the same hash, its stored block source stays intact so
+     PosRivalVerifier still punishes the attacker when it walks the branch.
 """
 
 import json
@@ -214,6 +221,17 @@ def corrupt_aggregate(blk):
     return out
 
 
+def mutate_block_body(blk):
+    """Flip a non-witness coinbase header byte so CheckBlock fails bad-txnmrklroot with identical hash."""
+    fixed, challenge, solution, tx_body = split_anchored_block(blk.raw)
+    assert len(tx_body) > 5
+    mutated = bytearray(tx_body)
+    mutated[1] ^= 0x01
+    out = RawAnchoredBlock(fixed + ser_string(challenge) + ser_string(solution) + bytes(mutated))
+    assert_equal(out.hash, blk.hash)
+    return out
+
+
 def forge_unstaked_branch(templates, prev_hash_hex, base_time, height_override_start=None):
     """Build a syntactically header-valid anchored rival branch signed by a fresh unstaked key.
 
@@ -258,8 +276,8 @@ class PosReconcilePerPeerTest(BitcoinTestFramework):
         parser.add_argument(
             "--case",
             default="all",
-            choices=("all", "1", "2", "3", "4"),
-            help="Run a single sub-case (1..4) or all cases (default: all)",
+            choices=("all", "1", "2", "3", "4", "5", "6"),
+            help="Run a single sub-case (1..6) or all cases (default: all)",
         )
 
     def skip_test_if_missing_module(self):
@@ -413,6 +431,10 @@ class PosReconcilePerPeerTest(BitcoinTestFramework):
             self.case_shared_honest_prefix()
         if case in ("all", "3"):
             self.case_disconnect_cleanup_and_next_pass_resumes()
+        if case in ("all", "5"):
+            self.case_duplicate_mutated_block_punishes_attacker_not_honest()
+        if case in ("all", "6"):
+            self.case_duplicate_forged_blocks_still_punish_attacker()
 
     def case_forged_flood_single_pass(self):
         stalled, builder = self.nodes[1], self.nodes[2]
@@ -587,6 +609,90 @@ class PosReconcilePerPeerTest(BitcoinTestFramework):
         self.wait_until(lambda: stalled.getbestblockhash() == real_hashes[-1], timeout=30)
         self.wait_until(lambda: stalled.getposfinality()["finalized_height"] > final_h, timeout=30)
         assert_equal(self.log_since(stalled, m).count("bad-pos-leader-not-staker"), 0)
+        stalled.disconnect_p2ps()
+
+    def case_duplicate_mutated_block_punishes_attacker_not_honest(self):
+        stalled, builder = self.nodes[1], self.nodes[2]
+        self.log.info("Test 5: Duplicate mutated BLOCK punishes only the attacker, leaving honest supplier connected to reconcile")
+        fork_hash, own1, own2, final_h = self.split_two_own()
+
+        real_hashes = self.branch(builder, 5)
+        real_blocks = [self.load_block(builder, h) for h in real_hashes]
+        assert own1 not in real_hashes and own2 not in real_hashes
+
+        m = self.mark(stalled)
+        peer_h = stalled.add_p2p_connection(AnchoredPeer())
+        self.wait_until(lambda: len(stalled.getpeerinfo()) == 1, timeout=15)
+        peer_h_id = stalled.getpeerinfo()[0]["id"]
+        self.send_branch_p2p(peer_h, real_blocks)
+        assert_equal(self.tip_status(stalled, real_hashes[-1]), "valid-headers")
+        assert self.stored(stalled, real_hashes[0]) is not None
+
+        peer_p = stalled.add_p2p_connection(AnchoredPeer())
+        self.wait_until(lambda: len(stalled.getpeerinfo()) == 2, timeout=15)
+        peer_p_ids = [p["id"] for p in stalled.getpeerinfo() if p["id"] != peer_h_id]
+        assert_equal(len(peer_p_ids), 1)
+        peer_p_id = peer_p_ids[0]
+
+        mutated = mutate_block_body(real_blocks[0])
+        peer_p.send_message(RawMsg(b"block", mutated.raw))
+
+        # Only attacker peer_p is punished (100 misbehavior) and disconnected;
+        # honest peer_h stays connected with 0 misbehavior.
+        self.wait_until(lambda: "Misbehaving:" in self.log_since(stalled, m), timeout=15)
+        self.wait_until(lambda: len(stalled.getpeerinfo()) == 1, timeout=15)
+        log = self.log_since(stalled, m)
+        assert f"Misbehaving: peer={peer_p_id} (0 -> 100)" in log, f"Expected attacker peer {peer_p_id} punished:\n{log}"
+        assert f"Misbehaving: peer={peer_h_id}" not in log, f"Honest peer {peer_h_id} was wrongly punished:\n{log}"
+        remaining_ids = [p["id"] for p in stalled.getpeerinfo()]
+        assert_equal(remaining_ids, [peer_h_id])
+
+        # Honest peer_h's stored rival branch reconciles normally.
+        self.wait_until(lambda: stalled.getbestblockhash() == real_hashes[-1], timeout=PATIENCE + 30)
+        self.wait_until(lambda: stalled.getposfinality()["finalized_height"] > final_h, timeout=30)
+        stalled.disconnect_p2ps()
+
+    def case_duplicate_forged_blocks_still_punish_attacker(self):
+        stalled, builder = self.nodes[1], self.nodes[2]
+        self.log.info("Test 6: Repeated duplicate BLOCK messages from attacker preserve source and still punish on walk")
+        fork_hash, own1, own2, final_h = self.split_two_own()
+
+        real_hashes = self.branch(builder, 5)
+        real_blocks = [self.load_block(builder, h) for h in real_hashes]
+        base_t = max(int(time.time()), real_blocks[-1].nTime) + 5
+        forged = forge_unstaked_branch(real_blocks[1:], own1, base_t)
+
+        m = self.mark(stalled)
+        peer_p = stalled.add_p2p_connection(AnchoredPeer())
+        self.wait_until(lambda: len(stalled.getpeerinfo()) == 1, timeout=15)
+        peer_p_id = stalled.getpeerinfo()[0]["id"]
+        self.send_branch_p2p(peer_p, forged)
+        assert_equal(self.tip_status(stalled, forged[-1].hash), "valid-headers")
+        assert self.stored(stalled, forged[0].hash) is not None
+
+        # Send 6 duplicate copies of the forged rival block; mapBlockSource must stay intact.
+        for _ in range(6):
+            peer_p.send_message(RawMsg(b"block", forged[0].raw))
+        peer_p.sync_with_ping()
+
+        peer_h = stalled.add_p2p_connection(AnchoredPeer())
+        self.wait_until(lambda: len(stalled.getpeerinfo()) == 2, timeout=15)
+        peer_h_ids = [p["id"] for p in stalled.getpeerinfo() if p["id"] != peer_p_id]
+        assert_equal(len(peer_h_ids), 1)
+        peer_h_id = peer_h_ids[0]
+        for blk in real_blocks:
+            peer_h.raw_blocks[blk.sha256] = blk.raw
+        peer_h.send_message(make_headers_msg(real_blocks))
+        self.wait_until(lambda: self.tip_status(stalled, real_hashes[-1]) == "valid-headers", timeout=30)
+
+        self.wait_until(lambda: stalled.getbestblockhash() == real_hashes[-1], timeout=PATIENCE + 30)
+        self.wait_until(lambda: stalled.getposfinality()["finalized_height"] > final_h, timeout=30)
+        self.wait_until(lambda: peer_p_id not in [p["id"] for p in stalled.getpeerinfo()], timeout=15)
+
+        log = self.log_since(stalled, m)
+        assert_equal(log.count("bad-pos-leader-not-staker"), 1)
+        assert f"Misbehaving: peer={peer_p_id} (0 -> 100)" in log, f"Expected attacker peer {peer_p_id} punished:\n{log}"
+        assert f"Misbehaving: peer={peer_h_id}" not in log, f"Honest peer {peer_h_id} was wrongly punished:\n{log}"
         stalled.disconnect_p2ps()
 
     def check_hook_refused(self, label, chain, net_subdir, mode, key, val, extra_cli=()):
