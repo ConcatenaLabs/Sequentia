@@ -1287,6 +1287,7 @@ public:
 
     void PosNotePeerAnnouncement(int64_t peer_id, CBlockIndex* pindex, bool from_requested_block) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested, bool stored_by_peer = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool PosAdmitPeerBlockForStorage(CBlockIndex* pindex, int64_t source_id, bool allow_cap_bypass, bool& newly_attributed) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNoteBlockStored(CBlockIndex* pindex, int64_t source_id) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNoteLocalAnnouncement(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void PosNoteBlockConnected(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
