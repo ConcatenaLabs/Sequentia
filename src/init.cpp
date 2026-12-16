@@ -1800,11 +1800,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         gArgs.GetIntArg("-posreconcilepatience", DEFAULT_POS_RECONCILE_PATIENCE), 60, 86400);
     g_pos_reconcile_min_depth = (int)std::clamp<int64_t>(
         gArgs.GetIntArg("-posreconcilemindepth", DEFAULT_POS_RECONCILE_MIN_DEPTH), 1, 1000);
-    if (const auto refused = PosReconcileTestOptionsRefused(gArgs, chainparams.NetworkIDString())) {
+    if (const auto refused = PosReconcileTestOptionsRefused(args, chainparams.NetworkIDString())) {
         return InitError(Untranslated(*refused));
     }
-    g_pos_reconcile_steps_per_poll = (int)std::clamp<int64_t>(gArgs.GetIntArg("-posreconcilestepsperpoll", 0), 0, 1000000);
-    g_pos_reconcile_release_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posreconcilereleasedelayms", 0), 0, 600000);
+    g_pos_reconcile_steps_per_poll = (int)std::clamp<int64_t>(args.GetIntArg("-posreconcilestepsperpoll", 0), 0, 1000000);
+    g_pos_reconcile_release_delay_ms = std::clamp<int64_t>(args.GetIntArg("-posreconcilereleasedelayms", 0), 0, 600000);
 
     // SEQUENTIA: the signing record (pos_signing_record.h), read before any
     // signing path can run: the share-lock it rebuilds holds from the first
