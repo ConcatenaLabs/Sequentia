@@ -438,9 +438,9 @@ class PosStaggeredResetTest(BitcoinTestFramework):
                 )
 
     def run_empty_after_exclusion_case(self):
-        """When a member's own proposal fails transiently (`anchor-unverifiable`) and it then
-        drops/excludes the sole candidate in m_candidates, the empty collection must still run out
-        and call RestartCollection rather than leaving the height deadlocked."""
+        """When a member fails to build its own proposal while its parent daemon is unreachable
+        and then excludes the sole candidate in m_candidates for equivocation (-posbyzantineequivocate=1),
+        the empty collection must still run out via m_empty_origin_ms and call RestartCollection."""
         m1, m2 = self.nodes[1], self.nodes[2]
         self.sync_blocks([m1, m2], timeout=60)
         h = m1.getblockcount() + 1
@@ -484,6 +484,58 @@ class PosStaggeredResetTest(BitcoinTestFramework):
             self.log.info("Case empty_after_exclusion recovered and signed at height %d", h)
         finally:
             gate.close()
+
+    def run_deferred_sole_candidate_case(self):
+        """When `anchor-unverifiable` defers the sole candidate in m_candidates, ScheduleOriginMs()
+        still times the collection from that deferred candidate and reaches RestartCollection."""
+        m1, m2 = self.nodes[1], self.nodes[2]
+        self.sync_blocks([m1, m2], timeout=60)
+        h = m1.getblockcount() + 1
+        self.stop_node(1)
+        self.stop_node(2)
+        self.mine_parent(2)
+
+        self.start_node(2, extra_args=self.member_args(2))
+        _, raw_p2 = self.capture_m2_proposal(h)
+        self.stop_node(2)
+
+        gate = ParentGate(rpc_port(9), rpc_port(0))
+        gate.shut = True
+        try:
+            self.start_node(1, extra_args=self.member_args_via_gate(1, rpc_port(9)))
+            pos1 = os.path.getsize(m1.debug_log_path)
+            to_m1 = m1.add_p2p_connection(ProposalTap())
+
+            self.wait_until(
+                lambda: "failed to build a proposal" in self.log_since(1, pos1),
+                timeout=SPACING_S + 20,
+            )
+            to_m1.send_message(_RAW_POS["posproposal"](raw_p2))
+            self.wait_until(
+                lambda: f"leaving aside proposal" in self.log_since(1, pos1)
+                and "anchor-unverifiable" in self.log_since(1, pos1),
+                timeout=15,
+            )
+            collection_s = (WINDOW_MS + CAP * ROUND_MS) / 1000.0
+            self.wait_until(
+                lambda: f"no certificate at height {h} after" in self.log_since(1, pos1)
+                and "restarting collection" in self.log_since(1, pos1),
+                timeout=collection_s + 10,
+            )
+            to_m1.peer_disconnect()
+            pos1_after = os.path.getsize(m1.debug_log_path)
+            gate.shut = False
+            self.start_node(2, extra_args=self.member_args(2))
+            self.connect_nodes(1, 2)
+            signed_re = re.compile(rf"PoS gossip: signed ([0-9a-f]{{64}}) at height {h}\b")
+            self.wait_until(
+                lambda: signed_re.search(self.log_since(1, pos1_after)) is not None,
+                timeout=collection_s + SPACING_S + 15,
+            )
+            self.log.info("Case deferred_sole_candidate reached RestartCollection and signed at height %d", h)
+        finally:
+            gate.close()
+        self.advance_height_with_two_members()
 
     def run_unreachable_parent_no_exclusion_case(self):
         """An unreachable/failing parent RPC (`Unknown` standing) when a conflicting
@@ -769,6 +821,7 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         for i in (3, 4, 5, 6):
             self.nodes[i].wait_until_stopped()
 
+        self.run_deferred_sole_candidate_case()
         self.run_stagger_case("skew_50pct", f"-posdebugroundskewms={-(ROUND_MS // 2)}", ROUND_MS // 2)
         self.run_stagger_case("sign_50pct", f"-posdebugsigndelayms={ROUND_MS // 2}", ROUND_MS // 2)
         self.run_empty_after_exclusion_case()
