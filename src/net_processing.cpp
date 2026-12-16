@@ -2713,22 +2713,24 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
         ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry);
         m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
     }
-    if (new_block) {
+    LOCK(cs_main);
+    CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(block->GetHash());
+    const bool retained_body = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
+    if (new_block && retained_body) {
         node.m_last_block_time = GetTime<std::chrono::seconds>();
     }
-    LOCK(cs_main);
     if (new_block) {
         // In case this block came from a different peer than we requested
         // from, we can erase the block request now anyway (as we just stored
         // this block to disk).
         RemoveBlockRequest(block->GetHash(), std::nullopt);
-    } else if (new_source_entry) {
+    }
+    if (new_source_entry && (!new_block || !retained_body)) {
         mapBlockSource.erase(block->GetHash());
     }
     if (CNodeState* state = State(node.GetId())) {
         ProcessBlockAvailability(node.GetId());
-        CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(block->GetHash());
-        if (pindex && !(pindex->nStatus & BLOCK_FAILED_MASK) && (pindex->nStatus & BLOCK_HAVE_DATA)) {
+        if (pindex && !(pindex->nStatus & BLOCK_FAILED_MASK) && retained_body) {
             if (!force_processing || state->pindexBestKnownBlock == nullptr ||
                 pindex->nChainWork >= state->pindexBestKnownBlock->nChainWork) {
                 UpdateBlockAvailability(node.GetId(), block->GetHash());
