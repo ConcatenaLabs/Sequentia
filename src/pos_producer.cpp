@@ -1006,14 +1006,14 @@ int64_t PosProducer::Step()
         {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
             // Prune certificates strictly below current_tip_height - 1 (preserving tip
-            // and tip - 1 across concurrent 1-block disconnects) and drop evicted
-            // content IDs from m_seen_certs so peer replays can re-admit them.
+            // and tip - 1 across concurrent 1-block disconnects). Keep their content IDs
+            // in m_seen_certs so stale below-tip replays are ignored instead of causing
+            // repeated verification and relay loops.
             while (!m_certified_heights.empty() && m_certified_heights.begin()->first < current_tip_height - 1) {
                 for (const uint256& h : m_certified_heights.begin()->second) {
                     const auto cert_it = m_certified.find(h);
                     if (cert_it != m_certified.end()) {
                         const uint256 cid = PosGossipContentId(cert_it->second);
-                        m_seen_certs.erase(cid);
                         m_connect_attempted_certs.erase(cid);
                         m_certified.erase(cert_it);
                     }
@@ -3405,7 +3405,7 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
                             std::map<uint256, int>& height_of,
                             const uint256& hash, int height, const CBlockHeader& header,
                             int active_tip_height,
-                            const std::function<void(const CBlockHeader&)>& on_evict = nullptr)
+                            const std::function<void(const CBlockHeader&, bool)>& on_evict = nullptr)
 {
     const auto existing = height_of.find(hash);
     if (existing != height_of.end()) {
@@ -3424,7 +3424,7 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
         }
         const auto cit = certs.find(hash);
         if (on_evict && cit != certs.end() && PosGossipContentId(cit->second) != PosGossipContentId(header)) {
-            on_evict(cit->second);
+            on_evict(cit->second, /*allow_replay=*/false);
         }
         certs[hash] = header;
         return;
@@ -3447,7 +3447,7 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
         for (const uint256& h : lowest->second) {
             const auto cit = certs.find(h);
             if (cit != certs.end()) {
-                if (on_evict) on_evict(cit->second);
+                if (on_evict) on_evict(cit->second, /*allow_replay=*/false);
                 certs.erase(cit);
             }
             height_of.erase(h);
@@ -3471,7 +3471,7 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
             auto victim_it = std::prev(highest->second.end());
             const auto cit = certs.find(*victim_it);
             if (cit != certs.end()) {
-                if (on_evict) on_evict(cit->second);
+                if (on_evict) on_evict(cit->second, /*allow_replay=*/true);
                 certs.erase(cit);
             }
             height_of.erase(*victim_it);
@@ -3542,9 +3542,9 @@ void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const C
 {
     InsertBoundedCertCache(m_certified, m_certified_heights, m_certified_height_of,
                            hash, height, header, active_tip_height,
-                           [this](const CBlockHeader& evicted) {
+                           [this](const CBlockHeader& evicted, bool allow_replay) {
                                const uint256 cid = PosGossipContentId(evicted);
-                               m_seen_certs.erase(cid);
+                               if (allow_replay) m_seen_certs.erase(cid);
                                m_connect_attempted_certs.erase(cid);
                            });
     RememberRecentCertLocked(hash, height, header, active_tip_height);
@@ -3572,6 +3572,7 @@ PosGossipAction PosProducer::OnCertificate(const CBlockHeader& header)
     // The signing check: a verified certificate decides its height.
     PosSigningNoteCertificate(PosCertifiedBlock{hash, height, header.hashPrevBlock, header.m_anchor_height, header.m_anchor_hash},
                               PosCertRoute::CERTIFICATE);
+    PosSigningFlushPendingHold();
     const int signer_count = PopulatedSignerCount(header);
     // A verified quorum certificate: pin this height. No rival will be
     // proposed, backed or signed here (Step/DriveRound), and the block is

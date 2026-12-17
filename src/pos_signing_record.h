@@ -234,6 +234,12 @@ static constexpr int64_t POS_CERT_HOLD_MS = 30000;
  *  Takes the record's lock; cs_main may be held. */
 void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute route);
 
+/** Flush any pending durable `poscerts.hold` write (e.g. after runtime capacity
+ *  overflow) via condition-variable barrier on `pos-cert-io`. Returns immediately
+ *  when no hold write is pending, on write error, or on shutdown. Call strictly
+ *  outside `cs_main` and `g_mutex`. */
+void PosSigningFlushPendingHold();
+
 /** Note an effective chain-state binding change (block revival or active-chain
  *  certificate upgrade). Takes only the record's lock; cs_main may be held. */
 void PosSigningNoteBindingChange();
@@ -454,6 +460,7 @@ int64_t PosSigningDaemonBudgetMs();
 struct PosSigningDamagedHold {
     bool active{false};
     int floor{0};
+    int32_t floor_anchor_height{-1}; //!< Bitcoin anchor height at floor (-1 if unknown)
     int height{-1};          //!< the height held, -1 until the node is first asked to sign at or above floor
     int64_t bound_start_ms{0}; //!< when the bound began (a peer connected at that height), 0 if not yet
     int64_t bound_ms{0};

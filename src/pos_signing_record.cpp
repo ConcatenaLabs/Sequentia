@@ -57,6 +57,7 @@ enum PosCertHoldFlags : uint8_t {
 struct PosCertHoldRecord {
     uint8_t flags{0};
     int32_t floor_height{0};
+    int32_t floor_anchor_height{-1};
     int32_t overflow_height{0};
     uint32_t overflow_anchor_height{0};
     uint64_t damaged_bytes{0};
@@ -64,7 +65,8 @@ struct PosCertHoldRecord {
 
     SERIALIZE_METHODS(PosCertHoldRecord, obj)
     {
-        READWRITE(obj.flags, obj.floor_height, obj.overflow_height, obj.overflow_anchor_height, obj.damaged_bytes, obj.copy);
+        READWRITE(obj.flags, obj.floor_height, obj.floor_anchor_height, obj.overflow_height,
+                  obj.overflow_anchor_height, obj.damaged_bytes, obj.copy);
     }
 };
 
@@ -178,7 +180,9 @@ bool g_certs_hold_tip_noted GUARDED_BY(g_mutex){false};
 PosCertHoldRecord g_cert_hold_record GUARDED_BY(g_mutex);
 bool g_cert_hold_write_needed GUARDED_BY(g_mutex){false};
 bool g_cert_hold_remove_needed GUARDED_BY(g_mutex){false};
-uint64_t g_cert_hold_seq GUARDED_BY(g_mutex){0};
+uint64_t g_cert_hold_enqueued_seq GUARDED_BY(g_mutex){0};
+uint64_t g_cert_hold_committed_seq GUARDED_BY(g_mutex){0};
+uint64_t g_cert_hold_failed_attempts GUARDED_BY(g_mutex){0};
 std::optional<uint64_t> g_last_window_ref GUARDED_BY(g_mutex);
 std::function<bool(FILE*)> g_cert_sync_hook GUARDED_BY(g_mutex);
 std::function<void(const PosSigningEntry&)> g_before_record_hook GUARDED_BY(g_mutex);
@@ -190,6 +194,12 @@ fs::path CertsTmpPath() { return gArgs.GetDataDirNet() / "poscerts.dat.new"; }
 fs::path CertsAltTmpPath() { return gArgs.GetDataDirNet() / "poscerts.dat.tmp"; }
 fs::path CertsHoldPath() { return gArgs.GetDataDirNet() / "poscerts.hold"; }
 fs::path CertsHoldTmpPath() { return gArgs.GetDataDirNet() / "poscerts.hold.new"; }
+fs::path CertsHoldMergePath() { return gArgs.GetDataDirNet() / "poscerts.hold.merge"; }
+
+bool PathExists(const fs::path& p, std::error_code& ec)
+{
+    return std::filesystem::exists(p, ec);
+}
 
 uint32_t Checksum(Span<const std::byte> payload)
 {
@@ -384,6 +394,11 @@ void HoldEntry(const PosSigningEntry& e, bool from_disk) EXCLUSIVE_LOCKS_REQUIRE
     if (cleared_from_disk) ++g_binding_epoch;
 }
 
+struct WindowRef {
+    int tip_height{-1};
+    std::optional<uint32_t> tip_anchor_height;
+};
+
 //! Whether a block anchored at `anchor_height` at `height` is past the window
 //! below the reference point `ref` (the tip's anchor, or with no anchoring,
 //! the tip's height).
@@ -391,6 +406,17 @@ bool PastWindow(uint64_t ref, uint32_t anchor_height, int height)
 {
     const uint64_t key = (g_con_bitcoin_anchor || height < 0) ? anchor_height : (uint64_t)height;
     return ref > key + POS_SIGNING_RECORD_WINDOW;
+}
+
+//! Anchor-aware PastWindow for holds whose floor anchor height may be unknown (-1).
+bool PastWindow(const WindowRef& ref, int32_t anchor_height, int height)
+{
+    if (g_con_bitcoin_anchor) {
+        if (!ref.tip_anchor_height.has_value() || anchor_height < 0) return false;
+        return (uint64_t)*ref.tip_anchor_height > (uint64_t)anchor_height + POS_SIGNING_RECORD_WINDOW;
+    }
+    if (ref.tip_height < 0 || height < 0) return false;
+    return (uint64_t)ref.tip_height > (uint64_t)height + POS_SIGNING_RECORD_WINDOW;
 }
 
 //! After the record dropped entries: a block keeps binding while a live entry
@@ -437,7 +463,7 @@ void CoalescePendingCertQueueLocked() EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 void ScheduleHoldPersistLocked() EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     if (!g_record_loaded) return;
-    ++g_cert_hold_seq;
+    ++g_cert_hold_enqueued_seq;
     if (g_cert_hold_record.flags == 0) {
         g_cert_hold_write_needed = false;
         g_cert_hold_remove_needed = true;
@@ -445,7 +471,10 @@ void ScheduleHoldPersistLocked() EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
         g_cert_hold_write_needed = true;
         g_cert_hold_remove_needed = false;
     }
-    if (g_cert_io_active) g_cert_io_cv.notify_one();
+    if (g_cert_io_active) {
+        g_cert_io_poke = true;
+        g_cert_io_cv.notify_one();
+    }
 }
 
 //! Window-only pruning of poscerts.dat records & g_persisted_cert_hashes via PastWindow.
@@ -517,15 +546,35 @@ struct PosCertPersistence {
         return SyncDirectory(datadir_path, why);
     }
 
-    bool RemoveHoldFileIo(const fs::path& hold_path, const fs::path& hold_tmp_path, const fs::path& datadir_path,
-                          std::string& why)
+    bool RemoveHoldFileIo(const fs::path& hold_path, const fs::path& hold_tmp_path, const fs::path& hold_merge_path,
+                          const fs::path& datadir_path, std::string& why)
     {
         std::error_code ec;
         fs::remove(hold_tmp_path, ec);
-        if (fs::exists(hold_path)) {
+        if (ec) {
+            why = strprintf("cannot remove %s (%s)", fs::PathToString(hold_tmp_path), ec.message());
+            return false;
+        }
+        fs::remove(hold_merge_path, ec);
+        if (ec) {
+            why = strprintf("cannot remove %s (%s)", fs::PathToString(hold_merge_path), ec.message());
+            return false;
+        }
+        const bool exists_before = PathExists(hold_path, ec);
+        if (ec) {
+            why = strprintf("cannot stat %s (%s)", fs::PathToString(hold_path), ec.message());
+            return false;
+        }
+        if (exists_before) {
             fs::remove(hold_path, ec);
-            if (fs::exists(hold_path)) {
-                why = "cannot remove " + fs::PathToString(hold_path);
+            if (ec) {
+                why = strprintf("cannot remove %s (%s)", fs::PathToString(hold_path), ec.message());
+                return false;
+            }
+            const bool exists_after = PathExists(hold_path, ec);
+            if (ec || exists_after) {
+                why = ec ? strprintf("cannot stat %s (%s)", fs::PathToString(hold_path), ec.message())
+                         : "cannot remove " + fs::PathToString(hold_path);
                 return false;
             }
             if (!SyncDirectory(datadir_path, why)) return false;
@@ -621,7 +670,7 @@ struct PosCertPersistence {
             uint64_t prune_seq_taken = 0;
             uint64_t last_good_len = 0;
             bool file_created = false;
-            fs::path certs_path, tmp_path, alt_tmp_path, hold_path, hold_tmp_path, datadir_path;
+            fs::path certs_path, tmp_path, alt_tmp_path, hold_path, hold_tmp_path, hold_merge_path, datadir_path;
             std::function<bool(FILE*)> sync_hook;
             {
                 WAIT_LOCK(g_mutex, lock);
@@ -660,7 +709,7 @@ struct PosCertPersistence {
                     break;
                 }
                 hold_snapshot = g_cert_hold_record;
-                hold_seq_taken = g_cert_hold_seq;
+                hold_seq_taken = g_cert_hold_enqueued_seq;
                 prune_seq_taken = g_cert_prune_seq;
                 snapshot_enqueued_seq = g_cert_enqueued_seq;
                 last_good_len = g_certs_last_good_len;
@@ -670,6 +719,7 @@ struct PosCertPersistence {
                 alt_tmp_path = CertsAltTmpPath();
                 hold_path = CertsHoldPath();
                 hold_tmp_path = CertsHoldTmpPath();
+                hold_merge_path = CertsHoldMergePath();
                 datadir_path = gArgs.GetDataDirNet();
                 sync_hook = g_cert_sync_hook;
 
@@ -700,16 +750,26 @@ struct PosCertPersistence {
             std::string why;
             {
                 std::lock_guard<std::mutex> io_lock(m_io_mutex);
-                if (want_hold_write) {
+                const bool hold_write_before_certs =
+                    want_hold_write && (!has_cert_work || (hold_snapshot.flags & POS_CERT_HOLD_CAPACITY));
+                const bool hold_write_after_certs = want_hold_write && !hold_write_before_certs;
+                if (hold_write_before_certs) {
                     hold_ok = WriteHoldFileIo(hold_path, hold_tmp_path, datadir_path, hold_snapshot, sync_hook, why);
                 }
                 if (hold_ok && has_cert_work) {
-                    if (!used_rewrite && !fs::exists(certs_path)) {
-                        used_rewrite = true;
+                    if (!used_rewrite) {
+                        std::error_code ec;
+                        const bool certs_exists = PathExists(certs_path, ec);
+                        if (ec) {
+                            cert_ok = false;
+                            why = strprintf("cannot stat %s (%s)", fs::PathToString(certs_path), ec.message());
+                        } else if (!certs_exists) {
+                            used_rewrite = true;
+                        }
                     }
-                    if (!used_rewrite && batch.empty()) {
+                    if (cert_ok && !used_rewrite && batch.empty()) {
                         cert_ok = true;
-                    } else if (!used_rewrite) {
+                    } else if (cert_ok && !used_rewrite) {
                         FILE* f = fsbridge::fopen(certs_path, "r+b");
                         bool can_append = f != nullptr;
 #ifndef WIN32
@@ -744,9 +804,14 @@ struct PosCertPersistence {
                             }
                         }
                     }
-                    if (used_rewrite) {
+                    if (cert_ok && used_rewrite) {
                         max_seq_covered = std::max(max_seq_covered, snapshot_enqueued_seq);
-                        if (rewrite_snapshot.empty() && !fs::exists(certs_path)) {
+                        std::error_code ec;
+                        const bool certs_exists = PathExists(certs_path, ec);
+                        if (ec) {
+                            cert_ok = false;
+                            why = strprintf("cannot stat %s (%s)", fs::PathToString(certs_path), ec.message());
+                        } else if (rewrite_snapshot.empty() && !certs_exists) {
                             cert_ok = true;
                             new_good_len = 0;
                             created_on_disk = false;
@@ -754,22 +819,30 @@ struct PosCertPersistence {
                             cert_ok = RewriteFileIo(certs_path, tmp_path, datadir_path, rewrite_snapshot, sync_hook, new_good_len, why);
                             if (cert_ok) {
                                 created_on_disk = true;
-                                std::error_code ec;
-                                fs::remove(alt_tmp_path, ec);
+                                std::error_code rem_ec;
+                                fs::remove(alt_tmp_path, rem_ec);
                             }
                         }
                     }
                 }
+                if (hold_ok && cert_ok && hold_write_after_certs) {
+                    hold_ok = WriteHoldFileIo(hold_path, hold_tmp_path, datadir_path, hold_snapshot, sync_hook, why);
+                }
                 if (hold_ok && cert_ok && want_hold_remove) {
-                    hold_ok = RemoveHoldFileIo(hold_path, hold_tmp_path, datadir_path, why);
+                    hold_ok = RemoveHoldFileIo(hold_path, hold_tmp_path, hold_merge_path, datadir_path, why);
                 }
             }
 
             {
                 LOCK(g_mutex);
                 ++g_cert_io_attempts;
-                if (hold_ok && want_hold_write && g_cert_hold_seq == hold_seq_taken) {
-                    g_cert_hold_write_needed = false;
+                if (want_hold_write && hold_ok && (!has_cert_work || cert_ok || (hold_snapshot.flags & POS_CERT_HOLD_CAPACITY))) {
+                    g_cert_hold_committed_seq = std::max(g_cert_hold_committed_seq, hold_seq_taken);
+                    if (g_cert_hold_enqueued_seq == hold_seq_taken) {
+                        g_cert_hold_write_needed = false;
+                    }
+                } else if ((want_hold_write || want_hold_remove) && (!hold_ok || !cert_ok)) {
+                    ++g_cert_hold_failed_attempts;
                 }
                 if (!hold_ok || !cert_ok) {
                     if (!g_certs_write_failed) {
@@ -781,8 +854,11 @@ struct PosCertPersistence {
                     if (g_cert_io_stop) break;
                     continue;
                 }
-                if (want_hold_remove && g_cert_hold_seq == hold_seq_taken) {
-                    g_cert_hold_remove_needed = false;
+                if (want_hold_remove) {
+                    g_cert_hold_committed_seq = std::max(g_cert_hold_committed_seq, hold_seq_taken);
+                    if (g_cert_hold_enqueued_seq == hold_seq_taken) {
+                        g_cert_hold_remove_needed = false;
+                    }
                 }
                 if (has_cert_work) {
                     g_certs_last_good_len = new_good_len;
@@ -1106,18 +1182,20 @@ void EndCertsDamagedHold(const char* how) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
     LogPrintf("Signing record: the hold for a damaged certificate record ends (floor %d, held %d): %s\n",
               g_certs_damaged_hold.floor, g_certs_damaged_hold.height, how);
     g_certs_damaged_hold.active = false;
+    g_certs_damaged_hold.floor_anchor_height = -1;
     g_cert_hold_record.flags &= ~POS_CERT_HOLD_DAMAGED;
     g_cert_hold_record.floor_height = 0;
+    g_cert_hold_record.floor_anchor_height = -1;
     g_cert_hold_record.damaged_bytes = 0;
     g_cert_hold_record.copy.clear();
     ScheduleHoldPersistLocked();
 }
 
-void MaybeReleaseCertsDamagedHoldPastWindowLocked(int active_tip_height) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+void MaybeReleaseCertsDamagedHoldPastWindowLocked(const WindowRef& ref) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     if (!g_certs_damaged_hold.active) return;
     const int protected_top = std::max(g_certs_damaged_hold.floor, g_certs_damaged_hold.height);
-    if (active_tip_height > protected_top + (int)POS_SIGNING_RECORD_WINDOW) {
+    if (PastWindow(ref, g_certs_damaged_hold.floor_anchor_height, protected_top)) {
         EndCertsDamagedHold("the active chain advanced past the damaged-record window");
     }
 }
@@ -1546,14 +1624,17 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         g_cert_hold_record = PosCertHoldRecord{};
         g_cert_hold_write_needed = false;
         g_cert_hold_remove_needed = false;
-        g_cert_hold_seq = 0;
+        g_cert_hold_enqueued_seq = 0;
+        g_cert_hold_committed_seq = 0;
+        g_cert_hold_failed_attempts = 0;
         g_last_window_ref.reset();
         g_record_loaded = false;
 
         const fs::path path = RecordPath();
         FILE* f = fsbridge::fopen(path, "rb");
         if (!f) {
-            if (fs::exists(path)) {
+            std::error_code exists_ec;
+            if (PathExists(path, exists_ec) || exists_ec) {
                 error = "cannot open the signing record " + fs::PathToString(path);
                 return false;
             }
@@ -1737,6 +1818,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
     }
 
     int initial_signed_floor = 0;
+    int32_t initial_signed_anchor = -1;
     std::function<bool(FILE*)> startup_sync_hook;
     {
         LOCK(g_mutex);
@@ -1744,6 +1826,9 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         for (const Stored& st : g_entries) {
             if (st.entry.kind == (uint8_t)PosSignKind::CHAIN) continue;
             initial_signed_floor = std::max(initial_signed_floor, (int)st.entry.height);
+            if (!st.entry.anchor_hash.IsNull() || st.entry.anchor_height > 0) {
+                initial_signed_anchor = std::max<int32_t>(initial_signed_anchor, (int32_t)st.entry.anchor_height);
+            }
         }
     }
 
@@ -1769,28 +1854,107 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         const fs::path certs_alt_tmp_path = CertsAltTmpPath();
         const fs::path hold_path = CertsHoldPath();
         const fs::path hold_tmp_path = CertsHoldTmpPath();
+        const fs::path hold_merge_path = CertsHoldMergePath();
         const fs::path datadir_path = gArgs.GetDataDirNet();
         const std::string certs_where = fs::PathToString(certs_path);
         std::lock_guard<std::mutex> io_lock(g_cert_io.m_io_mutex);
 
         // 1. Load any durable unresolved hold marker persisted by an earlier run.
-        const bool have_hold = fs::exists(hold_path);
-        const bool have_hold_tmp = !have_hold && fs::exists(hold_tmp_path);
-        if (have_hold || have_hold_tmp) {
-            const fs::path& hsrc = have_hold ? hold_path : hold_tmp_path;
-            PosCertHoldRecord loaded_hold;
-            if (g_cert_io.ReadHoldFileIo(hsrc, loaded_hold)) {
+        std::error_code hold_ec, hold_tmp_ec;
+        const bool have_hold = PathExists(hold_path, hold_ec);
+        const bool have_hold_tmp = PathExists(hold_tmp_path, hold_tmp_ec);
+        {
+            std::error_code merge_ec;
+            fs::remove(hold_merge_path, merge_ec);
+        }
+        if (hold_ec || hold_tmp_ec) {
+            LogPrintf("Signing record: ERROR: cannot stat durable hold marker (%s); halting producer signing fail-closed\n",
+                      hold_ec ? hold_ec.message() : hold_tmp_ec.message());
+            certs_damaged_from_hold = true;
+            certs_capacity_exceeded = true;
+            certs_unrecoverable_startup_error = true;
+            certs_write_failed = true;
+            certs_fatal_error = true;
+            hold_record.flags = POS_CERT_HOLD_DAMAGED | POS_CERT_HOLD_CAPACITY;
+        } else if (have_hold || have_hold_tmp) {
+            PosCertHoldRecord loaded_hold, loaded_tmp;
+            const bool hold_valid = have_hold && g_cert_io.ReadHoldFileIo(hold_path, loaded_hold);
+            const bool tmp_valid = have_hold_tmp && g_cert_io.ReadHoldFileIo(hold_tmp_path, loaded_tmp);
+            bool loaded_any = false;
+            if (have_hold && !hold_valid) {
+                LogPrintf("Signing record: ERROR: durable hold marker %s is unreadable; halting producer signing fail-closed\n",
+                          fs::PathToString(hold_path));
+                certs_damaged_from_hold = true;
+                certs_capacity_exceeded = true;
+                certs_unrecoverable_startup_error = true;
+                certs_write_failed = true;
+                certs_fatal_error = true;
+                hold_record.flags = POS_CERT_HOLD_DAMAGED | POS_CERT_HOLD_CAPACITY;
+                if (tmp_valid) {
+                    hold_record.floor_height = loaded_tmp.floor_height;
+                    hold_record.floor_anchor_height = loaded_tmp.floor_anchor_height;
+                    hold_record.overflow_height = loaded_tmp.overflow_height;
+                    hold_record.overflow_anchor_height = loaded_tmp.overflow_anchor_height;
+                    hold_record.damaged_bytes = loaded_tmp.damaged_bytes;
+                    hold_record.copy = loaded_tmp.copy;
+                }
+            } else if (have_hold && hold_valid && have_hold_tmp && tmp_valid) {
+                hold_record.flags = loaded_hold.flags | loaded_tmp.flags;
+                hold_record.floor_height = std::max(loaded_hold.floor_height, loaded_tmp.floor_height);
+                hold_record.floor_anchor_height = std::max(loaded_hold.floor_anchor_height, loaded_tmp.floor_anchor_height);
+                hold_record.overflow_height = std::max(loaded_hold.overflow_height, loaded_tmp.overflow_height);
+                hold_record.overflow_anchor_height = std::max(loaded_hold.overflow_anchor_height, loaded_tmp.overflow_anchor_height);
+                hold_record.damaged_bytes = std::max(loaded_hold.damaged_bytes, loaded_tmp.damaged_bytes);
+                hold_record.copy = !loaded_tmp.copy.empty() ? loaded_tmp.copy : loaded_hold.copy;
+                loaded_any = true;
+                std::string why;
+                if (g_cert_io.WriteHoldFileIo(hold_path, hold_merge_path, datadir_path, hold_record, startup_sync_hook, why)) {
+                    std::error_code rem_ec;
+                    fs::remove(hold_tmp_path, rem_ec);
+                    if (!rem_ec) (void)SyncDirectory(datadir_path, why);
+                } else {
+                    certs_write_failed = true;
+                    cert_hold_write_needed = true;
+                }
+            } else if (have_hold && hold_valid) {
                 hold_record = loaded_hold;
+                loaded_any = true;
                 if (have_hold_tmp) {
-                    std::string why;
-                    if (!g_cert_io.WriteHoldFileIo(hold_path, hold_tmp_path, datadir_path, hold_record, startup_sync_hook, why)) {
+                    LogPrintf("Signing record: WARNING: discarding unreadable temp hold marker %s while keeping valid %s\n",
+                              fs::PathToString(hold_tmp_path), fs::PathToString(hold_path));
+                    std::error_code rem_ec;
+                    fs::remove(hold_tmp_path, rem_ec);
+                }
+            } else if (have_hold_tmp && tmp_valid) {
+                hold_record = loaded_tmp;
+                loaded_any = true;
+                std::string why;
+                bool promoted = false;
+                if (FILE* sf = fsbridge::fopen(hold_tmp_path, "r+b")) {
+                    const bool hooked = !startup_sync_hook || startup_sync_hook(sf);
+                    const bool committed = hooked && FileCommit(sf);
+                    const bool closed = (fclose(sf) == 0);
+                    if (committed && closed && RenameOver(hold_tmp_path, hold_path) && SyncDirectory(datadir_path, why)) {
+                        promoted = true;
+                    }
+                }
+                if (!promoted) {
+                    if (g_cert_io.WriteHoldFileIo(hold_path, hold_merge_path, datadir_path, hold_record, startup_sync_hook, why)) {
+                        std::error_code rem_ec;
+                        fs::remove(hold_tmp_path, rem_ec);
+                    } else {
                         certs_write_failed = true;
                         cert_hold_write_needed = true;
                     }
-                } else {
-                    std::error_code ec;
-                    fs::remove(hold_tmp_path, ec);
                 }
+            } else {
+                LogPrintf("Signing record: WARNING: discarding torn uncommitted hold marker %s\n",
+                          fs::PathToString(hold_tmp_path));
+                std::error_code rem_ec;
+                fs::remove(hold_tmp_path, rem_ec);
+            }
+
+            if (loaded_any) {
                 if (hold_record.flags & POS_CERT_HOLD_DAMAGED) {
                     certs_damaged_from_hold = true;
                     certs_damaged_bytes = hold_record.damaged_bytes;
@@ -1801,15 +1965,6 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     certs_write_failed = true;
                     certs_fatal_error = true;
                 }
-            } else {
-                LogPrintf("Signing record: ERROR: durable hold marker %s is unreadable; halting producer signing fail-closed\n",
-                          fs::PathToString(hsrc));
-                certs_damaged_from_hold = true;
-                certs_capacity_exceeded = true;
-                certs_unrecoverable_startup_error = true;
-                certs_write_failed = true;
-                certs_fatal_error = true;
-                hold_record.flags = POS_CERT_HOLD_DAMAGED | POS_CERT_HOLD_CAPACITY;
             }
         }
 
@@ -1830,11 +1985,16 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
 
         const auto persist_startup_damaged_hold = [&](bool is_unrecoverable) {
             int computed_floor = std::max(initial_signed_floor, (int)hold_record.floor_height);
+            int32_t computed_floor_anchor = std::max(initial_signed_anchor, hold_record.floor_anchor_height);
             for (const PosCertRecord& r : valid_certs) {
                 computed_floor = std::max(computed_floor, (int)r.height);
+                if (!r.anchor_hash.IsNull() || r.anchor_height > 0) {
+                    computed_floor_anchor = std::max<int32_t>(computed_floor_anchor, (int32_t)r.anchor_height);
+                }
             }
             hold_record.flags |= POS_CERT_HOLD_DAMAGED;
             hold_record.floor_height = computed_floor;
+            hold_record.floor_anchor_height = computed_floor_anchor;
             hold_record.damaged_bytes = certs_damaged_bytes;
             if (!certs_copy.empty()) hold_record.copy = certs_copy;
             if (is_unrecoverable) {
@@ -1962,15 +2122,16 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     break;
                 }
                 if (!slot_by_hash.count(rec.block_hash) && valid_certs.size() >= POS_MAX_PERSISTED_CERTS) {
-                    LogPrintf("Signing record: ERROR: %s exceeds maximum distinct persisted certificates (%u); backing up and halting producer signing\n",
-                              src_where, (unsigned)POS_MAX_PERSISTED_CERTS);
-                    certs_damaged = true;
-                    certs_damaged_bytes = left;
-                    cap_exceeded = true;
+                    if (!cap_exceeded) {
+                        LogPrintf("Signing record: ERROR: %s exceeds maximum distinct persisted certificates (%u); backing up and halting producer signing until window advances\n",
+                                  src_where, (unsigned)POS_MAX_PERSISTED_CERTS);
+                        cap_exceeded = true;
+                    }
                     hold_record.flags |= POS_CERT_HOLD_CAPACITY;
                     hold_record.overflow_height = std::max(hold_record.overflow_height, rec.height);
                     hold_record.overflow_anchor_height = std::max(hold_record.overflow_anchor_height, rec.anchor_height);
-                    break;
+                    pos += 12 + (size_t)len;
+                    continue;
                 }
                 auto [it, inserted] = slot_by_hash.emplace(rec.block_hash, valid_certs.size());
                 if (inserted) {
@@ -1991,26 +2152,36 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             }
 
             if (cap_exceeded) {
-                backup_unreadable(src_path);
                 certs_capacity_exceeded = true;
                 certs_write_failed = true;
                 certs_fatal_error = true;
-                (void)persist_startup_damaged_hold(/*is_unrecoverable=*/true);
-                return;
+                hold_record.flags |= POS_CERT_HOLD_CAPACITY;
             }
 
-            if (certs_damaged) {
+            if (certs_damaged || cap_exceeded) {
                 backup_unreadable(src_path);
-                // Persist the durable hold marker BEFORE rewriting poscerts.dat to its valid prefix,
-                // so a crash or restart never loses the damaged hold.
-                if (persist_startup_damaged_hold(/*is_unrecoverable=*/false)) {
+                bool hold_persisted = false;
+                if (certs_damaged) {
+                    hold_persisted = persist_startup_damaged_hold(/*is_unrecoverable=*/false);
+                } else {
+                    std::string why;
+                    hold_persisted = g_cert_io.WriteHoldFileIo(hold_path, hold_tmp_path, datadir_path, hold_record, startup_sync_hook, why);
+                    if (!hold_persisted) {
+                        LogPrintf("Signing record: ERROR: cannot persist capacity hold marker %s (%s)\n", fs::PathToString(hold_path), why);
+                        certs_write_failed = true;
+                        cert_hold_write_needed = true;
+                    }
+                }
+                // Persist the durable hold marker BEFORE rewriting poscerts.dat to the retained prefix,
+                // so a crash or restart never loses the hold.
+                if (hold_persisted) {
                     std::string why;
                     if (g_cert_io.RewriteFileIo(certs_path, certs_tmp_path, datadir_path, valid_certs, startup_sync_hook,
                                                 certs_last_good_len, why)) {
                         certs_file_created = true;
                         remove_stale_temps();
                     } else {
-                        LogPrintf("Signing record: ERROR: cannot rewrite damaged %s (%s)\n", src_where, why);
+                        LogPrintf("Signing record: ERROR: cannot rewrite %s (%s)\n", src_where, why);
                         certs_write_failed = true;
                         certs_rewrite_needed = true;
                     }
@@ -2095,13 +2266,24 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             }
         };
 
-        if (fs::exists(certs_path)) {
+        std::error_code certs_ec, tmp_ec, alt_ec;
+        const bool have_certs = PathExists(certs_path, certs_ec);
+        const bool have_certs_tmp = !have_certs && !certs_ec && PathExists(certs_tmp_path, tmp_ec);
+        const bool have_certs_alt = !have_certs && !certs_ec && !have_certs_tmp && !tmp_ec && PathExists(certs_alt_tmp_path, alt_ec);
+        if (certs_ec || tmp_ec || alt_ec) {
+            LogPrintf("Signing record: ERROR: cannot stat %s (%s); holding producer signing conservatively\n",
+                      certs_where, certs_ec ? certs_ec.message() : (tmp_ec ? tmp_ec.message() : alt_ec.message()));
+            certs_damaged = true;
+            certs_write_failed = true;
+            certs_fatal_error = true;
+            (void)persist_startup_damaged_hold(/*is_unrecoverable=*/true);
+        } else if (have_certs) {
             load_certs_from(certs_path, /*is_temp_recovery=*/false);
-        } else if (fs::exists(certs_tmp_path)) {
+        } else if (have_certs_tmp) {
             LogPrintf("Signing record: WARNING: %s missing while %s exists; recovering persisted certificates\n",
                       certs_where, fs::PathToString(certs_tmp_path));
             load_certs_from(certs_tmp_path, /*is_temp_recovery=*/true);
-        } else if (fs::exists(certs_alt_tmp_path)) {
+        } else if (have_certs_alt) {
             LogPrintf("Signing record: WARNING: %s missing while %s exists; recovering persisted certificates\n",
                       certs_where, fs::PathToString(certs_alt_tmp_path));
             load_certs_from(certs_alt_tmp_path, /*is_temp_recovery=*/true);
@@ -2112,8 +2294,12 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         LOCK(g_mutex);
         g_record_loaded = true;
         int certs_floor = std::max(initial_signed_floor, (int)hold_record.floor_height);
+        int32_t certs_floor_anchor = std::max(initial_signed_anchor, hold_record.floor_anchor_height);
         for (const PosCertRecord& rec : valid_certs) {
             certs_floor = std::max(certs_floor, (int)rec.height);
+            if (!rec.anchor_hash.IsNull() || rec.anchor_height > 0) {
+                certs_floor_anchor = std::max<int32_t>(certs_floor_anchor, (int32_t)rec.anchor_height);
+            }
             g_cert_records[rec.block_hash] = rec;
             if (certs_file_created) {
                 g_persisted_cert_hashes.insert(rec.block_hash);
@@ -2139,6 +2325,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         if (certs_damaged || certs_damaged_from_hold) {
             g_certs_damaged_hold.active = true;
             g_certs_damaged_hold.floor = certs_floor;
+            g_certs_damaged_hold.floor_anchor_height = certs_floor_anchor;
             g_certs_damaged_hold.height = -1;
             g_certs_damaged_hold.bound_start_ms = 0;
             g_certs_damaged_hold.bound_ms = PosSigningWindowMs() + 2 * PosSigningRoundMs();
@@ -2149,6 +2336,13 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 g_cert_hold_record.floor_height = certs_floor;
                 g_cert_hold_write_needed = true;
             }
+            if (certs_floor_anchor > g_cert_hold_record.floor_anchor_height) {
+                g_cert_hold_record.floor_anchor_height = certs_floor_anchor;
+                g_cert_hold_write_needed = true;
+            }
+        }
+        if (g_cert_hold_write_needed) {
+            g_cert_hold_enqueued_seq = std::max<uint64_t>(g_cert_hold_enqueued_seq, 1);
         }
         if (!valid_certs.empty()) {
             LogPrintf("Signing record: %u persisted certificate record(s) loaded from poscerts.dat\n",
@@ -2182,7 +2376,12 @@ bool AppendEntryLocked(const PosSigningEntry& entry, bool& abort) EXCLUSIVE_LOCK
     const fs::path path = RecordPath();
     std::string why;
     bool ok;
-    if (!fs::exists(path) || g_file_bytes == 0) {
+    std::error_code exists_ec;
+    const bool record_exists = PathExists(path, exists_ec);
+    if (exists_ec) {
+        ok = false;
+        why = strprintf("cannot stat %s (%s)", fs::PathToString(path), exists_ec.message());
+    } else if (!record_exists || g_file_bytes == 0) {
         // A new file (or one removed under the node): write the chain
         // entry and every entry kept in memory with this one.
         ok = RewriteLocked(&fr, why);
@@ -2293,7 +2492,11 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
     if (route == PosCertRoute::CONNECTED) {
         const uint64_t conn_ref = g_con_bitcoin_anchor ? block.anchor_height : (uint64_t)block.height;
         g_last_window_ref = conn_ref;
-        MaybeReleaseCertsDamagedHoldPastWindowLocked(block.height);
+        MaybeReleaseCertsDamagedHoldPastWindowLocked(WindowRef{block.height, block.anchor_height});
+        if (g_certs_capacity_exceeded) {
+            PruneCertsLocked(conn_ref);
+            PruneHeld(conn_ref);
+        }
     }
 
     if (g_record_loaded && !g_cert_records.count(block.hash)) {
@@ -2352,7 +2555,7 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
     }
     h.certified = true;
 
-    if (g_record_loaded && !g_certs_fatal_error) {
+    if (g_record_loaded) {
         PosCertRecord rec;
         rec.kind = (uint8_t)PosCertRecordKind::CERT;
         rec.route = (uint8_t)route;
@@ -2375,8 +2578,8 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
             }
             if (enriched) {
                 CoalescePendingCertQueueLocked();
-                if (g_cert_io_active) g_cert_io_cv.notify_one();
-            } else if (g_certs_write_failed && g_cert_io_active) {
+                if (!g_certs_fatal_error && g_cert_io_active) g_cert_io_cv.notify_one();
+            } else if (!g_certs_fatal_error && g_certs_write_failed && g_cert_io_active) {
                 g_cert_io_poke = true;
                 g_cert_io_cv.notify_one();
             }
@@ -2384,7 +2587,7 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
             const uint64_t seq = ++g_cert_enqueued_seq;
             g_cert_records[block.hash] = rec;
             g_height_enqueued_seq[block.height] = seq;
-            if (g_cert_rewrite_needed ||
+            if (g_certs_fatal_error || g_cert_rewrite_needed ||
                 g_cert_write_queue.size() >= POS_MAX_PERSISTED_CERTS ||
                 g_height_enqueued_seq.size() > POS_MAX_PERSISTED_CERTS) {
                 CoalescePendingCertQueueLocked();
@@ -2392,9 +2595,26 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
                 g_queued_cert_hashes.insert(block.hash);
                 g_cert_write_queue.emplace_back(seq, rec);
             }
-            if (g_cert_io_active) g_cert_io_cv.notify_one();
+            if (!g_certs_fatal_error && g_cert_io_active) g_cert_io_cv.notify_one();
         }
     }
+}
+
+void PosSigningFlushPendingHold()
+{
+    WAIT_LOCK(g_mutex, lock);
+    if (!g_cert_io_active || !g_cert_hold_write_needed) return;
+    const uint64_t target = g_cert_hold_enqueued_seq;
+    if (g_cert_hold_committed_seq >= target) return;
+    const uint64_t start_failed = g_cert_hold_failed_attempts;
+    g_cert_io_poke = true;
+    g_cert_io_cv.notify_one();
+    g_cert_flush_cv.wait_for(lock, std::chrono::seconds(5), [&]() EXCLUSIVE_LOCKS_REQUIRED(g_mutex) {
+        return g_cert_hold_committed_seq >= target ||
+               !g_cert_io_active ||
+               g_cert_hold_failed_attempts > start_failed ||
+               ShutdownRequested();
+    });
 }
 
 void PosSigningNoteBindingChange()
@@ -2411,7 +2631,11 @@ void PosSigningNoteTipConnected(int height, const uint256& hash, std::optional<u
     } else if (!g_con_bitcoin_anchor && height >= 0) {
         g_last_window_ref = (uint64_t)height;
     }
-    MaybeReleaseCertsDamagedHoldPastWindowLocked(height);
+    MaybeReleaseCertsDamagedHoldPastWindowLocked(WindowRef{height, anchor_height});
+    if (g_certs_capacity_exceeded && g_last_window_ref.has_value()) {
+        PruneCertsLocked(*g_last_window_ref);
+        PruneHeld(*g_last_window_ref);
+    }
     const auto at = g_held.find(height);
     if (at == g_held.end()) return;
     const auto it = at->second.find(hash);
@@ -2436,11 +2660,25 @@ void PosSigningNoteStartupTip(int tip_height, uint32_t tip_anchor_height)
     LOCK(g_mutex);
     g_certs_hold_tip_noted = true;
     if (tip_height > 0 && g_certs_damaged_hold.active) {
-        const int prev_floor = g_certs_damaged_hold.floor;
-        g_certs_damaged_hold.floor = std::max(g_certs_damaged_hold.floor, tip_height);
-        if (g_certs_damaged_hold.floor > prev_floor &&
-            g_certs_damaged_hold.floor > g_cert_hold_record.floor_height) {
-            g_cert_hold_record.floor_height = g_certs_damaged_hold.floor;
+        bool hold_changed = false;
+        if (tip_height > g_certs_damaged_hold.floor) {
+            g_certs_damaged_hold.floor = tip_height;
+            if (g_certs_damaged_hold.floor > g_cert_hold_record.floor_height) {
+                g_cert_hold_record.floor_height = g_certs_damaged_hold.floor;
+                hold_changed = true;
+            }
+        }
+        if (g_con_bitcoin_anchor) {
+            const int32_t tip_anchor = (int32_t)tip_anchor_height;
+            if (tip_anchor > g_certs_damaged_hold.floor_anchor_height) {
+                g_certs_damaged_hold.floor_anchor_height = tip_anchor;
+                if (g_certs_damaged_hold.floor_anchor_height > g_cert_hold_record.floor_anchor_height) {
+                    g_cert_hold_record.floor_anchor_height = g_certs_damaged_hold.floor_anchor_height;
+                    hold_changed = true;
+                }
+            }
+        }
+        if (hold_changed) {
             ScheduleHoldPersistLocked();
         }
     }
@@ -2488,7 +2726,7 @@ bool PosSigningCachedCertPinAt(int height, int64_t now_ms)
 void PosSigningPruneCertsWindow(int tip_height, uint32_t tip_anchor_height)
 {
     LOCK(g_mutex);
-    MaybeReleaseCertsDamagedHoldPastWindowLocked(tip_height);
+    MaybeReleaseCertsDamagedHoldPastWindowLocked(WindowRef{tip_height, tip_anchor_height});
     const uint64_t ref = g_con_bitcoin_anchor ? tip_anchor_height : (uint64_t)std::max(0, tip_height);
     g_last_window_ref = ref;
     PruneCertsLocked(ref);
@@ -2870,7 +3108,7 @@ void PosSigningRecordIndexWritten(int tip_height, uint32_t tip_anchor_height, co
         if (g_failed) return;
         const uint64_t ref = g_con_bitcoin_anchor ? tip_anchor_height : (uint64_t)std::max(0, tip_height);
         g_last_window_ref = ref;
-        MaybeReleaseCertsDamagedHoldPastWindowLocked(tip_height);
+        MaybeReleaseCertsDamagedHoldPastWindowLocked(WindowRef{tip_height, tip_anchor_height});
         size_t dropped = 0;
         for (Stored& s : g_entries) {
             if (s.dropped) continue;
@@ -3019,7 +3257,9 @@ void PosSigningRecordResetForTesting()
     g_cert_hold_record = PosCertHoldRecord{};
     g_cert_hold_write_needed = false;
     g_cert_hold_remove_needed = false;
-    g_cert_hold_seq = 0;
+    g_cert_hold_enqueued_seq = 0;
+    g_cert_hold_committed_seq = 0;
+    g_cert_hold_failed_attempts = 0;
     g_last_window_ref.reset();
     g_record_loaded = false;
     g_cert_sync_hook = nullptr;
