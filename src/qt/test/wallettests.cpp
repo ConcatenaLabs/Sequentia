@@ -32,6 +32,7 @@
 #include <qt/receivecoinsdialog.h>
 #include <qt/recentrequeststablemodel.h>
 #include <qt/receiverequestdialog.h>
+#include <qt/childpaysdialog.h>
 #include <qt/replacetxdialog.h>
 #include <qt/feeselectionwidget.h>
 #include <qt/guiutil.h>
@@ -54,6 +55,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QDialog>
 #include <QFile>
 #include <QFileDialog>
 #include <QLineEdit>
@@ -717,6 +719,22 @@ void TestSendDialogDeletionAcrossUnlock(interfaces::Node& node, ClientModel& cli
     }
 }
 
+//! Arm a bounded fallback timer that rejects/closes any active modal widget so
+//! a modal-loop regression fails its assertions instead of hanging the suite.
+void ArmModalSafetyTimeout(QObject& owner, bool& timed_out, int ms = 5000)
+{
+    QTimer::singleShot(ms, &owner, [&timed_out] {
+        timed_out = true;
+        const QPointer<QWidget> modal(QApplication::activeModalWidget());
+        if (!modal) return;
+        if (auto* dlg = qobject_cast<QDialog*>(modal.data())) {
+            dlg->reject();
+        } else {
+            modal->close();
+        }
+    });
+}
+
 //! Deleting WalletModel (or confirmationDialog itself) while
 //! WalletModel::bumpFee runs confirmationDialog->exec() must return false
 //! without calling requestUnlock() on a freed WalletModel or double-freeing
@@ -731,7 +749,9 @@ void TestBumpFeeModelDeletion(const std::shared_ptr<CWallet>& wallet, SendCoinsD
         auto* doomed_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle);
         const QPointer<WalletModel> model_alive(doomed_model);
         bool dialog_seen{false};
+        bool timed_out{false};
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             for (QWidget* w : QApplication::topLevelWidgets()) {
                 if (w->inherits("SendConfirmationDialog")) {
@@ -750,6 +770,7 @@ void TestBumpFeeModelDeletion(const std::shared_ptr<CWallet>& wallet, SendCoinsD
         });
         uint256 new_hash;
         const bool bumped = doomed_model->bumpFee(rbf_txid, {::policyAsset, 50000}, new_hash);
+        QVERIFY(!timed_out);
         QVERIFY(dialog_seen);
         QVERIFY(!model_alive);
         QVERIFY(!bumped);
@@ -760,8 +781,10 @@ void TestBumpFeeModelDeletion(const std::shared_ptr<CWallet>& wallet, SendCoinsD
     {
         WalletModel live_model(interfaces::MakeWallet(context, wallet), clientModel, platformStyle);
         bool dialog_seen{false};
+        bool timed_out{false};
         QPointer<SendConfirmationDialog> dlg_alive;
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             for (QWidget* w : QApplication::topLevelWidgets()) {
                 if (w->inherits("SendConfirmationDialog")) {
@@ -777,10 +800,78 @@ void TestBumpFeeModelDeletion(const std::shared_ptr<CWallet>& wallet, SendCoinsD
         });
         uint256 new_hash;
         const bool bumped = live_model.bumpFee(rbf_txid, {::policyAsset, 50000}, new_hash);
+        QVERIFY(!timed_out);
         QVERIFY(dialog_seen);
         QVERIFY(!dlg_alive);
         QVERIFY(!bumped);
         QVERIFY(new_hash.IsNull());
+    }
+
+    // Case 3: WalletModel deleted while ReplaceTxDialog::exec() runs.
+    {
+        auto* doomed_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle);
+        const QPointer<WalletModel> model_alive(doomed_model);
+        ReplaceTxDialog dlg(doomed_model, rbf_txid, ReplaceTxDialog::Mode::Replace);
+        bool dialog_seen{false};
+        bool timed_out{false};
+        QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
+        QTimer::singleShot(0, &timers, [&] {
+            if (QApplication::activeModalWidget() == &dlg) {
+                dialog_seen = true;
+                QVERIFY(QMetaObject::invokeMethod(&dlg, "onRecipientEdited", Qt::DirectConnection));
+                delete doomed_model;
+            }
+        });
+        const int ret = dlg.exec();
+        QVERIFY(!timed_out);
+        QVERIFY(dialog_seen);
+        QVERIFY(!model_alive);
+        QCOMPARE(ret, static_cast<int>(QDialog::Rejected));
+        // Slots and accessors called after WalletModel deletion must not UAF.
+        for (QLineEdit* edit : dlg.findChildren<QLineEdit*>()) {
+            Q_EMIT edit->textEdited(QStringLiteral("1"));
+        }
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onRecipientEdited", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onFeeAssetChanged", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onFeeCellEdited", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "recompute", Qt::DirectConnection));
+        QCOMPARE(dlg.amount(), CAmount{0});
+        QTest::qWait(300);
+    }
+
+    // Case 4: WalletModel deleted while ChildPaysDialog::exec() runs.
+    {
+        auto* doomed_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle);
+        const QPointer<WalletModel> model_alive(doomed_model);
+        ChildPaysDialog dlg(doomed_model, rbf_txid);
+        bool dialog_seen{false};
+        bool timed_out{false};
+        QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
+        QTimer::singleShot(0, &timers, [&] {
+            if (QApplication::activeModalWidget() == &dlg) {
+                dialog_seen = true;
+                QVERIFY(QMetaObject::invokeMethod(&dlg, "onRecipientEdited", Qt::DirectConnection));
+                delete doomed_model;
+            }
+        });
+        const int ret = dlg.exec();
+        QVERIFY(!timed_out);
+        QVERIFY(dialog_seen);
+        QVERIFY(!model_alive);
+        QCOMPARE(ret, static_cast<int>(QDialog::Rejected));
+        // Slots and accessors called after WalletModel deletion must not UAF.
+        for (QLineEdit* edit : dlg.findChildren<QLineEdit*>()) {
+            Q_EMIT edit->textEdited(QStringLiteral("1"));
+        }
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onOutputChanged", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onRecipientEdited", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onFeeAssetChanged", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "onFeeCellEdited", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&dlg, "recompute", Qt::DirectConnection));
+        QCOMPARE(dlg.amount(), CAmount{0});
+        QTest::qWait(300);
     }
 }
 
@@ -818,7 +909,9 @@ void TestCloseAllWalletsModalDeletion(interfaces::Node& node, ClientModel& clien
         auto* parent_widget = new QWidget();
         const QPointer<QWidget> parent_alive(parent_widget);
         bool box_seen{false};
+        bool timed_out{false};
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
                 box_seen = true;
@@ -826,6 +919,7 @@ void TestCloseAllWalletsModalDeletion(interfaces::Node& node, ClientModel& clien
             }
         });
         controller.closeAllWallets(parent_widget);
+        QVERIFY(!timed_out);
         QVERIFY(box_seen);
         QVERIFY(!parent_alive);
         QVERIFY(wm_alive);
@@ -846,7 +940,9 @@ void TestCloseAllWalletsModalDeletion(interfaces::Node& node, ClientModel& clien
 
         QWidget parent_widget;
         bool box_seen{false};
+        bool timed_out{false};
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
                 box_seen = true;
@@ -855,8 +951,20 @@ void TestCloseAllWalletsModalDeletion(interfaces::Node& node, ClientModel& clien
             }
         });
         doomed_controller->closeAllWallets(&parent_widget);
+        QVERIFY(!timed_out);
         QVERIFY(box_seen);
         QVERIFY(!ctrl_alive);
+        // Deleting WalletController during confirmation must abort closeAllWallets
+        // without removing the loaded wallets from the node.
+        bool wallet_a_loaded{false};
+        bool wallet_b_loaded{false};
+        for (const auto& loaded : node.walletLoader().getWallets()) {
+            const std::string name = loaded->getWalletName();
+            if (name == "close_all_modal_a") wallet_a_loaded = true;
+            if (name == "close_all_modal_b") wallet_b_loaded = true;
+        }
+        QVERIFY(wallet_a_loaded);
+        QVERIFY(wallet_b_loaded);
     }
 }
 
@@ -865,29 +973,106 @@ void TestCloseAllWalletsModalDeletion(interfaces::Node& node, ClientModel& clien
 //! freed dialog after exec() returns.
 void TestSendCoinsModalDeletion(WalletModel& walletModel, const PlatformStyle* platformStyle)
 {
-    // Direct GUIUtil::ShowMessageBox checks: button click returns chosen
-    // button; deleting parent during exec() returns NoButton cleanly.
+    // Direct GUIUtil::ShowMessageBox checks: button click, explicit vs automatic
+    // default button, Escape / close / reject handling, and parent deletion.
     {
         QWidget parent_widget;
         bool box_seen{false};
+        bool timed_out{false};
+        QMessageBox::StandardButton seen_default{QMessageBox::NoButton};
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
                 box_seen = true;
+                seen_default = box->standardButton(box->defaultButton());
                 box->button(QMessageBox::Yes)->click();
             }
         });
         const QMessageBox::StandardButton ans = GUIUtil::ShowMessageBox(
             &parent_widget, QMessageBox::Question, QStringLiteral("Confirm"), QStringLiteral("Proceed?"),
             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        QVERIFY(!timed_out);
         QVERIFY(box_seen);
+        QCOMPARE(seen_default, QMessageBox::Cancel);
         QCOMPARE(ans, QMessageBox::Yes);
+    }
+    // NoButton default picks first AcceptRole button (Ok); window close returns escape button (Cancel).
+    {
+        QWidget parent_widget;
+        bool box_seen{false};
+        bool timed_out{false};
+        QMessageBox::StandardButton seen_default{QMessageBox::NoButton};
+        QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
+        QTimer::singleShot(0, &timers, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                box_seen = true;
+                seen_default = box->standardButton(box->defaultButton());
+                box->close();
+            }
+        });
+        const QMessageBox::StandardButton ans = GUIUtil::ShowMessageBox(
+            &parent_widget, QMessageBox::Warning, QStringLiteral("Confirm"), QStringLiteral("Continue?"),
+            QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::NoButton);
+        QVERIFY(!timed_out);
+        QVERIFY(box_seen);
+        QCOMPARE(seen_default, QMessageBox::Ok);
+        QCOMPARE(ans, QMessageBox::Cancel);
+    }
+    // NoButton default with Yes|No picks YesRole (Yes); Escape key returns escape button (No).
+    {
+        QWidget parent_widget;
+        bool box_seen{false};
+        bool timed_out{false};
+        QMessageBox::StandardButton seen_default{QMessageBox::NoButton};
+        QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
+        QTimer::singleShot(0, &timers, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                box_seen = true;
+                seen_default = box->standardButton(box->defaultButton());
+                QTest::keyClick(box, Qt::Key_Escape);
+            }
+        });
+        const QMessageBox::StandardButton ans = GUIUtil::ShowMessageBox(
+            &parent_widget, QMessageBox::Question, QStringLiteral("Confirm"), QStringLiteral("Proceed?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::NoButton);
+        QVERIFY(!timed_out);
+        QVERIFY(box_seen);
+        QCOMPARE(seen_default, QMessageBox::Yes);
+        QCOMPARE(ans, QMessageBox::No);
+    }
+    // Explicit default No is preserved; direct reject() returns NoButton cleanly.
+    {
+        QWidget parent_widget;
+        bool box_seen{false};
+        bool timed_out{false};
+        QMessageBox::StandardButton seen_default{QMessageBox::NoButton};
+        QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
+        QTimer::singleShot(0, &timers, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                box_seen = true;
+                seen_default = box->standardButton(box->defaultButton());
+                box->reject();
+            }
+        });
+        const QMessageBox::StandardButton ans = GUIUtil::ShowMessageBox(
+            &parent_widget, QMessageBox::Question, QStringLiteral("Confirm"), QStringLiteral("Proceed?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        QVERIFY(!timed_out);
+        QVERIFY(box_seen);
+        QCOMPARE(seen_default, QMessageBox::No);
+        QCOMPARE(ans, QMessageBox::NoButton);
     }
     {
         auto* doomed_parent = new QWidget();
         const QPointer<QWidget> parent_alive(doomed_parent);
         bool box_seen{false};
+        bool timed_out{false};
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
                 box_seen = true;
@@ -897,6 +1082,7 @@ void TestSendCoinsModalDeletion(WalletModel& walletModel, const PlatformStyle* p
         const QMessageBox::StandardButton ans = GUIUtil::ShowMessageBox(
             doomed_parent, QMessageBox::Warning, QStringLiteral("Warning"), QStringLiteral("Parent closes."),
             QMessageBox::Ok, QMessageBox::Ok);
+        QVERIFY(!timed_out);
         QVERIFY(box_seen);
         QVERIFY(!parent_alive);
         QCOMPARE(ans, QMessageBox::NoButton);
@@ -909,7 +1095,9 @@ void TestSendCoinsModalDeletion(WalletModel& walletModel, const PlatformStyle* p
         doomed_send->setModel(&walletModel);
         const QString external_addr = QString::fromStdString(EncodeDestination(WitnessV0KeyHash(PKHash())));
         bool box_seen{false};
+        bool timed_out{false};
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
                 box_seen = true;
@@ -918,6 +1106,7 @@ void TestSendCoinsModalDeletion(WalletModel& walletModel, const PlatformStyle* p
         });
         QVERIFY(QMetaObject::invokeMethod(doomed_send, "coinControlChangeEdited", Qt::DirectConnection,
                                           Q_ARG(QString, external_addr)));
+        QVERIFY(!timed_out);
         QVERIFY(box_seen);
         QVERIFY(!send_alive);
     }
@@ -950,7 +1139,9 @@ void TestSendCoinsModalDeletion(WalletModel& walletModel, const PlatformStyle* p
         second_amount->setFullValue(other_asset, 1 * COIN);
 
         bool box_seen{false};
+        bool timed_out{false};
         QObject timers;
+        ArmModalSafetyTimeout(timers, timed_out);
         QTimer::singleShot(0, &timers, [&] {
             if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
                 box_seen = true;
@@ -958,6 +1149,7 @@ void TestSendCoinsModalDeletion(WalletModel& walletModel, const PlatformStyle* p
             }
         });
         QVERIFY(QMetaObject::invokeMethod(doomed_send, "sendButtonClicked", Qt::DirectConnection, Q_ARG(bool, false)));
+        QVERIFY(!timed_out);
         QVERIFY(box_seen);
         QVERIFY(!send_alive);
     }

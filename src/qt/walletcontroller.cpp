@@ -349,6 +349,9 @@ void CreateWalletActivity::finish()
 void CreateWalletActivity::create()
 {
     m_create_wallet_dialog = new CreateWalletDialog(m_parent_widget);
+    connect(m_create_wallet_dialog, &QObject::destroyed, this, [this] {
+        m_create_wallet_dialog = nullptr;
+    });
 
     const QPointer<CreateWalletActivity> self(this);
     const QPointer<CreateWalletDialog> dlg(m_create_wallet_dialog);
@@ -357,20 +360,22 @@ void CreateWalletActivity::create()
         signers = node().listExternalSigners();
     } catch (const std::runtime_error& e) {
         QMessageBox::critical(nullptr, tr("Can't list signers"), e.what());
-        if (!self || !dlg) return;
+        if (!self) return;
+        if (!dlg) {
+            m_create_wallet_dialog = nullptr;
+            Q_EMIT finished();
+            return;
+        }
     }
     m_create_wallet_dialog->setSigners(signers);
 
     m_create_wallet_dialog->setWindowModality(Qt::ApplicationModal);
     m_create_wallet_dialog->show();
 
-    connect(m_create_wallet_dialog, &QObject::destroyed, [this] {
-        m_create_wallet_dialog = nullptr;
-    });
-    connect(m_create_wallet_dialog, &QDialog::rejected, [this] {
+    connect(m_create_wallet_dialog, &QDialog::rejected, this, [this] {
         Q_EMIT finished();
     });
-    connect(m_create_wallet_dialog, &QDialog::accepted, [this] {
+    connect(m_create_wallet_dialog, &QDialog::accepted, this, [this] {
         if (m_create_wallet_dialog->isEncryptWalletChecked()) {
             askPassphrase();
         } else {

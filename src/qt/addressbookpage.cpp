@@ -18,6 +18,7 @@
 #include <QIcon>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPointer>
 #include <QSortFilterProxyModel>
 
 class AddressBookSortFilterProxyModel final : public QSortFilterProxyModel
@@ -201,12 +202,15 @@ void AddressBookPage::on_newAddress_clicked()
         return;
     }
 
-    EditAddressDialog dlg(EditAddressDialog::NewSendingAddress, this);
-    dlg.setModel(model);
-    if(dlg.exec())
-    {
-        newAddressToSelect = dlg.getAddress();
-    }
+    const QPointer<AddressBookPage> self(this);
+    const QPointer<EditAddressDialog> dlg = new EditAddressDialog(EditAddressDialog::NewSendingAddress, this);
+    dlg->setModel(model);
+    const int ret = dlg->exec();
+    const bool accepted = ret && dlg;
+    const QString address = accepted ? dlg->getAddress() : QString();
+    delete dlg;
+    if (!self || !accepted) return;
+    newAddressToSelect = address;
 }
 
 void AddressBookPage::on_deleteAddress_clicked()

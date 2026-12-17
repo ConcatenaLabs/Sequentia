@@ -836,47 +836,51 @@ QString SupervisionPage::requestSignature(const QString& sighash, const QString&
         // a key that has moved is exactly when an issuer reaches for the offline one.
     }
 
-    QDialog dlg(this);
-    dlg.setWindowTitle(tr("Sign this message"));
-    QVBoxLayout* lay = new QVBoxLayout(&dlg);
+    const QPointer<SupervisionPage> self(this);
+    const QPointer<QDialog> dlg = new QDialog(this);
+    dlg->setWindowTitle(tr("Sign this message"));
+    QVBoxLayout* lay = new QVBoxLayout(dlg);
     QLabel* explain = new QLabel(
         tr("<b>%1</b><br><br>This must be signed with the asset's current <b>%2</b> key, wherever that key "
            "lives -- an HSM, a FROST quorum, an offline signer. The signature is BIP340 Schnorr over the "
            "32 bytes below, and this node never sees the key."
            "<br><br>The message binds the first input the transaction will spend, so the signature works "
            "in this transaction and no other: it cannot be lifted off the chain and replayed to re-freeze "
-           "something you have deliberately released.").arg(what, role), &dlg);
+           "something you have deliberately released.").arg(what, role), dlg);
     explain->setWordWrap(true);
     explain->setMinimumWidth(520);
     lay->addWidget(explain);
 
-    lay->addWidget(new QLabel(tr("Key that must sign:"), &dlg));
-    QLineEdit* key_field = new QLineEdit(key, &dlg);
+    lay->addWidget(new QLabel(tr("Key that must sign:"), dlg));
+    QLineEdit* key_field = new QLineEdit(key, dlg);
     key_field->setReadOnly(true);
     lay->addWidget(key_field);
 
-    lay->addWidget(new QLabel(tr("Message to sign (32 bytes, hex):"), &dlg));
-    QLineEdit* hash_field = new QLineEdit(sighash, &dlg);
+    lay->addWidget(new QLabel(tr("Message to sign (32 bytes, hex):"), dlg));
+    QLineEdit* hash_field = new QLineEdit(sighash, dlg);
     hash_field->setReadOnly(true);
-    QPushButton* copy = new QPushButton(tr("Copy"), &dlg);
+    QPushButton* copy = new QPushButton(tr("Copy"), dlg);
     QHBoxLayout* hash_row = new QHBoxLayout();
     hash_row->addWidget(hash_field, 1);
     hash_row->addWidget(copy);
     lay->addLayout(hash_row);
-    connect(copy, &QPushButton::clicked, &dlg, [sighash] { QApplication::clipboard()->setText(sighash); });
+    connect(copy, &QPushButton::clicked, dlg, [sighash] { QApplication::clipboard()->setText(sighash); });
 
-    lay->addWidget(new QLabel(tr("Signature (64 bytes, hex):"), &dlg));
-    QLineEdit* sig_field = new QLineEdit(&dlg);
+    lay->addWidget(new QLabel(tr("Signature (64 bytes, hex):"), dlg));
+    QLineEdit* sig_field = new QLineEdit(dlg);
     sig_field->setPlaceholderText(tr("paste the signature here"));
     lay->addWidget(sig_field);
 
-    QDialogButtonBox* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    QDialogButtonBox* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
     lay->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    if (dlg.exec() != QDialog::Accepted) return QString();
+    connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+    const int ret = dlg->exec();
+    const bool accepted = (ret == QDialog::Accepted && dlg);
+    const QString signature = accepted ? sig_field->text().trimmed().toLower() : QString();
+    delete dlg;
+    if (!self || !accepted) return QString();
 
-    const QString signature = sig_field->text().trimmed().toLower();
     if (signature.size() != 128 || !IsHex(signature.toStdString())) {
         setStatus(tr("That is not a 64-byte signature in hex."), true);
         return QString();

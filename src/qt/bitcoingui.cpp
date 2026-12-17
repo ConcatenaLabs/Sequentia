@@ -1148,12 +1148,19 @@ void BitcoinGUI::promptFeeSetupIfNeeded()
         b->setMinimumWidth(GUIUtil::TextWidth(b->fontMetrics(), b->text()) + 40);
     }
     box->exec();
-    QAbstractButton* clicked = box ? box->clickedButton() : nullptr;
+    enum class Choice { None, ByHand, ConnectTo, RunOwn };
+    Choice choice = Choice::None;
+    if (box) {
+        QAbstractButton* clicked = box->clickedButton();
+        if (clicked == by_hand) choice = Choice::ByHand;
+        else if (clicked == connect_to) choice = Choice::ConnectTo;
+        else if (clicked == run_own) choice = Choice::RunOwn;
+    }
     delete box;
     if (!self) return;
-    if (clicked == by_hand) gotoFeePolicyDialog();
-    else if (clicked == connect_to) connectToPriceServer();
-    else if (clicked == run_own) launchPriceServer();
+    if (choice == Choice::ByHand) gotoFeePolicyDialog();
+    else if (choice == Choice::ConnectTo) connectToPriceServer();
+    else if (choice == Choice::RunOwn) launchPriceServer();
 }
 
 UniValue BitcoinGUI::feePriceServerState()
