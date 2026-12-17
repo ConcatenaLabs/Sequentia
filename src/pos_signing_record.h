@@ -134,8 +134,9 @@ struct PosSigningEntry {
 /** Build an entry for `block` at `height` signed by `signers`. */
 PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int height, std::vector<CPubKey> signers);
 
-/** Load possigned.dat from the data directory for the chain whose genesis is
- *  `genesis`. Returns false, with `error` set to what to do, when the file
+/** Load possigned.dat and poscerts.dat from the data directory for the chain
+ *  whose genesis is `genesis`, and start the pos-cert-io persistence thread.
+ *  Returns false, with `error` set to what to do, when possigned.dat
  *  cannot be read, belongs to another chain or names none, was written by a
  *  newer format, or is damaged before its last entry. A last entry cut short
  *  is a write that never completed, and is dropped. A last entry whole in
@@ -143,6 +144,9 @@ PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int he
  *  was synced: the node starts, keeps a copy of the file beside it, and holds
  *  the next height it would sign at (see PosSigningDamagedHold). */
 bool PosSigningRecordLoad(const uint256& genesis, std::string& error);
+
+/** Stop and join the dedicated pos-cert-io persistence thread on shutdown. */
+void PosSigningRecordStop();
 
 /** Append `entry` and sync it to the disk. Returns true only once it is
  *  durable; on failure (now or at any earlier write) returns false, and the
@@ -216,6 +220,10 @@ enum class PosCertRoute {
 };
 const char* PosCertRouteName(PosCertRoute route);
 
+/** How long a node holds production at a height for which it knows a verified
+ *  quorum certificate while awaiting the block body. */
+static constexpr int64_t POS_CERT_HOLD_MS = 30000;
+
 /** The one function by which every verified full certificate reaches the
  *  signing check, whatever its route. It records only that this node learned
  *  a verified certificate for this block; whether it binds is decided at each
@@ -224,6 +232,31 @@ const char* PosCertRouteName(PosCertRoute route);
  *  binding on one would let any leader freeze a height with a fake aggregate.
  *  Takes the record's lock; cs_main may be held. */
 void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute route);
+
+/** Note an effective chain-state binding change (block revival). Takes only
+ *  the record's lock; cs_main may be held. */
+void PosSigningNoteBindingChange();
+
+/** Note that `hash` at `height` just connected to the active tip; bumps the
+ *  binding epoch if `hash` was already held as certified. Takes only the
+ *  record's lock; cs_main may be held. */
+void PosSigningNoteTipConnected(int height, const uint256& hash);
+
+/** Note that `hash` (and any held descendants) was invalidated via
+ *  InvalidateBlock: drops its cached producer certificate pin immediately and
+ *  bumps the binding epoch if any held certified block was affected. Takes
+ *  only the record's lock; cs_main may be held. */
+void PosSigningNoteInvalidated(const uint256& hash);
+
+/** Lock-only producer certificate pin query (acquires ONLY the record's lock,
+ *  zero cs_main, zero RPC): true iff `height` holds a verified certificate
+ *  that has not been invalidated and arrived within POS_CERT_HOLD_MS on the
+ *  monotonic steady clock (`now_ms < 0` reads `PosSigningSteadyMs()`). */
+bool PosSigningCachedCertPinAt(int height, int64_t now_ms = -1);
+
+/** Prune window-retained certificate records (`poscerts.dat`) past
+ *  POS_SIGNING_RECORD_WINDOW below the active tip `(tip_height, tip_anchor_height)`. */
+void PosSigningPruneCertsWindow(int tip_height, uint32_t tip_anchor_height);
 
 /** What this node's block index says of a held block, read at each check.
  *  Read, never stored: a flag set by an event (a connect, a disconnect, an
@@ -274,6 +307,17 @@ struct PosSignCheck {
     uint256 bound;     //!< the block that holds the height, when refused for one
     int height{-1};
     std::string why;   //!< the refusal, in words an RPC can return
+    uint64_t cert_gen{0};
+    uint64_t binding_epoch{0};
+    int bare_tip_height{-1};
+    std::set<uint256> checked_certified_hashes;
+};
+
+/** Outcome of PosSigningGate::Record(). */
+enum class PosSignRecordResult {
+    OK,
+    RETRYABLE_CONFLICT, //!< concurrent rival certificate or binding-epoch change since RunCheck
+    WRITE_ERROR,        //!< durability barrier or signing-record write failed (or shutdown)
 };
 
 /** Monotonic steady-clock milliseconds used for share-lock grace and damaged-entry
@@ -298,8 +342,10 @@ public:
     bool Allowed() const { return m_check.ok; }
     const PosSignCheck& Check() const { return m_check; }
     PosSigningEntry& Entry() { return m_entry; }
-    //! Append the entry (PosSigningRecordAppend); false: release nothing.
-    bool Record();
+    //! Wait for height-scoped certificate durability, re-verify generation and
+    //! binding-epoch invariants, and append the entry to possigned.dat.
+    //! Anything other than OK means the caller releases nothing.
+    PosSignRecordResult Record();
 
 private:
     PosSigningEntry m_entry;
@@ -387,6 +433,7 @@ struct PosSigningDamagedHold {
     std::string copy;        //!< the copy of the file kept beside the record
 };
 PosSigningDamagedHold PosSigningGetDamagedHold();
+PosSigningDamagedHold PosSigningGetCertsDamagedHold();
 
 /** The block index has just been written (cs_main held): drop every entry whose
  *  block the index carries with a verified full certificate (the check holds
@@ -443,5 +490,11 @@ PosSigningRecordStats PosSigningRecordGetStats();
 
 /** Unit tests: forget everything in memory (the file is untouched). */
 void PosSigningRecordResetForTesting();
+void PosSigningFlushCertsForTesting();
+bool PosSigningIsCertPersistedForTesting(const uint256& hash);
+bool PosSigningCertsWriteFailedForTesting();
+uint64_t PosSigningCertsLastGoodLenForTesting();
+void PosSigningSetCertSyncHookForTesting(std::function<bool(FILE*)> hook);
+void PosSigningSetBeforeRecordHookForTesting(std::function<void(const PosSigningEntry&)> hook);
 
 #endif // BITCOIN_POS_SIGNING_RECORD_H

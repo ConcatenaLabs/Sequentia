@@ -15,10 +15,14 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 
 namespace {
 
@@ -35,6 +39,7 @@ PosSigningEntry Entry(PosSignKind kind, int height, unsigned char tag, size_t in
 }
 
 fs::path RecordFile() { return gArgs.GetDataDirNet() / "possigned.dat"; }
+fs::path CertsFile() { return gArgs.GetDataDirNet() / "poscerts.dat"; }
 
 const uint256 GENESIS{std::vector<unsigned char>(32, 0xee)};
 
@@ -76,8 +81,9 @@ void FlipByteFromEnd(long back)
 //! A fresh, empty record for GENESIS.
 void Fresh()
 {
-    fs::remove(RecordFile());
     PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
     std::string error;
     BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
 }
@@ -698,23 +704,30 @@ BOOST_AUTO_TEST_CASE(compaction_never_weakens_the_check)
     BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::CERTIFIED, 80, 0x20, 0xb0, 900)));
     BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 81, 0x21, 0xb1, 900)));
     Certify(0x20, 80, 0xb0, 900, PosCertRoute::CONNECTED);
+    PosSigningFlushCertsForTesting();
     const PosSigningEntry rival = Anchored(PosSignKind::SHARE, 80, 0x22, 0xb2, 901);
-    // The index is written: it carries X with a verified certificate, so X's
-    // entry goes; U is uncertified, so its entry stays, whatever the active chain holds.
+    // The index is written: it carries X with a verified certificate and
+    // poscerts.dat has committed X, so X's possigned.dat entry goes; U is
+    // uncertified, so its entry stays, whatever the active chain holds.
     PosSigningRecordIndexWritten(81, 901, certifies({Hash32(0x20)}));
     BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x20)), 0U);
     BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x21)), 1U);
     // X still binds, for good, with no restart: the index answers for it.
     BOOST_CHECK(!PosSigningCheckNow(rival, 1000).ok);
     BOOST_CHECK(!PosSigningCheckNow(rival, 1000 + 50 * round).ok);
-    // A restart: the record no longer names X; the block index scan does.
+    // A restart with poscerts.dat present: X already binds for good immediately on load.
     std::string error;
     BOOST_REQUIRE(Reload(error));
-    // Whatever the file still holds of X binds only by the escape (one round),
-    // and a rewrite may have removed it: the record alone no longer keeps X ...
+    BOOST_CHECK(!PosSigningCheckNow(rival, 1500 + 50 * round).ok);
+    // First-upgrade compatibility (if poscerts.dat is absent): possigned.dat
+    // alone no longer keeps X past one round, and the startup index scan restores it.
+    PosSigningRecordResetForTesting();
+    fs::remove(CertsFile());
+    BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
     if (EntriesFor(Hash32(0x20)) > 0) BOOST_CHECK(!PosSigningCheckNow(rival, 2000).ok);
     BOOST_CHECK(PosSigningCheckNow(rival, 2000 + round).ok);
     Certify(0x20, 80, 0xb0, 900, PosCertRoute::INDEX_AT_START);
+    PosSigningFlushCertsForTesting();
     BOOST_CHECK(!PosSigningCheckNow(rival, 3000 + 50 * round).ok); // ... which is why the scan runs before any signing path
     // U's escape is unchanged by the compaction: one round.
     const PosSigningEntry u_rival = Anchored(PosSignKind::SHARE, 81, 0x23, 0xb1, 900);
@@ -722,10 +735,12 @@ BOOST_AUTO_TEST_CASE(compaction_never_weakens_the_check)
     BOOST_CHECK(PosSigningCheckNow(u_rival, 4000 + round).ok);
     // Past the window, both go: X's certificate and U's entry.
     PosSigningRecordIndexWritten(500, 900 + POS_SIGNING_RECORD_WINDOW + 1, certifies({}));
+    PosSigningFlushCertsForTesting();
     BOOST_CHECK_EQUAL(StateOf(Hash32(0x20)), "absent");
     BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x21)), 0U);
-    fs::remove(RecordFile());
     PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
 }
 
 BOOST_AUTO_TEST_CASE(a_signature_lost_to_a_certified_sibling_keeps_its_escape)
@@ -1449,6 +1464,510 @@ BOOST_AUTO_TEST_CASE(prior_proposal_from_disk_tracks_anchor_standing)
 
     fs::remove(RecordFile());
     PosSigningRecordResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(gate_record_detects_concurrent_rival_certificates_and_height_scoped_barrier)
+{
+    AnchoredChain anchored;
+    Fresh();
+
+    // 1. Height-known entry: rival PosSigningNoteCertificate arriving between
+    // RunCheck and Record() returns RETRYABLE_CONFLICT, appends nothing to
+    // possigned.dat, and completes the height-scoped poscerts.dat durability barrier.
+    {
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, 300, 0x10, 0xa0, 2000), 1000);
+        BOOST_REQUIRE(gate.Allowed());
+        Certify(0x11, 300, 0xa1, 2000, PosCertRoute::CERTIFICATE);
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x10)), 0U);
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x11)));
+    }
+
+    // 2. Self-certificate arriving via CERTIFICATE for the exact block being
+    // signed is NOT a rival: Record() waits for poscerts.dat durability and succeeds.
+    {
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, 301, 0x12, 0xa2, 2001), 1000);
+        BOOST_REQUIRE(gate.Allowed());
+        Certify(0x12, 301, 0xa2, 2001, PosCertRoute::CERTIFICATE);
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::OK);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x12)), 1U);
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x12)));
+    }
+
+    // 3. Height-scoped durability barrier: a slow/blocked poscerts.dat flush at
+    // height 303 does NOT stall or conflict with Record() at height 302.
+    {
+        std::mutex hold_m;
+        std::condition_variable hold_cv;
+        bool in_sync = false;
+        bool allow_sync = false;
+        PosSigningSetCertSyncHookForTesting([&](FILE*) {
+            std::unique_lock<std::mutex> lk(hold_m);
+            in_sync = true;
+            hold_cv.notify_all();
+            hold_cv.wait(lk, [&] { return allow_sync; });
+            return true;
+        });
+
+        Certify(0x13, 303, 0xa3, 2003, PosCertRoute::CERTIFICATE);
+        {
+            std::unique_lock<std::mutex> lk(hold_m);
+            hold_cv.wait(lk, [&] { return in_sync; });
+        }
+
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, 302, 0x14, 0xa4, 2002), 1000);
+        BOOST_REQUIRE(gate.Allowed());
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::OK);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x14)), 1U);
+
+        {
+            std::lock_guard<std::mutex> lk(hold_m);
+            allow_sync = true;
+        }
+        hold_cv.notify_all();
+        PosSigningSetCertSyncHookForTesting(nullptr);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x13)));
+    }
+
+    // 4. Bare-hash entry: rival certificate arriving < tip_height succeeds,
+    // whereas rival certificate arriving >= tip_height returns RETRYABLE_CONFLICT.
+    {
+        const PosSigningEntry bare_ok = Entry(PosSignKind::PARTIAL, -1, 0x15, 0);
+        PosSigningGate gate_below(bare_ok, 1000, /*tip_height=*/310, Hash32(0x50));
+        BOOST_REQUIRE(gate_below.Allowed());
+        Certify(0x16, 309, 0xa6, 2009, PosCertRoute::CERTIFICATE);
+        BOOST_CHECK(gate_below.Record() == PosSignRecordResult::OK);
+        BOOST_CHECK_EQUAL(EntriesFor(bare_ok.block_hash), 1U);
+
+        const PosSigningEntry bare_conflict = Entry(PosSignKind::PARTIAL, -1, 0x17, 0);
+        PosSigningGate gate_at_tip(bare_conflict, 1000, /*tip_height=*/310, Hash32(0x50));
+        BOOST_REQUIRE(gate_at_tip.Allowed());
+        Certify(0x18, 310, 0xa8, 2010, PosCertRoute::CERTIFICATE);
+        BOOST_CHECK(gate_at_tip.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        BOOST_CHECK_EQUAL(EntriesFor(bare_conflict.block_hash), 0U);
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x18)));
+    }
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+}
+
+BOOST_FIXTURE_TEST_CASE(gate_record_detects_binding_epoch_on_revival_connect_and_invalidation, TestingSetup)
+{
+    const bool saved_pos = g_con_pos;
+    g_con_pos = true;
+    AnchoredChain anchored;
+    Fresh();
+
+    ChainstateManager& chainman = *m_node.chainman;
+    CChainState& cs = chainman.ActiveChainstate();
+    CBlockIndex* genesis = WITH_LOCK(cs_main, return chainman.ActiveChain().Tip());
+    BOOST_REQUIRE(genesis != nullptr);
+
+    std::vector<uint256> added_hashes;
+    const auto add_side_index = [&](CBlockIndex* parent, uint32_t fail_flags) {
+        LOCK(cs_main);
+        CBlockIndex* p = new CBlockIndex();
+        p->pprev = parent;
+        p->nHeight = parent->nHeight + 1;
+        p->nChainWork = (parent ? parent->nChainWork : arith_uint256{0}) + 1;
+        p->nStatus = BLOCK_VALID_TREE | fail_flags;
+        const auto it = chainman.m_blockman.m_block_index.emplace(GetRandHash(), p).first;
+        p->phashBlock = &it->first;
+        p->BuildSkip();
+        if (fail_flags & BLOCK_FAILED_MASK) chainman.m_failed_blocks.insert(p);
+        added_hashes.push_back(it->first);
+        return p;
+    };
+
+    // 1a. Non-effective ResetBlockFailureFlags on an already-valid block does NOT
+    // bump g_binding_epoch.
+    CBlockIndex* valid_side = add_side_index(genesis, 0);
+    {
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, 320, 0x21, 0xb1, 2100), 1000);
+        BOOST_REQUIRE(gate.Allowed());
+        WITH_LOCK(cs_main, cs.ResetBlockFailureFlags(valid_side));
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::OK);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x21)), 1U);
+    }
+
+    // 1b. Effective revival via ResetBlockFailureFlags (validation.cpp:7247) bumps
+    // g_binding_epoch -> RETRYABLE_CONFLICT.
+    CBlockIndex* failed_side = add_side_index(genesis, BLOCK_FAILED_VALID);
+    {
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, 321, 0x22, 0xb2, 2101), 1000);
+        BOOST_REQUIRE(gate.Allowed());
+        WITH_LOCK(cs_main, cs.ResetBlockFailureFlags(failed_side));
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x22)), 0U);
+    }
+
+    // 1c. Effective revival via ReconsiderAnchoredBlock (validation.cpp:7327) bumps
+    // g_binding_epoch -> RETRYABLE_CONFLICT (whereas re-failing anchor_ok=false does not).
+    CBlockIndex* anchor_failed = add_side_index(genesis, BLOCK_FAILED_VALID | BLOCK_FAILED_ANCHOR);
+    {
+        PosSigningGate gate_no_revive(Anchored(PosSignKind::SHARE, 322, 0x23, 0xb3, 2102), 1000);
+        BOOST_REQUIRE(gate_no_revive.Allowed());
+        WITH_LOCK(cs_main, cs.ReconsiderAnchoredBlock(anchor_failed, [](const CBlockIndex*) { return false; }));
+        BOOST_CHECK(gate_no_revive.Record() == PosSignRecordResult::OK);
+
+        PosSigningGate gate_revive(Anchored(PosSignKind::SHARE, 323, 0x24, 0xb4, 2103), 1000);
+        BOOST_REQUIRE(gate_revive.Allowed());
+        WITH_LOCK(cs_main, cs.ReconsiderAnchoredBlock(anchor_failed, [](const CBlockIndex*) { return true; }));
+        BOOST_CHECK(gate_revive.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x24)), 0U);
+    }
+
+    // 2. ConnectTip activation of an ALREADY-held certified hash (already in
+    // checked_certified_hashes from CERTIFICATE while OFF_ACTIVE on a no-watcher node)
+    // bumps g_binding_epoch -> RETRYABLE_CONFLICT.
+    {
+        PosSigningSetAnchorJudge(PerAnchor([](uint32_t, const uint256&) -> std::optional<PosAnchorStanding> { return std::nullopt; }));
+        g_index[Hash32(0x30)] = PosIndexStanding::OFF_ACTIVE;
+        Certify(0x30, 324, 0xb5, 2104, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, 324, 0x31, 0xb6, 2104), 1000);
+        BOOST_REQUIRE(gate.Allowed());
+        BOOST_CHECK(gate.Check().checked_certified_hashes.count(Hash32(0x30)) == 1U);
+
+        // Activate Hash32(0x30) onto the tip between RunCheck and Record().
+        g_index[Hash32(0x30)] = PosIndexStanding::ACTIVE;
+        PosSigningNoteTipConnected(324, Hash32(0x30));
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x31)), 0U);
+    }
+
+    // 3. InvalidateBlock invalidation of a held certified hash bumps g_binding_epoch -> RETRYABLE_CONFLICT.
+    {
+        PosSigningSetAnchorJudge(PerAnchor([](uint32_t, const uint256& anchor) -> std::optional<PosAnchorStanding> {
+            auto it = g_verdicts.find(anchor);
+            return it == g_verdicts.end() ? PosAnchorStanding::STANDS : it->second;
+        }));
+        CBlockIndex* cert_side = add_side_index(genesis, 0);
+        PosSigningNoteCertificate(PosCertifiedBlock{cert_side->GetBlockHash(), 325, genesis->GetBlockHash(), 2105, Hash32(0xb7)},
+                                  PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, 326, 0x32, 0xb8, 2106), 1000);
+        BOOST_REQUIRE(gate.Allowed());
+        BlockValidationState inv_state;
+        BOOST_REQUIRE(cs.InvalidateBlock(inv_state, cert_side));
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x32)), 0U);
+    }
+
+    {
+        LOCK(cs_main);
+        for (const uint256& h : added_hashes) {
+            auto it = chainman.m_blockman.m_block_index.find(h);
+            if (it != chainman.m_blockman.m_block_index.end()) {
+                chainman.m_failed_blocks.erase(it->second);
+                cs.setBlockIndexCandidates.erase(it->second);
+                delete it->second;
+                chainman.m_blockman.m_block_index.erase(it);
+            }
+        }
+    }
+    g_con_pos = saved_pos;
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+}
+
+BOOST_AUTO_TEST_CASE(poscerts_routes_coalescing_drop_gate_corruption_recovery_and_window_pruning)
+{
+    AnchoredChain anchored;
+
+    // 1. Missing poscerts.dat on first upgrade -> clean empty load, possigned.dat stays byte-compatible ("SGR1").
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    std::string error;
+    BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
+    BOOST_CHECK(!fs::exists(CertsFile()));
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 400, 0x40, 0xc0, 3000)));
+    {
+        FILE* rf = fsbridge::fopen(RecordFile(), "rb");
+        BOOST_REQUIRE(rf != nullptr);
+        uint32_t magic = 0;
+        BOOST_REQUIRE_EQUAL(fread(&magic, 1, 4, rf), 4U);
+        fclose(rf);
+        BOOST_CHECK_EQUAL(magic, uint32_t{0x31524753}); // "SGR1" untouched
+    }
+
+    // 2. All 4 routes (CONNECTED, CERTIFICATE, UPGRADE, INDEX_AT_START) persist
+    // coalesced strictly 1 record per block_hash across restart.
+    Certify(0x41, 401, 0xc1, 3001, PosCertRoute::CONNECTED);
+    PosSigningFlushCertsForTesting();
+    const uint64_t one_frame_bytes = fs::file_size(CertsFile());
+    BOOST_REQUIRE_GT(one_frame_bytes, 0U);
+
+    Certify(0x42, 402, 0xc2, 3002, PosCertRoute::CERTIFICATE);
+    Certify(0x43, 403, 0xc3, 3003, PosCertRoute::UPGRADE);
+    Certify(0x44, 404, 0xc4, 3004, PosCertRoute::INDEX_AT_START);
+    // Re-noting duplicates across every route must NOT append duplicate frames.
+    Certify(0x41, 401, 0xc1, 3001, PosCertRoute::UPGRADE);
+    Certify(0x42, 402, 0xc2, 3002, PosCertRoute::CONNECTED);
+    Certify(0x43, 403, 0xc3, 3003, PosCertRoute::INDEX_AT_START);
+    Certify(0x44, 404, 0xc4, 3004, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    BOOST_CHECK_EQUAL(fs::file_size(CertsFile()), 4 * one_frame_bytes);
+
+    BOOST_REQUIRE(Reload(error));
+    BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+    for (int i = 0; i < 4; ++i) {
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x41 + i)));
+        BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 401 + i, 0x50 + i, 0xd0 + i, 3010), 50000).ok);
+    }
+
+    // 3. PosSigningRecordIndexWritten drop gate: does NOT drop possigned.dat entry
+    // before poscerts.dat commits it, and DOES drop it once committed while keeping
+    // poscerts.dat intact (no index-based compaction of poscerts.dat).
+    {
+        std::mutex hold_m;
+        std::condition_variable hold_cv;
+        bool paused = false;
+        bool resume = false;
+        PosSigningSetCertSyncHookForTesting([&](FILE*) {
+            std::unique_lock<std::mutex> lk(hold_m);
+            paused = true;
+            hold_cv.notify_all();
+            hold_cv.wait(lk, [&] { return resume; });
+            return true;
+        });
+
+        BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::CERTIFIED, 405, 0x45, 0xc5, 3005)));
+        Certify(0x45, 405, 0xc5, 3005, PosCertRoute::CONNECTED);
+        {
+            std::unique_lock<std::mutex> lk(hold_m);
+            hold_cv.wait(lk, [&] { return paused; });
+        }
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x45)));
+        PosSigningRecordIndexWritten(405, 3005, [](const uint256& h) { return h == Hash32(0x45); });
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x45)), 1U); // retained until poscerts.dat commits!
+
+        {
+            std::lock_guard<std::mutex> lk(hold_m);
+            resume = true;
+        }
+        hold_cv.notify_all();
+        PosSigningSetCertSyncHookForTesting(nullptr);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x45)));
+
+        PosSigningRecordIndexWritten(405, 3005, [](const uint256& h) { return h == Hash32(0x45); });
+        BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x45)), 0U); // now dropped from possigned.dat
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x45))); // retained in poscerts.dat
+        BOOST_CHECK_EQUAL(fs::file_size(CertsFile()), 5 * one_frame_bytes);
+    }
+
+    // 4. Structurally truncated final frame at EOF: cleanly truncated back to valid prefix, no damaged hold.
+    {
+        PosSigningRecordResetForTesting();
+        const uint64_t clean_len = fs::file_size(CertsFile());
+        FILE* cf = fsbridge::fopen(CertsFile(), "ab");
+        BOOST_REQUIRE(cf != nullptr);
+        const unsigned char partial_frame[] = {0x43, 0x52, 0x54, 0x31, 0x60, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc};
+        BOOST_REQUIRE_EQUAL(fwrite(partial_frame, 1, sizeof(partial_frame), cf), sizeof(partial_frame));
+        fclose(cf);
+        BOOST_REQUIRE_GT(fs::file_size(CertsFile()), clean_len);
+
+        BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
+        BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+        BOOST_CHECK_EQUAL(fs::file_size(CertsFile()), clean_len);
+        for (int i = 0; i < 5; ++i) {
+            BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x41 + i)));
+        }
+    }
+
+    // 5. Complete final frame with bad checksum: preserves valid preceding frames,
+    // does NOT fail startup (non-producers stay up), activates g_certs_damaged_hold.
+    {
+        PosSigningRecordResetForTesting();
+        FILE* cf = fsbridge::fopen(CertsFile(), "r+b");
+        BOOST_REQUIRE(cf != nullptr);
+        BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+        const int last_byte = fgetc(cf);
+        BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+        fputc(last_byte ^ 0x01, cf);
+        fclose(cf);
+
+        BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
+        const PosSigningDamagedHold chold = PosSigningGetCertsDamagedHold();
+        BOOST_REQUIRE(chold.active);
+        BOOST_CHECK(!chold.copy.empty() && fs::exists(fs::PathFromString(chold.copy)));
+        // Preceding 4 frames (0x41..0x44) preserved; corrupt 5th frame (0x45) dropped.
+        for (int i = 0; i < 4; ++i) BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x41 + i)));
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x45)));
+        // Producer signing is conservatively held at the first asked height, then releases when passed.
+        const PosSignCheck held_chk = PosSigningCheckNow(Anchored(PosSignKind::SHARE, 410, 0x60, 0xd0, 3010), 1000);
+        BOOST_CHECK(!held_chk.ok);
+        BOOST_CHECK(held_chk.why.find("poscerts.dat") != std::string::npos);
+        BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 411, 0x61, 0xd1, 3011), 1000).ok);
+        BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+        if (!chold.copy.empty()) fs::remove(fs::PathFromString(chold.copy));
+    }
+
+    // 6. Interior corruption (bad byte in frame 1 of 4): preserves frame 0,
+    // does NOT crash startup, activates g_certs_damaged_hold.
+    {
+        PosSigningRecordResetForTesting();
+        FILE* cf = fsbridge::fopen(CertsFile(), "r+b");
+        BOOST_REQUIRE(cf != nullptr);
+        BOOST_REQUIRE_EQUAL(fseek(cf, (long)one_frame_bytes + 16, SEEK_SET), 0);
+        const int mid_byte = fgetc(cf);
+        BOOST_REQUIRE_EQUAL(fseek(cf, (long)one_frame_bytes + 16, SEEK_SET), 0);
+        fputc(mid_byte ^ 0xff, cf);
+        fclose(cf);
+
+        BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
+        const PosSigningDamagedHold chold = PosSigningGetCertsDamagedHold();
+        BOOST_REQUIRE(chold.active);
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x41)));
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x42)));
+        BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::PROPOSAL, 420, 0x62, 0xd2, 3020), 1000).ok);
+        // Arriving verified certificate at the held height ends the hold cleanly.
+        Certify(0x63, 420, 0xd3, 3020, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 420, 0x63, 0xd3, 3020), 1000).ok);
+        BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+        if (!chold.copy.empty()) fs::remove(fs::PathFromString(chold.copy));
+    }
+
+    // 7. Failed-write rollback to last_good_len + clean recovery.
+    {
+        Fresh();
+        Certify(0x71, 430, 0xe1, 3100, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+        const uint64_t good_len = PosSigningCertsLastGoodLenForTesting();
+        BOOST_CHECK_EQUAL(good_len, one_frame_bytes);
+        BOOST_CHECK_EQUAL(fs::file_size(CertsFile()), good_len);
+
+        // Fail sync AFTER bytes (plus garbage partial bytes) have been flushed to the OS fd.
+        std::atomic<bool> fail_sync{true};
+        PosSigningSetCertSyncHookForTesting([&](FILE* f) {
+            if (!fail_sync.load()) return true;
+            const unsigned char garbage[] = {0xde, 0xad, 0xbe, 0xef, 0x00};
+            (void)fwrite(garbage, 1, sizeof(garbage), f);
+            fflush(f);
+            return false;
+        });
+
+        Certify(0x72, 431, 0xe2, 3101, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK(PosSigningCertsWriteFailedForTesting());
+        BOOST_CHECK_EQUAL(PosSigningCertsLastGoodLenForTesting(), good_len);
+        BOOST_CHECK_GT(fs::file_size(CertsFile()), good_len); // dirty bytes past good_len on disk
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x72)));
+
+        // Producer signing is blocked with POS_SIGNING_RECORD_WRITE_ERROR while failed.
+        const PosSignCheck fail_chk = PosSigningCheckNow(Anchored(PosSignKind::SHARE, 432, 0x73, 0xe3, 3102), 1000);
+        BOOST_CHECK(!fail_chk.ok);
+        BOOST_CHECK_EQUAL(fail_chk.why, POS_SIGNING_RECORD_WRITE_ERROR);
+        {
+            PosSigningGate fail_gate(Anchored(PosSignKind::SHARE, 432, 0x73, 0xe3, 3102), 1000);
+            BOOST_CHECK(!fail_gate.Allowed());
+            BOOST_CHECK(fail_gate.Record() == PosSignRecordResult::WRITE_ERROR);
+        }
+
+        // Recover: retry truncates back to good_len before writing 0x72, leaving zero interior corruption.
+        fail_sync.store(false);
+        PosSigningSetCertSyncHookForTesting(nullptr);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK(!PosSigningCertsWriteFailedForTesting());
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x72)));
+        BOOST_CHECK_EQUAL(PosSigningCertsLastGoodLenForTesting(), 2 * one_frame_bytes);
+        BOOST_CHECK_EQUAL(fs::file_size(CertsFile()), 2 * one_frame_bytes);
+        BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 432, 0x73, 0xe3, 3102), 1000).ok);
+
+        BOOST_REQUIRE(Reload(error));
+        BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x71)));
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x72)));
+    }
+
+    // 8. Window-only pruning via PastWindow (both anchor-aware and non-anchored).
+    {
+        Fresh();
+        // Anchor 4000 (out of window at ref = 4000 + 144 + 1 = 4145) and 4001 (at exact boundary: 4145 <= 4001 + 144, kept!).
+        Certify(0x75, 440, 0xe5, 4000, PosCertRoute::CONNECTED);
+        Certify(0x76, 441, 0xe6, 4001, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK_EQUAL(fs::file_size(CertsFile()), 2 * one_frame_bytes);
+
+        PosSigningPruneCertsWindow(/*tip_height=*/900, /*tip_anchor_height=*/4000 + POS_SIGNING_RECORD_WINDOW + 1);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x75)));
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x76)));
+        BOOST_CHECK_EQUAL(fs::file_size(CertsFile()), 1 * one_frame_bytes);
+
+        BOOST_REQUIRE(Reload(error));
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x75)));
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x76)));
+
+        // Non-anchored chain: window measured in Sequentia block height.
+        g_con_bitcoin_anchor = false;
+        Fresh();
+        Certify(0x77, 500, 0x00, 0, PosCertRoute::CERTIFICATE);
+        Certify(0x78, 501, 0x00, 0, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+        PosSigningPruneCertsWindow(/*tip_height=*/500 + (int)POS_SIGNING_RECORD_WINDOW + 1, /*tip_anchor_height=*/0);
+        PosSigningFlushCertsForTesting();
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x77)));
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x78)));
+        g_con_bitcoin_anchor = true;
+    }
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+}
+
+BOOST_AUTO_TEST_CASE(cached_cert_pin_is_time_bounded_non_refreshing_and_drops_on_invalidation)
+{
+    AnchoredChain anchored;
+    Fresh();
+    int64_t steady_now = 10000;
+    PosSigningSetSteadyClockForTesting([&] { return steady_now; });
+
+    // First verified arrival at steady_now = 10000 arms POS_CERT_HOLD_MS pin.
+    BOOST_CHECK(!PosSigningCachedCertPinAt(500));
+    Certify(0x81, 500, 0xf1, 3500, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(PosSigningCachedCertPinAt(500));
+    steady_now = 10000 + POS_CERT_HOLD_MS - 1;
+    BOOST_CHECK(PosSigningCachedCertPinAt(500));
+
+    // Duplicate arrivals across routes must NEVER refresh certified_seen_ms.
+    steady_now = 10000 + 20000;
+    Certify(0x81, 500, 0xf1, 3500, PosCertRoute::CERTIFICATE);
+    Certify(0x81, 500, 0xf1, 3500, PosCertRoute::UPGRADE);
+    Certify(0x81, 500, 0xf1, 3500, PosCertRoute::CONNECTED);
+    steady_now = 10000 + POS_CERT_HOLD_MS;
+    BOOST_CHECK(!PosSigningCachedCertPinAt(500));
+
+    // Invalidation drops the pin immediately (including any held descendant whose parent was invalidated),
+    // and duplicate certificates after invalidation do not re-pin it.
+    steady_now = 80000;
+    Certify(0x82, 501, 0xf2, 3501, PosCertRoute::CERTIFICATE, Hash32(0x80));
+    Certify(0x83, 502, 0xf3, 3502, PosCertRoute::CERTIFICATE, Hash32(0x82));
+    BOOST_CHECK(PosSigningCachedCertPinAt(501));
+    BOOST_CHECK(PosSigningCachedCertPinAt(502));
+
+    PosSigningNoteInvalidated(Hash32(0x82));
+    BOOST_CHECK(!PosSigningCachedCertPinAt(501));
+    BOOST_CHECK(!PosSigningCachedCertPinAt(502));
+
+    steady_now = 80100;
+    Certify(0x82, 501, 0xf2, 3501, PosCertRoute::CERTIFICATE, Hash32(0x80));
+    BOOST_CHECK(!PosSigningCachedCertPinAt(501));
+
+    PosSigningSetSteadyClockForTesting(nullptr);
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

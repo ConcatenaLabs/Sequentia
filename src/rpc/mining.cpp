@@ -1979,7 +1979,11 @@ static RPCHelpMan musigpartialsign()
     if (!gate.Allowed()) throw JSONRPCError(RPC_MISC_ERROR, "not signing: " + gate.Check().why);
     auto partial = MuSigSessionPartialSign(session_id, key, pubkeys, pubnonces, msg, err);
     if (!partial) throw JSONRPCError(RPC_MISC_ERROR, err);
-    if (!gate.Record()) throw JSONRPCError(RPC_MISC_ERROR, POS_SIGNING_RECORD_WRITE_ERROR);
+    const PosSignRecordResult rec = gate.Record();
+    if (rec == PosSignRecordResult::RETRYABLE_CONFLICT) {
+        throw JSONRPCError(RPC_MISC_ERROR, "not signing: concurrent certificate or chain-state change; retry");
+    }
+    if (rec != PosSignRecordResult::OK) throw JSONRPCError(RPC_MISC_ERROR, POS_SIGNING_RECORD_WRITE_ERROR);
     UniValue result(UniValue::VOBJ);
     result.pushKV("partialsig", HexStr(*partial));
     return result;
@@ -2451,7 +2455,11 @@ static RPCHelpMan submitposblock()
     if (!CheckProof(block, chainparams.GetConsensus())) {
         throw JSONRPCError(RPC_MISC_ERROR, "Leader signature or committee aggregate signature did not satisfy the challenge");
     }
-    if (!gate.Record()) throw JSONRPCError(RPC_MISC_ERROR, POS_SIGNING_RECORD_WRITE_ERROR);
+    const PosSignRecordResult rec = gate.Record();
+    if (rec == PosSignRecordResult::RETRYABLE_CONFLICT) {
+        throw JSONRPCError(RPC_MISC_ERROR, "not signing: concurrent certificate or chain-state change; retry");
+    }
+    if (rec != PosSignRecordResult::OK) throw JSONRPCError(RPC_MISC_ERROR, POS_SIGNING_RECORD_WRITE_ERROR);
     std::shared_ptr<const CBlock> shared_pblock = std::make_shared<const CBlock>(block);
     if (!chainman.ProcessNewBlock(chainparams, shared_pblock, true, nullptr)) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "ProcessNewBlock, block not accepted");

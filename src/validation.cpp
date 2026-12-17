@@ -581,7 +581,7 @@ static uint64_t PosRevivalOf(const CBlockIndex* p) EXCLUSIVE_LOCKS_REQUIRED(::cs
 //! number and stamps it on every entry at or above one of them. One pass over
 //! the index, as the clearing itself makes; each entry above the lowest
 //! revived block is walked once (the answers are remembered on the way down).
-static void PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cleared)
+static bool PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cleared)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     std::unordered_map<const CBlockIndex*, bool> above; // at or above a revived block
@@ -591,7 +591,7 @@ static void PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cl
         above[c] = true;
         lowest = std::min(lowest, c->nHeight);
     }
-    if (above.empty()) return;
+    if (above.empty()) return false;
     const uint64_t call = ++g_pos_revival_calls;
     std::vector<const CBlockIndex*> path;
     for (auto& [_, entry] : index) {
@@ -609,6 +609,7 @@ static void PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cl
         for (const CBlockIndex* q : path) above.emplace(q, revived);
         if (revived) entry->m_pos_revived = call;
     }
+    return true;
 }
 
 PosIndexState PosSigningIndexStanding(ChainstateManager& chainman, const uint256& hash, const uint256& parent)
@@ -688,6 +689,7 @@ void PosSigningNoteIndexAtStart(ChainstateManager& chainman)
         NoteCertified(pindex, PosCertRoute::INDEX_AT_START);
         ++noted;
     }
+    PosSigningPruneCertsWindow(tip->nHeight, tip->m_anchor_height);
     LogPrintf("Signing record: %u block(s) with a verified full certificate in the window, read from the block index " /* Continued */
               "of %u entries in %.1f ms\n", (unsigned)noted, (unsigned)chainman.m_blockman.m_block_index.size(),
               (GetTimeMicros() - t0) / 1000.0);
@@ -6566,7 +6568,16 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     // the signing check holds it as certified if it carries its parent's
     // quorum. Every block route (a peer, submitblock, submitposblock,
     // generateposblock, the gossip assembly, a reindex) connects here.
-    if (g_con_pos && this == &m_chainman.ActiveChainstate()) PosNoteVerifiedCertificate(pindexNew, PosCertRoute::CONNECTED);
+    if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
+        if (PosIndexCertifies(pindexNew)) {
+            PosNoteVerifiedCertificate(pindexNew, PosCertRoute::CONNECTED);
+        } else {
+            PosSigningNoteTipConnected(pindexNew->nHeight, pindexNew->GetBlockHash());
+        }
+        if (pindexNew->nHeight > 0 && (pindexNew->nHeight % 128) == 0) {
+            PosSigningPruneCertsWindow(pindexNew->nHeight, pindexNew->m_anchor_height);
+        }
+    }
     // SEQUENTIA immediate finality: a quorum block's observation window opens
     // when it joins the active chain. Not during the initial block download,
     // whose blocks the network settled long ago: they become final as soon as
@@ -7175,6 +7186,9 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
         // nStatus" criteria for inclusion in setBlockIndexCandidates).
         invalid_walk_tip->nStatus |= BLOCK_FAILED_VALID;
         m_blockman.m_dirty_blockindex.insert(invalid_walk_tip);
+        if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
+            PosSigningNoteInvalidated(invalid_walk_tip->GetBlockHash());
+        }
         setBlockIndexCandidates.erase(invalid_walk_tip);
         setBlockIndexCandidates.insert(invalid_walk_tip->pprev);
         if (invalid_walk_tip->pprev == to_mark_failed && (to_mark_failed->nStatus & BLOCK_FAILED_VALID)) {
@@ -7230,6 +7244,14 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
             it++;
         }
 
+        if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
+            PosSigningNoteInvalidated(to_mark_failed->GetBlockHash());
+            for (const auto& [bhash, entry] : m_blockman.m_block_index) {
+                if (entry->nHeight > pindex->nHeight && entry->GetAncestor(pindex->nHeight) == pindex) {
+                    PosSigningNoteInvalidated(bhash);
+                }
+            }
+        }
         InvalidChainFound(to_mark_failed);
     }
 
@@ -7244,7 +7266,9 @@ void CChainState::ResetBlockFailureFlags(CBlockIndex *pindex) {
     AssertLockHeld(cs_main);
     std::vector<CBlockIndex*> cleared;
     ClearBlockFailureFlags(pindex, cleared);
-    PosStampRevived(m_blockman.m_block_index, cleared);
+    if (PosStampRevived(m_blockman.m_block_index, cleared)) {
+        PosSigningNoteBindingChange();
+    }
 }
 
 void CChainState::ClearBlockFailureFlags(CBlockIndex* pindex, std::vector<CBlockIndex*>& cleared)
@@ -7324,7 +7348,9 @@ std::vector<CBlockIndex*> CChainState::ReconsiderAnchoredBlock(CBlockIndex* pind
         setBlockIndexCandidates.erase(entry);
     }
     // Only now, once the blocks still off Bitcoin are failed again.
-    PosStampRevived(m_blockman.m_block_index, cleared);
+    if (PosStampRevived(m_blockman.m_block_index, cleared)) {
+        PosSigningNoteBindingChange();
+    }
     return roots;
 }
 

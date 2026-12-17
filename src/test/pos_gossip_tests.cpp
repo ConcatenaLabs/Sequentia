@@ -7,13 +7,20 @@
 #include <chainparams.h>
 #include <consensus/merkle.h>
 #include <key.h>
+#include <net.h>
+#include <net_processing.h>
+#include <node/miner.h>
+#include <policy/policy.h>
 #include <pos.h>
 #include <pos_producer.h>
+#include <pos_signing_record.h>
 #include <primitives/block.h>
+#include <protocol.h>
+#include <test/util/net.h>
+#include <test/util/setup_common.h>
 #include <util/time.h>
 #include <validation.h>
 #include <vrf.h>
-#include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -175,12 +182,14 @@ BOOST_AUTO_TEST_CASE(conflicting_proposals_handle_unknown_race_and_stale_cap)
     const bool saved_vrf = g_pos_vrf;
     const bool saved_bls = g_pos_bls;
     const bool saved_public = g_pos_public_committee;
+    const int saved_comm = g_pos_committee_size;
     g_con_bitcoin_anchor = true;
     g_validate_anchor = true;
     g_con_pos = true;
     g_pos_vrf = true;
     g_pos_bls = true;
     g_pos_public_committee = true;
+    g_pos_committee_size = 20;
 
     StakeRegistry& reg = StakeRegistry::GetInstance();
     reg.Clear();
@@ -315,6 +324,514 @@ BOOST_AUTO_TEST_CASE(conflicting_proposals_handle_unknown_race_and_stale_cap)
     g_pos_vrf = saved_vrf;
     g_pos_bls = saved_bls;
     g_pos_public_committee = saved_public;
+    g_pos_committee_size = saved_comm;
+}
+
+namespace {
+struct ElementsPosSetup : public TestingSetup {
+    ElementsPosSetup()
+        : TestingSetup("elementsregtest", "", {"-con_pos=1", "-posroundms=5000"})
+    {
+        ::policyAsset = Params().GetConsensus().pegged_asset;
+    }
+    ~ElementsPosSetup()
+    {
+        ::policyAsset = CAsset();
+        gArgs.LockSettings([](util::Settings& s) {
+            s.command_line_options.clear();
+        });
+    }
+};
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(propose_gossip_and_callers_handle_retryable_conflict_cleanly, ElementsPosSetup)
+{
+    const bool saved_signed = g_signed_blocks;
+    const bool saved_anchor = g_con_bitcoin_anchor;
+    const bool saved_validate = g_validate_anchor;
+    const bool saved_pos = g_con_pos;
+    const bool saved_vrf = g_pos_vrf;
+    const bool saved_bls = g_pos_bls;
+    const bool saved_agg = g_pos_agg_committee;
+    const bool saved_public = g_pos_public_committee;
+    const int saved_comm = g_pos_committee_size;
+    g_signed_blocks = true;
+    g_con_bitcoin_anchor = false;
+    g_validate_anchor = false;
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_agg_committee = false;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 2;
+
+    PosSigningRecordResetForTesting();
+    fs::remove(gArgs.GetDataDirNet() / "possigned.dat");
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.dat");
+    std::string rec_err;
+    BOOST_REQUIRE(PosSigningRecordLoad(Params().GetConsensus().hashGenesisBlock, rec_err));
+
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    CKey key_a, key_b;
+    key_a.MakeNewKey(true);
+    key_b.MakeNewKey(true);
+    reg.SetStake(key_a.GetPubKey(), 100 * COIN);
+    reg.SetStake(key_b.GetPubKey(), 100 * COIN);
+    reg.SetBls(key_a.GetPubKey(), *BlsDerivePubKey(PosBlsSeedFromKey(key_a)));
+    reg.SetBls(key_b.GetPubKey(), *BlsDerivePubKey(PosBlsSeedFromKey(key_b)));
+
+    ConnmanTestMsg& connman = static_cast<ConnmanTestMsg&>(*m_node.connman);
+    in_addr raw_addr{};
+    raw_addr.s_addr = htonl(0x7f000033);
+    CNode* peer = new CNode(51, NODE_NETWORK, nullptr,
+                            CAddress{CService{CNetAddr{raw_addr}, 8333}, NODE_NETWORK},
+                            51, 0, CAddress{}, std::string{}, ConnectionType::INBOUND, false);
+    peer->SetCommonVersion(PROTOCOL_VERSION);
+    m_node.peerman->InitializeNode(peer);
+    peer->fSuccessfullyConnected = true;
+    connman.AddTestNode(*peer);
+
+    const int next_height = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height()) + 1;
+
+    // 1. Direct ProposeGossip + Step() rewind on RETRYABLE_CONFLICT.
+    {
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), &connman, {key_a});
+        int64_t wait_ms = producer.StepForTesting();
+        if (producer.ProposedHeightForTesting() == 0 && wait_ms > 0 && wait_ms <= 1000) {
+            // Wait out the initial whole-second proposal alignment once.
+            UninterruptibleSleep(std::chrono::milliseconds{wait_ms + 15});
+        }
+
+        // Arm a one-shot conflict between RunCheck and Record() inside ProposeGossip.
+        bool conflict_fired = false;
+        PosSigningSetBeforeRecordHookForTesting([&](const PosSigningEntry& e) {
+            if (!conflict_fired && e.kind == (uint8_t)PosSignKind::PROPOSAL) {
+                conflict_fired = true;
+                PosSigningNoteBindingChange();
+            }
+        });
+
+        producer.StepForTesting();
+        BOOST_CHECK(conflict_fired);
+        // Step() MUST rewind m_proposed_height back to 0 when ProposeGossip returns false on RETRYABLE_CONFLICT.
+        BOOST_CHECK_EQUAL(producer.ProposedHeightForTesting(), 0);
+        BOOST_CHECK(PosSigningRecordEntries().empty());
+
+        // Next Step() poll immediately retries and succeeds cleanly.
+        PosSigningSetBeforeRecordHookForTesting(nullptr);
+        producer.StepForTesting();
+        BOOST_CHECK_EQUAL(producer.ProposedHeightForTesting(), next_height);
+        BOOST_CHECK_EQUAL(PosSigningRecordEntries().size(), 1U);
+    }
+
+    // 2. Byzantine branches in ProposeGossip (equivocate, fake_anchor, invalid)
+    // also return false on non-OK Record() without leaving orphaned local candidates.
+    for (int mode = 0; mode < 3; ++mode) {
+        PosProducer byz_prod(*m_node.chainman, *m_node.mempool, Params(), &connman, {key_a});
+        byz_prod.SetByzantineForTesting(mode == 0, mode == 1 ? 5 : 0, mode == 2);
+        int proposal_records = 0;
+        PosSigningSetBeforeRecordHookForTesting([&](const PosSigningEntry& e) {
+            if (e.kind == (uint8_t)PosSignKind::PROPOSAL && ++proposal_records == 2) {
+                // Fail the 2nd record() call (the Byzantine branch's block_b / fake / bad)!
+                PosSigningNoteBindingChange();
+            }
+        });
+        BOOST_CHECK(!byz_prod.ProposeGossipForTesting(key_a));
+        PosSigningSetBeforeRecordHookForTesting(nullptr);
+    }
+
+    // 3. ProducePosBlock and PosRecertifyBlock distinguish RETRYABLE_CONFLICT from WRITE_ERROR.
+    {
+        PosSigningSetBeforeRecordHookForTesting([](const PosSigningEntry&) {
+            PosSigningNoteBindingChange();
+        });
+        PosProduceResult res;
+        std::string err;
+        PosProduceError err_kind = PosProduceError::NONE;
+        BOOST_CHECK(!ProducePosBlock(*m_node.chainman, *m_node.mempool, Params(), key_a, {key_b}, res, err, err_kind));
+        BOOST_CHECK(err_kind == PosProduceError::MISC);
+        BOOST_CHECK(err != POS_SIGNING_RECORD_WRITE_ERROR);
+
+        CBlock recert_blk;
+        recert_blk.nVersion = 0x20000000;
+        recert_blk.hashPrevBlock = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->GetBlockHash());
+        recert_blk.nTime = GetTime() + 60;
+        recert_blk.proof.challenge = BuildPosBlsChallenge(key_a.GetPubKey());
+        std::string recert_err;
+        BOOST_CHECK_EQUAL(PosRecertifyBlock(*m_node.chainman, recert_blk, key_a, {key_a, key_b}, recert_err), -1);
+        BOOST_CHECK(recert_err != POS_SIGNING_RECORD_WRITE_ERROR);
+        PosSigningSetBeforeRecordHookForTesting(nullptr);
+    }
+
+    m_node.peerman->FinalizeNode(*peer);
+    connman.ClearTestNodes();
+    PosSigningRecordResetForTesting();
+    fs::remove(gArgs.GetDataDirNet() / "possigned.dat");
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.dat");
+    reg.Clear();
+    g_signed_blocks = saved_signed;
+    g_con_bitcoin_anchor = saved_anchor;
+    g_validate_anchor = saved_validate;
+    g_con_pos = saved_pos;
+    g_pos_vrf = saved_vrf;
+    g_pos_bls = saved_bls;
+    g_pos_agg_committee = saved_agg;
+    g_pos_public_committee = saved_public;
+    g_pos_committee_size = saved_comm;
+}
+
+BOOST_FIXTURE_TEST_CASE(multi_hash_certified_heights_and_recent_certs_evict_by_lowest_height, ElementsPosSetup)
+{
+    const bool saved_signed = g_signed_blocks;
+    const bool saved_pos = g_con_pos;
+    const bool saved_vrf = g_pos_vrf;
+    const bool saved_bls = g_pos_bls;
+    const bool saved_public = g_pos_public_committee;
+    const int saved_comm = g_pos_committee_size;
+    g_signed_blocks = true;
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 2;
+
+    PosSigningRecordResetForTesting();
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    CKey key_a, key_b;
+    key_a.MakeNewKey(true);
+    key_b.MakeNewKey(true);
+    const std::vector<unsigned char> bls_a = PosBlsSeedFromKey(key_a);
+    const std::vector<unsigned char> bls_b = PosBlsSeedFromKey(key_b);
+    reg.SetStake(key_a.GetPubKey(), 100 * COIN);
+    reg.SetStake(key_b.GetPubKey(), 100 * COIN);
+    reg.SetBls(key_a.GetPubKey(), *BlsDerivePubKey(bls_a));
+    reg.SetBls(key_b.GetPubKey(), *BlsDerivePubKey(bls_b));
+
+    // 1. Multi-height eviction: two sibling hashes at lowest height 1 are BOTH
+    // evicted together with m_certified and m_recent_certs, while a numerically
+    // tiny uint256 hash at height 100 is NOT evicted by hash-order begin()!
+    {
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        auto make_hdr = [](uint32_t ntime) {
+            CBlockHeader h;
+            h.nVersion = 0x20000000;
+            h.nTime = ntime;
+            return h;
+        };
+
+        // Pick 3 distinct headers and sort by uint256 hash: assign the two larger
+        // hashes to lowest height 1, and the strictly smallest uint256 hash to height 100.
+        std::vector<CBlockHeader> trio{make_hdr(1001), make_hdr(1002), make_hdr(1003)};
+        std::sort(trio.begin(), trio.end(), [](const CBlockHeader& a, const CBlockHeader& b) {
+            return a.GetHash() < b.GetHash();
+        });
+        const CBlockHeader h100_small = trio[0];
+        const CBlockHeader h1_a = trio[1];
+        const CBlockHeader h1_b = trio[2];
+        BOOST_REQUIRE(h100_small.GetHash() < h1_a.GetHash());
+        BOOST_REQUIRE(h100_small.GetHash() < h1_b.GetHash());
+        BOOST_REQUIRE(h1_a.GetHash() != h1_b.GetHash());
+
+        producer.RecordCertifiedForTesting(h1_a, 1);
+        producer.RecordCertifiedForTesting(h1_b, 1);
+        BOOST_CHECK_EQUAL(producer.CertifiedAtHeightForTesting(1).size(), 2U);
+
+        std::vector<uint256> kept_hashes;
+        for (int height = 2; height <= 99; ++height) {
+            CBlockHeader hdr = make_hdr(3000 + (uint32_t)height);
+            producer.RecordCertifiedForTesting(hdr, height);
+            kept_hashes.push_back(hdr.GetHash());
+        }
+        // Total certified hashes so far: 2 (at height 1) + 98 (heights 2..99) = 100.
+        BOOST_CHECK(producer.HasCertifiedForTesting(h1_a.GetHash()));
+        BOOST_CHECK(producer.HasCertifiedForTesting(h1_b.GetHash()));
+
+        // Inserting height 100 (101st hash, with numerically smaller hash than h1_a/h1_b)
+        // MUST evict BOTH h1_a and h1_b at height 1 together, keeping height 100 intact!
+        producer.RecordCertifiedForTesting(h100_small, 100);
+        kept_hashes.push_back(h100_small.GetHash());
+
+        BOOST_CHECK(producer.CertifiedAtHeightForTesting(1).empty());
+        BOOST_CHECK(!producer.HasCertifiedForTesting(h1_a.GetHash()));
+        BOOST_CHECK(!producer.HasCertifiedForTesting(h1_b.GetHash()));
+        BOOST_CHECK(!producer.GetCertificate(h1_a.GetHash()).has_value());
+        BOOST_CHECK(!producer.GetCertificate(h1_b.GetHash()).has_value());
+
+        for (const uint256& kh : kept_hashes) {
+            BOOST_CHECK(producer.HasCertifiedForTesting(kh));
+            BOOST_CHECK(producer.GetCertificate(kh).has_value());
+        }
+
+        // SubmitAssembled's RememberRecentCertLocked path also evicts by lowest height, not hash order.
+        PosProducer recent_only(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        recent_only.RememberRecentCertForTesting(h1_a, 1);
+        for (int height = 2; height <= 100; ++height) {
+            recent_only.RememberRecentCertForTesting(make_hdr(5000 + (uint32_t)height), height);
+        }
+        recent_only.RememberRecentCertForTesting(h100_small, 101);
+        BOOST_CHECK(!recent_only.GetCertificate(h1_a.GetHash()).has_value());
+        BOOST_CHECK(recent_only.GetCertificate(h100_small.GetHash()).has_value());
+    }
+
+    // 2. End-to-end OnCertificate with >100 valid BLS sibling certificates at tip+1
+    // retains the current height and newly verified certificate.
+    {
+        const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+        BOOST_REQUIRE(tip != nullptr);
+        const auto committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), tip->nHeight + 1);
+        BOOST_REQUIRE_EQUAL(committee.members.size(), 2U);
+
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        CBlockHeader last_hdr;
+        for (uint32_t i = 0; i < 102; ++i) {
+            CBlockHeader hdr;
+            hdr.nVersion = 0x20000000;
+            hdr.hashPrevBlock = tip->GetBlockHash();
+            hdr.nTime = tip->GetBlockTime() + 60 + i;
+            hdr.block_height = tip->nHeight + 1;
+            hdr.proof.challenge = BuildPosBlsChallenge(key_a.GetPubKey());
+            const uint256 h = hdr.GetHash();
+            std::vector<unsigned char> lsig;
+            BOOST_REQUIRE(key_a.Sign(h, lsig));
+            auto s1 = BlsSign(bls_a, Span<const unsigned char>(h.begin(), 32));
+            auto s2 = BlsSign(bls_b, Span<const unsigned char>(h.begin(), 32));
+            BOOST_REQUIRE(s1 && s2);
+            auto agg = BlsAggregate({*s1, *s2});
+            BOOST_REQUIRE(agg.has_value());
+            std::vector<unsigned char> bf;
+            PosBitfieldSet(bf, 0);
+            PosBitfieldSet(bf, 1);
+            hdr.proof.solution = BuildPosBlsBitfieldSolution(lsig, *agg, bf, PosSeatsActiveAt(tip->nHeight + 1) ? committee.total : -1);
+            BOOST_REQUIRE(producer.OnCertificate(hdr) == PosGossipAction::Relay);
+            last_hdr = hdr;
+        }
+        BOOST_CHECK(producer.HasCertifiedForTesting(last_hdr.GetHash()));
+        BOOST_CHECK(producer.GetCertificate(last_hdr.GetHash()).has_value());
+        BOOST_CHECK(!producer.CertifiedAtHeightForTesting(tip->nHeight + 1).empty());
+    }
+
+    PosSigningRecordResetForTesting();
+    reg.Clear();
+    g_signed_blocks = saved_signed;
+    g_con_pos = saved_pos;
+    g_pos_vrf = saved_vrf;
+    g_pos_bls = saved_bls;
+    g_pos_public_committee = saved_public;
+    g_pos_committee_size = saved_comm;
+}
+
+BOOST_FIXTURE_TEST_CASE(certified_body_completion_pin_fallthrough_and_cooldown_retry_seconds, ElementsPosSetup)
+{
+    const bool saved_signed = g_signed_blocks;
+    const bool saved_anchor = g_con_bitcoin_anchor;
+    const bool saved_validate = g_validate_anchor;
+    const bool saved_pos = g_con_pos;
+    const bool saved_vrf = g_pos_vrf;
+    const bool saved_bls = g_pos_bls;
+    const bool saved_agg = g_pos_agg_committee;
+    const bool saved_public = g_pos_public_committee;
+    const int saved_comm = g_pos_committee_size;
+    g_signed_blocks = true;
+    g_con_bitcoin_anchor = false;
+    g_validate_anchor = false;
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_agg_committee = false;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 2;
+
+    PosSigningRecordResetForTesting();
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    CKey key_a, key_b;
+    key_a.MakeNewKey(true);
+    key_b.MakeNewKey(true);
+    const std::vector<unsigned char> bls_a = PosBlsSeedFromKey(key_a);
+    const std::vector<unsigned char> bls_b = PosBlsSeedFromKey(key_b);
+    reg.SetStake(key_a.GetPubKey(), 100 * COIN);
+    reg.SetStake(key_b.GetPubKey(), 100 * COIN);
+    reg.SetBls(key_a.GetPubKey(), *BlsDerivePubKey(bls_a));
+    reg.SetBls(key_b.GetPubKey(), *BlsDerivePubKey(bls_b));
+
+    ConnmanTestMsg& connman = static_cast<ConnmanTestMsg&>(*m_node.connman);
+    in_addr raw_addr{};
+    raw_addr.s_addr = htonl(0x7f00004d);
+    CNode* peer = new CNode(77, NODE_NETWORK, nullptr,
+                            CAddress{CService{CNetAddr{raw_addr}, 8333}, NODE_NETWORK},
+                            77, 0, CAddress{}, std::string{}, ConnectionType::INBOUND, false);
+    peer->SetCommonVersion(PROTOCOL_VERSION);
+    m_node.peerman->InitializeNode(peer);
+    peer->fSuccessfullyConnected = true;
+    connman.AddTestNode(*peer);
+
+    const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+    BOOST_REQUIRE(tip != nullptr);
+
+    // 1. RetryProposalFetches retries unfinished all-sources-in-cooldown fetch ONLY
+    // after POS_PROPOSAL_FETCH_RETRY_SECONDS (seconds unit, not milliseconds!).
+    {
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), &connman, {});
+        const uint256 prop_hash = InsecureRand256();
+        producer.NoteProposalSource(prop_hash, tip->GetBlockHash(), 77);
+        producer.FetchProposal(prop_hash, /*now_ms_override=*/1000);
+        BOOST_CHECK(producer.IsProposalFetchPendingForTesting(prop_hash));
+
+        const auto get_sent_bytes = [&]() {
+            CNodeStats st;
+            peer->CopyStats(st);
+            return st.mapSendBytesPerMsgCmd[NetMsgType::GETPOSPROPOSAL];
+        };
+        const uint64_t one_req_bytes = get_sent_bytes();
+        BOOST_REQUIRE_GT(one_req_bytes, 0U);
+
+        // Pending timeout in ms: before AnswerMs() (150 ms) nothing changes; at +1000 ms
+        // pending clears into cooldown without re-asking peer 77 yet.
+        producer.RetryProposalFetchesForTesting(/*now_ms_override=*/1050);
+        BOOST_CHECK(producer.IsProposalFetchPendingForTesting(prop_hash));
+        BOOST_CHECK_EQUAL(get_sent_bytes(), one_req_bytes);
+
+        producer.RetryProposalFetchesForTesting(/*now_ms_override=*/2000);
+        BOOST_CHECK(!producer.IsProposalFetchPendingForTesting(prop_hash));
+        BOOST_CHECK_EQUAL(get_sent_bytes(), one_req_bytes);
+
+        // +10 milliseconds or +9 seconds must NOT trigger cooldown retry (seconds unit!).
+        producer.RetryProposalFetchesForTesting(/*now_ms_override=*/2010);
+        BOOST_CHECK(!producer.IsProposalFetchPendingForTesting(prop_hash));
+        BOOST_CHECK_EQUAL(get_sent_bytes(), one_req_bytes);
+
+        producer.RetryProposalFetchesForTesting(/*now_ms_override=*/1000 + (POS_PROPOSAL_FETCH_RETRY_SECONDS - 1) * 1000);
+        BOOST_CHECK(!producer.IsProposalFetchPendingForTesting(prop_hash));
+        BOOST_CHECK_EQUAL(get_sent_bytes(), one_req_bytes);
+
+        // At +POS_PROPOSAL_FETCH_RETRY_SECONDS (11,000 ms -> now_s = 11, 11 - 1 == 10),
+        // RetryProposalFetches re-asks peer 77!
+        producer.RetryProposalFetchesForTesting(/*now_ms_override=*/1000 + POS_PROPOSAL_FETCH_RETRY_SECONDS * 1000);
+        BOOST_CHECK(producer.IsProposalFetchPendingForTesting(prop_hash));
+        BOOST_CHECK_EQUAL(get_sent_bytes(), 2 * one_req_bytes);
+    }
+
+    // 2. DriveRound falls through after POS_CERT_HOLD_MS or PosSigningNoteInvalidated,
+    // and OnProposal marks f.done = true on both ordinary proposals and certified bodies with BLOCK_HAVE_DATA.
+    {
+        int64_t steady_now = 5000;
+        PosSigningSetSteadyClockForTesting([&] { return steady_now; });
+
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), &connman, {key_b});
+        const uint256 seed = PosSeedForChild(tip);
+        const int height = tip->nHeight + 1;
+        const auto committee = PosPublicCommitteeSeats(reg, seed, height);
+        BOOST_REQUIRE_EQUAL(committee.members.size(), 2U);
+
+        const uint32_t base_time = (uint32_t)(GetTimeMillis() / 1000) - 1;
+        SetMockTime(base_time);
+
+        const auto build_proposal = [&](const CKey& lkey, uint32_t extra_s) {
+            auto vrf_proof = VrfProve(lkey, Span<const unsigned char>(seed.begin(), 32));
+            BOOST_REQUIRE(vrf_proof.has_value());
+            const CPubKey lpub = lkey.GetPubKey();
+            std::vector<CScript> commits{BuildPosVrfCommitment(*vrf_proof)};
+            SetMockTime(base_time + extra_s);
+            auto tmpl = node::BlockAssembler(m_node.chainman->ActiveChainstate(), *m_node.mempool, Params())
+                            .CreateNewBlock(PosRequiredCoinbaseScript(lpub, height, PosPayoutSeedForChild(tip)),
+                                            std::chrono::seconds{0}, nullptr, &commits, &lpub, &*vrf_proof, nullptr);
+            BOOST_REQUIRE(tmpl != nullptr);
+            auto blk = std::make_shared<CBlock>(tmpl->block);
+            {
+                LOCK(cs_main);
+                unsigned int extra_nonce = 0;
+                node::IncrementExtraNonce(&*blk, m_node.chainman->ActiveChain().Tip(), extra_nonce);
+            }
+            SetMockTime(std::max<int64_t>(base_time + extra_s, blk->nTime) + 1);
+            std::vector<unsigned char> lsig;
+            BOOST_REQUIRE(lkey.Sign(blk->GetHash(), lsig));
+            blk->proof.solution = CScript() << lsig;
+            return blk;
+        };
+
+        // 2a. Ordinary uncertified proposal marks f.done = true at OnProposal (:2774).
+        auto uncert_prop = build_proposal(key_b, 0);
+        const uint256 uncert_hash = uncert_prop->GetHash();
+        producer.NoteProposalSource(uncert_hash, tip->GetBlockHash(), 77);
+        producer.FetchProposal(uncert_hash, 1000);
+        BOOST_CHECK(!producer.IsProposalFetchDoneForTesting(uncert_hash));
+        BOOST_CHECK(producer.OnProposal(uncert_prop) == PosGossipAction::Relay);
+        BOOST_CHECK(producer.IsProposalFetchDoneForTesting(uncert_hash));
+
+        // 2b. Certified-body path: certificate arrives first (body not yet held),
+        // pinning height for POS_CERT_HOLD_MS; when body arrives via OnProposal and
+        // stores BLOCK_HAVE_DATA, f.done becomes true.
+        auto cert_prop = build_proposal(key_a, 1);
+        const uint256 cert_hash = cert_prop->GetHash();
+        CBlockHeader cert_hdr = cert_prop->GetBlockHeader();
+        {
+            std::vector<unsigned char> lsig;
+            BOOST_REQUIRE(key_a.Sign(cert_hash, lsig));
+            auto s1 = BlsSign(bls_a, Span<const unsigned char>(cert_hash.begin(), 32));
+            auto s2 = BlsSign(bls_b, Span<const unsigned char>(cert_hash.begin(), 32));
+            BOOST_REQUIRE(s1 && s2);
+            auto agg = BlsAggregate({*s1, *s2});
+            BOOST_REQUIRE(agg.has_value());
+            std::vector<unsigned char> bf;
+            PosBitfieldSet(bf, 0);
+            PosBitfieldSet(bf, 1);
+            cert_hdr.proof.solution = BuildPosBlsBitfieldSolution(lsig, *agg, bf, PosSeatsActiveAt(height) ? committee.total : -1);
+        }
+
+        producer.NoteProposalSource(cert_hash, tip->GetBlockHash(), 77);
+        producer.FetchProposal(cert_hash, 2000);
+        BOOST_CHECK(!producer.IsProposalFetchDoneForTesting(cert_hash));
+        BOOST_REQUIRE(producer.OnCertificate(cert_hdr) == PosGossipAction::Relay);
+        BOOST_CHECK(PosSigningCachedCertPinAt(height));
+
+        int index_judge_calls = 0;
+        PosSigningSetIndexJudge([&](const uint256&, const uint256&) {
+            ++index_judge_calls;
+            return PosIndexState{PosIndexStanding::OFF_ACTIVE};
+        });
+
+        // While pinned (steady_now < 5000 + POS_CERT_HOLD_MS), DriveRound returns 150 ms hold
+        // without calling PosSigningCheckNow / JudgeAll (zero RPC / cs_main work on 150 ms polls).
+        BOOST_CHECK_EQUAL(producer.DriveRoundForTesting(), 150);
+        BOOST_CHECK_EQUAL(index_judge_calls, 0);
+
+        // Advance steady clock to 5000 + POS_CERT_HOLD_MS: PosSigningCachedCertPinAt drops,
+        // and DriveRound immediately falls through the pin to PosSigningCheckNow!
+        steady_now = 5000 + POS_CERT_HOLD_MS;
+        BOOST_CHECK(!PosSigningCachedCertPinAt(height));
+        producer.DriveRoundForTesting();
+        BOOST_CHECK_EQUAL(index_judge_calls, 1);
+        PosSigningSetIndexJudge(nullptr);
+
+        // Delivering the matching body via OnProposal stores & connects it (BLOCK_HAVE_DATA)
+        // and marks f.done = true!
+        BOOST_CHECK(producer.OnProposal(cert_prop) == PosGossipAction::Ignore);
+        const bool have_data = WITH_LOCK(cs_main, {
+            const CBlockIndex* p = m_node.chainman->m_blockman.LookupBlockIndex(cert_hash);
+            return p && (p->nStatus & BLOCK_HAVE_DATA);
+        });
+        BOOST_CHECK(have_data);
+        BOOST_CHECK(producer.IsProposalFetchDoneForTesting(cert_hash));
+
+        SetMockTime(0);
+        PosSigningSetSteadyClockForTesting(nullptr);
+    }
+
+    m_node.peerman->FinalizeNode(*peer);
+    connman.ClearTestNodes();
+    PosSigningRecordResetForTesting();
+    reg.Clear();
+    g_signed_blocks = saved_signed;
+    g_con_bitcoin_anchor = saved_anchor;
+    g_validate_anchor = saved_validate;
+    g_con_pos = saved_pos;
+    g_pos_vrf = saved_vrf;
+    g_pos_bls = saved_bls;
+    g_pos_agg_committee = saved_agg;
+    g_pos_public_committee = saved_public;
+    g_pos_committee_size = saved_comm;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

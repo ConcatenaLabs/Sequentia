@@ -1674,12 +1674,14 @@ because they bind differently: the record's entries (this member's signatures,
 binding by the escape) and the blocks the node holds a full certificate for
 (binding for good). These record only what the node learned; whether each one
 binds is decided at each check from the node's state then (the block index and
-the parent chain). The second comes from the block index: at the start the
-node reads every certified block in the record's window from it, before any
-signing path can run, and while it runs every certificate is noted as it
-arrives, by every route above. Neither source can be lost to the other: an
-entry is dropped only once the block index on disk carries its block with a
-checked certificate.
+the parent chain). The second comes from `poscerts.dat` in the data directory
+and from the block index: at the start the node loads `poscerts.dat` and reads
+every certified block in the record's window from the block index, before any
+signing path can run, and while it runs every verified certificate is noted and
+persisted to `poscerts.dat` as it arrives, by every route above, coalesced to
+one record per block hash. Neither source can be lost to the other: an entry is
+dropped from `possigned.dat` only once the block index on disk carries its
+block with a checked certificate and `poscerts.dat` has committed it.
 
 At a restart the record restores the share-lock: every entry that holds a
 height binds again as the share-lock binds, each with a new query and a new
@@ -1725,18 +1727,18 @@ and round, as on a node that watches Bitcoin. On a chain without anchors no
 anchor can be replaced, and every entry binds.
 
 An entry is dropped once the block index on disk carries its block with a
-checked full certificate (the index then answers for it, at once and after a
-restart), or once its anchor is more than 144 Bitcoin blocks (a day) below the
-tip's (on a chain without anchors, 144 blocks below the tip). Nothing else
-drops one: a signature on a block that lost its height to a certified sibling
-stays, since it binds again if Bitcoin replaces the sibling's anchor and not
-its own. Certified blocks are kept in memory for the same window; reading them
-from the block index at the start takes about 25 ms on an index of 214,000
-blocks, and a node that never signs pays a few microseconds per connected
-block and writes no file. The file is append-only and is rewritten without the
-dropped entries whenever they make up more than half of it, so it holds about
-what was signed since the last index write. An entry is about 150 bytes plus 68
-per input the block spends.
+checked full certificate and `poscerts.dat` has committed it (both then answer
+for it, at once and after a restart), or once its anchor is more than 144
+Bitcoin blocks (a day) below the tip's (on a chain without anchors, 144 blocks
+below the tip). Nothing else drops one: a signature on a block that lost its
+height to a certified sibling stays, since it binds again if Bitcoin replaces
+the sibling's anchor and not its own. Certified blocks are kept in memory and
+in `poscerts.dat` for the same window, pruned only when they pass below that
+window; reading them from the block index at the start takes about 25 ms on an
+index of 214,000 blocks. `possigned.dat` is append-only and is rewritten
+without the dropped entries whenever they make up more than half of it, so it
+holds about what was signed since the last index write. An entry is about 150
+bytes plus 68 per input the block spends.
 
 The file names its chain: its first entry carries the genesis hash, and a
 record of another chain, or one written by a newer format, refuses the start

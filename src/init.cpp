@@ -338,6 +338,7 @@ void Shutdown(NodeContext& node)
             }
         }
     }
+    PosSigningRecordStop();
     for (const auto& client : node.chain_clients) {
         client->stop();
     }

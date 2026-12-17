@@ -236,7 +236,7 @@ public:
     //! (each at most once per POS_PROPOSAL_FETCH_RETRY_SECONDS), unless the body
     //! is in or a request made less than AnswerMs() ago is
     //! still unanswered.
-    void FetchProposal(const uint256& hash);
+    void FetchProposal(const uint256& hash, int64_t now_ms_override = -1);
     //! The body `peer` sent for `hash` was refused: ask the next announcer now.
     void ProposalFetchFailed(const uint256& hash, int64_t peer);
     //! `peer` disconnected: it is no source any more, and a request pending on it
@@ -282,6 +282,54 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         RecordCandidate(block, leader, uint256(), 1);
+    }
+    int64_t StepForTesting() { return Step(); }
+    int64_t DriveRoundForTesting() { return DriveRound(); }
+    bool ProposeGossipForTesting(const CKey& leader_key) { return ProposeGossip(leader_key); }
+    void SetByzantineForTesting(bool equivocate, int fake_anchor, bool invalid)
+    {
+        m_byzantine_equivocate = equivocate;
+        m_byzantine_fake_anchor = fake_anchor;
+        m_byzantine_invalid = invalid;
+    }
+    int ProposedHeightForTesting()
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_proposed_height;
+    }
+    void RetryProposalFetchesForTesting(int64_t now_ms_override = -1) { RetryProposalFetches(now_ms_override); }
+    bool IsProposalFetchDoneForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        const auto it = m_fetches.find(hash);
+        return it != m_fetches.end() && it->second.done;
+    }
+    bool IsProposalFetchPendingForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        const auto it = m_fetches.find(hash);
+        return it != m_fetches.end() && it->second.pending.has_value();
+    }
+    void RecordCertifiedForTesting(const CBlockHeader& header, int height)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        RecordCertifiedLocked(header.GetHash(), height, header);
+    }
+    void RememberRecentCertForTesting(const CBlockHeader& header, int height)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        RememberRecentCertLocked(header.GetHash(), height, header);
+    }
+    bool HasCertifiedForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_certified.count(hash) > 0;
+    }
+    std::set<uint256> CertifiedAtHeightForTesting(int height)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        const auto it = m_certified_heights.find(height);
+        return it != m_certified_heights.end() ? it->second : std::set<uint256>{};
     }
 
 private:
@@ -479,8 +527,10 @@ private:
     //! Whether a request pending on `peer` for `hash` was dropped with the mark,
     //! so that the caller asks the next announcer. m_gossip_mutex held.
     bool DropProposalMark(int64_t peer, const uint256& hash);
-    //! Ask the due announcers again whose answers are late (the thread loop).
-    void RetryProposalFetches();
+    //! Ask the due announcers again whose answers are late or out of cooldown (the thread loop).
+    void RetryProposalFetches(int64_t now_ms_override = -1);
+    void RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header);
+    void RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header);
     std::set<uint256> m_seen_shares;                   //!< share dedup, by hash of the whole share
 
     // Certificate gossip (honest-splits fix 3A, Tier 1). A verified quorum
@@ -492,13 +542,16 @@ private:
     // body is deliberately withheld degrades into a bounded pause, never a
     // deadlock: the share-lock (Tier 2) is where the stronger guarantee
     // lands. State under m_gossip_mutex.
-    std::set<uint256> m_seen_certs;                    //!< certificate dedup, by block hash AND certificate
-    std::map<uint256, CBlockHeader> m_certified;       //!< block hash -> certified header (the certificate)
-    std::map<int, uint256> m_certified_heights;        //!< height -> certified block hash
-    int m_cert_hold_height{0};                         //!< height the current hold is for
-    int64_t m_cert_hold_since_ms{0};                   //!< when the hold started
+    std::set<uint256> m_seen_certs;                         //!< certificate dedup, by block hash AND certificate
+    std::map<uint256, CBlockHeader> m_certified;            //!< block hash -> certified header (the certificate)
+    std::map<int, std::set<uint256>> m_certified_heights;   //!< height -> certified block hashes
+    std::map<uint256, int> m_certified_height_of;           //!< hash -> height in m_certified_heights
+    int m_cert_hold_height{0};                              //!< height the current hold was logged for
+    int64_t m_cert_hold_since_ms{0};                        //!< when the hold started
     bool m_cert_hold_logged{false};
-    std::map<uint256, CBlockHeader> m_recent_certs;    //!< certificates verified or assembled (serves getposcert; not height-pruned)
+    std::map<uint256, CBlockHeader> m_recent_certs;         //!< certificates verified or assembled (serves getposcert; lowest-height evicted)
+    std::map<int, std::set<uint256>> m_recent_cert_heights; //!< height -> hashes in m_recent_certs
+    std::map<uint256, int> m_recent_cert_height_of;         //!< hash -> height in m_recent_cert_heights
     std::set<uint256> m_pop_verified;                  //!< H(bls_pubkey||pop) pairs that verified: a member's PoP is identical every block, so cache the pairing (registry-held BLS keys retire this entirely)
 
     // Share-lock (honest-splits fix 3B + the 3A residual). Having share-signed
