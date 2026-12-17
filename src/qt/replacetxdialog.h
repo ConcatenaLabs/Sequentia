@@ -12,6 +12,7 @@
 
 #include <QDialog>
 #include <QList>
+#include <QPointer>
 #include <QString>
 
 #include <cstdint>
@@ -86,7 +87,7 @@ private:
     //! whitelist: the same conversion the mempool will apply.
     CAmount toAsset(CAmount reference_atoms, const CAsset& asset) const;
 
-    WalletModel* const m_model;
+    QPointer<WalletModel> m_model;
     const uint256 m_hash;
     const Mode m_mode;
     //! The payment fields, hidden in Bump mode where the payment is not the

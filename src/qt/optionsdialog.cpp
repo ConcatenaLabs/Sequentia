@@ -292,16 +292,19 @@ void OptionsDialog::on_resetButton_clicked()
     if(model)
     {
         // confirmation dialog
-        QMessageBox::StandardButton btnRetVal = QMessageBox::question(this, tr("Confirm options reset"),
+        const QPointer<OptionsDialog> self(this);
+        const QPointer<OptionsModel> opt_model(model);
+        const QMessageBox::StandardButton btnRetVal = GUIUtil::ShowMessageBox(
+            this, QMessageBox::Question, tr("Confirm options reset"),
             tr("Client restart required to activate changes.") + "<br><br>" + tr("Client will be shut down. Do you want to proceed?"),
             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
 
         // Anything but an explicit Yes, a closed box included, resets nothing.
-        if (btnRetVal != QMessageBox::Yes)
+        if (!self || !opt_model || btnRetVal != QMessageBox::Yes)
             return;
 
         /* reset all options and close GUI */
-        model->Reset();
+        opt_model->Reset();
         close();
         Q_EMIT quitOnReset();
     }
@@ -309,26 +312,29 @@ void OptionsDialog::on_resetButton_clicked()
 
 void OptionsDialog::on_openBitcoinConfButton_clicked()
 {
-    QMessageBox config_msgbox(this);
-    config_msgbox.setIcon(QMessageBox::Information);
+    const QPointer<OptionsDialog> self(this);
+    const QPointer<QMessageBox> config_msgbox = new QMessageBox(this);
+    config_msgbox->setIcon(QMessageBox::Information);
     //: Window title text of pop-up box that allows opening up of configuration file.
-    config_msgbox.setWindowTitle(tr("Configuration options"));
+    config_msgbox->setWindowTitle(tr("Configuration options"));
     /*: Explanatory text about the priority order of instructions considered by client.
         The order from high to low being: command-line, configuration file, GUI settings. */
-    config_msgbox.setText(tr("The configuration file is used to specify advanced user options which override GUI settings. "
-                             "Additionally, any command-line options will override this configuration file."));
+    config_msgbox->setText(tr("The configuration file is used to specify advanced user options which override GUI settings. "
+                              "Additionally, any command-line options will override this configuration file."));
 
-    QPushButton* open_button = config_msgbox.addButton(tr("Continue"), QMessageBox::ActionRole);
-    config_msgbox.addButton(tr("Cancel"), QMessageBox::RejectRole);
+    QPushButton* open_button = config_msgbox->addButton(tr("Continue"), QMessageBox::ActionRole);
+    config_msgbox->addButton(tr("Cancel"), QMessageBox::RejectRole);
     open_button->setDefault(true);
 
-    config_msgbox.exec();
+    config_msgbox->exec();
+    const bool open_clicked = config_msgbox && config_msgbox->clickedButton() == open_button;
+    delete config_msgbox;
 
-    if (config_msgbox.clickedButton() != open_button) return;
+    if (!self || !open_clicked) return;
 
     /* show an error if there was some problem opening the file */
     if (!GUIUtil::openBitcoinConf())
-        QMessageBox::critical(this, tr("Error"), tr("The configuration file could not be opened."));
+        GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Error"), tr("The configuration file could not be opened."));
 }
 
 void OptionsDialog::on_okButton_clicked()

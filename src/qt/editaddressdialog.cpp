@@ -98,9 +98,15 @@ void EditAddressDialog::accept()
     if(!model)
         return;
 
-    if(!saveCurrentRow())
+    const QPointer<EditAddressDialog> self(this);
+    const QPointer<AddressTableModel> table_model(model);
+    const bool saved = saveCurrentRow();
+    if (!self || !table_model)
+        return;
+
+    if(!saved)
     {
-        switch(model->getEditStatus())
+        switch(table_model->getEditStatus())
         {
         case AddressTableModel::OK:
             // Failed with unknown reason. Just reject.
@@ -109,22 +115,22 @@ void EditAddressDialog::accept()
             // No changes were made during edit operation. Just reject.
             break;
         case AddressTableModel::INVALID_ADDRESS:
-            QMessageBox::warning(this, windowTitle(),
+            GUIUtil::ShowMessageBox(this, QMessageBox::Warning, windowTitle(),
                 tr("The entered address \"%1\" is not a valid %2 address.").arg(ui->addressEdit->text()).arg("Sequentia"),
                 QMessageBox::Ok, QMessageBox::Ok);
             break;
         case AddressTableModel::DUPLICATE_ADDRESS:
-            QMessageBox::warning(this, windowTitle(),
+            GUIUtil::ShowMessageBox(this, QMessageBox::Warning, windowTitle(),
                 getDuplicateAddressWarning(),
                 QMessageBox::Ok, QMessageBox::Ok);
             break;
         case AddressTableModel::WALLET_UNLOCK_FAILURE:
-            QMessageBox::critical(this, windowTitle(),
+            GUIUtil::ShowMessageBox(this, QMessageBox::Critical, windowTitle(),
                 tr("Could not unlock wallet."),
                 QMessageBox::Ok, QMessageBox::Ok);
             break;
         case AddressTableModel::KEY_GENERATION_FAILURE:
-            QMessageBox::critical(this, windowTitle(),
+            GUIUtil::ShowMessageBox(this, QMessageBox::Critical, windowTitle(),
                 tr("New key generation failed."),
                 QMessageBox::Ok, QMessageBox::Ok);
             break;

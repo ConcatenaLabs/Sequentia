@@ -548,7 +548,7 @@ bool SendCoinsDialog::trySendParentBtc()
         // assets in one send would promise a single transaction that cannot exist.
         // Several Bitcoin recipients, on the other hand, are one ordinary Bitcoin
         // transaction with several outputs -- and one fee instead of several.
-        QMessageBox::warning(this, tr("Send Coins"),
+        GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Send Coins"),
             tr("Bitcoin and Sequentia assets cannot travel in the same transaction: they are different chains. "
                "Send the Bitcoin recipients on their own."));
         return true;
@@ -608,10 +608,10 @@ bool SendCoinsDialog::trySendParentBtc()
         } catch (const UniValue& e) {
             // The estimate failing IS the answer to show; the real send would fail the same way.
             const QString msg = QString::fromStdString(e.exists("message") ? e["message"].getValStr() : e.write());
-            QMessageBox::critical(this, tr("Bitcoin send failed"), msg);
+            GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Bitcoin send failed"), msg);
             return true;
         } catch (const std::exception& e) {
-            QMessageBox::critical(this, tr("Bitcoin send failed"), QString::fromStdString(e.what()));
+            GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Bitcoin send failed"), QString::fromStdString(e.what()));
             return true;
         }
     }
@@ -626,10 +626,10 @@ bool SendCoinsDialog::trySendParentBtc()
             ? tr("An ordinary Bitcoin transaction on the parent chain, the fee deducted from the amount.")
             : tr("An ordinary Bitcoin transaction on the parent chain, the fee on top of the amount."))
         + QStringLiteral("</span>");
-    auto confirmationDialog = new SendConfirmationDialog(tr("Confirm Bitcoin Send"), question, QString(), QString(), SEND_CONFIRM_DELAY, true, false, this);
-    confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
+    const QPointer<SendConfirmationDialog> confirmationDialog = new SendConfirmationDialog(tr("Confirm Bitcoin Send"), question, QString(), QString(), SEND_CONFIRM_DELAY, true, false, this);
     const QPointer<SendCoinsDialog> self(this);
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    delete confirmationDialog;
     if (!self || !model) return true;
     if (retval != QMessageBox::Yes) return true;
 
@@ -645,7 +645,7 @@ bool SendCoinsDialog::trySendParentBtc()
         QString txid, fee;
         if (r.isObject() && r.exists("txid")) txid = QString::fromStdString(r["txid"].getValStr());
         if (r.isObject() && r.exists("fee")) fee = QString::fromStdString(r["fee"].getValStr());
-        QMessageBox::information(this, tr("Bitcoin sent"),
+        GUIUtil::ShowMessageBox(this, QMessageBox::Information, tr("Bitcoin sent"),
             tr("Broadcast on the parent chain.") + QStringLiteral("<br><br>")
             + tr("Transaction id: %1").arg(QStringLiteral("<span style='font-family:monospace;'>") + txid.toHtmlEscaped() + QStringLiteral("</span>"))
             + (fee.isEmpty() ? QString() : QStringLiteral("<br>") + tr("Fee: %1 %2").arg(fee, GUIUtil::parentBtcTicker())));
@@ -655,9 +655,9 @@ bool SendCoinsDialog::trySendParentBtc()
         coinControlUpdateLabels();
     } catch (const UniValue& e) {
         const QString msg = QString::fromStdString(e.exists("message") ? e["message"].getValStr() : e.write());
-        QMessageBox::critical(this, tr("Bitcoin send failed"), msg);
+        GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Bitcoin send failed"), msg);
     } catch (const std::exception& e) {
-        QMessageBox::critical(this, tr("Bitcoin send failed"), QString::fromStdString(e.what()));
+        GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Bitcoin send failed"), QString::fromStdString(e.what()));
     }
     return true;
 }
@@ -1021,10 +1021,10 @@ void SendCoinsDialog::sendButtonClicked([[maybe_unused]] bool checked)
     const QString confirmation = tr("Confirm Send Coins");
     const bool enable_send{!model->wallet().privateKeysDisabled() || model->wallet().hasExternalSigner()};
     const bool always_show_unsigned{model->getOptionsModel()->getEnablePSBTControls()};
-    auto confirmationDialog = new SendConfirmationDialog(confirmation, question_string, informative_text, detailed_text, SEND_CONFIRM_DELAY, enable_send, always_show_unsigned, this);
-    confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
+    const QPointer<SendConfirmationDialog> confirmationDialog = new SendConfirmationDialog(confirmation, question_string, informative_text, detailed_text, SEND_CONFIRM_DELAY, enable_send, always_show_unsigned, this);
     // TODO: Replace QDialog::exec() with safer QDialog::show().
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    delete confirmationDialog;
     if (!self || !model) return;
 
     if(retval != QMessageBox::Yes && retval != QMessageBox::Save)
@@ -1748,8 +1748,12 @@ void SendCoinsDialog::coinControlChangeEdited(const QString& text)
                 ui->labelCoinControlChangeLabel->setText(tr("Warning: Unknown change address"));
 
                 // confirmation dialog
-                QMessageBox::StandardButton btnRetVal = QMessageBox::question(this, tr("Confirm custom change address"), tr("The address you selected for change is not part of this wallet. Any or all funds in your wallet may be sent to this address. Are you sure?"),
+                const QPointer<SendCoinsDialog> self(this);
+                const QMessageBox::StandardButton btnRetVal = GUIUtil::ShowMessageBox(
+                    this, QMessageBox::Question, tr("Confirm custom change address"),
+                    tr("The address you selected for change is not part of this wallet. Any or all funds in your wallet may be sent to this address. Are you sure?"),
                     QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+                if (!self) return;
 
                 if(btnRetVal == QMessageBox::Yes) {
                     // ELEMENTS: it's a map now

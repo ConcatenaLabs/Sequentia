@@ -61,6 +61,7 @@
 #include <QMouseEvent>
 #include <QPluginLoader>
 #include <QProgressDialog>
+#include <QPushButton>
 #include <QScreen>
 #include <QSettings>
 #include <QShortcut>
@@ -1762,6 +1763,43 @@ void ShowModalDialogAsynchronously(QDialog* dialog)
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowModality(Qt::ApplicationModal);
     dialog->show();
+}
+
+QMessageBox::StandardButton ShowMessageBox(
+    QWidget* parent,
+    QMessageBox::Icon icon,
+    const QString& title,
+    const QString& text,
+    QMessageBox::StandardButtons buttons,
+    QMessageBox::StandardButton default_button)
+{
+    const QPointer<QMessageBox> box = new QMessageBox(icon, title, text, buttons, parent);
+    if (default_button != QMessageBox::NoButton) {
+        box->setDefaultButton(default_button);
+    } else {
+        QPushButton* fallback = nullptr;
+        for (QAbstractButton* btn : box->buttons()) {
+            auto* pb = qobject_cast<QPushButton*>(btn);
+            if (!pb) continue;
+            const QMessageBox::ButtonRole role = box->buttonRole(pb);
+            if (role == QMessageBox::AcceptRole) {
+                box->setDefaultButton(pb);
+                fallback = nullptr;
+                break;
+            }
+            if (!fallback && role == QMessageBox::YesRole) {
+                fallback = pb;
+            }
+        }
+        if (fallback) {
+            box->setDefaultButton(fallback);
+        }
+    }
+    const int ret = box->exec();
+    const QMessageBox::StandardButton clicked = box ? box->standardButton(box->clickedButton()) : QMessageBox::NoButton;
+    delete box;
+    if (clicked != QMessageBox::NoButton) return clicked;
+    return (ret > 0 && (buttons & ret)) ? static_cast<QMessageBox::StandardButton>(ret) : QMessageBox::NoButton;
 }
 
 bool PrepareForShutdown()

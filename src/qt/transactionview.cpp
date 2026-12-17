@@ -692,18 +692,19 @@ void TransactionView::bumpFee([[maybe_unused]] bool checked)
     // The window that asks belongs here, in the view: the model takes the answer.
     // Same window as Replace, with the payment fields hidden -- the question a
     // bump asks is the same one, minus the freedom to change what is being paid.
+    const QPointer<TransactionView> self(this);
     ReplaceTxDialog dlg(model, hash, ReplaceTxDialog::Mode::Bump);
-    if (dlg.exec() != QDialog::Accepted) return;
+    if (dlg.exec() != QDialog::Accepted || !self || !model) return;
 
     uint256 newHash;
     if (model->bumpFee(hash, {dlg.feeAsset(), dlg.referencePerKvb()}, newHash)) {
+        if (!self || !model) return;
         // Update the table
         transactionView->selectionModel()->clearSelection();
         model->getTransactionTableModel()->updateTransaction(hashQStr, CT_UPDATED, true);
 
         // The events processed here can start a shutdown or unload the wallet,
         // which delete the wallet's model, and on unload this view with it.
-        const QPointer<TransactionView> self(this);
         qApp->processEvents();
         if (!self || !model) return;
         Q_EMIT bumpedFee(newHash);
@@ -722,23 +723,24 @@ void TransactionView::speedUp([[maybe_unused]] bool checked)
     QString hashQStr = selection.at(0).data(TransactionTableModel::TxHashRole).toString();
     hash.SetHex(hashQStr.toStdString());
 
+    const QPointer<TransactionView> self(this);
     ChildPaysDialog dlg(model, hash);
     if (!dlg.isUsable()) {
-        QMessageBox::critical(this, tr("Speed up"), tr("No spendable output to attach a child fee to."));
+        GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Speed up"), tr("No spendable output to attach a child fee to."));
         return;
     }
-    if (dlg.exec() != QDialog::Accepted) return;
+    if (dlg.exec() != QDialog::Accepted || !self || !model) return;
 
     // Attach a child-pays-for-parent child over the walletModel.
     uint256 childHash;
     const WalletModel::ChildRequest req{dlg.outputIndex(), dlg.address(), dlg.amount(),
                                         {dlg.feeAsset(), dlg.referencePerKvb()}};
     if (model->createChildPaysForParent(hash, req, childHash)) {
+        if (!self || !model) return;
         transactionView->selectionModel()->clearSelection();
         model->getTransactionTableModel()->updateTransaction(hashQStr, CT_UPDATED, true);
         // The events processed here can start a shutdown or unload the wallet,
         // which delete the wallet's model, and on unload this view with it.
-        const QPointer<TransactionView> self(this);
         qApp->processEvents();
         if (!self || !model) return;
         Q_EMIT bumpedFee(childHash); // reuse the focus-after-fee-change signal
@@ -757,19 +759,20 @@ void TransactionView::replace([[maybe_unused]] bool checked)
     QString hashQStr = selection.at(0).data(TransactionTableModel::TxHashRole).toString();
     hash.SetHex(hashQStr.toStdString());
 
+    const QPointer<TransactionView> self(this);
     ReplaceTxDialog dlg(model, hash);
-    if (dlg.exec() != QDialog::Accepted) return;
+    if (dlg.exec() != QDialog::Accepted || !self || !model) return;
 
     // Build an opt-in-RBF replacement with brand-new outputs over the walletModel.
     uint256 newHash;
     const WalletModel::ReplacementRequest req{dlg.address(), dlg.sendAsset(), dlg.amount(),
                                               {dlg.feeAsset(), dlg.referencePerKvb()}};
     if (model->replaceTransaction(hash, req, newHash)) {
+        if (!self || !model) return;
         transactionView->selectionModel()->clearSelection();
         model->getTransactionTableModel()->updateTransaction(hashQStr, CT_UPDATED, true);
         // The events processed here can start a shutdown or unload the wallet,
         // which delete the wallet's model, and on unload this view with it.
-        const QPointer<TransactionView> self(this);
         qApp->processEvents();
         if (!self || !model) return;
         Q_EMIT bumpedFee(newHash); // reuse the focus-after-fee-change signal

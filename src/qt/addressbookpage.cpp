@@ -18,6 +18,7 @@
 #include <QIcon>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPointer>
 #include <QSortFilterProxyModel>
 
 class AddressBookSortFilterProxyModel final : public QSortFilterProxyModel
@@ -201,12 +202,15 @@ void AddressBookPage::on_newAddress_clicked()
         return;
     }
 
-    EditAddressDialog dlg(EditAddressDialog::NewSendingAddress, this);
-    dlg.setModel(model);
-    if(dlg.exec())
-    {
-        newAddressToSelect = dlg.getAddress();
-    }
+    const QPointer<AddressBookPage> self(this);
+    const QPointer<EditAddressDialog> dlg = new EditAddressDialog(EditAddressDialog::NewSendingAddress, this);
+    dlg->setModel(model);
+    const int ret = dlg->exec();
+    const bool accepted = ret && dlg;
+    const QString address = accepted ? dlg->getAddress() : QString();
+    delete dlg;
+    if (!self || !accepted) return;
+    newAddressToSelect = address;
 }
 
 void AddressBookPage::on_deleteAddress_clicked()
@@ -279,13 +283,14 @@ void AddressBookPage::done(int retval)
 void AddressBookPage::on_exportButton_clicked()
 {
     // CSV is currently the only supported format
+    const QPointer<AddressBookPage> self(this);
     QString filename = GUIUtil::getSaveFileName(this,
         tr("Export Address List"), QString(),
         /*: Expanded name of the CSV file format.
             See: https://en.wikipedia.org/wiki/Comma-separated_values. */
         tr("Comma separated file") + QLatin1String(" (*.csv)"), nullptr);
 
-    if (filename.isNull())
+    if (!self || filename.isNull())
         return;
 
     CSVModelWriter writer(filename);
@@ -296,7 +301,7 @@ void AddressBookPage::on_exportButton_clicked()
     writer.addColumn("Address", AddressTableModel::Address, Qt::EditRole);
 
     if(!writer.write()) {
-        QMessageBox::critical(this, tr("Exporting Failed"),
+        GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Exporting Failed"),
             /*: An error message. %1 is a stand-in argument for the name
                 of the file we attempted to save to. */
             tr("There was an error trying to save the address list to %1. Please try again.").arg(filename));
