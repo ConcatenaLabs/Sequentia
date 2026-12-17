@@ -1995,20 +1995,19 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
                     int req_quorum = -1;
                     if (pindex->pprev) {
                         req_quorum = pindex->pprev->m_pos_child_quorum;
-                        if (req_quorum <= 0 && m_chainman.ActiveChain().Tip() == pindex->pprev) {
-                            req_quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
+                        if (req_quorum <= 0) {
+                            if (!g_pos_public_committee) {
+                                req_quorum = PosSlotQuorum(StakeRegistry::GetInstance());
+                            } else if (m_chainman.ActiveChain().Tip() == pindex->pprev) {
+                                req_quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
+                            }
                         }
                     }
                     if (req_quorum > 0) {
                         verified_quorum = actual_signers >= req_quorum;
-                    } else if (pindex->pprev) {
-                        const bool may_escape_stall = g_con_bitcoin_anchor &&
-                            PosEscapingStallAllowed(pindex->pprev->m_anchor_height, pindex->m_anchor_height);
-                        if (g_pos_vrf && g_pos_bls && g_pos_committee_size > 1 && !may_escape_stall) {
-                            verified_quorum = actual_signers > 0;
-                        } else if (pindex->m_pos_cert_known && (int)pindex->m_pos_countersigs == actual_signers) {
-                            verified_quorum = pindex->m_pos_certified;
-                        }
+                    } else if (pindex->pprev && pindex->m_pos_cert_known &&
+                               (int)pindex->m_pos_countersigs == actual_signers) {
+                        verified_quorum = pindex->m_pos_certified;
                     }
                 }
             }
@@ -3238,8 +3237,10 @@ std::optional<CBlockHeader> PosProducer::GetCertificate(const uint256& hash)
 {
     std::lock_guard<std::mutex> lock(m_gossip_mutex);
     auto it = m_recent_certs.find(hash);
-    if (it == m_recent_certs.end()) return std::nullopt;
-    return it->second;
+    if (it != m_recent_certs.end()) return it->second;
+    auto cit = m_certified.find(hash);
+    if (cit != m_certified.end()) return cit->second;
+    return std::nullopt;
 }
 
 bool PosProducer::TryConnectCertified()

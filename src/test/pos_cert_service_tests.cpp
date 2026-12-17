@@ -4686,21 +4686,663 @@ BOOST_AUTO_TEST_CASE(producer_remember_recent_cert_refuses_downgrade_against_cer
         producer.RememberRecentCertForTesting(filler, h, /*active_tip_height=*/10);
     }
     BOOST_REQUIRE(producer.HasCertifiedForTesting(target_hash));
-    BOOST_REQUIRE(!producer.GetCertificate(target_hash).has_value());
+    BOOST_REQUIRE(!producer.HasRecentCertForTesting(target_hash));
+    BOOST_REQUIRE(producer.GetCertificate(target_hash).has_value());
+    BOOST_CHECK(producer.GetCertificate(target_hash)->proof.solution == fuller_4.proof.solution);
 
     // 3. Now attempt to insert weaker_3 (3 < 4 signers!) at height 2 with active_tip_height = 1
     // (where height 9 > active_tip_height + 1 WOULD be evictable in m_recent_certs):
     // RememberRecentCertLocked MUST refuse weaker_3 because fuller_4 is still in m_certified!
     producer.RememberRecentCertForTesting(weaker_3, /*height=*/2, /*active_tip_height=*/1);
-    BOOST_CHECK(!producer.GetCertificate(target_hash).has_value());
+    BOOST_CHECK(!producer.HasRecentCertForTesting(target_hash));
+    BOOST_CHECK(producer.GetCertificate(target_hash)->proof.solution == fuller_4.proof.solution);
     producer.RecordCertifiedForTesting(weaker_3, /*height=*/2, /*active_tip_height=*/1);
-    BOOST_CHECK(!producer.GetCertificate(target_hash).has_value());
+    BOOST_CHECK(!producer.HasRecentCertForTesting(target_hash));
+    BOOST_CHECK(producer.GetCertificate(target_hash)->proof.solution == fuller_4.proof.solution);
 
     // Equal-strength fuller_4 IS permitted back into m_recent_certs under the exact same height/tip parameters:
     producer.RememberRecentCertForTesting(fuller_4, /*height=*/2, /*active_tip_height=*/1);
+    BOOST_CHECK(producer.HasRecentCertForTesting(target_hash));
     BOOST_REQUIRE(producer.GetCertificate(target_hash).has_value());
     BOOST_CHECK(producer.GetCertificate(target_hash)->proof.solution == fuller_4.proof.solution);
     BOOST_CHECK(producer.CheckCertCacheConsistencyForTesting());
+}
+
+BOOST_AUTO_TEST_CASE(multi_announcer_fair_dedup_cap_and_richest_announcer_saturation)
+{
+    PosCertificateService& svc = PosCertificateService::GetInstance();
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    svc.ResetForTesting();
+
+    std::vector<TestStaker> stakers;
+    for (int i = 0; i < 4; ++i) stakers.push_back(MakeStaker());
+    for (const TestStaker& s : stakers) {
+        reg.SetStake(s.pub, 100 * COIN);
+        reg.SetBls(s.pub, s.bls_pk);
+    }
+
+    int64_t clock_ms = 110000;
+    svc.SetSteadyClockForTesting([&] { return clock_ms; });
+    svc.SeedStartupTip();
+    svc.SetAutoWorkerDrainForTesting(false);
+
+    const CBlockIndex* genesis = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Genesis());
+    const uint256 g_seed = PosSeedForChild(genesis);
+    const PosCommitteeSeats g_comm = PosPublicCommitteeSeats(reg, g_seed, 1);
+
+    auto make_forged_variant = [&](const CBlockHeader& base) {
+        auto parsed = ParsePosBlsBitfieldSolution(base.proof.solution);
+        BOOST_REQUIRE(parsed.has_value());
+        const uint256 fake_msg = InsecureRand256();
+        auto fake_agg = BlsSign(stakers[0].bls_sk, Span<const unsigned char>(fake_msg.begin(), 32));
+        BOOST_REQUIRE(fake_agg.has_value());
+        CBlockHeader forged = base;
+        forged.proof.solution = BuildPosBlsBitfieldSolution(
+            parsed->leader_sig, *fake_agg, parsed->bitfield, parsed->seats);
+        BOOST_REQUIRE_EQUAL(forged.GetHash(), base.GetHash());
+        return forged;
+    };
+
+    // Part 1: Fair-dedup re-home MUST NOT move C2 onto idle sybil R that already holds 2 distinct
+    // content IDs for block B (which would breach R's per-block cap and let S admit C3 via magnet bounce).
+    {
+        const uint32_t b_time = genesis->GetBlockTime() + 60;
+        const CBlockHeader b_base3 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, b_time, stakers[0], stakers, g_comm, 3);
+        const CBlockHeader b_base4 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, b_time, stakers[0], stakers, g_comm, 4);
+        BOOST_REQUIRE_EQUAL(b_base3.GetHash(), b_base4.GetHash());
+
+        const CBlockHeader c1 = make_forged_variant(b_base3);
+        const CBlockHeader c2 = make_forged_variant(b_base4);
+        const CBlockHeader c3 = make_forged_variant(b_base3);
+        const CBlockHeader d1 = make_forged_variant(b_base3);
+        const CBlockHeader d2 = make_forged_variant(b_base3);
+
+        const NodeId peer_s = 4101;
+        const NodeId peer_r = 4102;
+
+        // Give S two filler queued jobs on unrelated blocks so R (with 2 jobs) has strictly more net tokens than S (with 4 jobs).
+        for (int i = 0; i < 2; ++i) {
+            const CBlockHeader filler = SignPublicBitfieldCert(
+                genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 200 + (uint32_t)i,
+                stakers[1], stakers, g_comm, 3);
+            BOOST_REQUIRE(svc.SubmitCertificate(filler, peer_s) == PosCertOutcome::QueuedForVerification);
+        }
+
+        // S fills 2 authoritative slots (C1, C2) for block B; R fills 2 authoritative slots (D1, D2) for block B.
+        BOOST_REQUIRE(svc.SubmitCertificate(c1, peer_s) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(c2, peer_s) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(d1, peer_r) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(d2, peer_r) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE_EQUAL(svc.GetStats().inflight_entries, 6U);
+
+        // R announces C2 (4 > 3 passes CanAdmitOrReplacePerBlockContentLocked and enters fair-dedup).
+        // Fair-dedup MUST refuse moving C2 onto R since R already holds {D1, D2} for B.
+        BOOST_REQUIRE(svc.SubmitCertificate(c2, peer_r) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE_EQUAL(svc.GetStats().inflight_entries, 6U);
+
+        // Because C2 remained on S, S still holds 2 slots {C1(3), C2(4)} on B and MUST NOT admit C3(3).
+        BOOST_CHECK(svc.SubmitCertificate(c3, peer_s) == PosCertOutcome::DroppedIneligibleOrCap);
+        BOOST_CHECK_EQUAL(svc.GetStats().inflight_entries, 6U);
+    }
+
+    // Part 2: EnqueuePairingJob peer selection MUST skip a richer co-announcer A that is saturated on B
+    // with fuller forgeries F1/F2 and schedule honest peer H's valid certificate C on H (never dropping C!).
+    {
+        svc.ResetForTesting();
+        svc.SetSteadyClockForTesting([&] { return clock_ms; });
+        svc.SeedStartupTip();
+        svc.SetAutoWorkerDrainForTesting(false);
+
+        const uint256 parent_p_hash = InsecureRand256();
+        auto parent_p = std::make_unique<CBlockIndex>(CBlockHeader{});
+        parent_p->pprev = const_cast<CBlockIndex*>(genesis);
+        parent_p->nHeight = 1;
+        parent_p->nTime = genesis->nTime + 40;
+        parent_p->nChainWork = genesis->nChainWork;
+        parent_p->nStatus = BLOCK_VALID_TREE;
+
+        const uint256 p_seed = PosSeedForChild(parent_p.get());
+        const PosCommitteeSeats p_comm = PosPublicCommitteeSeats(reg, p_seed, 2);
+
+        const uint32_t b2_time = parent_p->nTime + 60;
+        const CBlockHeader honest_c = SignPublicBitfieldCert(
+            parent_p_hash, p_seed, 2, b2_time, stakers[0], stakers, p_comm, 3);
+        const CBlockHeader fuller_base = SignPublicBitfieldCert(
+            parent_p_hash, p_seed, 2, b2_time, stakers[0], stakers, p_comm, 4);
+        const CBlockHeader forgery_f1 = make_forged_variant(fuller_base);
+        const CBlockHeader forgery_f2 = make_forged_variant(fuller_base);
+        BOOST_REQUIRE_EQUAL(honest_c.GetHash(), forgery_f1.GetHash());
+        BOOST_REQUIRE_EQUAL(honest_c.GetHash(), forgery_f2.GetHash());
+
+        const NodeId peer_h = 4111;
+        const NodeId peer_a = 4112;
+
+        // Give H one queued job on genesis so fresh attacker A has strictly more net tokens than H.
+        const CBlockHeader h_backlog = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 400,
+            stakers[2], stakers, g_comm, 3);
+        BOOST_REQUIRE(svc.SubmitCertificate(h_backlog, peer_h) == PosCertOutcome::QueuedForVerification);
+
+        // Parent P is not indexed yet: H submits C -> pending owned by H.
+        BOOST_REQUIRE(svc.SubmitCertificate(honest_c, peer_h) == PosCertOutcome::MissingParent);
+        // Richer attacker A co-announces C and saturates A's 2 slots on B with fuller 4-signer forgeries F1/F2.
+        BOOST_REQUIRE(svc.SubmitCertificate(honest_c, peer_a) == PosCertOutcome::MissingParent);
+        BOOST_REQUIRE(svc.SubmitCertificate(forgery_f1, peer_a) == PosCertOutcome::MissingParent);
+        BOOST_REQUIRE(svc.SubmitCertificate(forgery_f2, peer_a) == PosCertOutcome::MissingParent);
+
+        // Now index parent P, inject its authoritative snapshot, and wake pending entries.
+        {
+            LOCK(cs_main);
+            auto it = m_node.chainman->m_blockman.m_block_index.emplace(parent_p_hash, parent_p.get()).first;
+            parent_p->phashBlock = &it->first;
+            parent_p->BuildSkip();
+        }
+        struct CleanupP {
+            ChainstateManager* cm;
+            uint256 h;
+            ~CleanupP()
+            {
+                LOCK(cs_main);
+                cm->m_blockman.m_block_index.erase(h);
+            }
+        } cleanup_p{m_node.chainman.get(), parent_p_hash};
+
+        RawElectionInputs raw;
+        reg.CaptureRawElectionInputs(raw);
+        auto snap_p = PosElectionSnapshot::Build(
+            parent_p_hash, /*height=*/1, uint256(), p_seed,
+            PosComputeCertRulesId(Params().GetConsensus()), std::move(raw));
+        BOOST_REQUIRE(snap_p != nullptr);
+        svc.InjectRivalSnapshotForTesting(snap_p);
+        svc.NotifyBlockIndexed(parent_p_hash);
+
+        svc.SetAutoWorkerDrainForTesting(true);
+        svc.FlushForTesting();
+
+        BOOST_CHECK(svc.HasVerifiedCertForTesting(honest_c.GetHash()));
+        BOOST_CHECK(!svc.HasPendingContentForTesting(PosGossipContentId(honest_c)));
+    }
+
+    svc.SetSteadyClockForTesting(nullptr);
+    svc.ResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(disconnect_and_displacement_rehome_cap_enforcement)
+{
+    PosCertificateService& svc = PosCertificateService::GetInstance();
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    svc.ResetForTesting();
+
+    std::vector<TestStaker> stakers;
+    for (int i = 0; i < 4; ++i) stakers.push_back(MakeStaker());
+    for (const TestStaker& s : stakers) {
+        reg.SetStake(s.pub, 100 * COIN);
+        reg.SetBls(s.pub, s.bls_pk);
+    }
+
+    int64_t clock_ms = 120000;
+    svc.SetSteadyClockForTesting([&] { return clock_ms; });
+    svc.SeedStartupTip();
+    svc.SetAutoWorkerDrainForTesting(false);
+
+    const CBlockIndex* genesis = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Genesis());
+    const uint256 g_seed = PosSeedForChild(genesis);
+    const PosCommitteeSeats g_comm = PosPublicCommitteeSeats(reg, g_seed, 1);
+
+    auto make_forged_variant = [&](const CBlockHeader& base) {
+        auto parsed = ParsePosBlsBitfieldSolution(base.proof.solution);
+        BOOST_REQUIRE(parsed.has_value());
+        const uint256 fake_msg = InsecureRand256();
+        auto fake_agg = BlsSign(stakers[0].bls_sk, Span<const unsigned char>(fake_msg.begin(), 32));
+        BOOST_REQUIRE(fake_agg.has_value());
+        CBlockHeader forged = base;
+        forged.proof.solution = BuildPosBlsBitfieldSolution(
+            parsed->leader_sig, *fake_agg, parsed->bitfield, parsed->seats);
+        BOOST_REQUIRE_EQUAL(forged.GetHash(), base.GetHash());
+        return forged;
+    };
+
+    // Part 1: Pending ownership transfer on disconnect MUST NOT push R past per-block cap (2).
+    {
+        const uint256 missing_parent = InsecureRand256();
+        const CBlockHeader base3 = SignPublicBitfieldCert(
+            missing_parent, g_seed, 1, genesis->GetBlockTime() + 60, stakers[0], stakers, g_comm, 3);
+        const CBlockHeader c1 = make_forged_variant(base3);
+        const CBlockHeader d1 = make_forged_variant(base3);
+        const CBlockHeader d2 = make_forged_variant(base3);
+        const NodeId peer_s = 4201;
+        const NodeId peer_r = 4202;
+
+        BOOST_REQUIRE(svc.SubmitCertificate(c1, peer_s) == PosCertOutcome::MissingParent);
+        BOOST_REQUIRE(svc.SubmitCertificate(c1, peer_r) == PosCertOutcome::MissingParent);
+        BOOST_REQUIRE(svc.SubmitCertificate(d1, peer_r) == PosCertOutcome::MissingParent);
+        BOOST_REQUIRE(svc.SubmitCertificate(d2, peer_r) == PosCertOutcome::MissingParent);
+        BOOST_REQUIRE_EQUAL(svc.PeerPendingCountForTesting(peer_s), 1U);
+        BOOST_REQUIRE_EQUAL(svc.PeerPendingCountForTesting(peer_r), 2U);
+
+        svc.NotifyPeerDisconnected(peer_s);
+        BOOST_CHECK_EQUAL(svc.PeerPendingCountForTesting(peer_r), 2U);
+        BOOST_CHECK(!svc.HasPendingContentForTesting(PosGossipContentId(c1)));
+    }
+
+    // Part 2: Inflight job transfer on disconnect MUST NOT push R past per-block cap (2) on block B.
+    {
+        svc.ResetForTesting();
+        svc.SetSteadyClockForTesting([&] { return clock_ms; });
+        svc.SeedStartupTip();
+        svc.SetAutoWorkerDrainForTesting(false);
+
+        const uint32_t b_time = genesis->GetBlockTime() + 90;
+        const CBlockHeader base3 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, b_time, stakers[0], stakers, g_comm, 3);
+        const CBlockHeader base4 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, b_time, stakers[0], stakers, g_comm, 4);
+        const CBlockHeader c_auth = make_forged_variant(base4);
+        const CBlockHeader d1 = make_forged_variant(base3);
+        const CBlockHeader d2 = make_forged_variant(base3);
+        const NodeId peer_s = 4211;
+        const NodeId peer_r = 4212;
+
+        // S holds 1 job (C_auth) while R holds 2 jobs (D1, D2) on B -> S has more net tokens than R.
+        BOOST_REQUIRE(svc.SubmitCertificate(c_auth, peer_s) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(d1, peer_r) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(d2, peer_r) == PosCertOutcome::QueuedForVerification);
+        // R co-announces C_auth (4 > 3 passes pre-check, attaches R as co-announcer without moving from richer S).
+        BOOST_REQUIRE(svc.SubmitCertificate(c_auth, peer_r) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE_EQUAL(svc.GetStats().inflight_entries, 3U);
+
+        svc.NotifyPeerDisconnected(peer_s);
+        BOOST_CHECK_EQUAL(svc.GetStats().inflight_entries, 2U);
+        BOOST_CHECK(!svc.HasPendingContentForTesting(PosGossipContentId(c_auth)));
+    }
+
+    // Part 3: Inflight job transfer on disconnect MUST NOT push R past MAX_PEER_QUEUED_JOBS (8),
+    // and MUST preserve the authoritative entry via pending re-admit when R has pending/per-block room.
+    {
+        svc.ResetForTesting();
+        svc.SetSteadyClockForTesting([&] { return clock_ms; });
+        svc.SeedStartupTip();
+        svc.SetAutoWorkerDrainForTesting(false);
+
+        const NodeId peer_s = 4221;
+        const NodeId peer_r = 4222;
+
+        // Fill R's inflight bucket to MAX_PEER_QUEUED_JOBS (8) on unrelated blocks.
+        for (size_t i = 0; i < PosCertificateService::MAX_PEER_QUEUED_JOBS; ++i) {
+            const CBlockHeader other = SignPublicBitfieldCert(
+                genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 300 + (uint32_t)i,
+                stakers[i % 4], stakers, g_comm, 3);
+            BOOST_REQUIRE(svc.SubmitCertificate(other, peer_r) == PosCertOutcome::QueuedForVerification);
+        }
+        BOOST_REQUIRE_EQUAL(svc.GetStats().inflight_entries, PosCertificateService::MAX_PEER_QUEUED_JOBS);
+
+        // S queues valid 3-signer cert C_valid for block B; R co-announces C_valid.
+        const CBlockHeader c_valid = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 500,
+            stakers[0], stakers, g_comm, 3);
+        const uint256 c_valid_cid = PosGossipContentId(c_valid);
+        BOOST_REQUIRE(svc.SubmitCertificate(c_valid, peer_s) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(c_valid, peer_r) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE_EQUAL(svc.GetStats().inflight_entries, PosCertificateService::MAX_PEER_QUEUED_JOBS + 1);
+
+        // Disconnecting S MUST keep R at <= 8 inflight jobs and re-admit C_valid into R's m_pending!
+        svc.NotifyPeerDisconnected(peer_s);
+        BOOST_CHECK_EQUAL(svc.GetStats().inflight_entries, PosCertificateService::MAX_PEER_QUEUED_JOBS);
+        BOOST_CHECK(svc.HasPendingContentForTesting(c_valid_cid));
+        BOOST_CHECK_EQUAL(svc.PeerPendingCountForTesting(peer_r), 1U);
+
+        // Once the worker drains R's backlog, the re-admitted C_valid verifies cleanly!
+        svc.SetAutoWorkerDrainForTesting(true);
+        svc.FlushForTesting();
+        BOOST_CHECK(svc.HasVerifiedCertForTesting(c_valid.GetHash()));
+    }
+
+    // Part 4: Displacement victim fallback in EnsurePerBlockContentSlotLocked MUST re-admit a displaced
+    // authoritative inflight job onto surviving co-announcer R's m_pending when R is at queue cap 8.
+    {
+        svc.ResetForTesting();
+        svc.SetSteadyClockForTesting([&] { return clock_ms; });
+        svc.SeedStartupTip();
+        svc.SetAutoWorkerDrainForTesting(false);
+
+        const NodeId peer_s = 4231;
+        const NodeId peer_r = 4232;
+
+        // Fill R's inflight bucket to MAX_PEER_QUEUED_JOBS (8) on unrelated blocks.
+        for (size_t i = 0; i < PosCertificateService::MAX_PEER_QUEUED_JOBS; ++i) {
+            const CBlockHeader other = SignPublicBitfieldCert(
+                genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 700 + (uint32_t)i,
+                stakers[i % 4], stakers, g_comm, 3);
+            BOOST_REQUIRE(svc.SubmitCertificate(other, peer_r) == PosCertOutcome::QueuedForVerification);
+        }
+
+        const uint32_t b_time = genesis->GetBlockTime() + 900;
+        const CBlockHeader c_weak = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, b_time, stakers[0], stakers, g_comm, 3);
+        const CBlockHeader base4 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, b_time, stakers[0], stakers, g_comm, 4);
+        const CBlockHeader c_other4 = make_forged_variant(base4);
+        const CBlockHeader c_strong4 = make_forged_variant(base4);
+        const uint256 c_weak_cid = PosGossipContentId(c_weak);
+
+        // S queues C_weak(3) and C_other4(4) on B; R co-announces C_weak(3).
+        BOOST_REQUIRE(svc.SubmitCertificate(c_weak, peer_s) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(c_weak, peer_r) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(c_other4, peer_s) == PosCertOutcome::QueuedForVerification);
+
+        // S now submits C_strong4(4), displacing strictly weakest C_weak(3). Since R is at queue cap 8,
+        // C_weak MUST fall back to R's m_pending rather than being discarded!
+        BOOST_REQUIRE(svc.SubmitCertificate(c_strong4, peer_s) == PosCertOutcome::QueuedForVerification);
+        BOOST_CHECK(svc.HasPendingContentForTesting(c_weak_cid));
+        BOOST_CHECK_EQUAL(svc.PeerPendingCountForTesting(peer_r), 1U);
+    }
+
+    svc.SetSteadyClockForTesting(nullptr);
+    svc.ResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(off_tip_submit_assembled_quorum_check)
+{
+    PosCertificateService& svc = PosCertificateService::GetInstance();
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    svc.ResetForTesting();
+
+    std::vector<TestStaker> stakers;
+    std::vector<CKey> all_comm_keys;
+    for (int i = 0; i < 4; ++i) {
+        stakers.push_back(MakeStaker());
+        all_comm_keys.push_back(stakers.back().key);
+    }
+    for (const TestStaker& s : stakers) {
+        reg.SetStake(s.pub, 100 * COIN);
+        reg.SetBls(s.pub, s.bls_pk);
+    }
+    std::map<CPubKey, std::vector<unsigned char>> sk_by_pub;
+    for (const TestStaker& s : stakers) sk_by_pub[s.pub] = s.bls_sk;
+
+    // Build side branch parent B1 at height 1, then build a longer active chain R1 -> R2 -> R3 so B1 is off-tip.
+    PosProduceResult b1_res;
+    std::string err;
+    PosProduceError ek{};
+    BOOST_REQUIRE_MESSAGE(
+        ProducePosBlock(*m_node.chainman, *m_node.mempool, Params(), stakers[0].key, all_comm_keys, b1_res, err, ek),
+        err);
+    CBlockIndex* b1_idx = WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(b1_res.hash));
+    BOOST_REQUIRE(b1_idx != nullptr);
+
+    // Construct a real valid block body on top of B1 before moving ActiveChain off B1.
+    const uint256 seed_b2 = PosSeedForChild(b1_idx);
+    const std::vector<CPubKey> sched_b2 = PosSchedule(reg, seed_b2);
+    const TestStaker* leader_b2 = nullptr;
+    for (const TestStaker& s : stakers) {
+        if (s.pub == sched_b2[0]) {
+            leader_b2 = &s;
+            break;
+        }
+    }
+    BOOST_REQUIRE(leader_b2 != nullptr);
+
+    auto make_b2_template = [&](uint32_t time_offset, int anchor_gap) {
+        auto vrf_b2 = VrfProve(leader_b2->key, Span<const unsigned char>(seed_b2.begin(), 32));
+        BOOST_REQUIRE(vrf_b2.has_value());
+        std::vector<CScript> vrf_comm{BuildPosVrfCommitment(*vrf_b2)};
+        auto tmpl = node::BlockAssembler(m_node.chainman->ActiveChainstate(), *m_node.mempool, Params())
+                        .CreateNewBlock(PosLeaderFeeScript(leader_b2->pub), std::chrono::seconds(0), nullptr,
+                                        &vrf_comm, &leader_b2->pub, &*vrf_b2, nullptr);
+        BOOST_REQUIRE(tmpl != nullptr);
+        CBlock blk = tmpl->block;
+        blk.nTime = std::max<uint32_t>(blk.nTime, b1_idx->GetBlockTime() + time_offset);
+        blk.m_anchor_height = b1_idx->m_anchor_height + anchor_gap;
+        blk.m_anchor_hash = InsecureRand256();
+        {
+            LOCK(cs_main);
+            unsigned int extra_nonce = 0;
+            node::IncrementExtraNonce(&blk, b1_idx, extra_nonce);
+        }
+        return blk;
+    };
+
+    // 1) Public-committee 1-of-4 sub-quorum block on B1.
+    CBlock pub_sub_blk = make_b2_template(120, POS_ESCAPING_STALL_ANCHOR_GAP);
+    {
+        g_con_bitcoin_anchor = true;
+        const PosCommitteeSeats comm = PosPublicCommitteeSeats(reg, seed_b2, 2);
+        const uint256 h = pub_sub_blk.GetHash();
+        std::vector<unsigned char> lsig;
+        BOOST_REQUIRE(leader_b2->key.Sign(h, lsig));
+        auto s0 = BlsSign(sk_by_pub[comm.members[0]], Span<const unsigned char>(h.begin(), 32));
+        std::vector<unsigned char> bf;
+        PosBitfieldSet(bf, 0);
+        pub_sub_blk.proof.solution = BuildPosBlsBitfieldSolution(lsig, *s0, bf, comm.seats[0]);
+        g_con_bitcoin_anchor = false;
+    }
+
+    // 2) Full-member 1-of-4 (sub-quorum) and 3-of-4 (quorum) blocks on B1.
+    auto sign_full_member_block = [&](CBlock& blk, size_t n_signers) {
+        const uint256 h = blk.GetHash();
+        std::vector<unsigned char> lsig;
+        BOOST_REQUIRE(leader_b2->key.Sign(h, lsig));
+        std::vector<PosBlsMember> members;
+        std::vector<std::vector<unsigned char>> sigs;
+        for (size_t i = 0; i < n_signers; ++i) {
+            PosBlsMember m;
+            m.pubkey = stakers[i].pub;
+            auto vrf = VrfProve(stakers[i].key, Span<const unsigned char>(seed_b2.begin(), 32));
+            BOOST_REQUIRE(vrf.has_value());
+            m.proof = *vrf;
+            m.bls_pubkey = stakers[i].bls_pk;
+            m.bls_pop = stakers[i].bls_pop;
+            members.push_back(std::move(m));
+            auto sig = BlsSign(stakers[i].bls_sk, Span<const unsigned char>(h.begin(), 32));
+            BOOST_REQUIRE(sig.has_value());
+            sigs.push_back(*sig);
+        }
+        auto agg = BlsAggregate(sigs);
+        BOOST_REQUIRE(agg.has_value());
+        blk.proof.solution = BuildPosBlsSolution(lsig, *agg, members);
+    };
+
+    CBlock fm_sub_blk = make_b2_template(180, POS_ESCAPING_STALL_ANCHOR_GAP);
+    CBlock fm_quorum_blk = make_b2_template(240, POS_ESCAPING_STALL_ANCHOR_GAP);
+    g_con_bitcoin_anchor = true;
+    sign_full_member_block(fm_sub_blk, 1);
+    sign_full_member_block(fm_quorum_blk, 3);
+    g_con_bitcoin_anchor = false;
+
+    // Move ActiveChain to a longer chain R1 -> R2 -> R3 so B1 is strictly off-tip.
+    {
+        BlockValidationState st;
+        BOOST_REQUIRE(m_node.chainman->ActiveChainstate().InvalidateBlock(st, b1_idx));
+    }
+    PosSigningRecordResetForTesting();
+    for (int h = 1; h <= 3; ++h) {
+        PosProduceResult r;
+        BOOST_REQUIRE_MESSAGE(
+            ProducePosBlock(*m_node.chainman, *m_node.mempool, Params(), stakers[h % 4].key, all_comm_keys, r, err, ek),
+            err);
+    }
+    {
+        LOCK(cs_main);
+        m_node.chainman->ActiveChainstate().ResetBlockFailureFlags(b1_idx);
+        BOOST_REQUIRE(m_node.chainman->ActiveChain().Tip() != b1_idx);
+    }
+
+    // Store pub_sub_blk on off-tip B1 (BLOCK_HAVE_DATA) and clear B1->m_pos_child_quorum & pub_sub_idx->m_pos_cert_known.
+    g_con_bitcoin_anchor = true;
+    g_validate_anchor = false;
+    bool new_blk = false;
+    BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), std::make_shared<const CBlock>(pub_sub_blk), true, &new_blk));
+    CBlockIndex* pub_sub_idx = WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(pub_sub_blk.GetHash()));
+    BOOST_REQUIRE(pub_sub_idx != nullptr);
+
+    // Part 1 (Public-committee mode): off-tip parent with m_pos_child_quorum <= 0 and m_pos_cert_known == false
+    // MUST NOT treat actual_signers > 0 as verified_quorum = true!
+    {
+        LOCK(cs_main);
+        b1_idx->m_pos_child_quorum = -1;
+        pub_sub_idx->m_anchor_height = b1_idx->m_anchor_height; // ensures !may_escape_stall so old fallback branch fires
+        pub_sub_idx->m_pos_cert_known = false;
+        pub_sub_idx->m_pos_certified = false;
+    }
+    g_con_bitcoin_anchor = true;
+    g_pos_public_committee = true;
+    svc.SeedStartupTip();
+    PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+    BOOST_REQUIRE(producer.SubmitAssembledForTesting(
+        std::make_shared<CBlock>(pub_sub_blk), /*height=*/2, /*round_index=*/0,
+        /*members_n=*/1, /*signer_units=*/1, /*carries_quorum=*/true));
+    BOOST_CHECK(!producer.GetCertificate(pub_sub_blk.GetHash()).has_value());
+    BOOST_CHECK(!svc.HasVerifiedCertForTesting(pub_sub_blk.GetHash()));
+
+    // Part 2 (Full-member mode): off-tip parent with m_pos_child_quorum <= 0 MUST check against PosSlotQuorum(...) == 3:
+    // - 1-of-4 sub-quorum is rejected (verified_quorum == false) even with !may_escape_stall.
+    // - 3-of-4 quorum is accepted (verified_quorum == true) even when m_pos_cert_known == false and may_escape_stall == true.
+    g_pos_public_committee = false;
+    g_con_bitcoin_anchor = true;
+    BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), std::make_shared<const CBlock>(fm_sub_blk), true, &new_blk));
+    BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), std::make_shared<const CBlock>(fm_quorum_blk), true, &new_blk));
+    CBlockIndex* fm_sub_idx = WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(fm_sub_blk.GetHash()));
+    CBlockIndex* fm_quorum_idx = WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(fm_quorum_blk.GetHash()));
+    BOOST_REQUIRE(fm_sub_idx != nullptr && fm_quorum_idx != nullptr);
+    {
+        LOCK(cs_main);
+        b1_idx->m_pos_child_quorum = -1;
+        fm_sub_idx->m_anchor_height = b1_idx->m_anchor_height; // !may_escape_stall
+        fm_sub_idx->m_pos_cert_known = false;
+        fm_sub_idx->m_pos_certified = false;
+        fm_quorum_idx->m_pos_cert_known = false;
+        fm_quorum_idx->m_pos_certified = false;
+    }
+
+    BOOST_REQUIRE(producer.SubmitAssembledForTesting(
+        std::make_shared<CBlock>(fm_sub_blk), /*height=*/2, /*round_index=*/0,
+        /*members_n=*/1, /*signer_units=*/1, /*carries_quorum=*/true));
+    BOOST_CHECK(!producer.GetCertificate(fm_sub_blk.GetHash()).has_value());
+    BOOST_CHECK(!svc.HasVerifiedCertForTesting(fm_sub_blk.GetHash()));
+
+    BOOST_REQUIRE(producer.SubmitAssembledForTesting(
+        std::make_shared<CBlock>(fm_quorum_blk), /*height=*/2, /*round_index=*/0,
+        /*members_n=*/3, /*signer_units=*/3, /*carries_quorum=*/true));
+    BOOST_CHECK(producer.GetCertificate(fm_quorum_blk.GetHash()).has_value());
+    BOOST_CHECK(svc.HasVerifiedCertForTesting(fm_quorum_blk.GetHash()));
+
+    g_con_bitcoin_anchor = false;
+    g_pos_public_committee = true;
+    svc.ResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(request_body_unrelated_invalidation_and_producer_getcert_fallback)
+{
+    PosCertificateService& svc = PosCertificateService::GetInstance();
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    svc.ResetForTesting();
+
+    std::vector<TestStaker> stakers;
+    for (int i = 0; i < 4; ++i) stakers.push_back(MakeStaker());
+    for (const TestStaker& s : stakers) {
+        reg.SetStake(s.pub, 100 * COIN);
+        reg.SetBls(s.pub, s.bls_pk);
+    }
+
+    int64_t clock_ms = 130000;
+    svc.SetSteadyClockForTesting([&] { return clock_ms; });
+    svc.SeedStartupTip();
+    svc.SetAutoWorkerDrainForTesting(false);
+
+    const CBlockIndex* genesis = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Genesis());
+    const uint256 g_seed = PosSeedForChild(genesis);
+    const PosCommitteeSeats g_comm = PosPublicCommitteeSeats(reg, g_seed, 1);
+
+    // Part 1: Invalidating an unrelated block hash U during RequestBodyFromPeers MUST NOT abort
+    // fetching block B from remaining target peers; invalidating B itself MUST still abort.
+    {
+        const CBlockHeader cert_b = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 60,
+            stakers[0], stakers, g_comm, 3);
+        const uint256 bh = cert_b.GetHash();
+        const uint256 unrelated_u = InsecureRand256();
+
+        std::vector<NodeId> fetched_peers;
+        svc.SetBodyFetchHookForTesting([&](const uint256& req_hash, NodeId pid) {
+            if (req_hash == bh) {
+                fetched_peers.push_back(pid);
+                if (fetched_peers.size() == 1) {
+                    svc.NotifyBlockInvalidated(unrelated_u);
+                }
+            }
+        });
+
+        BOOST_REQUIRE(svc.SubmitCertificate(cert_b, 4301) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(cert_b, 4302) == PosCertOutcome::QueuedForVerification);
+        svc.SetAutoWorkerDrainForTesting(true);
+        svc.FlushForTesting();
+        svc.SetBodyFetchHookForTesting(nullptr);
+
+        BOOST_CHECK_EQUAL(fetched_peers.size(), 2U);
+        BOOST_CHECK(std::find(fetched_peers.begin(), fetched_peers.end(), 4301) != fetched_peers.end());
+        BOOST_CHECK(std::find(fetched_peers.begin(), fetched_peers.end(), 4302) != fetched_peers.end());
+
+        // Control: invalidating target block hash itself still aborts subsequent peer fetches.
+        svc.SetAutoWorkerDrainForTesting(false);
+        const CBlockHeader cert_b2 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 120,
+            stakers[1], stakers, g_comm, 3);
+        const uint256 bh2 = cert_b2.GetHash();
+        std::vector<NodeId> aborted_peers;
+        svc.SetBodyFetchHookForTesting([&](const uint256& req_hash, NodeId pid) {
+            if (req_hash == bh2) {
+                aborted_peers.push_back(pid);
+                if (aborted_peers.size() == 1) {
+                    svc.NotifyBlockInvalidated(bh2);
+                }
+            }
+        });
+        BOOST_REQUIRE(svc.SubmitCertificate(cert_b2, 4303) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(cert_b2, 4304) == PosCertOutcome::QueuedForVerification);
+        svc.SetAutoWorkerDrainForTesting(true);
+        svc.FlushForTesting();
+        svc.SetBodyFetchHookForTesting(nullptr);
+        BOOST_CHECK_EQUAL(aborted_peers.size(), 1U);
+    }
+
+    // Part 2: When m_recent_certs lacks B while m_certified holds B, PosProducer::GetCertificate(B)
+    // MUST fall back to m_certified and serve the fuller header.
+    {
+        const PosCommitteeSeats comm2 = PosPublicCommitteeSeats(reg, g_seed, 2);
+        const CBlockHeader fuller_4 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 2, genesis->GetBlockTime() + 180,
+            stakers[0], stakers, comm2, 4);
+        const uint256 target_hash = fuller_4.GetHash();
+
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        producer.RecordCertifiedForTesting(fuller_4, /*height=*/2, /*active_tip_height=*/2);
+        BOOST_REQUIRE(producer.HasCertifiedForTesting(target_hash));
+
+        // Evict target_hash from m_recent_certs ONLY, leaving it in m_certified.
+        for (size_t i = 0; i < PosProducer::POS_MAX_CACHED_CERTS; ++i) {
+            const int h = 3 + (int)(i / 15);
+            const PosCommitteeSeats ch_comm = PosPublicCommitteeSeats(reg, g_seed, h);
+            const CBlockHeader filler = SignPublicBitfieldCert(
+                genesis->GetBlockHash(), g_seed, h, genesis->GetBlockTime() + 500 + (uint32_t)i,
+                stakers[i % 4], stakers, ch_comm, 3);
+            producer.RememberRecentCertForTesting(filler, h, /*active_tip_height=*/10);
+        }
+        BOOST_REQUIRE(producer.HasCertifiedForTesting(target_hash));
+        BOOST_REQUIRE(!producer.HasRecentCertForTesting(target_hash));
+
+        const auto served = producer.GetCertificate(target_hash);
+        BOOST_REQUIRE(served.has_value());
+        BOOST_CHECK(served->proof.solution == fuller_4.proof.solution);
+    }
+
+    svc.SetSteadyClockForTesting(nullptr);
+    svc.ResetForTesting();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

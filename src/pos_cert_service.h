@@ -652,6 +652,14 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
 
     // Fair m_pending, m_wake_parents, retry & m_ready (under m_mutex)
+    size_t CountPeerDistinctContentForBlockLocked(const uint256& block_hash,
+                                                  NodeId peer_id,
+                                                  const uint256& include_cid) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    NodeId FindPendingRehomePeerLocked(const uint256& block_hash,
+                                       const uint256& content_id,
+                                       size_t entry_bytes,
+                                       const std::vector<NodeId>& candidates,
+                                       NodeId exclude_peer) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool CanAdmitOrReplacePerBlockContentLocked(const uint256& block_hash,
                                                 const uint256& content_id,
                                                 int parsed_signers,
@@ -659,7 +667,8 @@ private:
     bool EnsurePerBlockContentSlotLocked(const uint256& block_hash,
                                          const uint256& content_id,
                                          int parsed_signers,
-                                         NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+                                         NodeId peer_id,
+                                         int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void ClearPendingProvisionalBaseLocked(const uint256& content_id, const ProvisionalBaseKey& base)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void ReAdmitAuthoritativePendingLocked(const InflightKey* active_job_key,

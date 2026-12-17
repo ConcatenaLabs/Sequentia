@@ -341,6 +341,11 @@ public:
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         return m_certified.count(hash) > 0;
     }
+    bool HasRecentCertForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_recent_certs.count(hash) > 0;
+    }
     std::set<uint256> CertifiedAtHeightForTesting(int height)
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);

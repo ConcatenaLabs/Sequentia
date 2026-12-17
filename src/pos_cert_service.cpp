@@ -1384,19 +1384,8 @@ void PosCertificateService::NotifyPeerDisconnected(NodeId peer_id)
             entry.announcers.erase(
                 std::remove(entry.announcers.begin(), entry.announcers.end(), peer_id),
                 entry.announcers.end());
-            NodeId new_owner = -1;
-            for (NodeId candidate : entry.announcers) {
-                if (candidate < 0 || candidate == peer_id) continue;
-                const auto cseq_it = m_peer_pending_by_seq.find(candidate);
-                const size_t cand_count = (cseq_it == m_peer_pending_by_seq.end()) ? 0 : cseq_it->second.size();
-                const auto cbytes_it = m_peer_pending_bytes.find(candidate);
-                const size_t cand_bytes = (cbytes_it == m_peer_pending_bytes.end()) ? 0 : cbytes_it->second;
-                if (cand_count + 1 <= MAX_PEER_PENDING_ENTRIES &&
-                    cand_bytes + entry.bytes <= MAX_PEER_PENDING_BYTES) {
-                    new_owner = candidate;
-                    break;
-                }
-            }
+            const NodeId new_owner = FindPendingRehomePeerLocked(
+                entry.parsed.block_hash, cid, entry.bytes, entry.announcers, peer_id);
             if (new_owner >= 0) {
                 m_peer_pending_by_seq[peer_id].erase(entry.seq);
                 if (m_peer_pending_bytes[peer_id] >= entry.bytes) {
@@ -1490,33 +1479,42 @@ void PosCertificateService::NotifyPeerDisconnected(NodeId peer_id)
             continue;
         }
 
-        // Select surviving announcer with the most available net tokens (preferring buckets under MAX_PEER_QUEUED_JOBS,
-        // falling back to best surviving announcer so an already-admitted multi-announcer job is never orphaned or lost).
-        NodeId best_under_cap = -1;
-        double best_under_cap_tokens = -1e18;
-        NodeId best_any = -1;
-        double best_any_tokens = -1e18;
+        // Select surviving announcer with the most available net tokens strictly within BOTH
+        // MAX_PEER_QUEUED_JOBS and MAX_CONCURRENT_CONTENT_PER_BLOCK.
+        NodeId target_peer = -1;
+        double best_tokens = -1e18;
         for (NodeId cand : peers) {
             if (cand < 0 || cand == peer_id) continue;
             const auto cbit = m_peer_buckets.find(cand);
             const size_t cjobs = (cbit == m_peer_buckets.end()) ? 0 : cbit->second.jobs.size();
-            const double net_tok = PeerNetAvailableTokensLocked(cand);
-            if (best_any < 0 || net_tok > best_any_tokens) {
-                best_any = cand;
-                best_any_tokens = net_tok;
+            if (cjobs >= MAX_PEER_QUEUED_JOBS) continue;
+            if (CountPeerDistinctContentForBlockLocked(
+                    iit->second.block_hash, cand, job.key.content_id) > MAX_CONCURRENT_CONTENT_PER_BLOCK) {
+                continue;
             }
-            if (cjobs < MAX_PEER_QUEUED_JOBS && (best_under_cap < 0 || net_tok > best_under_cap_tokens)) {
-                best_under_cap = cand;
-                best_under_cap_tokens = net_tok;
+            const double net_tok = PeerNetAvailableTokensLocked(cand);
+            if (target_peer < 0 || net_tok > best_tokens) {
+                target_peer = cand;
+                best_tokens = net_tok;
             }
         }
-        const NodeId target_peer = (best_under_cap >= 0) ? best_under_cap : best_any;
         if (target_peer < 0) {
-            if (job.key.provisional) {
+            const std::vector<NodeId> surviving_peers = peers;
+            const bool is_provisional = job.key.provisional;
+            if (is_provisional) {
                 ClearPendingProvisionalBaseLocked(job.key.content_id, job.provisional_base);
             }
             m_inflight.erase(iit);
             freed_inflight_slot = true;
+            if (!is_provisional) {
+                const size_t entry_bytes = std::max<size_t>(1, ::GetSerializeSize(job.header, PROTOCOL_VERSION));
+                const NodeId re_owner = FindPendingRehomePeerLocked(
+                    job.parsed.block_hash, job.key.content_id, entry_bytes, surviving_peers, peer_id);
+                if (re_owner >= 0) {
+                    ReAdmitAuthoritativePendingLocked(
+                        nullptr, job.header, job.parsed, re_owner, surviving_peers, now_ms);
+                }
+            }
             continue;
         }
 
@@ -2423,6 +2421,56 @@ bool PosCertificateService::HaveBlockBody(const uint256& block_hash) const
     return pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
 }
 
+size_t PosCertificateService::CountPeerDistinctContentForBlockLocked(
+    const uint256& block_hash,
+    NodeId peer_id,
+    const uint256& include_cid) const
+{
+    std::unordered_set<uint256, SaltedTxidHasher> cids;
+    const auto bit = m_pending_by_block.find(block_hash);
+    if (bit != m_pending_by_block.end()) {
+        for (const auto& [seq, cid] : bit->second) {
+            (void)seq;
+            const auto pit = m_pending.find(cid);
+            if (pit != m_pending.end() && pit->second.owner_peer == peer_id) {
+                cids.insert(cid);
+            }
+        }
+    }
+    for (const auto& [ikey, ist] : m_inflight) {
+        if (ist.block_hash == block_hash && !ist.executing && ist.bucket_peer == peer_id) {
+            cids.insert(ikey.content_id);
+        }
+    }
+    if (!include_cid.IsNull()) {
+        cids.insert(include_cid);
+    }
+    return cids.size();
+}
+
+NodeId PosCertificateService::FindPendingRehomePeerLocked(
+    const uint256& block_hash,
+    const uint256& content_id,
+    size_t entry_bytes,
+    const std::vector<NodeId>& candidates,
+    NodeId exclude_peer) const
+{
+    for (NodeId cand : candidates) {
+        if (cand < 0 || cand == exclude_peer) continue;
+        const auto cseq_it = m_peer_pending_by_seq.find(cand);
+        const size_t cand_count = (cseq_it == m_peer_pending_by_seq.end()) ? 0 : cseq_it->second.size();
+        const auto cbytes_it = m_peer_pending_bytes.find(cand);
+        const size_t cand_bytes = (cbytes_it == m_peer_pending_bytes.end()) ? 0 : cbytes_it->second;
+        if (cand_count + 1 <= MAX_PEER_PENDING_ENTRIES &&
+            cand_bytes + entry_bytes <= MAX_PEER_PENDING_BYTES &&
+            CountPeerDistinctContentForBlockLocked(block_hash, cand, content_id) <=
+                MAX_CONCURRENT_CONTENT_PER_BLOCK) {
+            return cand;
+        }
+    }
+    return -1;
+}
+
 bool PosCertificateService::CanAdmitOrReplacePerBlockContentLocked(
     const uint256& block_hash,
     const uint256& content_id,
@@ -2472,31 +2520,10 @@ bool PosCertificateService::EnsurePerBlockContentSlotLocked(
     const uint256& block_hash,
     const uint256& content_id,
     int parsed_signers,
-    NodeId peer_id)
+    NodeId peer_id,
+    int64_t now_ms)
 {
     if (block_hash.IsNull() || content_id.IsNull()) return false;
-
-    auto count_peer_distinct_for_block = [&](NodeId target_peer, const uint256& allow_cid)
-        EXCLUSIVE_LOCKS_REQUIRED(m_mutex) -> size_t {
-        std::unordered_set<uint256, SaltedTxidHasher> cids;
-        const auto bit = m_pending_by_block.find(block_hash);
-        if (bit != m_pending_by_block.end()) {
-            for (const auto& [seq, cid] : bit->second) {
-                (void)seq;
-                const auto pit = m_pending.find(cid);
-                if (pit != m_pending.end() && pit->second.owner_peer == target_peer) {
-                    cids.insert(cid);
-                }
-            }
-        }
-        for (const auto& [ikey, ist] : m_inflight) {
-            if (ist.block_hash == block_hash && !ist.executing && ist.bucket_peer == target_peer) {
-                cids.insert(ikey.content_id);
-            }
-        }
-        cids.insert(allow_cid);
-        return cids.size();
-    };
 
     for (;;) {
         struct DistinctCidInfo {
@@ -2586,7 +2613,10 @@ bool PosCertificateService::EnsurePerBlockContentSlotLocked(
                 const auto cbit = m_peer_buckets.find(cand);
                 const size_t cjobs = (cbit == m_peer_buckets.end()) ? 0 : cbit->second.jobs.size();
                 if (cjobs >= MAX_PEER_QUEUED_JOBS) continue;
-                if (count_peer_distinct_for_block(cand, victim_cid) > MAX_CONCURRENT_CONTENT_PER_BLOCK) continue;
+                if (CountPeerDistinctContentForBlockLocked(block_hash, cand, victim_cid) >
+                    MAX_CONCURRENT_CONTENT_PER_BLOCK) {
+                    continue;
+                }
                 const double net_tok = PeerNetAvailableTokensLocked(cand);
                 if (target_peer < 0 || net_tok > best_tokens) {
                     target_peer = cand;
@@ -2604,10 +2634,22 @@ bool PosCertificateService::EnsurePerBlockContentSlotLocked(
                     m_drr_active_peers.push_back(target_peer);
                 }
             } else {
-                if (displaced.key.provisional) {
+                const std::vector<NodeId> surviving_peers = peers_vec;
+                const bool is_provisional = displaced.key.provisional;
+                if (is_provisional) {
                     ClearPendingProvisionalBaseLocked(displaced.key.content_id, displaced.provisional_base);
                 }
                 m_inflight.erase(iit);
+                if (!is_provisional && !surviving_peers.empty()) {
+                    const size_t entry_bytes =
+                        std::max<size_t>(1, ::GetSerializeSize(displaced.header, PROTOCOL_VERSION));
+                    const NodeId re_owner = FindPendingRehomePeerLocked(
+                        block_hash, victim_cid, entry_bytes, surviving_peers, peer_id);
+                    if (re_owner >= 0) {
+                        ReAdmitAuthoritativePendingLocked(
+                            nullptr, displaced.header, displaced.parsed, re_owner, surviving_peers, now_ms);
+                    }
+                }
             }
         }
         for (auto iit = m_inflight.begin(); iit != m_inflight.end();) {
@@ -2628,20 +2670,8 @@ bool PosCertificateService::EnsurePerBlockContentSlotLocked(
             entry.announcers.erase(
                 std::remove(entry.announcers.begin(), entry.announcers.end(), peer_id),
                 entry.announcers.end());
-            NodeId new_owner = -1;
-            for (NodeId cand : entry.announcers) {
-                if (cand < 0 || cand == peer_id) continue;
-                const auto cseq_it = m_peer_pending_by_seq.find(cand);
-                const size_t cand_count = (cseq_it == m_peer_pending_by_seq.end()) ? 0 : cseq_it->second.size();
-                const auto cbytes_it = m_peer_pending_bytes.find(cand);
-                const size_t cand_bytes = (cbytes_it == m_peer_pending_bytes.end()) ? 0 : cbytes_it->second;
-                if (cand_count + 1 <= MAX_PEER_PENDING_ENTRIES &&
-                    cand_bytes + entry.bytes <= MAX_PEER_PENDING_BYTES &&
-                    count_peer_distinct_for_block(cand, victim_cid) <= MAX_CONCURRENT_CONTENT_PER_BLOCK) {
-                    new_owner = cand;
-                    break;
-                }
-            }
+            const NodeId new_owner = FindPendingRehomePeerLocked(
+                block_hash, victim_cid, entry.bytes, entry.announcers, peer_id);
             if (new_owner >= 0) {
                 m_peer_pending_by_seq[peer_id].erase(entry.seq);
                 if (m_peer_pending_bytes[peer_id] >= entry.bytes) {
@@ -2856,7 +2886,7 @@ bool PosCertificateService::AdmitPendingLocked(const CBlockHeader& header,
 
     // 0. Per-peer per-block_hash concurrent pending + in-flight cap (MAX_CONCURRENT_CONTENT_PER_BLOCK = 2):
     // replace an existing non-executing entry of peer_id ONLY when the newcomer carries strictly more parsed signers.
-    if (!EnsurePerBlockContentSlotLocked(parsed.block_hash, parsed.content_id, parsed.parsed_signers, peer_id)) {
+    if (!EnsurePerBlockContentSlotLocked(parsed.block_hash, parsed.content_id, parsed.parsed_signers, peer_id, now_ms)) {
         return false;
     }
 
@@ -3757,6 +3787,10 @@ PosCertificateService::EnqueueStatus PosCertificateService::EnqueuePairingJob(
                     const auto cbit = m_peer_buckets.find(cand);
                     const size_t cjobs = (cbit == m_peer_buckets.end()) ? 0 : cbit->second.jobs.size();
                     if (cjobs >= MAX_PEER_QUEUED_JOBS) continue;
+                    if (CountPeerDistinctContentForBlockLocked(
+                            iit->second.block_hash, cand, job.key.content_id) > MAX_CONCURRENT_CONTENT_PER_BLOCK) {
+                        continue;
+                    }
                     const double cand_net = PeerNetAvailableTokensLocked(cand);
                     if (cand_net > best_net) {
                         best_net = cand_net;
@@ -3823,14 +3857,26 @@ PosCertificateService::EnqueueStatus PosCertificateService::EnqueuePairingJob(
             tracked_peers.push_back(pid);
         }
     }
+    if (const auto pit = m_pending.find(job.key.content_id);
+        pit != m_pending.end() && pit->second.owner_peer >= 0 &&
+        std::find(tracked_peers.begin(), tracked_peers.end(), pit->second.owner_peer) == tracked_peers.end() &&
+        tracked_peers.size() < MAX_INFLIGHT_PEERS) {
+        tracked_peers.push_back(pit->second.owner_peer);
+    }
     if (tracked_peers.empty()) tracked_peers.push_back(job.primary_peer);
 
-    // Enforce per-peer queued job cap (MAX_PEER_QUEUED_JOBS = 8), choosing the eligible announcer
-    // with the most available net tokens (breaking ties in favor of job.primary_peer).
+    // Enforce per-peer queued job cap (MAX_PEER_QUEUED_JOBS = 8) AND per-peer per-block content cap,
+    // choosing the eligible announcer with the most available net tokens (breaking ties in favor of job.primary_peer).
     NodeId chosen_peer = -1;
     bool chosen_set = false;
+    bool any_per_block_eligible = false;
     double chosen_net = -1e18;
     for (NodeId cand : tracked_peers) {
+        if (!CanAdmitOrReplacePerBlockContentLocked(
+                job.parsed.block_hash, job.key.content_id, job.parsed.parsed_signers, cand)) {
+            continue;
+        }
+        any_per_block_eligible = true;
         const auto cbit = m_peer_buckets.find(cand);
         const size_t cjobs = (cbit == m_peer_buckets.end()) ? 0 : cbit->second.jobs.size();
         if (cjobs >= MAX_PEER_QUEUED_JOBS) continue;
@@ -3870,16 +3916,26 @@ PosCertificateService::EnqueueStatus PosCertificateService::EnqueuePairingJob(
         }
     }
     if (!chosen_set) {
-        MarkPendingRetryLocked(
-            job.header, job.parsed, job.primary_peer, now_ms, TRANSIENT_FAST_RETRY_MS,
-            /*waiting_for_job_slot=*/true, /*admit_if_missing=*/!job.key.provisional && !from_worker);
-        return EnqueueStatus::RetryLater;
+        const bool in_pending = (m_pending.count(job.key.content_id) > 0);
+        if (any_per_block_eligible || in_pending) {
+            MarkPendingRetryLocked(
+                job.header, job.parsed, job.primary_peer, now_ms, TRANSIENT_FAST_RETRY_MS,
+                /*waiting_for_job_slot=*/true, /*admit_if_missing=*/!job.key.provisional && !from_worker);
+            return EnqueueStatus::RetryLater;
+        }
+        return EnqueueStatus::Dropped;
     }
 
     // Enforce per-peer per-block_hash cap AFTER MAX_INFLIGHT, snapshot-budget, and per-peer queue checks
     // so a victim is NEVER evicted before returning RetryLater!
     if (!EnsurePerBlockContentSlotLocked(
-            job.parsed.block_hash, job.key.content_id, job.parsed.parsed_signers, chosen_peer)) {
+            job.parsed.block_hash, job.key.content_id, job.parsed.parsed_signers, chosen_peer, now_ms)) {
+        if (m_pending.count(job.key.content_id) > 0) {
+            MarkPendingRetryLocked(
+                job.header, job.parsed, job.primary_peer, now_ms, TRANSIENT_FAST_RETRY_MS,
+                /*waiting_for_job_slot=*/true, /*admit_if_missing=*/false);
+            return EnqueueStatus::RetryLater;
+        }
         return EnqueueStatus::Dropped;
     }
     if (m_peer_buckets.count(chosen_peer) && m_peer_buckets[chosen_peer].jobs.size() >= MAX_PEER_QUEUED_JOBS) {
@@ -5542,14 +5598,12 @@ void PosCertificateService::RequestBodyFromPeers(const uint256& block_hash,
     std::function<void(const uint256&, NodeId)> fetch_hook;
     std::vector<NodeId> targets;
     uint64_t epoch = 0;
-    uint64_t inv_gen = 0;
     {
         LOCK(m_mutex);
         if (!m_running || !m_startup_ready || IsInvalidatedLocked(block_hash, parent_hash)) {
             return;
         }
         epoch = m_startup_epoch;
-        inv_gen = m_invalidation_gen;
         connman = m_connman;
         fetch_hook = m_fetch_hook;
         for (NodeId pid : peers) {
@@ -5562,7 +5616,7 @@ void PosCertificateService::RequestBodyFromPeers(const uint256& block_hash,
     auto still_valid_for_fetch = [&]() -> bool {
         LOCK(m_mutex);
         return m_running && m_startup_ready && m_startup_epoch == epoch &&
-               m_invalidation_gen == inv_gen && !IsInvalidatedLocked(block_hash, parent_hash);
+               !IsInvalidatedLocked(block_hash, parent_hash);
     };
 
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) {
@@ -5570,7 +5624,16 @@ void PosCertificateService::RequestBodyFromPeers(const uint256& block_hash,
             if (!still_valid_for_fetch()) return;
             prod->NoteProposalSource(block_hash, parent_hash, pid);
         }
-        if (!still_valid_for_fetch()) return;
+        {
+            LOCK(m_mutex);
+            if (!m_running || !m_startup_ready || m_startup_epoch != epoch ||
+                IsInvalidatedLocked(block_hash, parent_hash)) {
+                return;
+            }
+            if (!targets.empty()) {
+                RecordRequestedBlockLocked(block_hash, targets);
+            }
+        }
         if (force_rearm) {
             prod->RearmProposalFetch(block_hash);
         } else {
@@ -5594,7 +5657,7 @@ void PosCertificateService::RequestBodyFromPeers(const uint256& block_hash,
         {
             LOCK(m_mutex);
             if (!m_running || !m_startup_ready || m_startup_epoch != epoch ||
-                m_invalidation_gen != inv_gen || IsInvalidatedLocked(block_hash, parent_hash)) {
+                IsInvalidatedLocked(block_hash, parent_hash)) {
                 return;
             }
             RecordRequestedBlockLocked(block_hash, {pid});
