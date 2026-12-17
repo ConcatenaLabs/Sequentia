@@ -118,11 +118,13 @@ void WalletController::closeWallet(WalletModel* wallet_model, QWidget* parent)
 
 void WalletController::closeAllWallets(QWidget* parent)
 {
-    QMessageBox::StandardButton button = QMessageBox::question(parent, tr("Close all wallets"),
+    const QPointer<WalletController> self(this);
+    const QMessageBox::StandardButton button = GUIUtil::ShowMessageBox(
+        parent, QMessageBox::Question, tr("Close all wallets"),
         tr("Are you sure you wish to close all wallets?"),
-        QMessageBox::Yes|QMessageBox::Cancel,
+        QMessageBox::Yes | QMessageBox::Cancel,
         QMessageBox::Yes);
-    if (button != QMessageBox::Yes) return;
+    if (button != QMessageBox::Yes || !self) return;
 
     // The list is taken under the lock and the wallets are removed outside
     // it: removing one takes the node's wallets lock, and a wallet being loaded
@@ -331,11 +333,13 @@ void CreateWalletActivity::createWallet()
 
 void CreateWalletActivity::finish()
 {
+    const QPointer<CreateWalletActivity> self(this);
     if (!m_error_message.empty()) {
-        QMessageBox::critical(m_parent_widget, tr("Create wallet failed"), QString::fromStdString(m_error_message.translated));
+        GUIUtil::ShowMessageBox(m_parent_widget, QMessageBox::Critical, tr("Create wallet failed"), QString::fromStdString(m_error_message.translated));
     } else if (!m_warning_message.empty()) {
-        QMessageBox::warning(m_parent_widget, tr("Create wallet warning"), QString::fromStdString(Join(m_warning_message, Untranslated("\n")).translated));
+        GUIUtil::ShowMessageBox(m_parent_widget, QMessageBox::Warning, tr("Create wallet warning"), QString::fromStdString(Join(m_warning_message, Untranslated("\n")).translated));
     }
+    if (!self) return;
 
     if (m_wallet_model) Q_EMIT created(m_wallet_model);
 
@@ -346,11 +350,14 @@ void CreateWalletActivity::create()
 {
     m_create_wallet_dialog = new CreateWalletDialog(m_parent_widget);
 
+    const QPointer<CreateWalletActivity> self(this);
+    const QPointer<CreateWalletDialog> dlg(m_create_wallet_dialog);
     std::vector<std::unique_ptr<interfaces::ExternalSigner>> signers;
     try {
         signers = node().listExternalSigners();
     } catch (const std::runtime_error& e) {
         QMessageBox::critical(nullptr, tr("Can't list signers"), e.what());
+        if (!self || !dlg) return;
     }
     m_create_wallet_dialog->setSigners(signers);
 
@@ -379,11 +386,13 @@ OpenWalletActivity::OpenWalletActivity(WalletController* wallet_controller, QWid
 
 void OpenWalletActivity::finish()
 {
+    const QPointer<OpenWalletActivity> self(this);
     if (!m_error_message.empty()) {
-        QMessageBox::critical(m_parent_widget, tr("Open wallet failed"), QString::fromStdString(m_error_message.translated));
+        GUIUtil::ShowMessageBox(m_parent_widget, QMessageBox::Critical, tr("Open wallet failed"), QString::fromStdString(m_error_message.translated));
     } else if (!m_warning_message.empty()) {
-        QMessageBox::warning(m_parent_widget, tr("Open wallet warning"), QString::fromStdString(Join(m_warning_message, Untranslated("\n")).translated));
+        GUIUtil::ShowMessageBox(m_parent_widget, QMessageBox::Warning, tr("Open wallet warning"), QString::fromStdString(Join(m_warning_message, Untranslated("\n")).translated));
     }
+    if (!self) return;
 
     if (m_wallet_model) Q_EMIT opened(m_wallet_model);
 

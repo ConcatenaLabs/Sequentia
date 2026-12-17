@@ -208,11 +208,14 @@ bool FeePolicyDialog::confirmHandWrite()
 {
     if (!m_ps_state.isObject() || !m_ps_state["connected"].isTrue()) return true;
     const QString url = QString::fromStdString(m_ps_state["url"].get_str());
-    return QMessageBox::question(this, tr("Write the whitelist by hand?"),
-               tr("This node is connected to the price server at %1 and reads its whitelist from it. Writing it by "
-                  "hand disconnects the node from that server for good, and the whitelist becomes static. You "
-                  "can connect again here at any time.\n\nWrite it by hand?").arg(url),
-               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes;
+    const QPointer<FeePolicyDialog> self(this);
+    const QMessageBox::StandardButton ret = GUIUtil::ShowMessageBox(
+        this, QMessageBox::Question, tr("Write the whitelist by hand?"),
+        tr("This node is connected to the price server at %1 and reads its whitelist from it. Writing it by "
+           "hand disconnects the node from that server for good, and the whitelist becomes static. You "
+           "can connect again here at any time.\n\nWrite it by hand?").arg(url),
+        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+    return self && ret == QMessageBox::Yes;
 }
 
 void FeePolicyDialog::setPriceServerBusy(bool busy)

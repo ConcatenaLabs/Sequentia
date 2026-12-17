@@ -1764,6 +1764,25 @@ void ShowModalDialogAsynchronously(QDialog* dialog)
     dialog->show();
 }
 
+QMessageBox::StandardButton ShowMessageBox(
+    QWidget* parent,
+    QMessageBox::Icon icon,
+    const QString& title,
+    const QString& text,
+    QMessageBox::StandardButtons buttons,
+    QMessageBox::StandardButton default_button)
+{
+    const QPointer<QMessageBox> box = new QMessageBox(icon, title, text, buttons, parent);
+    if (default_button != QMessageBox::NoButton) {
+        box->setDefaultButton(default_button);
+    }
+    const int ret = box->exec();
+    const QMessageBox::StandardButton clicked = box ? box->standardButton(box->clickedButton()) : QMessageBox::NoButton;
+    delete box;
+    if (clicked != QMessageBox::NoButton) return clicked;
+    return (ret > 0 && (buttons & ret)) ? static_cast<QMessageBox::StandardButton>(ret) : QMessageBox::NoButton;
+}
+
 bool PrepareForShutdown()
 {
     // A popup menu or a modal dialog runs an event loop of its own, and the code

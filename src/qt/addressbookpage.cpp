@@ -279,13 +279,14 @@ void AddressBookPage::done(int retval)
 void AddressBookPage::on_exportButton_clicked()
 {
     // CSV is currently the only supported format
+    const QPointer<AddressBookPage> self(this);
     QString filename = GUIUtil::getSaveFileName(this,
         tr("Export Address List"), QString(),
         /*: Expanded name of the CSV file format.
             See: https://en.wikipedia.org/wiki/Comma-separated_values. */
         tr("Comma separated file") + QLatin1String(" (*.csv)"), nullptr);
 
-    if (filename.isNull())
+    if (!self || filename.isNull())
         return;
 
     CSVModelWriter writer(filename);
@@ -296,7 +297,7 @@ void AddressBookPage::on_exportButton_clicked()
     writer.addColumn("Address", AddressTableModel::Address, Qt::EditRole);
 
     if(!writer.write()) {
-        QMessageBox::critical(this, tr("Exporting Failed"),
+        GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Exporting Failed"),
             /*: An error message. %1 is a stand-in argument for the name
                 of the file we attempted to save to. */
             tr("There was an error trying to save the address list to %1. Please try again.").arg(filename));

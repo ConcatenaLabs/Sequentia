@@ -600,10 +600,12 @@ bool AssetsPage::domainResolves(const QString& domain) const
 
 bool AssetsPage::confirmIssuance(const QString& name, const QString& ticker, const QString& domain, bool reissuable)
 {
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Warning);
-    box.setWindowTitle(tr("Issue this asset?"));
-    box.setText(tr("Issue %1 (%2), from %3?").arg(name, ticker, domain));
+    const QPointer<AssetsPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QPointer<QMessageBox> box = new QMessageBox(this);
+    box->setIcon(QMessageBox::Warning);
+    box->setWindowTitle(tr("Issue this asset?"));
+    box->setText(tr("Issue %1 (%2), from %3?").arg(name, ticker, domain));
     QString detail =
         tr("The name (%1), the ticker (%2) and the domain (%3) become part of this asset's identity "
            "for good. They cannot be edited, and no one can change them later - if the domain is "
@@ -615,11 +617,13 @@ bool AssetsPage::confirmIssuance(const QString& name, const QString& ticker, con
         detail += tr("\n\nYou chose not to allow reissuance: the amount you entered is all there "
                      "will ever be, and a closed supply can never be reopened.");
     }
-    box.setInformativeText(detail);
-    box.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
-    if (QAbstractButton* ok_button = box.button(QMessageBox::Ok)) ok_button->setText(tr("Issue it"));
-    box.setDefaultButton(QMessageBox::Cancel);
-    return box.exec() == QMessageBox::Ok;
+    box->setInformativeText(detail);
+    box->setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+    if (QAbstractButton* ok_button = box->button(QMessageBox::Ok)) ok_button->setText(tr("Issue it"));
+    box->setDefaultButton(QMessageBox::Cancel);
+    const int ret = box->exec();
+    delete box;
+    return self && wm && ret == QMessageBox::Ok;
 }
 
 bool AssetsPage::supervisionKeys(QString& operational, QString& recovery)
@@ -657,11 +661,13 @@ bool AssetsPage::supervisionKeys(QString& operational, QString& recovery)
         return false;
     }
 
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Warning);
-    box.setWindowTitle(tr("Write these two keys down"));
-    box.setText(tr("This asset will be supervised, and these are the keys that supervise it."));
-    box.setInformativeText(
+    const QPointer<AssetsPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QPointer<QMessageBox> box = new QMessageBox(this);
+    box->setIcon(QMessageBox::Warning);
+    box->setWindowTitle(tr("Write these two keys down"));
+    box->setText(tr("This asset will be supervised, and these are the keys that supervise it."));
+    box->setInformativeText(
         tr("Operational key (freezes and unfreezes):\n%1\n\n"
            "Recovery key (replaces either key, and nothing else):\n%2\n\n"
            "They are committed in the asset's identity and can never be changed for this asset. "
@@ -669,10 +675,12 @@ bool AssetsPage::supervisionKeys(QString& operational, QString& recovery)
            "If you lose them you keep your coins, but you lose the ability to freeze anything - which "
            "for a regulated asset is the obligation you took this on for.")
             .arg(operational, recovery));
-    box.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
-    if (QAbstractButton* ok_button = box.button(QMessageBox::Ok)) ok_button->setText(tr("I have written them down"));
-    box.setDefaultButton(QMessageBox::Cancel);
-    return box.exec() == QMessageBox::Ok;
+    box->setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+    if (QAbstractButton* ok_button = box->button(QMessageBox::Ok)) ok_button->setText(tr("I have written them down"));
+    box->setDefaultButton(QMessageBox::Cancel);
+    const int ret = box->exec();
+    delete box;
+    return self && wm && ret == QMessageBox::Ok;
 }
 
 void AssetsPage::onSupervisedToggled(bool checked)
@@ -730,11 +738,14 @@ void AssetsPage::onIssue()
     // A domain that does not answer is usually a typo, and a typo here is
     // permanent. Warn, but do not refuse: DNS may simply be unreachable from here.
     if (!domainResolves(domain)) {
-        const QMessageBox::StandardButton answer = QMessageBox::warning(
-            this, tr("That domain does not answer"),
+        const QPointer<AssetsPage> self(this);
+        const QPointer<WalletModel> wm(m_wallet_model);
+        const QMessageBox::StandardButton answer = GUIUtil::ShowMessageBox(
+            this, QMessageBox::Warning, tr("That domain does not answer"),
             tr("%1 could not be looked up. If it is misspelt, the asset you are about to issue "
                "can never be verified, and that cannot be undone.\n\nIssue it anyway?").arg(domain),
             QMessageBox::Cancel | QMessageBox::Ok, QMessageBox::Cancel);
+        if (!self || !wm) return;
         if (answer != QMessageBox::Ok) { m_issue_domain->setFocus(); return; }
     }
 

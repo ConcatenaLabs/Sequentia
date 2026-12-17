@@ -1128,27 +1128,32 @@ void BitcoinGUI::promptFeeSetupIfNeeded()
     // Nothing is accepted, so nothing can be sent or relayed. That is how a node
     // starts on a chain with no default price server (the mainnet), and the
     // user should hear it here rather than from a refused payment.
-    QMessageBox box(QMessageBox::Information, tr("Set up fee acceptance"),
-                    tr("This node does not yet accept any asset for transaction fees, so it cannot "
-                       "send or relay transactions. You can receive in the meantime.\n\n"
-                       "Its fee whitelist says which assets it accepts and what each is worth. Write "
-                       "it by hand, and it is static; or connect to a price server, another "
-                       "operator's or your own, and it is dynamic: the node reads the list that server "
-                       "publishes and keeps it current."),
-                    QMessageBox::NoButton, this);
-    QPushButton* by_hand = box.addButton(tr("Write it by hand"), QMessageBox::AcceptRole);
-    QPushButton* connect_to = box.addButton(tr("Connect to a price server…"), QMessageBox::AcceptRole);
-    QPushButton* run_own = box.addButton(tr("Run my own price server"), QMessageBox::AcceptRole);
-    box.addButton(tr("Later"), QMessageBox::RejectRole);
+    const QPointer<BitcoinGUI> self(this);
+    const QPointer<QMessageBox> box = new QMessageBox(
+        QMessageBox::Information, tr("Set up fee acceptance"),
+        tr("This node does not yet accept any asset for transaction fees, so it cannot "
+           "send or relay transactions. You can receive in the meantime.\n\n"
+           "Its fee whitelist says which assets it accepts and what each is worth. Write "
+           "it by hand, and it is static; or connect to a price server, another "
+           "operator's or your own, and it is dynamic: the node reads the list that server "
+           "publishes and keeps it current."),
+        QMessageBox::NoButton, this);
+    QPushButton* by_hand = box->addButton(tr("Write it by hand"), QMessageBox::AcceptRole);
+    QPushButton* connect_to = box->addButton(tr("Connect to a price server…"), QMessageBox::AcceptRole);
+    QPushButton* run_own = box->addButton(tr("Run my own price server"), QMessageBox::AcceptRole);
+    box->addButton(tr("Later"), QMessageBox::RejectRole);
     // A message box sizes its buttons to its text column, which clips labels
     // this long; each button asks for the width its own label needs.
     for (QPushButton* b : {by_hand, connect_to, run_own}) {
         b->setMinimumWidth(GUIUtil::TextWidth(b->fontMetrics(), b->text()) + 40);
     }
-    box.exec();
-    if (box.clickedButton() == by_hand) gotoFeePolicyDialog();
-    else if (box.clickedButton() == connect_to) connectToPriceServer();
-    else if (box.clickedButton() == run_own) launchPriceServer();
+    box->exec();
+    QAbstractButton* clicked = box ? box->clickedButton() : nullptr;
+    delete box;
+    if (!self) return;
+    if (clicked == by_hand) gotoFeePolicyDialog();
+    else if (clicked == connect_to) connectToPriceServer();
+    else if (clicked == run_own) launchPriceServer();
 }
 
 UniValue BitcoinGUI::feePriceServerState()
@@ -1178,12 +1183,13 @@ void BitcoinGUI::connectToPriceServer(QString suggestion)
     LocalPriceServer::SetPriceServerAsync(m_node, this, url.toStdString(), [this, url](bool connected, const QString& why) {
         if (statusBar()) statusBar()->clearMessage();
         if (connected) {
-            QMessageBox::information(this, tr("Connected to a price server"),
+            GUIUtil::ShowMessageBox(this, QMessageBox::Information, tr("Connected to a price server"),
                 tr("This node is connected to the price server at %1 and reads the whitelist that server publishes.").arg(url));
             return;
         }
-        if (QMessageBox::warning(this, tr("Connect to a price server"), why,
-                                 QMessageBox::Retry | QMessageBox::Cancel) == QMessageBox::Retry) {
+        const QPointer<BitcoinGUI> self(this);
+        if (GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Connect to a price server"), why,
+                                    QMessageBox::Retry | QMessageBox::Cancel) == QMessageBox::Retry && self) {
             connectToPriceServer(url);
         }
     });
@@ -1192,14 +1198,18 @@ void BitcoinGUI::connectToPriceServer(QString suggestion)
 void BitcoinGUI::launchPriceServer()
 {
     showNormalIfMinimized();
+    const QPointer<BitcoinGUI> self(this);
     {
         const UniValue state = feePriceServerState();
-        if (state["connected"].isTrue() &&
-            QMessageBox::question(this, tr("Run your own price server?"),
+        if (state["connected"].isTrue()) {
+            const QMessageBox::StandardButton ans = GUIUtil::ShowMessageBox(
+                this, QMessageBox::Question, tr("Run your own price server?"),
                 tr("This node is connected to a price server. Running your own connects it to yours "
                    "instead.\n\nRun your own price server?"),
-                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) {
-            return;
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+            if (!self || ans != QMessageBox::Yes) {
+                return;
+            }
         }
     }
     const QString appDir = QCoreApplication::applicationDirPath();
@@ -1219,12 +1229,14 @@ void BitcoinGUI::launchPriceServer()
             ? tr("This node has no price feed configured (-referencepricesurl), so amounts show no reference value.")
             : tr("Note: the reference prices this node shows come from %1 and never enter its fee "
                  "whitelist. Your own price server makes a whitelist of your own, which this node then reads.").arg(feed));
-        QMessageBox box(QMessageBox::Warning, tr("Price server"), text, QMessageBox::Cancel, this);
-        QPushButton* locate = box.addButton(tr("Locate…"), QMessageBox::AcceptRole);
-        box.exec();
-        if (box.clickedButton() != locate) return;
+        const QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Warning, tr("Price server"), text, QMessageBox::Cancel, this);
+        QPushButton* locate = box->addButton(tr("Locate…"), QMessageBox::AcceptRole);
+        box->exec();
+        const bool locate_clicked = box && box->clickedButton() == locate;
+        delete box;
+        if (!self || !locate_clicked) return;
         script = GUIUtil::promptForPriceServerScript(this);
-        if (script.isEmpty()) return;
+        if (!self || script.isEmpty()) return;
     }
     const QString sdir = QFileInfo(script).absolutePath();
 
@@ -1232,7 +1244,7 @@ void BitcoinGUI::launchPriceServer()
     // Windows the bare name "python3" is usually a Store stub that runs nothing).
     const QString python = GUIUtil::findPythonInterpreter(sdir);
     if (python.isEmpty()) {
-        QMessageBox::warning(this, tr("Price server"),
+        GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Price server"),
             tr("The price server needs Python, and no usable interpreter was found. Install Python 3 "
                "and try again.\n\nNote: on Windows the \"python3\" shortcut that comes with the system "
                "only opens the Microsoft Store and cannot run the server."));
@@ -1252,7 +1264,7 @@ void BitcoinGUI::launchPriceServer()
             if (QFileInfo::exists(beside)) example = beside;
         }
         if (example.isEmpty() || !QFile::copy(example, cfg)) {
-            QMessageBox::warning(this, tr("Price server"),
+            GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Price server"),
                 tr("Could not create a default price-server config at %1.").arg(cfg));
             return;
         }
@@ -1260,7 +1272,7 @@ void BitcoinGUI::launchPriceServer()
     // Your own price server publishes its list on this machine and the node
     // connects to it there, as to any price server: no RPC login to the node.
     if (!LocalPriceServer::PrepareConfig(cfg)) {
-        QMessageBox::warning(this, tr("Price server"), tr("Could not prepare the price-server config at %1.").arg(cfg));
+        GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Price server"), tr("Could not prepare the price-server config at %1.").arg(cfg));
         return;
     }
 
@@ -1282,15 +1294,17 @@ void BitcoinGUI::launchPriceServer()
         const bool taken = probe.waitForConnected(300);
         probe.abort();
         if (taken) {
-            QMessageBox box(QMessageBox::Warning, tr("Price server"),
+            const QPointer<QMessageBox> box = new QMessageBox(QMessageBox::Warning, tr("Price server"),
                 tr("Port %1 on this machine is already in use, perhaps by a price server you already run, "
                    "so your own cannot start there.\n\nIf a price server listens there, connect this node "
                    "to its list at %2. Otherwise start the wallet with -ownpriceserverport set to a free port.")
                     .arg(uiPort).arg(LocalPriceServer::ListUrl()),
                 QMessageBox::Cancel, this);
-            QPushButton* connect_to = box.addButton(tr("Connect to it"), QMessageBox::AcceptRole);
-            box.exec();
-            if (box.clickedButton() == connect_to) connectToPriceServer(LocalPriceServer::ListUrl());
+            QPushButton* connect_to = box->addButton(tr("Connect to it"), QMessageBox::AcceptRole);
+            box->exec();
+            const bool connect_clicked = box && box->clickedButton() == connect_to;
+            delete box;
+            if (self && connect_clicked) connectToPriceServer(LocalPriceServer::ListUrl());
             return;
         }
     }
@@ -1305,9 +1319,10 @@ void BitcoinGUI::launchPriceServer()
     m_price_server->start(python, {script, "--config", cfg,
                                    "--ui-port", QString::number(uiPort), "--ui-host", "127.0.0.1"});
     if (!m_price_server->waitForStarted(4000)) {
-        QMessageBox::warning(this, tr("Price server"),
+        GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Price server"),
             tr("Failed to start the price server using '%1'. Ensure Python is available.").arg(python));
-        m_price_server->deleteLater(); m_price_server = nullptr;
+        if (!self) return;
+        if (m_price_server) { m_price_server->deleteLater(); m_price_server = nullptr; }
         return;
     }
 
@@ -1357,7 +1372,7 @@ void BitcoinGUI::launchPriceServer()
                 if (ok) {
                     if (statusBar()) statusBar()->showMessage(tr("Connected to your price server; the fee whitelist is dynamic."), 8000);
                 } else {
-                    QMessageBox::warning(this, tr("Price server"),
+                    GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Price server"),
                         tr("Your price server is running, but this node could not connect to it: %1").arg(msg));
                 }
             });
@@ -1376,7 +1391,7 @@ void BitcoinGUI::launchPriceServer()
                 }
                 if (!tail.isEmpty()) detail += "\n\n" + tail.right(600);
             }
-            QMessageBox::warning(this, tr("Price server"),
+            GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Price server"),
                 tr("The price server did not come up at %1. Check that Python and its dependencies "
                    "are installed and that the price-server config is valid.").arg(url) + detail);
         }
@@ -1877,13 +1892,13 @@ void BitcoinGUI::message(const QString& title, QString message, unsigned int sty
     // stays on the ordinary path.
     if (style & CClientUIInterface::SEQ_ANCHOR_PROMPT) {
         showNormalIfMinimized();
-        QMessageBox mBox(QMessageBox::Warning, strTitle, message, QMessageBox::NoButton, this);
-        mBox.setTextFormat(Qt::PlainText);
-        mBox.setDetailedText(detailed_message);
-        QPushButton* cancel_button = mBox.addButton(tr("Close and start Bitcoin Core first"), QMessageBox::RejectRole);
-        QPushButton* proceed_button = mBox.addButton(tr("Start without following Bitcoin"), QMessageBox::DestructiveRole);
-        mBox.setDefaultButton(cancel_button);
-        mBox.setEscapeButton(cancel_button);
+        const QPointer<QMessageBox> mBox = new QMessageBox(QMessageBox::Warning, strTitle, message, QMessageBox::NoButton, this);
+        mBox->setTextFormat(Qt::PlainText);
+        mBox->setDetailedText(detailed_message);
+        QPushButton* cancel_button = mBox->addButton(tr("Close and start Bitcoin Core first"), QMessageBox::RejectRole);
+        QPushButton* proceed_button = mBox->addButton(tr("Start without following Bitcoin"), QMessageBox::DestructiveRole);
+        mBox->setDefaultButton(cancel_button);
+        mBox->setEscapeButton(cancel_button);
 
         // QMessageBox sizes itself to the MESSAGE and ignores how wide the
         // buttons need to be, so named buttons this long get elided to
@@ -1894,7 +1909,7 @@ void BitcoinGUI::message(const QString& title, QString message, unsigned int sty
         // a minimum width directly on a QMessageBox has no effect.
         // Measured from the buttons rather than hardcoded, so it still holds
         // for a translation or a font that makes the labels wider.
-        if (QGridLayout* box_layout = qobject_cast<QGridLayout*>(mBox.layout())) {
+        if (QGridLayout* box_layout = qobject_cast<QGridLayout*>(mBox->layout())) {
             const int buttons_width = cancel_button->sizeHint().width() +
                                       proceed_button->sizeHint().width();
             const int margins = box_layout->contentsMargins().left() +
@@ -1905,10 +1920,12 @@ void BitcoinGUI::message(const QString& title, QString message, unsigned int sty
                                 box_layout->rowCount(), 0, 1, box_layout->columnCount());
         }
 
-        mBox.exec();
+        mBox->exec();
         // Anything other than an explicit click on "start anyway" — including
         // closing the window — means do not start.
-        if (ret != nullptr) *ret = (mBox.clickedButton() == proceed_button);
+        const bool proceed = mBox && mBox->clickedButton() == proceed_button;
+        delete mBox;
+        if (ret != nullptr) *ret = proceed;
         return;
     }
 
@@ -1919,10 +1936,11 @@ void BitcoinGUI::message(const QString& title, QString message, unsigned int sty
             buttons = QMessageBox::Ok;
 
         showNormalIfMinimized();
-        QMessageBox mBox(static_cast<QMessageBox::Icon>(nMBoxIcon), strTitle, message, buttons, this);
-        mBox.setTextFormat(Qt::PlainText);
-        mBox.setDetailedText(detailed_message);
-        int r = mBox.exec();
+        const QPointer<QMessageBox> mBox = new QMessageBox(static_cast<QMessageBox::Icon>(nMBoxIcon), strTitle, message, buttons, this);
+        mBox->setTextFormat(Qt::PlainText);
+        mBox->setDetailedText(detailed_message);
+        const int r = mBox->exec();
+        delete mBox;
         if (ret != nullptr)
             *ret = r == QMessageBox::Ok;
     } else {

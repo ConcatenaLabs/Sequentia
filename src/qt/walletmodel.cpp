@@ -619,18 +619,20 @@ bool WalletModel::bumpFee(uint256 hash, const FeeChoice& fee, uint256& new_hash)
         questionString.append(tr("Warning: This may pay the additional fee by reducing change outputs or adding inputs, when necessary. It may add a new change output if one does not already exist. These changes may potentially leak privacy."));
     }
 
-    auto confirmationDialog = new SendConfirmationDialog(tr("Confirm fee increase"), questionString, "", "", SEND_CONFIRM_DELAY, !m_wallet->privateKeysDisabled(), getOptionsModel()->getEnablePSBTControls(), nullptr);
-    confirmationDialog->setAttribute(Qt::WA_DeleteOnClose);
+    const QPointer<WalletModel> self(this);
+    const QPointer<SendConfirmationDialog> confirmationDialog = new SendConfirmationDialog(tr("Confirm fee increase"), questionString, "", "", SEND_CONFIRM_DELAY, !m_wallet->privateKeysDisabled(), getOptionsModel()->getEnablePSBTControls(), nullptr);
     // TODO: Replace QDialog::exec() with safer QDialog::show().
     const auto retval = static_cast<QMessageBox::StandardButton>(confirmationDialog->exec());
+    delete confirmationDialog;
 
-    // cancel sign&broadcast if user doesn't want to bump the fee
-    if (retval != QMessageBox::Yes && retval != QMessageBox::Save) {
+    // cancel sign&broadcast if user doesn't want to bump the fee, or if this
+    // model was destroyed while the confirmation dialog ran its event loop
+    if (!self || (retval != QMessageBox::Yes && retval != QMessageBox::Save)) {
         return false;
     }
 
     WalletModel::UnlockContext ctx(requestUnlock());
-    if(!ctx.isValid())
+    if (!self || !ctx.isValid())
     {
         return false;
     }

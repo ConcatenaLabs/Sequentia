@@ -77,14 +77,14 @@ QString FormatWeight(uint64_t atoms)
 //! here it guards moving real funds.
 int AskCentred(QWidget* parent, const QString& title, const QString& text)
 {
-    QWidget* top = parent ? parent->window() : nullptr;
-    QMessageBox box(QMessageBox::Question, title, text,
-                    QMessageBox::Yes | QMessageBox::Cancel, top);
-    box.setDefaultButton(QMessageBox::Cancel);
-    QPointer<QMessageBox> guard(&box);
+    const QPointer<QWidget> top(parent ? parent->window() : nullptr);
+    const QPointer<QMessageBox> guard = new QMessageBox(
+        QMessageBox::Question, title, text,
+        QMessageBox::Yes | QMessageBox::Cancel, top);
+    guard->setDefaultButton(QMessageBox::Cancel);
     // Only once exec() has laid the dialog out does it have a real size to
     // centre, so do it on the next turn of the event loop.
-    QTimer::singleShot(0, &box, [guard, top] {
+    QTimer::singleShot(0, guard, [guard, top] {
         if (!guard) return;
         if (top && top->isVisible()) {
             QRect g = guard->frameGeometry();
@@ -104,7 +104,9 @@ int AskCentred(QWidget* parent, const QString& title, const QString& text)
         guard->raise();
         guard->activateWindow();
     });
-    return box.exec();
+    const int ret = guard->exec();
+    delete guard;
+    return ret;
 }
 } // namespace
 
@@ -1661,10 +1663,12 @@ void StakingPage::refreshUnbonding()
 void StakingPage::onClaimUnbonded()
 {
     if (!m_wallet_model) return;
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     const QString ticker = BitcoinUnits::policyAssetTicker();
     if (AskCentred(this, tr("Claim unbonded stake?"),
                    tr("Every unbonding amount whose wait is over moves to a fresh address of this wallet, as a "
-                      "normal incoming payment, minus the network fee.")) != QMessageBox::Yes) {
+                      "normal incoming payment, minus the network fee.")) != QMessageBox::Yes || !self || !wm) {
         return;
     }
     m_claim_button->setEnabled(false);
@@ -1876,11 +1880,13 @@ void StakingPage::onUnstakeMax()
 void StakingPage::onUnstakeBump()
 {
     if (!m_wallet_model) return;
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     const QString ticker = BitcoinUnits::policyAssetTicker();
     if (AskCentred(this, tr("Speed up the withdrawal?"),
                    tr("The withdrawal waiting to confirm will be re-sent with a higher network fee, so it is "
                       "picked up sooner.\n\nIt goes to the same place for the same amount, less the extra "
-                      "fee. The original is replaced, not repeated — only one of the two can ever confirm.")) != QMessageBox::Yes) {
+                      "fee. The original is replaced, not repeated — only one of the two can ever confirm.")) != QMessageBox::Yes || !self || !wm) {
         return;
     }
     if (m_unstake_bump) m_unstake_bump->setEnabled(false);
@@ -2050,7 +2056,9 @@ void StakingPage::onUnstake()
                   "whatever it owes you and has not paid when this withdrawal confirms is lost: use \"Collect my "
                   "pool rewards\" on the pool card before withdrawing.");
     }
-    if (AskCentred(this, tr("Withdraw stake?"), msg) != QMessageBox::Yes) {
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    if (AskCentred(this, tr("Withdraw stake?"), msg) != QMessageBox::Yes || !self || !wm) {
         return;
     }
 
@@ -2239,15 +2247,17 @@ void StakingPage::onDelegate()
     // Say what is actually at stake before doing it. The one thing a delegator
     // must understand is that the coins do not move and cannot be taken -- and
     // the one thing they must check is what the pool has committed to.
-    const QMessageBox::StandardButton confirmed = QMessageBox::question(
-        this, tr("Delegate to this pool?"),
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QMessageBox::StandardButton confirmed = GUIUtil::ShowMessageBox(
+        this, QMessageBox::Question, tr("Delegate to this pool?"),
         tr("Your stake's block-signing rights go to:\n\n%1\n\n"
            "Your coins do NOT move, and this pool can never spend them — only this wallet can. "
            "You can take the rights back at any time, immediately and without the pool's cooperation.\n\n"
            "What you are trusting it for is the reward: check the \"Pays out\" column first. A pool that has "
            "committed to nothing keeps everything the blocks it produces earn.\n\nDelegate now?").arg(signer),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (confirmed != QMessageBox::Yes) return;
+    if (!self || !wm || confirmed != QMessageBox::Yes) return;
 
     const QString amount = m_deleg_amount->text().trimmed();
     bool ok = false; QString err;
@@ -2287,14 +2297,16 @@ void StakingPage::onDelegate()
 void StakingPage::onUndelegate()
 {
     if (!m_wallet_model) return;
-    const QMessageBox::StandardButton confirmed = QMessageBox::question(
-        this, tr("Take your stake back?"),
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QMessageBox::StandardButton confirmed = GUIUtil::ShowMessageBox(
+        this, QMessageBox::Question, tr("Take your stake back?"),
         tr("Your stake's weight will count for you again from the next confirmation, and the pool loses it.\n\n"
            "This does NOT unstake: your coins were never moved by delegating and are not moved now. To unstake, "
            "use \"Withdraw stake\" above.\n\nAfterwards this wallet must be online and producing to earn from "
            "the stake itself.\n\nTake it back?"),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (confirmed != QMessageBox::Yes) return;
+    if (!self || !wm || confirmed != QMessageBox::Yes) return;
 
     bool ok = false; QString err;
     UniValue res = callRpc("undelegatestake", UniValue(UniValue::VARR), ok, err);
@@ -2546,8 +2558,10 @@ void StakingPage::onAnnouncePayout()
 
     // Say plainly what is being signed up to, because it binds every future
     // block and cannot be revoked in less than the notice period.
-    const QMessageBox::StandardButton confirmed = QMessageBox::question(
-        this, tr("Announce this payout policy?"),
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QMessageBox::StandardButton confirmed = GUIUtil::ShowMessageBox(
+        this, QMessageBox::Question, tr("Announce this payout policy?"),
         (mode == QLatin1String("split")
             ? tr("From the activation height on, every block you produce pays into your pool's pot, and anyone "
                  "may trigger the payout that sends every delegator its exact proportional share. You keep %1% "
@@ -2571,7 +2585,7 @@ void StakingPage::onAnnouncePayout()
         + tr("It cannot take effect immediately: the chain requires a notice period first, so your delegators "
              "can read it and leave before it binds. Until then your current arrangement stands.\n\nAnnounce it?"),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (confirmed != QMessageBox::Yes) return;
+    if (!self || !wm || confirmed != QMessageBox::Yes) return;
 
     UniValue params(UniValue::VARR);
     params.push_back(mode.toStdString());

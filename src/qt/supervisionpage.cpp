@@ -1137,20 +1137,25 @@ void SupervisionPage::onFreeze()
         return;
     }
 
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Warning);
-    box.setWindowTitle(tr("Freeze this holder?"));
-    box.setText(tr("Freeze %1 for this asset?").arg(target));
-    box.setInformativeText(
+    const QPointer<SupervisionPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QString asset_id = asset->id;
+    const QPointer<QMessageBox> box = new QMessageBox(this);
+    box->setIcon(QMessageBox::Warning);
+    box->setWindowTitle(tr("Freeze this holder?"));
+    box->setText(tr("Freeze %1 for this asset?").arg(target));
+    box->setInformativeText(
         tr("From the block after the one carrying the record, that script can no longer spend this asset. "
            "It can still be paid, and you never gain the power to spend its coins.\n\n"
            "You can lift this again by spending the record, from this wallet."));
-    box.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
-    if (QAbstractButton* okb = box.button(QMessageBox::Ok)) okb->setText(tr("Freeze it"));
-    box.setDefaultButton(QMessageBox::Cancel);
-    if (box.exec() != QMessageBox::Ok) return;
+    box->setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+    if (QAbstractButton* okb = box->button(QMessageBox::Ok)) okb->setText(tr("Freeze it"));
+    box->setDefaultButton(QMessageBox::Cancel);
+    const int ret = box->exec();
+    delete box;
+    if (!self || !wm || ret != QMessageBox::Ok) return;
 
-    const QString txid = sendRecord(QStringLiteral("freeze"), asset->id, UniValue(target.toStdString()),
+    const QString txid = sendRecord(QStringLiteral("freeze"), asset_id, UniValue(target.toStdString()),
                                     NullUniValue, m_freeze_private->isChecked());
     if (txid.isEmpty()) return;
     if (m_freeze_private->isChecked()) {
@@ -1179,22 +1184,28 @@ void SupervisionPage::onUnfreeze()
     const bool is_pause = (target == QLatin1String(PAUSE_TARGET_HEX));
     const int records = m_freezes->item(row, 1) ? m_freezes->item(row, 1)->text().toInt() : 1;
 
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Question);
-    box.setWindowTitle(is_pause ? tr("Lift the pause?") : tr("Lift this freeze?"));
-    box.setText(is_pause ? tr("Let every holding of this asset move again?")
-                         : tr("Let this script spend this asset again?"));
+    const QPointer<SupervisionPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QString asset_id = asset->id;
+    const auto record = found.value();
+    const QPointer<QMessageBox> box = new QMessageBox(this);
+    box->setIcon(QMessageBox::Question);
+    box->setWindowTitle(is_pause ? tr("Lift the pause?") : tr("Lift this freeze?"));
+    box->setText(is_pause ? tr("Let every holding of this asset move again?")
+                          : tr("Let this script spend this asset again?"));
     QString detail = tr("Lifting a freeze is spending the record that made it. It takes a transaction, and a fee.");
     if (records > 1) {
         detail += tr("\n\nTwo records name this target. The freeze lifts only when the last of them is spent, "
                      "so this will not release it on its own.");
     }
-    box.setInformativeText(detail);
-    box.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
-    box.setDefaultButton(QMessageBox::Cancel);
-    if (box.exec() != QMessageBox::Ok) return;
+    box->setInformativeText(detail);
+    box->setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+    box->setDefaultButton(QMessageBox::Cancel);
+    const int ret = box->exec();
+    delete box;
+    if (!self || !wm || ret != QMessageBox::Ok) return;
 
-    const QString txid = sendUnfreeze(asset->id, found.value());
+    const QString txid = sendUnfreeze(asset_id, record);
     if (txid.isEmpty()) return;
     setStatus(tr("Unfreeze broadcast as %1.").arg(txid), false);
     scheduleRefresh();
@@ -1216,37 +1227,48 @@ void SupervisionPage::onPause()
         }
         // Asked for in the safe direction too: lifting spends the record, and
         // pausing again costs another transaction and another fee.
-        QMessageBox lift(this);
-        lift.setIcon(QMessageBox::Question);
-        lift.setWindowTitle(tr("Lift the pause?"));
-        lift.setText(tr("Let every holding of this asset move again?"));
-        lift.setInformativeText(tr("Lifting a pause is spending the record that made it. It takes a "
-                                   "transaction, and a fee."));
-        lift.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
-        lift.setDefaultButton(QMessageBox::Cancel);
-        if (lift.exec() != QMessageBox::Ok) return;
-        const QString txid = sendUnfreeze(asset->id, found.value());
+        const QPointer<SupervisionPage> self(this);
+        const QPointer<WalletModel> wm(m_wallet_model);
+        const QString asset_id = asset->id;
+        const auto record = found.value();
+        const QPointer<QMessageBox> lift = new QMessageBox(this);
+        lift->setIcon(QMessageBox::Question);
+        lift->setWindowTitle(tr("Lift the pause?"));
+        lift->setText(tr("Let every holding of this asset move again?"));
+        lift->setInformativeText(tr("Lifting a pause is spending the record that made it. It takes a "
+                                    "transaction, and a fee."));
+        lift->setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+        lift->setDefaultButton(QMessageBox::Cancel);
+        const int lift_ret = lift->exec();
+        delete lift;
+        if (!self || !wm || lift_ret != QMessageBox::Ok) return;
+        const QString txid = sendUnfreeze(asset_id, record);
         if (txid.isEmpty()) return;
         setStatus(tr("The pause is being lifted, in %1.").arg(txid), false);
         scheduleRefresh();
         return;
     }
 
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Warning);
-    box.setWindowTitle(tr("Pause the whole asset?"));
-    box.setText(tr("Stop every single-owner holding of this asset at once?"));
-    box.setInformativeText(
+    const QPointer<SupervisionPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QString asset_id = asset->id;
+    const QPointer<QMessageBox> box = new QMessageBox(this);
+    box->setIcon(QMessageBox::Warning);
+    box->setWindowTitle(tr("Pause the whole asset?"));
+    box->setText(tr("Stop every single-owner holding of this asset at once?"));
+    box->setInformativeText(
         tr("Nobody holding this asset in an ordinary address will be able to spend it until you lift the "
            "pause, and none of them is named by the record. Shared scripts -- channels, swaps, covenants -- "
            "stay out of reach, so a long pause cannot swing a contract racing a deadline.\n\n"
            "Everyone can still be paid."));
-    box.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
-    if (QAbstractButton* okb = box.button(QMessageBox::Ok)) okb->setText(tr("Pause it"));
-    box.setDefaultButton(QMessageBox::Cancel);
-    if (box.exec() != QMessageBox::Ok) return;
+    box->setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+    if (QAbstractButton* okb = box->button(QMessageBox::Ok)) okb->setText(tr("Pause it"));
+    box->setDefaultButton(QMessageBox::Cancel);
+    const int ret = box->exec();
+    delete box;
+    if (!self || !wm || ret != QMessageBox::Ok) return;
 
-    const QString txid = sendRecord(QStringLiteral("pause"), asset->id, NullUniValue, NullUniValue,
+    const QString txid = sendRecord(QStringLiteral("pause"), asset_id, NullUniValue, NullUniValue,
                                     m_freeze_private->isChecked());
     if (txid.isEmpty()) return;
     setStatus(tr("Pause record sent as %1.").arg(txid), false);
@@ -1296,10 +1318,13 @@ void SupervisionPage::onRotate()
         return;
     }
 
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Warning);
-    box.setWindowTitle(tr("Replace this key?"));
-    box.setText(operational_role ? tr("Replace the operational key?") : tr("Replace the recovery key?"));
+    const QPointer<SupervisionPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    const QString asset_id = asset->id;
+    const QPointer<QMessageBox> box = new QMessageBox(this);
+    box->setIcon(QMessageBox::Warning);
+    box->setWindowTitle(tr("Replace this key?"));
+    box->setText(operational_role ? tr("Replace the operational key?") : tr("Replace the recovery key?"));
     QString detail = tr("From the moment this confirms, %1.\n\nThis record must be signed by the recovery "
                         "key. The operational key cannot rotate anything, not even itself.")
                          .arg(operational_role
@@ -1314,13 +1339,15 @@ void SupervisionPage::onRotate()
         detail += tr("\n\nThe new key is not one this wallet can sign with either. Make sure whoever holds "
                      "it can, because nothing can be undone afterwards without it.");
     }
-    box.setInformativeText(detail);
-    box.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
-    if (QAbstractButton* okb = box.button(QMessageBox::Ok)) okb->setText(tr("Replace it"));
-    box.setDefaultButton(QMessageBox::Cancel);
-    if (box.exec() != QMessageBox::Ok) return;
+    box->setInformativeText(detail);
+    box->setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+    if (QAbstractButton* okb = box->button(QMessageBox::Ok)) okb->setText(tr("Replace it"));
+    box->setDefaultButton(QMessageBox::Cancel);
+    const int ret = box->exec();
+    delete box;
+    if (!self || !wm || ret != QMessageBox::Ok) return;
 
-    const QString txid = sendRecord(kind, asset->id, UniValue(new_key.toStdString()),
+    const QString txid = sendRecord(kind, asset_id, UniValue(new_key.toStdString()),
                                     UniValue(old_key.toStdString()), /*submit_privately=*/false);
     if (txid.isEmpty()) return;
     setStatus(tr("Rotation broadcast as %1. The key the asset was issued with does not change; what changes "
