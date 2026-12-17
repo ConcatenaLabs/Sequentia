@@ -1944,8 +1944,7 @@ static RPCHelpMan musigpartialsign()
     // The signing gate (pos_signing_record.h): what this partial signature
     // is for, checked before it is made and synced before the answer leaves.
     PosSigningEntry entry;
-    int tip_height = -1;
-    uint256 tip_hash;
+    PosTipBindingSnapshot tip_snap;
     {
         const uint256 hash{msg};
         if (!request.params[5].isNull()) {
@@ -1955,6 +1954,7 @@ static RPCHelpMan musigpartialsign()
             LOCK(cs_main);
             const CBlockIndex* prev = chainman.m_blockman.LookupBlockIndex(block.hashPrevBlock);
             entry = PosSigningEntryFor(PosSignKind::PARTIAL, block, prev ? prev->nHeight + 1 : -1, {key.GetPubKey()});
+            tip_snap = PosSigningSnapshotTipAndEpoch(chainman);
         } else {
             entry.kind = (uint8_t)PosSignKind::PARTIAL;
             entry.block_hash = hash;
@@ -1969,13 +1969,10 @@ static RPCHelpMan musigpartialsign()
             } else if (const CBlockIndex* tip = chainman.ActiveChain().Tip()) {
                 entry.anchor_height = g_con_bitcoin_anchor ? tip->m_anchor_height : (uint32_t)tip->nHeight;
             }
-        }
-        if (const CBlockIndex* tip = chainman.ActiveChain().Tip()) {
-            tip_height = tip->nHeight;
-            tip_hash = tip->GetBlockHash();
+            tip_snap = PosSigningSnapshotTipAndEpoch(chainman);
         }
     }
-    PosSigningGate gate(std::move(entry), PosSigningSteadyMs(), tip_height, tip_hash);
+    PosSigningGate gate(std::move(entry), PosSigningSteadyMs(), tip_snap);
     if (!gate.Allowed()) throw JSONRPCError(RPC_MISC_ERROR, "not signing: " + gate.Check().why);
     auto partial = MuSigSessionPartialSign(session_id, key, pubkeys, pubnonces, msg, err);
     if (!partial) throw JSONRPCError(RPC_MISC_ERROR, err);
@@ -2437,11 +2434,13 @@ static RPCHelpMan submitposblock()
     // The signing gate (pos_signing_record.h): the leader's signature is
     // checked before it is made and recorded before the block leaves.
     int height = -1;
+    PosTipBindingSnapshot tip_snap;
     {
         LOCK(cs_main);
         if (const CBlockIndex* prev = chainman.m_blockman.LookupBlockIndex(block.hashPrevBlock)) height = prev->nHeight + 1;
+        tip_snap = PosSigningSnapshotTipAndEpoch(chainman);
     }
-    PosSigningGate gate(PosSigningEntryFor(PosSignKind::LEADER, block, height, {key.GetPubKey()}), PosSigningSteadyMs());
+    PosSigningGate gate(PosSigningEntryFor(PosSignKind::LEADER, block, height, {key.GetPubKey()}), PosSigningSteadyMs(), tip_snap);
     if (!gate.Allowed()) throw JSONRPCError(RPC_MISC_ERROR, "not signing: " + gate.Check().why);
     std::vector<unsigned char> leader_sig;
     if (!key.Sign(block.GetHash(), leader_sig)) {

@@ -662,6 +662,9 @@ void PosSigningNoteIndexAtStart(ChainstateManager& chainman)
     const CChain& active = chainman.ActiveChain();
     const CBlockIndex* tip = active.Tip();
     if (!tip) return;
+    // Establish the startup active tip's window reference and damaged-hold floor,
+    // pruning any obsolete persisted certificate records before scanning INDEX_AT_START.
+    PosSigningNoteStartupTip(tip->nHeight, tip->m_anchor_height);
     // The window the check keeps (POS_SIGNING_RECORD_WINDOW): below it a
     // block binds nothing, so nothing older is loaded.
     const uint64_t ref = g_con_bitcoin_anchor ? tip->m_anchor_height : (uint64_t)tip->nHeight;
@@ -5025,7 +5028,10 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
     // one was verified on arrival (PosVerifyCertificate). A block that never
     // connected is noted by the certificate message's route, not here.
     if (pindex->IsValid(BLOCK_VALID_SCRIPTS)) {
-        PosNoteVerifiedCertificate(pindex, chainman.ActiveChain().Contains(pindex) ? PosCertRoute::CONNECTED : PosCertRoute::UPGRADE);
+        PosNoteVerifiedCertificate(pindex, PosCertRoute::UPGRADE);
+        if (chainman.ActiveChain().Contains(pindex)) {
+            PosSigningNoteBindingChange();
+        }
     }
 
     // Serve the fuller certificate with the body from now on. Only a block
@@ -6291,7 +6297,9 @@ bool CChainState::DisconnectTip(BlockValidationState& state, DisconnectedBlockTr
 
     m_chain.SetTip(pindexDelete->pprev);
     if (this == &m_chainman.ActiveChainstate()) {
-        PosSigningNoteBindingChange();
+        const CBlockIndex* new_tip = pindexDelete->pprev;
+        PosSigningNoteTipDisconnected(new_tip ? new_tip->nHeight : -1,
+                                      new_tip ? new_tip->m_anchor_height : 0);
     }
 
     UpdateTip(pindexDelete->pprev);
@@ -6575,7 +6583,7 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         if (PosIndexCertifies(pindexNew)) {
             PosNoteVerifiedCertificate(pindexNew, PosCertRoute::CONNECTED);
         } else {
-            PosSigningNoteTipConnected(pindexNew->nHeight, pindexNew->GetBlockHash());
+            PosSigningNoteTipConnected(pindexNew->nHeight, pindexNew->GetBlockHash(), pindexNew->m_anchor_height);
         }
         if (pindexNew->nHeight > 0 && (pindexNew->nHeight % 128) == 0) {
             PosSigningPruneCertsWindow(pindexNew->nHeight, pindexNew->m_anchor_height);

@@ -312,6 +312,7 @@ public:
     }
     static constexpr size_t POS_MAX_CACHED_CERTS = 100;
     static constexpr size_t POS_MAX_CERTS_PER_HEIGHT = 16;
+    static constexpr int64_t POS_CERT_CONNECT_RETRY_MS = 5000;
 
     void RecordCertifiedForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
     void RememberRecentCertForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
@@ -539,6 +540,7 @@ private:
     // deadlock: the share-lock (Tier 2) is where the stronger guarantee
     // lands. State under m_gossip_mutex.
     std::set<uint256> m_seen_certs;                         //!< certificate dedup, by block hash AND certificate
+    std::map<uint256, int64_t> m_connect_attempted_certs;   //!< content id -> steady ms of last TryConnectCertified attempt
     std::map<uint256, CBlockHeader> m_certified;            //!< block hash -> certified header (the certificate)
     std::map<int, std::set<uint256>> m_certified_heights;   //!< height -> certified block hashes
     std::map<uint256, int> m_certified_height_of;           //!< hash -> height in m_certified_heights

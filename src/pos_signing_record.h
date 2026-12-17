@@ -90,6 +90,7 @@
 #include <vector>
 
 class CBlock;
+class ChainstateManager;
 
 /** What a signing record entry's signature was. */
 enum class PosSignKind : uint8_t {
@@ -233,14 +234,26 @@ static constexpr int64_t POS_CERT_HOLD_MS = 30000;
  *  Takes the record's lock; cs_main may be held. */
 void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute route);
 
-/** Note an effective chain-state binding change (tip disconnect or block revival).
- *  Takes only the record's lock; cs_main may be held. */
+/** Note an effective chain-state binding change (block revival or active-chain
+ *  certificate upgrade). Takes only the record's lock; cs_main may be held. */
 void PosSigningNoteBindingChange();
 
-/** Note that `hash` at `height` just connected to the active tip; bumps the
- *  binding epoch if `hash` was already held as certified. Takes only the
- *  record's lock; cs_main may be held. */
-void PosSigningNoteTipConnected(int height, const uint256& hash);
+/** Note that `hash` at `height` just connected to the active tip; updates the
+ *  active window reference, clears a damaged-certificate hold once past window,
+ *  and bumps the binding epoch if `hash` was already held as certified. Takes
+ *  only the record's lock; cs_main may be held. */
+void PosSigningNoteTipConnected(int height, const uint256& hash, std::optional<uint32_t> anchor_height = std::nullopt);
+
+/** Note that the active tip just disconnected down to `(new_tip_height,
+ *  new_tip_anchor_height)`; bumps the binding epoch and lowers the active
+ *  window reference so post-reorg pruning never drops in-window certificates.
+ *  Takes only the record's lock; cs_main may be held. */
+void PosSigningNoteTipDisconnected(int new_tip_height, uint32_t new_tip_anchor_height);
+
+/** Establish the startup active tip's window reference and damaged-hold floor,
+ *  pruning past-window persisted certificates before INDEX_AT_START scan.
+ *  Takes only the record's lock; cs_main may be held. */
+void PosSigningNoteStartupTip(int tip_height, uint32_t tip_anchor_height);
 
 /** Note that `hash` (and any held descendants) was invalidated via
  *  InvalidateBlock: drops its cached producer certificate pin immediately and
@@ -327,15 +340,29 @@ int64_t PosSigningSteadyMs();
 /** Unit tests only: override `PosSigningSteadyMs()`. */
 void PosSigningSetSteadyClockForTesting(std::function<int64_t()> clock);
 
+/** Coupled snapshot of the active tip and binding epoch sampled atomically
+ *  under cs_main -> record lock, ensuring bare-hash checks never pair a stale
+ *  higher tip height with a post-disconnect binding epoch. */
+struct PosTipBindingSnapshot {
+    int tip_height{-1};
+    uint256 tip_hash;
+    uint64_t binding_epoch{0};
+    bool has_epoch{false};
+};
+PosTipBindingSnapshot PosSigningSnapshotTipAndEpoch(const ChainstateManager& chainman);
+void PosSigningSnapshotTipAndEpoch(const ChainstateManager& chainman, int& tip_height, uint256& tip_hash, uint64_t& binding_epoch);
+
 /** The gate every signing path passes: it serialises check, signature and
  *  record across every path, so two callers cannot both pass the check for
  *  rivals. Construct it before making any signature; sign only if Allowed();
  *  then Record() before the signature leaves. For an entry whose block is not
- *  known (a bare hash, height -1), the caller passes the active tip. */
+ *  known (a bare hash, height -1), the caller passes the coupled active tip
+ *  snapshot (PosSigningSnapshotTipAndEpoch). */
 class PosSigningGate
 {
 public:
     PosSigningGate(PosSigningEntry entry, int64_t steady_ms = -1, int tip_height = -1, const uint256& tip_hash = uint256());
+    PosSigningGate(PosSigningEntry entry, int64_t steady_ms, const PosTipBindingSnapshot& tip_snapshot);
     ~PosSigningGate();
     PosSigningGate(const PosSigningGate&) = delete;
     PosSigningGate& operator=(const PosSigningGate&) = delete;
@@ -357,6 +384,7 @@ private:
  *  sent), for a caller that wants to know before it does costly work. The gate
  *  runs it again. `steady_ms < 0` reads `PosSigningSteadyMs()`. */
 PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms = -1, int tip_height = -1, const uint256& tip_hash = uint256());
+PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms, const PosTipBindingSnapshot& tip_snapshot);
 
 /** A block this node signed at `height`, other than `except`, that binds the
  *  signing of `to_sign` at the next height now: its anchor stands or is
@@ -499,6 +527,8 @@ void PosSigningFlushCertsForTesting();
 bool PosSigningIsCertPersistedForTesting(const uint256& hash);
 bool PosSigningCertsWriteFailedForTesting();
 uint64_t PosSigningCertsLastGoodLenForTesting();
+size_t PosSigningPendingCertQueueSizeForTesting();
+size_t PosSigningPendingHeightSeqSizeForTesting();
 void PosSigningSetCertSyncHookForTesting(std::function<bool(FILE*)> hook);
 void PosSigningSetBeforeRecordHookForTesting(std::function<void(const PosSigningEntry&)> hook);
 

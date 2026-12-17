@@ -8,10 +8,21 @@
 
 #include <chain.h>
 #include <fs.h>
+#include <key.h>
+#include <key_io.h>
 #include <random.h>
+#include <rpc/client.h>
+#include <rpc/request.h>
+#include <rpc/server.h>
 #include <test/util/setup_common.h>
+#include <univalue.h>
+#include <util/strencodings.h>
 #include <validation.h>
 #include <util/system.h>
+
+#ifndef WIN32
+#include <sys/stat.h>
+#endif
 
 #include <boost/test/unit_test.hpp>
 
@@ -86,6 +97,8 @@ void Fresh()
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.dat.new");
     fs::remove(gArgs.GetDataDirNet() / "poscerts.dat.tmp");
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold.new");
     std::string error;
     BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
 }
@@ -743,6 +756,7 @@ BOOST_AUTO_TEST_CASE(compaction_never_weakens_the_check)
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_CASE(a_signature_lost_to_a_certified_sibling_keeps_its_escape)
@@ -1554,6 +1568,7 @@ BOOST_AUTO_TEST_CASE(gate_record_detects_concurrent_rival_certificates_and_heigh
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_FIXTURE_TEST_CASE(gate_record_detects_binding_epoch_on_revival_connect_and_invalidation, TestingSetup)
@@ -1677,6 +1692,7 @@ BOOST_FIXTURE_TEST_CASE(gate_record_detects_binding_epoch_on_revival_connect_and
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_CASE(poscerts_routes_coalescing_drop_gate_corruption_recovery_and_window_pruning)
@@ -1804,12 +1820,19 @@ BOOST_AUTO_TEST_CASE(poscerts_routes_coalescing_drop_gate_corruption_recovery_an
         // Preceding 4 frames (0x41..0x44) preserved; corrupt 5th frame (0x45) dropped.
         for (int i = 0; i < 4; ++i) BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x41 + i)));
         BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x45)));
-        // Producer signing is conservatively held at the first asked height, then releases when passed.
+        // Producer signing is conservatively held at the asked height and <= floor;
+        // a higher height is allowed without dropping protection for <= floor until bound_ms elapses.
+        PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
         const PosSignCheck held_chk = PosSigningCheckNow(Anchored(PosSignKind::SHARE, 410, 0x60, 0xd0, 3010), 1000);
         BOOST_CHECK(!held_chk.ok);
         BOOST_CHECK(held_chk.why.find("poscerts.dat") != std::string::npos);
         BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 411, 0x61, 0xd1, 3011), 1000).ok);
+        BOOST_CHECK(PosSigningGetCertsDamagedHold().active);
+        BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 399, 0x60, 0xd0, 3004), 1000).ok);
+        BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 399, 0x60, 0xd0, 3004), 1000 + chold.bound_ms).ok);
+        PosSigningFlushCertsForTesting();
         BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+        PosSigningSetNetwork(nullptr, nullptr);
         if (!chold.copy.empty()) fs::remove(fs::PathFromString(chold.copy));
     }
 
@@ -1830,12 +1853,18 @@ BOOST_AUTO_TEST_CASE(poscerts_routes_coalescing_drop_gate_corruption_recovery_an
         BOOST_REQUIRE(chold.active);
         BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x41)));
         BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0x42)));
+        PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
         BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::PROPOSAL, 420, 0x62, 0xd2, 3020), 1000).ok);
-        // Arriving verified certificate at the held height ends the hold cleanly.
+        // Arriving verified certificate at the held height allows signing that block while
+        // keeping <= floor protected until bound_ms elapses with a peer.
         Certify(0x63, 420, 0xd3, 3020, PosCertRoute::CERTIFICATE);
         PosSigningFlushCertsForTesting();
         BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 420, 0x63, 0xd3, 3020), 1000).ok);
+        BOOST_CHECK(PosSigningGetCertsDamagedHold().active);
+        BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 399, 0x64, 0xd4, 3000), 1000 + chold.bound_ms).ok);
+        PosSigningFlushCertsForTesting();
         BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+        PosSigningSetNetwork(nullptr, nullptr);
         if (!chold.copy.empty()) fs::remove(fs::PathFromString(chold.copy));
     }
 
@@ -1926,6 +1955,7 @@ BOOST_AUTO_TEST_CASE(poscerts_routes_coalescing_drop_gate_corruption_recovery_an
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_CASE(cached_cert_pin_is_time_bounded_non_refreshing_and_drops_on_invalidation)
@@ -1970,6 +2000,7 @@ BOOST_AUTO_TEST_CASE(cached_cert_pin_is_time_bounded_non_refreshing_and_drops_on
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_FIXTURE_TEST_CASE(bare_hash_record_aborts_on_tip_disconnect_uncovering_certified_height, TestChain100Setup)
@@ -2017,6 +2048,7 @@ BOOST_FIXTURE_TEST_CASE(bare_hash_record_aborts_on_tip_disconnect_uncovering_cer
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_CASE(parent_moved_bumps_binding_epoch_against_inflight_gone_verdict)
@@ -2047,6 +2079,7 @@ BOOST_AUTO_TEST_CASE(parent_moved_bumps_binding_epoch_against_inflight_gone_verd
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_CASE(orphaned_poscerts_temp_file_recovers_intact_or_holds_when_corrupt)
@@ -2149,6 +2182,7 @@ BOOST_AUTO_TEST_CASE(orphaned_poscerts_temp_file_recovers_intact_or_holds_when_c
     fs::remove(CertsFile());
     fs::remove(tmp_new);
     fs::remove(tmp_alt);
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_CASE(poscerts_startup_size_cap_and_window_capacity_fail_closed)
@@ -2248,6 +2282,7 @@ BOOST_AUTO_TEST_CASE(poscerts_startup_size_cap_and_window_capacity_fail_closed)
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_CASE(stopped_cert_flusher_retains_signed_entries_and_fails_record_barrier)
@@ -2308,6 +2343,7 @@ BOOST_AUTO_TEST_CASE(stopped_cert_flusher_retains_signed_entries_and_fails_recor
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_FIXTURE_TEST_CASE(certs_damaged_hold_raises_floor_to_tip_and_refuses_below_floor_without_latching, TestingSetup)
@@ -2391,11 +2427,19 @@ BOOST_FIXTURE_TEST_CASE(certs_damaged_hold_raises_floor_to_tip_and_refuses_below
     // Querying height 1000 (< latched height 1001) while active is also refused.
     BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 1000, 0x72, 0xe2, 3100), 1000).ok);
 
-    // Runtime verified certificate at 1001 clears the hold cleanly.
+    // Runtime verified certificate at 1001 allows signing 0x73 at 1001 while keeping <= 1000
+    // protected until bound_ms elapses with a peer.
+    PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 1000, 0x72, 0xe2, 3100), 1000).ok);
     Certify(0x73, 1001, 0xe3, 3100, PosCertRoute::CERTIFICATE);
     PosSigningFlushCertsForTesting();
     BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 1001, 0x73, 0xe3, 3100), 1000).ok);
+    BOOST_CHECK(PosSigningGetCertsDamagedHold().active);
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 1000, 0x72, 0xe2, 3100), 1000).ok);
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 1000, 0x72, 0xe2, 3100), 1000 + chold.bound_ms).ok);
+    PosSigningFlushCertsForTesting();
     BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+    PosSigningSetNetwork(nullptr, nullptr);
 
     {
         LOCK(cs_main);
@@ -2407,6 +2451,595 @@ BOOST_FIXTURE_TEST_CASE(certs_damaged_hold_raises_floor_to_tip_and_refuses_below
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+}
+
+BOOST_FIXTURE_TEST_CASE(musigpartialsign_couples_tip_snapshot_to_binding_epoch_across_disconnect, TestChain100Setup)
+{
+    Fresh();
+    // Certified block at old_tip - 1 (height 99 while active tip is 100).
+    Certify(0x99, 99, 0xa9, 3000, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height()), 100);
+
+    if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+    CKey signer_key;
+    signer_key.MakeNewKey(true);
+    const std::string wif = EncodeSecret(signer_key);
+    const std::string pub_hex = HexStr(signer_key.GetPubKey());
+    const uint256 bare_msg = Hash32(0x9a);
+
+    JSONRPCRequest nonce_req;
+    nonce_req.context = &m_node;
+    nonce_req.strMethod = "musignonce";
+    nonce_req.params = RPCConvertValues("musignonce",
+                                        {"slot-snap-1", wif, "[\"" + pub_hex + "\"]", bare_msg.GetHex()});
+    const UniValue nonce_res = tableRPC.execute(nonce_req);
+    const std::string pubnonce_hex = find_value(nonce_res, "pubnonce").get_str();
+
+    // Hold g_gate_mutex so musigpartialsign samples tip_height = 100 under cs_main,
+    // then pauses right before entering PosSigningGate's RunCheck.
+    std::optional<PosSigningGate> blocker(std::in_place, Entry(PosSignKind::SHARE, 500, 0x01, 0), 1000);
+    std::atomic<bool> rpc_entered{false};
+    bool rpc_succeeded = false;
+    std::string rpc_err;
+
+    std::thread rpc_thread([&]() {
+        JSONRPCRequest sign_req;
+        sign_req.context = &m_node;
+        sign_req.strMethod = "musigpartialsign";
+        sign_req.params = RPCConvertValues(
+            "musigpartialsign",
+            {"slot-snap-1", wif, "[\"" + pub_hex + "\"]", "[\"" + pubnonce_hex + "\"]", bare_msg.GetHex()});
+        rpc_entered.store(true);
+        try {
+            (void)tableRPC.execute(sign_req);
+            rpc_succeeded = true;
+        } catch (const UniValue& obj_err) {
+            rpc_err = find_value(obj_err, "message").get_str();
+        } catch (const std::exception& ex) {
+            rpc_err = ex.what();
+        }
+    });
+
+    while (!rpc_entered.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    // DisconnectTip lowers active tip 100 -> 99 (uncovering certified height 99)
+    // and bumps g_binding_epoch BEFORE musigpartialsign enters RunCheck!
+    {
+        LOCK2(cs_main, m_node.mempool->cs);
+        BlockValidationState disc_state;
+        BOOST_REQUIRE(m_node.chainman->ActiveChainstate().DisconnectTip(disc_state, nullptr));
+        BOOST_REQUIRE_EQUAL(m_node.chainman->ActiveChain().Height(), 99);
+    }
+
+    blocker.reset();
+    rpc_thread.join();
+
+    // Stale tip snapshot (100) paired with bumped g_binding_epoch MUST be rejected,
+    // never bypassing certified height 99 and never recording bare_msg!
+    BOOST_CHECK(!rpc_succeeded);
+    BOOST_CHECK_EQUAL(EntriesFor(bare_msg), 0U);
+
+    // Direct PosSigningSnapshotTipAndEpoch + PosSigningGate check across another DisconnectTip (99 -> 98):
+    Certify(0x98, 98, 0xa8, 3000, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    const PosTipBindingSnapshot snap99 = PosSigningSnapshotTipAndEpoch(*m_node.chainman);
+    BOOST_CHECK_EQUAL(snap99.tip_height, 99);
+    BOOST_CHECK(snap99.has_epoch);
+    {
+        LOCK2(cs_main, m_node.mempool->cs);
+        BlockValidationState disc_state;
+        BOOST_REQUIRE(m_node.chainman->ActiveChainstate().DisconnectTip(disc_state, nullptr));
+        BOOST_REQUIRE_EQUAL(m_node.chainman->ActiveChain().Height(), 98);
+    }
+    {
+        const PosSigningEntry bare2 = Entry(PosSignKind::PARTIAL, -1, 0x9b, 0);
+        PosSigningGate stale_gate(bare2, 1000, snap99);
+        BOOST_CHECK(!stale_gate.Allowed());
+        BOOST_CHECK(stale_gate.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        BOOST_CHECK_EQUAL(EntriesFor(bare2.block_hash), 0U);
+    }
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+}
+
+BOOST_AUTO_TEST_CASE(live_cert_clearing_from_disk_bumps_binding_epoch_and_aborts_record)
+{
+    AnchoredChain anchored;
+    // Simulate -validateanchor=0 (no anchor watcher): JudgeHeld ignores off-active
+    // disk entries (signed_here && from_disk && certified) until seen live in this run.
+    PosSigningSetAnchorJudge([](const auto&) { return std::nullopt; });
+    std::string error;
+
+    for (PosCertRoute live_route : {PosCertRoute::CERTIFICATE, PosCertRoute::UPGRADE}) {
+        Fresh();
+        g_index[Hash32(0x81)] = PosIndexStanding::OFF_ACTIVE;
+        g_index[Hash32(0x82)] = PosIndexStanding::OFF_ACTIVE;
+
+        BOOST_REQUIRE(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 410, 0x81, 0xc1, 3100)));
+        Certify(0x81, 410, 0xc1, 3100, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+
+        // Reload so 0x81 is off-active with signed_here=true, certified=true, from_disk=true.
+        BOOST_REQUIRE(Reload(error));
+
+        const PosSigningEntry rival = Anchored(PosSignKind::SHARE, 410, 0x82, 0xc2, 3100);
+        PosSigningGate gate(rival, 1000);
+        BOOST_REQUIRE(gate.Allowed());
+
+        // Live CERTIFICATE or UPGRADE arrives for 0x81 before Record() commits,
+        // flipping from_disk true -> false (so 0x81 now binds for one round).
+        PosSigningSetBeforeRecordHookForTesting([&](const PosSigningEntry&) {
+            Certify(0x81, 410, 0xc1, 3100, live_route);
+        });
+
+        BOOST_CHECK(gate.Record() == PosSignRecordResult::RETRYABLE_CONFLICT);
+        PosSigningSetBeforeRecordHookForTesting(nullptr);
+        BOOST_CHECK_EQUAL(EntriesFor(rival.block_hash), 0U);
+        BOOST_CHECK(!PosSigningCheckNow(rival, 1000).ok);
+    }
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+}
+
+BOOST_AUTO_TEST_CASE(corrupt_poscerts_and_capacity_overflow_persist_holds_across_restarts)
+{
+    AnchoredChain anchored;
+    std::string error;
+
+    // 1. Corrupt poscerts.dat -> startup repairs valid prefix AND persists durable hold
+    // -> a SECOND restart before the hold resolves STILL holds signing conservatively!
+    {
+        Fresh();
+        Certify(0x41, 400, 0xc1, 3000, PosCertRoute::CERTIFICATE);
+        Certify(0x42, 401, 0xc2, 3001, PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+        PosSigningRecordResetForTesting();
+
+        {
+            FILE* cf = fsbridge::fopen(CertsFile(), "r+b");
+            BOOST_REQUIRE(cf != nullptr);
+            BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+            const int last_byte = fgetc(cf);
+            BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+            fputc(last_byte ^ 0x01, cf);
+            fclose(cf);
+        }
+
+        // First restart repairs poscerts.dat to frame 0 and activates damaged hold.
+        BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
+        const PosSigningDamagedHold hold1 = PosSigningGetCertsDamagedHold();
+        BOOST_REQUIRE(hold1.active);
+        BOOST_CHECK_EQUAL(hold1.floor, 400);
+
+        // Second restart (before recovery completes) MUST still restore the damaged hold!
+        BOOST_REQUIRE(Reload(error));
+        const PosSigningDamagedHold hold2 = PosSigningGetCertsDamagedHold();
+        BOOST_CHECK(hold2.active);
+        BOOST_CHECK_EQUAL(hold2.floor, 400);
+        BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 400, 0x50, 0xd0, 3000), 1000).ok);
+        BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 401, 0x51, 0xd1, 3001), 1000).ok);
+        if (!hold1.copy.empty()) fs::remove(fs::PathFromString(hold1.copy));
+        fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+    }
+
+    // 2. Runtime capacity overflow (4,097th in-window cert) persists durable capacity-loss
+    // hold so restarting STILL blocks producer signing fail-closed!
+    {
+        Fresh();
+        const auto hash_for_idx = [](uint32_t idx) {
+            uint256 h;
+            h.begin()[0] = (unsigned char)(idx & 0xff);
+            h.begin()[1] = (unsigned char)((idx >> 8) & 0xff);
+            h.begin()[2] = (unsigned char)((idx >> 16) & 0xff);
+            h.begin()[3] = 0xb7;
+            return h;
+        };
+        PosSigningPruneCertsWindow(/*tip_height=*/500, /*tip_anchor_height=*/5000);
+        for (uint32_t i = 0; i < POS_MAX_PERSISTED_CERTS; ++i) {
+            PosSigningNoteCertificate(PosCertifiedBlock{hash_for_idx(i), 500, uint256(), 5000, Hash32(0xc2)},
+                                      PosCertRoute::CERTIFICATE);
+        }
+        PosSigningFlushCertsForTesting();
+        BOOST_REQUIRE(!PosSigningCertsWriteFailedForTesting());
+
+        // 4,097th distinct in-window certificate overflows capacity.
+        PosSigningNoteCertificate(PosCertifiedBlock{hash_for_idx(9999), 501, uint256(), 5000, Hash32(0xc2)},
+                                  PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+        BOOST_REQUIRE(PosSigningCertsWriteFailedForTesting());
+
+        // Restarting MUST keep signing blocked fail-closed!
+        BOOST_REQUIRE(Reload(error));
+        BOOST_CHECK(PosSigningCertsWriteFailedForTesting());
+        const PosSignCheck chk = PosSigningCheckNow(Anchored(PosSignKind::SHARE, 501, 0x55, 0xd5, 5000), 1000);
+        BOOST_CHECK(!chk.ok);
+        BOOST_CHECK_EQUAL(chk.why, POS_SIGNING_RECORD_WRITE_ERROR);
+        fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+    }
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+}
+
+BOOST_FIXTURE_TEST_CASE(reorg_lowers_window_ref_and_startup_prunes_before_index_at_start, TestChain100Setup)
+{
+    std::string error;
+    const auto hash_for_idx = [](uint32_t idx, unsigned char tag) {
+        uint256 h;
+        h.begin()[0] = (unsigned char)(idx & 0xff);
+        h.begin()[1] = (unsigned char)((idx >> 8) & 0xff);
+        h.begin()[2] = (unsigned char)((idx >> 16) & 0xff);
+        h.begin()[3] = tag;
+        return h;
+    };
+
+    // 1. After DisconnectTip lowers active tip height 150 -> 149 (non-anchored regtest
+    // window = 144 blocks), capacity pruning MUST use the new lower window ref (149),
+    // never deleting an in-window cert at height 5 (149 <= 5 + 144)!
+    {
+        for (int i = 0; i < 50; ++i) {
+            CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        }
+        Fresh();
+        CBlockIndex* tip150 = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+        BOOST_REQUIRE(tip150 && tip150->pprev && tip150->nHeight == 150);
+
+        const uint256 still_in_window = hash_for_idx(0, 0xd1);
+        PosSigningNoteCertificate(PosCertifiedBlock{still_in_window, 5, uint256(), 0, uint256()},
+                                  PosCertRoute::CERTIFICATE);
+        // Connect at height 150 raises window ref to 150.
+        PosSigningNoteCertificate(
+            PosCertifiedBlock{tip150->GetBlockHash(), 150, tip150->pprev->GetBlockHash(), 0, uint256()},
+            PosCertRoute::CONNECTED);
+
+        // Roll back active tip 150 -> 149, where height 5 IS in window (149 <= 5 + 144)!
+        {
+            LOCK2(cs_main, m_node.mempool->cs);
+            BlockValidationState disc_state;
+            BOOST_REQUIRE(m_node.chainman->ActiveChainstate().DisconnectTip(disc_state, nullptr));
+            BOOST_REQUIRE_EQUAL(m_node.chainman->ActiveChain().Height(), 149);
+        }
+
+        // Fill remaining slots up to 4,096 at height 149, then insert 4,097th at height 149.
+        for (uint32_t i = 2; i < POS_MAX_PERSISTED_CERTS; ++i) {
+            PosSigningNoteCertificate(PosCertifiedBlock{hash_for_idx(i, 0xd1), 149, uint256(), 0, uint256()},
+                                      PosCertRoute::CERTIFICATE);
+        }
+        PosSigningFlushCertsForTesting();
+        BOOST_REQUIRE(PosSigningIsCertPersistedForTesting(still_in_window));
+
+        PosSigningNoteCertificate(PosCertifiedBlock{hash_for_idx(9999, 0xd1), 149, uint256(), 0, uint256()},
+                                  PosCertRoute::CERTIFICATE);
+        PosSigningFlushCertsForTesting();
+
+        // still_in_window (height 5) MUST remain persisted and capacity MUST fail closed!
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(still_in_window));
+        BOOST_CHECK(PosSigningCertsWriteFailedForTesting());
+        fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+    }
+
+    // 2. Startup with a full 4,096-record poscerts.dat containing obsolete old-window
+    // entries prunes them FIRST in PosSigningNoteIndexAtStart before admitting new
+    // INDEX_AT_START certs without tripping a false fatal capacity error!
+    {
+        AnchoredChain anchored;
+        const bool saved_pos = g_con_pos;
+        g_con_pos = true;
+        Fresh();
+        for (uint32_t i = 0; i < 64; ++i) {
+            PosSigningNoteCertificate(PosCertifiedBlock{hash_for_idx(i, 0xd2), 10, uint256(), 1000, Hash32(0xc4)},
+                                      PosCertRoute::CERTIFICATE);
+        }
+        for (uint32_t i = 64; i < POS_MAX_PERSISTED_CERTS; ++i) {
+            PosSigningNoteCertificate(PosCertifiedBlock{hash_for_idx(i, 0xd2), 99, uint256(), 5000, Hash32(0xc5)},
+                                      PosCertRoute::CERTIFICATE);
+        }
+        PosSigningFlushCertsForTesting();
+
+        // Reload so g_last_window_ref starts empty while 4,096 records sit in g_cert_records.
+        BOOST_REQUIRE(Reload(error));
+        BOOST_REQUIRE(!PosSigningCertsWriteFailedForTesting());
+
+        CBlockIndex* tip = nullptr;
+        uint32_t saved_anchor = 0;
+        uint256 saved_ahash;
+        uint16_t saved_sigs = 0;
+        int saved_quorum = 0;
+        bool saved_cert = false;
+        bool saved_cert_known = false;
+        {
+            LOCK(cs_main);
+            tip = m_node.chainman->ActiveChain().Tip();
+            BOOST_REQUIRE(tip != nullptr);
+            saved_anchor = tip->m_anchor_height;
+            saved_ahash = tip->m_anchor_hash;
+            saved_sigs = tip->m_pos_countersigs;
+            saved_quorum = tip->pprev->m_pos_child_quorum;
+            saved_cert = tip->m_pos_certified;
+            saved_cert_known = tip->m_pos_cert_known;
+
+            tip->m_anchor_height = 5000;
+            tip->m_anchor_hash = Hash32(0xc5);
+            tip->m_pos_countersigs = 4;
+            tip->pprev->m_pos_child_quorum = 4;
+            tip->m_pos_certified = true;
+            tip->m_pos_cert_known = true;
+
+            PosSigningNoteIndexAtStart(*m_node.chainman);
+        }
+        PosSigningFlushCertsForTesting();
+
+        BOOST_CHECK(!PosSigningCertsWriteFailedForTesting());
+        BOOST_CHECK(PosSigningIsCertPersistedForTesting(tip->GetBlockHash()));
+        BOOST_CHECK(!PosSigningIsCertPersistedForTesting(hash_for_idx(0, 0xd2)));
+
+        {
+            LOCK(cs_main);
+            tip->m_anchor_height = saved_anchor;
+            tip->m_anchor_hash = saved_ahash;
+            tip->m_pos_countersigs = saved_sigs;
+            tip->pprev->m_pos_child_quorum = saved_quorum;
+            tip->m_pos_certified = saved_cert;
+            tip->m_pos_cert_known = saved_cert_known;
+        }
+        g_con_pos = saved_pos;
+    }
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+}
+
+BOOST_AUTO_TEST_CASE(prolonged_write_failure_coalesces_pending_queue_within_cap)
+{
+    AnchoredChain anchored;
+    Fresh();
+
+    std::atomic<bool> fail_io{true};
+    PosSigningSetCertSyncHookForTesting([&](FILE*) {
+        return !fail_io.load();
+    });
+
+    const auto hash_for_idx = [](uint32_t idx) {
+        uint256 h;
+        h.begin()[0] = (unsigned char)(idx & 0xff);
+        h.begin()[1] = (unsigned char)((idx >> 8) & 0xff);
+        h.begin()[2] = (unsigned char)((idx >> 16) & 0xff);
+        h.begin()[3] = 0xe9;
+        return h;
+    };
+
+    // Enqueue 12,000 certificates across advancing windows while disk sync fails continuously.
+    uint32_t next_id = 1;
+    uint32_t last_anchor = 1000;
+    int last_height = 100;
+    for (int batch = 0; batch < 12; ++batch) {
+        last_anchor = 1000 + (uint32_t)(batch * 200);
+        last_height = 100 + batch * 1000;
+        PosSigningPruneCertsWindow(last_height, last_anchor);
+        for (int j = 0; j < 1000; ++j) {
+            const int h = last_height + j;
+            PosSigningNoteCertificate(PosCertifiedBlock{hash_for_idx(next_id++), h, uint256(), last_anchor, Hash32(0xc9)},
+                                      PosCertRoute::CERTIFICATE);
+        }
+        BOOST_CHECK_LE(PosSigningPendingCertQueueSizeForTesting(), POS_MAX_PERSISTED_CERTS);
+        BOOST_CHECK_LE(PosSigningPendingHeightSeqSizeForTesting(), POS_MAX_PERSISTED_CERTS);
+    }
+
+    PosSigningFlushCertsForTesting();
+    BOOST_CHECK(PosSigningCertsWriteFailedForTesting());
+    BOOST_CHECK_LE(PosSigningPendingCertQueueSizeForTesting(), POS_MAX_PERSISTED_CERTS);
+    BOOST_CHECK_LE(PosSigningPendingHeightSeqSizeForTesting(), POS_MAX_PERSISTED_CERTS);
+
+    // Recover storage: rewrite commits the in-window set and durability barriers succeed accurately.
+    fail_io.store(false);
+    PosSigningSetCertSyncHookForTesting(nullptr);
+    PosSigningFlushCertsForTesting();
+    BOOST_CHECK(!PosSigningCertsWriteFailedForTesting());
+    BOOST_CHECK_EQUAL(PosSigningPendingCertQueueSizeForTesting(), 0U);
+    BOOST_CHECK_EQUAL(PosSigningPendingHeightSeqSizeForTesting(), 0U);
+    BOOST_CHECK(PosSigningIsCertPersistedForTesting(hash_for_idx(next_id - 1)));
+    BOOST_CHECK(!PosSigningIsCertPersistedForTesting(hash_for_idx(1)));
+
+    // Rival at last_height + 999 is refused by the persisted certificate; signing at last_height + 1000 succeeds.
+    {
+        PosSigningGate gate(Anchored(PosSignKind::SHARE, last_height + 999, 0x77, 0xc9, last_anchor), 1000);
+        BOOST_CHECK(!gate.Allowed());
+    }
+    {
+        PosSigningGate ok_gate(Anchored(PosSignKind::SHARE, last_height + 1000, 0x78, 0xc9, last_anchor), 1000);
+        BOOST_REQUIRE(ok_gate.Allowed());
+        BOOST_CHECK(ok_gate.Record() == PosSignRecordResult::OK);
+    }
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+}
+
+BOOST_AUTO_TEST_CASE(recoverable_startup_rewrite_failure_schedules_background_retry)
+{
+#ifndef WIN32
+    if (geteuid() == 0) return;
+    AnchoredChain anchored;
+    std::string error;
+
+    Fresh();
+    Certify(0x41, 401, 0xc1, 3001, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    PosSigningRecordResetForTesting();
+
+    // Append an exact duplicate of poscerts.dat's frame so startup triggers compaction RewriteFileIo.
+    {
+        FILE* rf = fsbridge::fopen(CertsFile(), "rb");
+        BOOST_REQUIRE(rf != nullptr);
+        std::vector<unsigned char> frame_bytes(fs::file_size(CertsFile()));
+        BOOST_REQUIRE_EQUAL(fread(frame_bytes.data(), 1, frame_bytes.size(), rf), frame_bytes.size());
+        fclose(rf);
+
+        FILE* af = fsbridge::fopen(CertsFile(), "ab");
+        BOOST_REQUIRE(af != nullptr);
+        BOOST_REQUIRE_EQUAL(fwrite(frame_bytes.data(), 1, frame_bytes.size(), af), frame_bytes.size());
+        fclose(af);
+    }
+
+    // Make datadir temporarily read-only so startup compaction RewriteFileIo fails transiently.
+    const fs::path datadir = gArgs.GetDataDirNet();
+    BOOST_REQUIRE_EQUAL(::chmod(fs::PathToString(datadir).c_str(), 0500), 0);
+    const bool loaded = PosSigningRecordLoad(GENESIS, error);
+    BOOST_REQUIRE_EQUAL(::chmod(fs::PathToString(datadir).c_str(), 0700), 0);
+    BOOST_REQUIRE(loaded);
+    BOOST_REQUIRE(PosSigningCertsWriteFailedForTesting());
+
+    // Once storage permissions recover, pos-cert-io MUST have g_cert_rewrite_needed scheduled,
+    // complete the rewrite, and clear g_certs_write_failed!
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    PosSigningFlushCertsForTesting();
+    BOOST_CHECK(!PosSigningCertsWriteFailedForTesting());
+    BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x41)));
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 402, 0x42, 0xc2, 3002), 1000).ok);
+
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
+#endif
+}
+
+BOOST_FIXTURE_TEST_CASE(certs_damaged_hold_ignores_offchain_tall_index_and_keeps_below_floor_protection, TestingSetup)
+{
+    const bool saved_pos = g_con_pos;
+    g_con_pos = true;
+    AnchoredChain anchored;
+    std::string error;
+
+    int64_t steady_now = 1000;
+    PosSigningSetSteadyClockForTesting([&]() { return steady_now; });
+    PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
+
+    // Persist frame 0 at height 100 and corrupt frame 1.
+    Fresh();
+    Certify(0x41, 100, 0xc1, 3000, PosCertRoute::CERTIFICATE);
+    Certify(0x42, 101, 0xc2, 3001, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    PosSigningRecordResetForTesting();
+
+    {
+        FILE* cf = fsbridge::fopen(CertsFile(), "r+b");
+        BOOST_REQUIRE(cf != nullptr);
+        BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+        const int last_byte = fgetc(cf);
+        BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+        fputc(last_byte ^ 0x01, cf);
+        fclose(cf);
+    }
+
+    BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
+    const std::string hold_copy = PosSigningGetCertsDamagedHold().copy;
+
+    // Build active chain up to height 200 AND an off-chain certified side branch up to height 250!
+    ChainstateManager& chainman = *m_node.chainman;
+    std::vector<std::unique_ptr<CBlockIndex>> made;
+    std::vector<uint256> hashes;
+    CBlockIndex* old_tip = nullptr;
+    {
+        LOCK(cs_main);
+        old_tip = chainman.ActiveChain().Tip();
+        CBlockIndex* prev = old_tip;
+        for (int h = prev->nHeight + 1; h <= 200; ++h) {
+            made.push_back(std::make_unique<CBlockIndex>());
+            CBlockIndex* p = made.back().get();
+            p->pprev = prev;
+            p->nHeight = h;
+            p->nChainWork = (prev ? prev->nChainWork : arith_uint256{0}) + 1;
+            p->m_anchor_height = 3100;
+            p->m_anchor_hash = Hash32(0xc0);
+            p->nStatus = BLOCK_VALID_TREE;
+            const auto it = chainman.m_blockman.m_block_index.emplace(GetRandHash(), p).first;
+            p->phashBlock = &it->first;
+            p->BuildSkip();
+            hashes.push_back(it->first);
+            prev = p;
+        }
+        chainman.ActiveChain().SetTip(prev);
+
+        // Off-chain side branch taller than active tip (uncertified 200..249, certified leaf at height 250).
+        CBlockIndex* side_prev = prev->pprev;
+        for (int h = 200; h <= 250; ++h) {
+            made.push_back(std::make_unique<CBlockIndex>());
+            CBlockIndex* s = made.back().get();
+            s->pprev = side_prev;
+            s->nHeight = h;
+            s->nChainWork = (side_prev ? side_prev->nChainWork : arith_uint256{0}) + 1;
+            s->m_anchor_height = 3100;
+            s->m_anchor_hash = Hash32(0xc0);
+            s->nStatus = (h == 250) ? BLOCK_VALID_SCRIPTS : BLOCK_VALID_TREE;
+            if (h == 250) {
+                s->m_pos_countersigs = 4;
+                if (side_prev) side_prev->m_pos_child_quorum = 4;
+                s->m_pos_certified = true;
+                s->m_pos_cert_known = true;
+            }
+            const auto it = chainman.m_blockman.m_block_index.emplace(GetRandHash(), s).first;
+            s->phashBlock = &it->first;
+            s->BuildSkip();
+            hashes.push_back(it->first);
+            side_prev = s;
+        }
+
+        PosSigningNoteIndexAtStart(chainman);
+    }
+
+    // 1. Off-chain INDEX_AT_START cert at height 250 MUST NOT raise floor above active tip 200,
+    // and checking at active_tip + 1 (201) with a connected peer MUST start bound_start_ms!
+    PosSigningDamagedHold chold = PosSigningGetCertsDamagedHold();
+    BOOST_CHECK(chold.active);
+    BOOST_CHECK_EQUAL(chold.floor, 200);
+
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 201, 0x71, 0xe1, 3100), steady_now).ok);
+    chold = PosSigningGetCertsDamagedHold();
+    BOOST_CHECK(chold.active);
+    BOOST_CHECK_EQUAL(chold.bound_start_ms, steady_now);
+
+    // 2. Requesting at floor + 2 (202) MUST NOT clear the hold for lost suffix heights <= floor (<= 200)!
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 202, 0x72, 0xe2, 3100), steady_now).ok);
+    BOOST_CHECK(PosSigningGetCertsDamagedHold().active);
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 200, 0x73, 0xe3, 3100), steady_now).ok);
+    BOOST_CHECK(!PosSigningCheckNow(Anchored(PosSignKind::SHARE, 150, 0x74, 0xe4, 3100), steady_now).ok);
+
+    // Once bound_ms elapses with a peer, the hold expires cleanly and removes durable marker.
+    steady_now += chold.bound_ms;
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::SHARE, 200, 0x73, 0xe3, 3100), steady_now).ok);
+    BOOST_CHECK(!PosSigningGetCertsDamagedHold().active);
+
+    {
+        LOCK(cs_main);
+        chainman.ActiveChain().SetTip(old_tip);
+        for (const uint256& h : hashes) chainman.m_blockman.m_block_index.erase(h);
+    }
+    if (!hold_copy.empty()) fs::remove(fs::PathFromString(hold_copy));
+    PosSigningSetSteadyClockForTesting(nullptr);
+    PosSigningSetNetwork(nullptr, nullptr);
+    g_con_pos = saved_pos;
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

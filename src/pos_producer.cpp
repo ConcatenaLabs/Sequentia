@@ -889,6 +889,8 @@ void PosProducer::ThreadLoop()
     }
 }
 
+static uint256 PosGossipContentId(const CBlockHeader& header);
+
 int64_t PosProducer::Step()
 {
     // Note: we deliberately do NOT gate on IsInitialBlockDownload(). A fresh
@@ -997,33 +999,50 @@ int64_t PosProducer::Step()
     // deliberately withheld body degrades into a bounded pause, not a
     // deadlock (the share-lock is where the stronger guarantee lands).
     {
+        const CBlockIndex* current_tip = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Tip());
+        if (!current_tip) return POS_PRODUCER_POLL_MS;
+        const int current_tip_height = current_tip->nHeight;
         bool has_certified = false;
         {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
-            // Prune certificates for heights the chain has passed.
-            while (!m_certified_heights.empty() && m_certified_heights.begin()->first <= tip->nHeight) {
+            // Prune certificates strictly below current_tip_height - 1 (preserving tip
+            // and tip - 1 across concurrent 1-block disconnects) and drop evicted
+            // content IDs from m_seen_certs so peer replays can re-admit them.
+            while (!m_certified_heights.empty() && m_certified_heights.begin()->first < current_tip_height - 1) {
                 for (const uint256& h : m_certified_heights.begin()->second) {
-                    m_certified.erase(h);
+                    const auto cert_it = m_certified.find(h);
+                    if (cert_it != m_certified.end()) {
+                        const uint256 cid = PosGossipContentId(cert_it->second);
+                        m_seen_certs.erase(cid);
+                        m_connect_attempted_certs.erase(cid);
+                        m_certified.erase(cert_it);
+                    }
                     m_certified_height_of.erase(h);
                 }
                 m_certified_heights.erase(m_certified_heights.begin());
             }
-            has_certified = m_certified_heights.count(tip->nHeight + 1) > 0;
+            for (auto it = m_certified_heights.upper_bound(current_tip_height); it != m_certified_heights.end(); ++it) {
+                if (!it->second.empty()) {
+                    has_certified = true;
+                    break;
+                }
+            }
         }
         if (has_certified && TryConnectCertified()) return 100; // connected; re-evaluate at the new tip
-        if (PosSigningCachedCertPinAt(tip->nHeight + 1, PosSigningSteadyMs())) {
+        if (PosSigningCachedCertPinAt(current_tip_height + 1, PosSigningSteadyMs())) {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
-            if (m_cert_hold_height != tip->nHeight + 1) {
-                m_cert_hold_height = tip->nHeight + 1;
+            if (m_cert_hold_height != current_tip_height + 1) {
+                m_cert_hold_height = current_tip_height + 1;
                 m_cert_hold_logged = false;
             }
             if (!m_cert_hold_logged) {
                 m_cert_hold_logged = true;
                 LogPrintf("PoS producer: holding production at height %d: a quorum certificate is known; awaiting the block body\n",
-                          tip->nHeight + 1);
+                          current_tip_height + 1);
             }
             return 500;
         }
+        if (current_tip != tip) return 50; // tip moved since Step() began; re-evaluate freshly
     }
 
     const uint256 seed = PosSeedForChild(tip);
@@ -1650,8 +1669,6 @@ static int64_t GossipStampFloor(const Consensus::Params& cparams, const CBlockIn
     }
     return floor;
 }
-
-static uint256 PosGossipContentId(const CBlockHeader& header);
 
 bool PosProducer::ProposeGossip(const CKey& leader_key)
 {
@@ -3173,44 +3190,99 @@ bool PosProducer::TryConnectCertified()
     // A committee member that share-signed the proposal (or collected it as a
     // round candidate) already validated and holds the FULL block body; the
     // certificate was the only missing piece. Attach it and connect.
-    uint256 hash;
-    CBlockHeader header;
-    std::shared_ptr<const CBlock> body;
+    uint256 tip_before;
+    int active_tip_height = -1;
     {
-        std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        for (const auto& [h, hdr] : m_certified) {
-            for (const auto& [leader, cand] : m_candidates) {
-                if (cand.block->GetHash() == h) {
-                    hash = h;
-                    header = hdr;
-                    body = cand.block;
-                    break;
-                }
-            }
-            if (body) break;
+        LOCK(cs_main);
+        if (const CBlockIndex* tip = m_chainman.ActiveChain().Tip()) {
+            tip_before = tip->GetBlockHash();
+            active_tip_height = tip->nHeight;
+        } else {
+            return false;
         }
     }
-    if (!body) return false;
-    auto full = std::make_shared<CBlock>(*body);
-    full->proof.solution = header.proof.solution;
+
+    struct ReadyCertifiedCandidate {
+        uint256 hash;
+        uint256 content_id;
+        CBlockHeader header;
+        std::shared_ptr<const CBlock> body;
+        bool previously_attempted{false};
+    };
+
+    const int64_t now_steady_ms = PosSigningSteadyMs();
+    std::vector<ReadyCertifiedCandidate> ready;
     {
-        PosP2PBlockSenderScope sender_scope(ChainstateManager::PosRivalPeerTracker::PRODUCER_GOSSIP_SOURCE);
-        if (m_chainman.ProcessNewBlock(m_chainparams, full, /*force_processing=*/true, nullptr)) {
-            bool stored_have_data = false;
-            {
-                LOCK(cs_main);
-                const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);
-                stored_have_data = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
-            }
-            if (stored_have_data) {
-                std::lock_guard<std::mutex> lock(m_gossip_mutex);
-                if (auto f = m_fetches.find(hash); f != m_fetches.end()) {
-                    f->second.done = true;
-                    f->second.pending.reset();
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        for (auto hit = m_certified_heights.upper_bound(active_tip_height); hit != m_certified_heights.end(); ++hit) {
+            for (const uint256& h : hit->second) {
+                const auto cit = m_certified.find(h);
+                if (cit == m_certified.end()) continue;
+                const CBlockHeader& hdr = cit->second;
+                const uint256 cid = PosGossipContentId(hdr);
+                const auto ait = m_connect_attempted_certs.find(cid);
+                if (ait != m_connect_attempted_certs.end() &&
+                    now_steady_ms - ait->second < POS_CERT_CONNECT_RETRY_MS) {
+                    continue;
                 }
+                std::shared_ptr<const CBlock> body;
+                for (const auto& [leader, cand] : m_candidates) {
+                    (void)leader;
+                    if (cand.block && cand.block->GetHash() == h) {
+                        body = cand.block;
+                        break;
+                    }
+                }
+                if (!body && m_backed_block && m_backed_block->GetHash() == h) {
+                    body = m_backed_block;
+                }
+                if (!body) continue;
+                ready.push_back(ReadyCertifiedCandidate{h, cid, hdr, std::move(body), ait != m_connect_attempted_certs.end()});
             }
+        }
+    }
+    if (ready.empty()) return false;
+
+    // Try fresh unattempted certified candidates before cooldown-expired retries.
+    std::stable_sort(ready.begin(), ready.end(), [](const ReadyCertifiedCandidate& a, const ReadyCertifiedCandidate& b) {
+        return !a.previously_attempted && b.previously_attempted;
+    });
+
+    for (const ReadyCertifiedCandidate& item : ready) {
+        {
+            std::lock_guard<std::mutex> lock(m_gossip_mutex);
+            if (m_connect_attempted_certs.size() >= 2 * POS_MAX_CACHED_CERTS &&
+                !m_connect_attempted_certs.count(item.content_id)) {
+                m_connect_attempted_certs.clear();
+            }
+            m_connect_attempted_certs[item.content_id] = PosSigningSteadyMs();
+        }
+        auto full = std::make_shared<CBlock>(*item.body);
+        full->proof.solution = item.header.proof.solution;
+        bool accepted = false;
+        {
+            PosP2PBlockSenderScope sender_scope(ChainstateManager::PosRivalPeerTracker::PRODUCER_GOSSIP_SOURCE);
+            accepted = m_chainman.ProcessNewBlock(m_chainparams, full, /*force_processing=*/true, nullptr);
+        }
+        bool stored_have_data = false;
+        bool tip_advanced = false;
+        {
+            LOCK(cs_main);
+            const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(item.hash);
+            stored_have_data = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
+            const CBlockIndex* tip_now = m_chainman.ActiveChain().Tip();
+            tip_advanced = tip_now && tip_now->GetBlockHash() != tip_before;
+        }
+        if (accepted && stored_have_data) {
+            std::lock_guard<std::mutex> lock(m_gossip_mutex);
+            if (auto f = m_fetches.find(item.hash); f != m_fetches.end()) {
+                f->second.done = true;
+                f->second.pending.reset();
+            }
+        }
+        if (tip_advanced) {
             LogPrintf("PoS gossip: adopted certified block %s at height %d from certificate gossip\n",
-                      hash.GetHex(), (int)full->block_height);
+                      item.hash.GetHex(), (int)full->block_height);
             return true;
         }
     }
@@ -3332,7 +3404,8 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
                             std::map<int, std::set<uint256>>& heights,
                             std::map<uint256, int>& height_of,
                             const uint256& hash, int height, const CBlockHeader& header,
-                            int active_tip_height)
+                            int active_tip_height,
+                            const std::function<void(const CBlockHeader&)>& on_evict = nullptr)
 {
     const auto existing = height_of.find(hash);
     if (existing != height_of.end()) {
@@ -3348,6 +3421,10 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
             }
             existing->second = height;
             heights[height].insert(hash);
+        }
+        const auto cit = certs.find(hash);
+        if (on_evict && cit != certs.end() && PosGossipContentId(cit->second) != PosGossipContentId(header)) {
+            on_evict(cit->second);
         }
         certs[hash] = header;
         return;
@@ -3368,7 +3445,11 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
         }
         auto lowest = heights.begin();
         for (const uint256& h : lowest->second) {
-            certs.erase(h);
+            const auto cit = certs.find(h);
+            if (cit != certs.end()) {
+                if (on_evict) on_evict(cit->second);
+                certs.erase(cit);
+            }
             height_of.erase(h);
         }
         heights.erase(lowest);
@@ -3388,7 +3469,11 @@ void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
                 return;
             }
             auto victim_it = std::prev(highest->second.end());
-            certs.erase(*victim_it);
+            const auto cit = certs.find(*victim_it);
+            if (cit != certs.end()) {
+                if (on_evict) on_evict(cit->second);
+                certs.erase(cit);
+            }
             height_of.erase(*victim_it);
             highest->second.erase(victim_it);
             if (highest->second.empty()) {
@@ -3456,7 +3541,12 @@ void PosProducer::RememberRecentCertLocked(const uint256& hash, int height, cons
 void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height)
 {
     InsertBoundedCertCache(m_certified, m_certified_heights, m_certified_height_of,
-                           hash, height, header, active_tip_height);
+                           hash, height, header, active_tip_height,
+                           [this](const CBlockHeader& evicted) {
+                               const uint256 cid = PosGossipContentId(evicted);
+                               m_seen_certs.erase(cid);
+                               m_connect_attempted_certs.erase(cid);
+                           });
     RememberRecentCertLocked(hash, height, header, active_tip_height);
 }
 
@@ -3489,7 +3579,7 @@ PosGossipAction PosProducer::OnCertificate(const CBlockHeader& header)
     const int active_tip_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        RecordCertifiedLocked(hash, height, header, active_tip_height);
+        RecordCertifiedLocked(hash, height, header, std::max(0, active_tip_height - 1));
     }
     LogPrintf("PoS gossip: certificate received for block %s at height %d (%d members)\n",
               hash.GetHex(), height, signer_count);
