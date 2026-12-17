@@ -329,6 +329,12 @@ public:
 
     void RecordCertifiedForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
     void RememberRecentCertForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
+    bool SubmitAssembledForTesting(const std::shared_ptr<CBlock>& final_block,
+                                   int height,
+                                   int round_index,
+                                   size_t members_n,
+                                   int signer_units,
+                                   bool carries_quorum);
     bool CheckCertCacheConsistencyForTesting();
     bool HasCertifiedForTesting(const uint256& hash)
     {

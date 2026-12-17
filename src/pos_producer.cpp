@@ -1976,26 +1976,55 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
         LogPrintf("PoS gossip: certified block %s at height %d (round %d, %d committee member(s))\n",
                   final_hash.GetHex(), height, round_index, (int)members_n);
         int active_tip_height = -1;
-        bool verified_quorum = carries_quorum;
-        {
-            LOCK(cs_main);
-            active_tip_height = m_chainman.ActiveChain().Height();
-            if (const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(final_hash)) {
-                if (pindex->m_pos_cert_known) {
-                    verified_quorum = pindex->m_pos_certified;
+        bool verified_quorum = false;
+        const CBlockHeader submitted_hdr = final_block->GetBlockHeader();
+        int actual_signers = 0;
+        if (carries_quorum) {
+            bool header_ok = false;
+            if (g_pos_bls && g_pos_committee_size > 1) {
+                header_ok = ParsePosCertHeader(submitted_hdr, m_chainparams.GetConsensus(), actual_signers);
+            } else {
+                actual_signers = PosCertificateMembers(submitted_hdr);
+                if (actual_signers <= 0) actual_signers = (int)members_n;
+                header_ok = !submitted_hdr.proof.solution.empty() && actual_signers > 0;
+            }
+            if (header_ok) {
+                LOCK(cs_main);
+                active_tip_height = m_chainman.ActiveChain().Height();
+                if (const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(final_hash)) {
+                    int req_quorum = -1;
+                    if (!g_pos_public_committee) {
+                        req_quorum = PosSlotQuorum(StakeRegistry::GetInstance());
+                    } else if (pindex->pprev) {
+                        req_quorum = pindex->pprev->m_pos_child_quorum;
+                        if (req_quorum <= 0 && m_chainman.ActiveChain().Tip() == pindex->pprev) {
+                            req_quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
+                        }
+                    }
+                    if (req_quorum > 0) {
+                        verified_quorum = actual_signers >= req_quorum;
+                    } else if (pindex->pprev) {
+                        const bool may_escape_stall = g_con_bitcoin_anchor &&
+                            PosEscapingStallAllowed(pindex->pprev->m_anchor_height, pindex->m_anchor_height);
+                        if (g_pos_vrf && g_pos_bls && g_pos_committee_size > 1 && !may_escape_stall) {
+                            verified_quorum = actual_signers > 0;
+                        } else if (pindex->m_pos_cert_known && (int)pindex->m_pos_countersigs == actual_signers) {
+                            verified_quorum = pindex->m_pos_certified;
+                        }
+                    }
                 }
             }
         }
-        // Only record and broadcast as a quorum POSCERT when the assembled certificate
-        // actually satisfies full quorum (never for sub-quorum escaping-stall blocks).
+        // Only record and broadcast as a quorum POSCERT when the actual submitted header
+        // satisfies full quorum (never let an upgraded block index promote a sub-quorum header).
         if (verified_quorum) {
             {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
-                RememberRecentCertLocked(final_hash, height, final_block->GetBlockHeader(), active_tip_height);
+                RememberRecentCertLocked(final_hash, height, submitted_hdr, active_tip_height);
             }
             PosCertificateService::GetInstance().NoteLocalCertificate(
-                final_block->GetBlockHeader(), height, signer_units, active_tip_height);
-            BroadcastCertificate(final_block->GetBlockHeader());
+                submitted_hdr, height, actual_signers, active_tip_height);
+            BroadcastCertificate(submitted_hdr);
         }
         return true;
     }
@@ -3562,6 +3591,16 @@ void PosProducer::RememberRecentCertForTesting(const CBlockHeader& header, int h
     RememberRecentCertLocked(header.GetHash(), height, header, active_tip_height);
 }
 
+bool PosProducer::SubmitAssembledForTesting(const std::shared_ptr<CBlock>& final_block,
+                                            int height,
+                                            int round_index,
+                                            size_t members_n,
+                                            int signer_units,
+                                            bool carries_quorum)
+{
+    return SubmitAssembled(final_block, height, round_index, members_n, signer_units, carries_quorum);
+}
+
 bool PosProducer::CheckCertCacheConsistencyForTesting()
 {
     std::lock_guard<std::mutex> lock(m_gossip_mutex);
@@ -3571,12 +3610,29 @@ bool PosProducer::CheckCertCacheConsistencyForTesting()
 
 void PosProducer::RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height)
 {
+    auto existing = m_recent_certs.find(hash);
+    if (existing != m_recent_certs.end()) {
+        const int existing_signers = PosCertificateMembers(existing->second);
+        const int incoming_signers = PosCertificateMembers(header);
+        if (incoming_signers < existing_signers) {
+            return;
+        }
+    }
     InsertBoundedCertCache(m_recent_certs, m_recent_cert_heights, m_recent_cert_height_of,
                            hash, height, header, active_tip_height);
 }
 
 void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height)
 {
+    auto existing = m_certified.find(hash);
+    if (existing != m_certified.end()) {
+        const int existing_signers = PosCertificateMembers(existing->second);
+        const int incoming_signers = PosCertificateMembers(header);
+        if (incoming_signers < existing_signers) {
+            RememberRecentCertLocked(hash, height, header, active_tip_height);
+            return;
+        }
+    }
     InsertBoundedCertCache(m_certified, m_certified_heights, m_certified_height_of,
                            hash, height, header, active_tip_height,
                            [this](const CBlockHeader& evicted, bool allow_replay) {

@@ -69,6 +69,7 @@ struct PosCertCheapParsed {
     CPubKey leader;
     bool is_public_mode{false};
     int set_bits{0};
+    int parsed_signers{0};
     std::optional<PosBlsBitfieldCert> bitfield_cert;
     std::optional<PosBlsCertificate> full_cert;
 };
@@ -209,6 +210,7 @@ public:
     static constexpr size_t MAX_SNAPSHOT_INGRESS = 16;
     static constexpr size_t MAX_INFLIGHT = 64;
     static constexpr size_t MAX_PEER_QUEUED_JOBS = 8;
+    static constexpr size_t MAX_CONCURRENT_CONTENT_PER_BLOCK = 2;
     static constexpr size_t MAX_INVALIDATED_HASHES = 512;
     static constexpr size_t MAX_PROVISIONAL_HEIGHT_PINS = 256;
     static constexpr size_t MAX_REVIVED_EVENT_BATCHES = 64;
@@ -238,8 +240,11 @@ public:
     static constexpr double TIP_CAPTURE_RATE = 4.0;
     static constexpr double ANCESTOR_RECOVERY_BURST = 8.0;
     static constexpr double ANCESTOR_RECOVERY_RATE = 4.0;
-    static constexpr double GETCERT_DISK_BURST = 4.0;
-    static constexpr double GETCERT_DISK_RATE = 2.0;
+    static constexpr double GETCERT_DISK_BURST = 8.0;
+    static constexpr double GETCERT_DISK_RATE = 4.0;
+    static constexpr double GETCERT_PEER_DISK_BURST = 2.0;
+    static constexpr double GETCERT_PEER_DISK_RATE = 1.0;
+    static constexpr size_t MAX_GETCERT_PEER_BUCKETS = 256;
 
     static PosCertificateService& GetInstance();
 
@@ -266,7 +271,12 @@ public:
 
     /** Unified GETPOSCERT lookup: in-memory verified/provisional caches, active
      *  producer cache, untrimmed CBlockIndex header, and rate-limited disk fallback. */
-    std::optional<CBlockHeader> GetCertificate(const uint256& block_hash);
+    std::optional<CBlockHeader> GetCertificate(const uint256& block_hash, NodeId peer_id = -1);
+
+    /** Return an in-memory verified quorum header for `block_hash` when not
+     *  tombstoned and carrying strictly more signers than `current_signers`.
+     *  Safe to call while holding cs_main (acquires only leaf m_mutex). */
+    std::optional<CBlockHeader> GetFullerVerifiedHeader(const uint256& block_hash, int current_signers) const;
 
     /** Record a locally connected, upgraded, or assembled verified quorum
      *  certificate into m_verified_certs and m_terminal_cache. */
@@ -328,7 +338,8 @@ public:
     void MarkStartupReadyForTesting(bool ready = true);
     void SetSteadyClockForTesting(std::function<int64_t()> clock);
     void SetAutoWorkerDrainForTesting(bool enabled);
-    void StepWorkerTickForTesting();
+    void StepWorkerTickForTesting(int64_t* next_wait_ms_out = nullptr);
+    double GetCertDiskTokensForTesting(NodeId peer_id = -1) const;
     bool HasPendingContentForTesting(const uint256& content_id) const;
     bool HasVerifiedCertForTesting(const uint256& block_hash) const;
     size_t PeerPendingCountForTesting(NodeId peer_id) const;
@@ -341,6 +352,7 @@ public:
     void SetMisbehavingHookForTesting(std::function<void(NodeId, int, const std::string&)> hook);
     void SetRelayHookForTesting(std::function<void(const CBlockHeader&, const std::set<NodeId>&)> hook);
     void SetBodyFetchHookForTesting(std::function<void(const uint256&, NodeId)> hook);
+    void SetPreVerifyHookForTesting(std::function<void(const uint256&)> hook);
     void SetPreDeliveryHookForTesting(std::function<void(const uint256&)> hook);
 
 private:
@@ -382,11 +394,29 @@ private:
         std::list<TerminalKey>::iterator lru_it;
     };
 
+    struct ProvisionalBaseKey {
+        uint256 block_hash;
+        uint256 rules_id;
+
+        bool IsNull() const { return block_hash.IsNull(); }
+        void Reset()
+        {
+            block_hash.SetNull();
+            rules_id.SetNull();
+        }
+        bool operator==(const ProvisionalBaseKey& o) const
+        {
+            return !block_hash.IsNull() && block_hash == o.block_hash && rules_id == o.rules_id;
+        }
+        bool operator!=(const ProvisionalBaseKey& o) const { return !(*this == o); }
+    };
+
     struct VerifiedCertEntry {
         uint64_t inserted_seq{0};
         CBlockHeader header;
         int height{0};
         int signer_count{0};
+        uint64_t last_invalidated_gen{0};
         std::deque<uint256> verified_content_ids;
         std::deque<NodeId> sources;
         std::map<NodeId, int64_t> last_fetch_ms;
@@ -399,10 +429,19 @@ private:
         int signer_count{0};
         int64_t first_seen_ms{0};
         bool invalidated{false};
+        bool self_invalidated{false};
+        bool parent_invalidated{false};
+        bool self_revival_notified{false};
+        uint64_t invalidated_gen{0};
         std::list<uint256>::iterator order_it;
         std::deque<NodeId> sources;
         std::map<NodeId, int64_t> last_fetch_ms;
         std::unordered_set<uint256, SaltedTxidHasher> relayed_content_ids;
+    };
+
+    struct InvalidatedTombstone {
+        std::list<uint256>::iterator lru_it;
+        uint64_t gen{0};
     };
 
     struct RequestedBlockEntry {
@@ -430,12 +469,36 @@ private:
         bool needs_retry{false};
         bool waiting_for_job_slot{false};
         int64_t next_retry_ms{0};
-        uint256 last_provisional_base_hash;
+        ProvisionalBaseKey last_provisional_base;
     };
 
     struct ReadyItem {
         uint256 content_id;
         NodeId peer_id{-1};
+    };
+
+    struct WakeParentItem {
+        uint256 hash;
+        uint64_t next_parent_seq{0};
+        uint64_t next_block_seq{0};
+        bool parent_done{false};
+        bool rewake_once_done{false};
+    };
+
+    struct GetCertPeerBucket {
+        double tokens{GETCERT_PEER_DISK_BURST};
+        int64_t last_refill_ms{0};
+        std::list<NodeId>::iterator lru_it;
+    };
+
+    struct DiscardedEventItem {
+        uint256 block_hash;
+        uint64_t enqueued_inv_gen{0};
+    };
+
+    struct RevivedEventBatch {
+        std::vector<uint256> hashes;
+        uint64_t enqueued_inv_gen{0};
     };
 
     struct InflightKey {
@@ -469,6 +532,9 @@ private:
         std::vector<NodeId> peers;
         NodeId bucket_peer{-1};
         bool executing{false};
+        uint256 block_hash;
+        int parsed_signers{0};
+        ProvisionalBaseKey provisional_base;
     };
 
     struct PairingJob {
@@ -476,6 +542,7 @@ private:
         CBlockHeader header;
         PosCertCheapParsed parsed;
         std::shared_ptr<const PosElectionSnapshot> snapshot;
+        ProvisionalBaseKey provisional_base;
         int child_height{0};
         uint256 child_seed;
         int candidate_signers{0};
@@ -544,8 +611,10 @@ private:
 
     // Parent & leader checks (outside m_mutex)
     ParentLookupInfo LookupParentInfo(const uint256& block_hash, const uint256& parent_hash) const;
+    bool IsBlockOrAncestryFailed(const uint256& block_hash, const uint256& parent_hash) const;
     bool IsLeaderEligibleAgainstRecent(const CPubKey& leader) const;
     bool HaveBlockBody(const uint256& block_hash) const;
+    bool TrySpendGetCertDiskToken(NodeId peer_id, int64_t now_ms) LOCKS_EXCLUDED(m_mutex);
 
     // Terminal cache, verified certs, provisional certs, requested blocks & invalidation (under m_mutex)
     std::optional<TerminalVerdict> LookupTerminalLocked(const TerminalKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
@@ -556,8 +625,10 @@ private:
                                   const uint256& content_id,
                                   int height,
                                   int signer_count,
+                                  int parsed_header_signers,
                                   int active_tip_height,
                                   const std::vector<NodeId>& peers) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void CancelQueuedProvisionalJobsForBlockLocked(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void AttachVerifiedSourceLocked(const uint256& block_hash, NodeId peer_id, bool& should_fetch_out, int64_t now_ms)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void AttachProvisionalSourceLocked(const uint256& block_hash,
@@ -572,12 +643,26 @@ private:
     void RecordProvisionalHeightPinLocked(int height, int64_t first_seen_ms) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void RecordRequestedBlockLocked(const uint256& block_hash, const std::vector<NodeId>& targets)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
-    void RecordInvalidatedHashLocked(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void RecordInvalidatedHashLocked(const uint256& block_hash, uint64_t gen) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void EraseInvalidatedHashLocked(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool IsInvalidatedLocked(const uint256& block_hash, const uint256& parent_hash) const
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
 
     // Fair m_pending, m_wake_parents, retry & m_ready (under m_mutex)
+    bool CanAdmitOrReplacePerBlockContentLocked(const uint256& block_hash,
+                                                const uint256& content_id,
+                                                int parsed_signers) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    bool EnsurePerBlockContentSlotLocked(const uint256& block_hash,
+                                         const uint256& content_id,
+                                         int parsed_signers) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void ClearPendingProvisionalBaseLocked(const uint256& content_id, const ProvisionalBaseKey& base)
+        EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void ReAdmitAuthoritativePendingLocked(const InflightKey* active_job_key,
+                                           const CBlockHeader& header,
+                                           const PosCertCheapParsed& parsed,
+                                           NodeId primary_peer,
+                                           const std::vector<NodeId>& fallback_peers,
+                                           int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void PurgeExpiredPendingLocked(int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void ErasePendingByCidLocked(const uint256& cid) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool AdmitPendingLocked(const CBlockHeader& header,
@@ -622,34 +707,33 @@ private:
                                                  const ParentLookupInfo& pinfo,
                                                  const uint256& rules_id,
                                                  bool from_worker);
+    enum class EnqueueStatus {
+        Queued,
+        RetryLater,
+        Dropped,
+    };
     double PeerNetAvailableTokensLocked(NodeId peer_id, const InflightKey* stop_before_key = nullptr) const
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
-    bool EnqueuePairingJob(PairingJob&& job, const std::vector<NodeId>& peers, int64_t now_ms);
+    EnqueueStatus EnqueuePairingJob(PairingJob&& job, const std::vector<NodeId>& peers, int64_t now_ms, bool from_worker);
     void RefillTokensLocked(int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     std::optional<std::pair<PairingJob, std::vector<NodeId>>> PopNextFairPairingJobLocked(
         int64_t now_ms, int64_t& wait_ms_out) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void ExecutePairingJob(const PairingJob& job, const std::vector<NodeId>& peers);
 
     // Side-effect delivery (strictly outside m_mutex and cs_main)
-    void DeliverVerifiedQuorum(const CBlockHeader& header,
-                               const uint256& block_hash,
-                               const uint256& content_id,
-                               int height,
+    void DeliverVerifiedQuorum(const PairingJob& job,
                                int signer_count,
                                int active_tip_height,
-                               const std::vector<NodeId>& peers,
-                               uint64_t startup_epoch);
-    void DeliverProvisionalQuorum(const CBlockHeader& header,
-                                  const uint256& block_hash,
-                                  const uint256& content_id,
-                                  int height,
+                               const std::vector<NodeId>& peers);
+    void DeliverProvisionalQuorum(const PairingJob& job,
                                   int signer_count,
-                                  const std::vector<NodeId>& peers,
-                                  uint64_t startup_epoch);
-    void HandleBodyDiscardedEvent(const uint256& block_hash);
-    void ReconcileDiscardedOverflow(const std::unordered_set<uint256, SaltedTxidHasher>& already_handled);
-    void HandleBlocksRevivedEvent(const std::vector<uint256>& hashes);
-    void ReconcileRevivedOverflow();
+                                  const std::vector<NodeId>& peers);
+    void HandlePendingIndexUpgrades(const std::deque<uint256>& hashes);
+    void HandleBodyDiscardedEvent(const uint256& block_hash, uint64_t max_inv_gen);
+    void ReconcileDiscardedOverflow(const std::unordered_set<uint256, SaltedTxidHasher>& already_handled,
+                                    uint64_t overflow_inv_gen);
+    void HandleBlocksRevivedEvent(const RevivedEventBatch& batch);
+    void ReconcileRevivedOverflow(uint64_t overflow_inv_gen);
     void PunishPeers(const std::vector<NodeId>& peers, int howmuch, const std::string& reason);
     void RequestBodyFromPeers(const uint256& block_hash, const uint256& parent_hash, const std::vector<NodeId>& peers, bool force_rearm);
     void RelayCertToPeers(const CBlockHeader& header, const std::vector<NodeId>& exclude_peers);
@@ -678,6 +762,7 @@ private:
     std::function<void(NodeId, int, const std::string&)> m_misbehaving_hook GUARDED_BY(m_mutex);
     std::function<void(const CBlockHeader&, const std::set<NodeId>&)> m_relay_hook GUARDED_BY(m_mutex);
     std::function<void(const uint256&, NodeId)> m_fetch_hook GUARDED_BY(m_mutex);
+    std::function<void(const uint256&)> m_pre_verify_hook GUARDED_BY(m_mutex);
     std::function<void(const uint256&)> m_pre_delivery_hook GUARDED_BY(m_mutex);
 
     // Terminal cache (cap 20,000, O(1) incremental LRU)
@@ -694,9 +779,10 @@ private:
     std::unordered_map<uint256, ProvisionalCertEntry, SaltedTxidHasher> m_provisional_certs GUARDED_BY(m_mutex);
     std::map<int, int64_t> m_provisional_height_pin_start_ms GUARDED_BY(m_mutex);
 
-    // Bounded invalidated block tombstones (cap 512, O(1) intrusive LRU)
+    // Bounded invalidated block tombstones (cap 512, O(1) intrusive LRU) + monotonic generation
+    uint64_t m_invalidation_gen GUARDED_BY(m_mutex){0};
     std::list<uint256> m_invalidated_lru GUARDED_BY(m_mutex);
-    std::unordered_map<uint256, std::list<uint256>::iterator, SaltedTxidHasher> m_invalidated_hashes GUARDED_BY(m_mutex);
+    std::unordered_map<uint256, InvalidatedTombstone, SaltedTxidHasher> m_invalidated_hashes GUARDED_BY(m_mutex);
 
     // Requested blocks via GETDATA(MSG_BLOCK | MSG_WITNESS_FLAG) (cap 256, 1-to-1 intrusive LRU)
     std::list<uint256> m_requested_blocks_lru GUARDED_BY(m_mutex);
@@ -733,20 +819,22 @@ private:
     bool m_recovery_active GUARDED_BY(m_mutex){false};
     double m_getcert_disk_tokens GUARDED_BY(m_mutex){GETCERT_DISK_BURST};
     int64_t m_getcert_disk_last_refill_ms GUARDED_BY(m_mutex){0};
+    std::list<NodeId> m_getcert_peer_lru GUARDED_BY(m_mutex);
+    std::unordered_map<NodeId, GetCertPeerBucket> m_getcert_peer_disk_tokens GUARDED_BY(m_mutex);
 
     // Fair m_pending queue (cap 512 / 256 KiB; per-peer 32 / 64 KiB; fair-share 4 / 32 KiB; TTL 120 s)
     uint64_t m_next_pending_seq GUARDED_BY(m_mutex){0};
     size_t m_pending_total_bytes GUARDED_BY(m_mutex){0};
     std::map<uint64_t, uint256> m_pending_by_seq GUARDED_BY(m_mutex);
     std::unordered_map<uint256, PendingEntry, SaltedTxidHasher> m_pending GUARDED_BY(m_mutex);
-    std::unordered_map<uint256, std::set<uint256>, SaltedTxidHasher> m_pending_by_parent GUARDED_BY(m_mutex);
-    std::unordered_map<uint256, std::set<uint256>, SaltedTxidHasher> m_pending_by_block GUARDED_BY(m_mutex);
+    std::unordered_map<uint256, std::map<uint64_t, uint256>, SaltedTxidHasher> m_pending_by_parent GUARDED_BY(m_mutex);
+    std::unordered_map<uint256, std::map<uint64_t, uint256>, SaltedTxidHasher> m_pending_by_block GUARDED_BY(m_mutex);
     std::map<NodeId, std::map<uint64_t, uint256>> m_peer_pending_by_seq GUARDED_BY(m_mutex);
     std::map<NodeId, size_t> m_peer_pending_bytes GUARDED_BY(m_mutex);
 
     // m_wake_parents (cap 128) + overflow 32-entry chunk scan + retry promotion + m_ready (cap 256, 250 ms DRR max 8/tick)
     std::unordered_set<uint256, SaltedTxidHasher> m_wake_parents_set GUARDED_BY(m_mutex);
-    std::deque<uint256> m_wake_parents_queue GUARDED_BY(m_mutex);
+    std::deque<WakeParentItem> m_wake_parents_queue GUARDED_BY(m_mutex);
     bool m_wake_overflow_scan GUARDED_BY(m_mutex){false};
     bool m_wake_overflow_restart_needed GUARDED_BY(m_mutex){false};
     uint64_t m_wake_overflow_target_seq GUARDED_BY(m_mutex){0};
@@ -769,12 +857,16 @@ private:
     std::deque<NodeId> m_drr_active_peers GUARDED_BY(m_mutex);
     std::optional<NodeId> m_reserved_global_peer GUARDED_BY(m_mutex);
 
-    // Worker events (BodyDiscarded, BlocksRevived) with lossless overflow flags
+    // Worker events (index cert upgrades, BodyDiscarded, BlocksRevived) with lossless overflow flags & generations
+    std::unordered_set<uint256, SaltedTxidHasher> m_upgrade_check_set GUARDED_BY(m_mutex);
+    std::deque<uint256> m_upgrade_check_queue GUARDED_BY(m_mutex);
     std::unordered_set<uint256, SaltedTxidHasher> m_discarded_events_set GUARDED_BY(m_mutex);
-    std::deque<uint256> m_discarded_events GUARDED_BY(m_mutex);
+    std::deque<DiscardedEventItem> m_discarded_events GUARDED_BY(m_mutex);
     bool m_discard_overflow GUARDED_BY(m_mutex){false};
-    std::deque<std::vector<uint256>> m_revived_events GUARDED_BY(m_mutex);
+    uint64_t m_discard_overflow_inv_gen GUARDED_BY(m_mutex){0};
+    std::deque<RevivedEventBatch> m_revived_events GUARDED_BY(m_mutex);
     bool m_revival_overflow GUARDED_BY(m_mutex){false};
+    uint64_t m_revival_overflow_inv_gen GUARDED_BY(m_mutex){0};
 
     // Stats
     PosCertServiceStats m_stats GUARDED_BY(m_mutex);

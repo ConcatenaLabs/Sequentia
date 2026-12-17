@@ -4551,7 +4551,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         // PosCertificateService::m_verified_certs with block-index fallback.
         uint256 hash;
         vRecv >> hash;
-        if (std::optional<CBlockHeader> cert = PosCertificateService::GetInstance().GetCertificate(hash)) {
+        if (std::optional<CBlockHeader> cert = PosCertificateService::GetInstance().GetCertificate(hash, pfrom.GetId())) {
             m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSCERT, *cert));
         }
         return;

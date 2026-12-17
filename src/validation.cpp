@@ -6603,6 +6603,11 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     // quorum. Every block route (a peer, submitblock, submitposblock,
     // generateposblock, the gossip assembly, a reindex) connects here.
     if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
+        if (std::optional<CBlockHeader> fuller_hdr =
+                PosCertificateService::GetInstance().GetFullerVerifiedHeader(
+                    pindexNew->GetBlockHash(), pindexNew->m_pos_countersigs)) {
+            (void)PosUpgradeCertificate(m_chainman, *fuller_hdr);
+        }
         if (PosIndexCertifies(pindexNew)) {
             PosNoteVerifiedCertificate(pindexNew, PosCertRoute::CONNECTED);
             if (!IsInitialBlockDownload()) {
@@ -8458,7 +8463,14 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
         if (pre_admitted) m_chainman.PosNoteBlockDiscarded(pindex);
         return AbortNode(state, std::string("System error: ") + e.what());
     }
-    if (g_con_pos) PosAnnounceStallEscapeCertificate(*this, pindex, block.GetBlockHeader());
+    if (g_con_pos) {
+        if (std::optional<CBlockHeader> fuller_hdr =
+                PosCertificateService::GetInstance().GetFullerVerifiedHeader(
+                    pindex->GetBlockHash(), pindex->m_pos_countersigs)) {
+            (void)PosUpgradeCertificate(m_chainman, *fuller_hdr);
+        }
+        PosAnnounceStallEscapeCertificate(*this, pindex, block.GetBlockHeader());
+    }
 
     FlushStateToDisk(state, FlushStateMode::NONE);
 
