@@ -130,6 +130,41 @@ std::optional<std::vector<unsigned char>> BlsProvePossession(Span<const unsigned
     return out;
 }
 
+struct BlsDecodedPubKey {
+    blst::P1_Affine affine;
+    explicit BlsDecodedPubKey(Span<const unsigned char> pk) : affine(pk.data(), pk.size()) {}
+};
+
+std::shared_ptr<const BlsDecodedPubKey> BlsDecodePubKey(Span<const unsigned char> pk)
+{
+    if (pk.size() != BLS_PK_SIZE) return nullptr;
+    try {
+        return std::make_shared<const BlsDecodedPubKey>(pk);
+    } catch (const BLST_ERROR&) {
+        return nullptr;
+    }
+}
+
+bool BlsFastAggregateVerifyDecoded(const std::vector<const BlsDecodedPubKey*>& pks,
+                                   Span<const unsigned char> msg32,
+                                   Span<const unsigned char> aggsig)
+{
+    if (pks.empty() || aggsig.size() != BLS_SIG_SIZE || msg32.size() != 32) return false;
+    for (const BlsDecodedPubKey* pk : pks) {
+        if (pk == nullptr) return false;
+    }
+    try {
+        blst::P1 aggpk(pks[0]->affine);
+        for (size_t i = 1; i < pks.size(); ++i) {
+            aggpk.aggregate(pks[i]->affine);
+        }
+        blst::P2_Affine sigaff(aggsig.data(), aggsig.size());
+        return sigaff.core_verify(aggpk.to_affine(), true, msg32.data(), msg32.size(), SIG_DST) == BLST_SUCCESS;
+    } catch (const BLST_ERROR&) {
+        return false;
+    }
+}
+
 bool BlsVerifyPossession(Span<const unsigned char> pk, Span<const unsigned char> pop)
 {
     if (pk.size() != BLS_PK_SIZE || pop.size() != BLS_SIG_SIZE) return false;

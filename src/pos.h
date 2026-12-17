@@ -253,6 +253,17 @@ static const int DEFAULT_POS_THIRD_PARTY_AUTH_EXPIRY_BLOCKS = 12;
 //! The longest window a node will sign for on request.
 static const int MAX_POS_AUTH_EXPIRY_BLOCKS = 10080;
 
+//! Immutable raw election inputs captured under a single StakeRegistry::m_mutex
+//! hold (zero nested registry locks, zero g_committee_cache_mutex acquisition,
+//! zero cryptographic decoding under the lock).
+struct RawElectionInputs {
+    uint64_t election_version{0};
+    uint64_t config_version{0};
+    std::map<CPubKey, uint64_t> weights;
+    std::map<CPubKey, std::vector<unsigned char>> bls_keys;
+    bool has_local_overrides{false};
+};
+
 class StakeRegistry
 {
 private:
@@ -334,8 +345,14 @@ private:
     //! even in two registries that happen to live at the same address one after
     //! the other. Derived results (the committee seats) are cached against it.
     uint64_t m_election_version GUARDED_BY(m_mutex){NextElectionVersion()};
+    std::atomic<uint64_t> m_config_version{0};
 
     static uint64_t NextElectionVersion()
+    {
+        static std::atomic<uint64_t> counter{0};
+        return ++counter;
+    }
+    static uint64_t NextConfigVersion()
     {
         static std::atomic<uint64_t> counter{0};
         return ++counter;
@@ -345,6 +362,11 @@ private:
     {
         m_weights_cache.reset();
         m_election_version = NextElectionVersion();
+    }
+    void TouchConfigLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
+    {
+        TouchElectionLocked();
+        m_config_version.store(NextConfigVersion(), std::memory_order_relaxed);
     }
     const std::map<CPubKey, uint64_t>& CachedWeightsLocked() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
     {
@@ -374,11 +396,16 @@ private:
     }
 
 public:
+    static StakeRegistry& GetCanonicalInstance()
+    {
+        static StakeRegistry instance;
+        return instance;
+    }
+
     static StakeRegistry& GetInstance()
     {
         if (t_scratch) return *t_scratch;
-        static StakeRegistry instance;
-        return instance;
+        return GetCanonicalInstance();
     }
 
     //! While set, GetInstance() on this thread answers with this copy, so the
@@ -393,6 +420,7 @@ public:
     {
         LOCK2(m_mutex, other.m_mutex);
         TouchElectionLocked();
+        m_config_version.store(other.m_config_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
         m_config = other.m_config;
         m_utxo = other.m_utxo;
         m_bls = other.m_bls;
@@ -408,7 +436,7 @@ public:
     void Clear()
     {
         LOCK(m_mutex);
-        TouchElectionLocked();
+        TouchConfigLocked();
         m_config.clear();
         m_utxo.clear();
         m_bls.clear();
@@ -423,7 +451,7 @@ public:
     void SetStake(const CPubKey& pubkey, uint64_t weight)
     {
         LOCK(m_mutex);
-        TouchElectionLocked();
+        TouchConfigLocked();
         m_config[pubkey] = weight;
     }
     //! Register a CONFIG-layer staker's BLS public key (impl spec Option A,
@@ -431,7 +459,7 @@ public:
     void SetBls(const CPubKey& pubkey, const std::vector<unsigned char>& bls_pubkey)
     {
         LOCK(m_mutex);
-        TouchElectionLocked();
+        TouchConfigLocked();
         m_bls[pubkey] = bls_pubkey;
     }
     //! A staker's registered BLS public key (config layer preferred, else its
@@ -797,6 +825,26 @@ public:
      *  configuration layer. Returns false (with an error string) on
      *  malformed input. */
     bool AddFromSpec(const std::string& spec, std::string& error);
+
+    /** Monotonic counter incremented only on local config-layer changes
+     *  (Clear / SetStake / SetBls), readable without locking. */
+    uint64_t ConfigVersion() const
+    {
+        return m_config_version.load(std::memory_order_relaxed);
+    }
+
+    /** True when local config-layer weight or BLS overrides (-staker / SetStake /
+     *  SetBls) are active beyond on-chain UTXO stake. */
+    bool HasLocalElectionOverrides() const
+    {
+        LOCK(m_mutex);
+        return !m_config.empty() || !m_bls.empty();
+    }
+
+    /** Capture raw election inputs (effective signer weights, registered BLS
+     *  public keys, and local-override flag) under a single m_mutex hold with
+     *  zero nested locks and zero committee-cache or cryptographic work. */
+    void CaptureRawElectionInputs(RawElectionInputs& out) const;
 };
 
 /** Derive the per-block election seed (whitepaper §3.5) from the parent's
@@ -863,6 +911,17 @@ struct PosCommitteeSeats {
 PosCommitteeSeats PosPublicCommitteeSeats(const StakeRegistry& registry, const uint256& seed, int height);
 /** PosPublicCommitteeSeats without its cache (tests compare the two). */
 PosCommitteeSeats PosPublicCommitteeSeatsUncached(const StakeRegistry& registry, const uint256& seed, int height);
+/** Lock-free committee-seat derivation from captured RawElectionInputs. */
+PosCommitteeSeats PosComputePublicCommitteeSeatsFromInputs(
+    const std::map<CPubKey, uint64_t>& weights,
+    const std::map<CPubKey, std::vector<unsigned char>>& bls_keys,
+    const uint256& seed,
+    int height);
+/** Lock-free certification quorum derivation from captured RawElectionInputs. */
+int PosComputeSlotQuorumFromInputs(
+    const std::map<CPubKey, uint64_t>& weights,
+    const std::map<CPubKey, std::vector<unsigned char>>& bls_keys,
+    int height);
 
 /** Total seats of the public committee for a slot at `height`, which the quorum
  *  is a strict majority of: min(g_pos_committee_size, eligible registered

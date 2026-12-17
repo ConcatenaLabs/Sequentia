@@ -18,6 +18,7 @@
 #include <netmessagemaker.h>
 #include <node/miner.h>
 #include <pos.h>
+#include <pos_cert_service.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
 #include <protocol.h>
@@ -889,8 +890,6 @@ void PosProducer::ThreadLoop()
     }
 }
 
-static uint256 PosGossipContentId(const CBlockHeader& header);
-
 int64_t PosProducer::Step()
 {
     // Note: we deliberately do NOT gate on IsInitialBlockDownload(). A fresh
@@ -1029,7 +1028,9 @@ int64_t PosProducer::Step()
             }
         }
         if (has_certified && TryConnectCertified()) return 100; // connected; re-evaluate at the new tip
-        if (PosSigningCachedCertPinAt(current_tip_height + 1, PosSigningSteadyMs())) {
+        const int64_t pin_now_ms = PosSigningSteadyMs();
+        if (PosSigningCachedCertPinAt(current_tip_height + 1, pin_now_ms) ||
+            PosCertificateService::GetInstance().HasProvisionalPinAt(current_tip_height + 1, pin_now_ms)) {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
             if (m_cert_hold_height != current_tip_height + 1) {
                 m_cert_hold_height = current_tip_height + 1;
@@ -1982,6 +1983,8 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, in
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
             RememberRecentCertLocked(final_hash, height, final_block->GetBlockHeader(), active_tip_height);
         }
+        PosCertificateService::GetInstance().NoteLocalCertificate(
+            final_block->GetBlockHeader(), height, (int)members_n, active_tip_height);
         BroadcastCertificate(final_block->GetBlockHeader());
         return true;
     }
@@ -2138,7 +2141,8 @@ int64_t PosProducer::DriveRound()
         if (has_certified && TryConnectCertified()) {
             return 150;
         }
-        if (PosSigningCachedCertPinAt(height, steady_now)) {
+        if (PosSigningCachedCertPinAt(height, steady_now) ||
+            PosCertificateService::GetInstance().HasProvisionalPinAt(height, steady_now)) {
             return 150; // poll while the body is fetched / the tip advances
         }
     }
@@ -2506,16 +2510,6 @@ int64_t PosProducer::DriveRound()
     return POS_PRODUCER_POLL_MS;
 }
 
-//! Identity of a gossiped block for deduplication: its hash AND its proof
-//! solution, which the hash does not cover. Keying on the hash alone let a copy
-//! with a garbled solution, sent first, shut out the genuine one.
-static uint256 PosGossipContentId(const CBlockHeader& header)
-{
-    CHashWriter id(SER_GETHASH, 0);
-    id << header.GetHash() << header.proof.solution;
-    return id.GetHash();
-}
-
 bool PosProducer::ProposalSeen(const CBlockHeader& header)
 {
     std::lock_guard<std::mutex> lock(m_gossip_mutex);
@@ -2628,6 +2622,19 @@ void PosProducer::ProposalFetchFailed(const uint256& hash, int64_t peer)
         auto it = m_fetches.find(hash);
         if (it == m_fetches.end()) return;
         if (it->second.pending == peer) it->second.pending.reset();
+    }
+    FetchProposal(hash);
+}
+
+void PosProducer::RearmProposalFetch(const uint256& hash)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        auto it = m_fetches.find(hash);
+        if (it == m_fetches.end()) return;
+        it->second.done = false;
+        it->second.pending.reset();
+        it->second.asked.clear();
     }
     FetchProposal(hash);
 }
@@ -3336,19 +3343,12 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
     // Parent lookup: gives the height and the slot seed / registry context. A
     // certificate on an unknown branch cannot be verified — neither pin nor relay.
     const CBlockIndex* parent;
-    bool already_have = false;
     bool parent_is_tip = false;
     {
         LOCK(cs_main);
-        const CBlockIndex* self = chainman.m_blockman.LookupBlockIndex(hash);
-        already_have = self && (self->nStatus & BLOCK_HAVE_DATA);
         parent = chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock);
         parent_is_tip = parent && parent == chainman.ActiveChain().Tip();
     }
-    // The block itself already arrived: nothing new, unless this certificate
-    // names more members than the copy we hold. Then it is verified like any
-    // other, and the caller adopts it (PosUpgradeCertificate, #282).
-    if (already_have && !PosCertificateIsFuller(chainman, header)) return PosGossipAction::Ignore;
     if (!parent) return PosGossipAction::Ignore;
     const int height = parent->nHeight + 1;
     const StakeRegistry& reg = StakeRegistry::GetInstance();
@@ -3619,4 +3619,20 @@ PosGossipAction PosProducer::OnCertificate(const CBlockHeader& header)
     TryConnectCertified();
     Wake(); // re-evaluate holds and rounds immediately
     return PosGossipAction::Relay;
+}
+
+void PosProducer::OnVerifiedCertificate(const CBlockHeader& header, int height, int signer_count)
+{
+    const uint256 hash = header.GetHash();
+    const uint256 cid = PosGossipContentId(header);
+    const int active_tip_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        (void)InsertBoundedSeenCert(m_seen_certs, m_seen_certs_order, cid, POS_MAX_SEEN_CERTS);
+        RecordCertifiedLocked(hash, height, header, std::max(0, active_tip_height - 1));
+    }
+    LogPrintf("PoS gossip: certificate received for block %s at height %d (%d members)\n",
+              hash.GetHex(), height, signer_count);
+    TryConnectCertified();
+    Wake();
 }

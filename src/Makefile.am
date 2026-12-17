@@ -237,6 +237,7 @@ BITCOIN_CORE_H = \
   policy/settings.h \
   policy/value.h \
   pos.h \
+  pos_cert_service.h \
   pos_producer.h \
   pos_signing_record.h \
   bls.h \
@@ -424,6 +425,7 @@ libbitcoin_node_a_SOURCES = \
   node/pos_control.cpp \
   node/miner.cpp \
   node/minisketchwrapper.cpp \
+  pos_cert_service.cpp \
   pos_producer.cpp \
   pos_signing_record.cpp \
   node/psbt.cpp \

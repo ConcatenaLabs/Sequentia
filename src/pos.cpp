@@ -112,6 +112,28 @@ bool StakeRegistry::AddFromSpec(const std::string& spec, std::string& error)
     return true;
 }
 
+void StakeRegistry::CaptureRawElectionInputs(RawElectionInputs& out) const
+{
+    LOCK(m_mutex);
+    out.election_version = m_election_version;
+    out.config_version = m_config_version.load(std::memory_order_relaxed);
+    out.weights = CachedWeightsLocked();
+    out.bls_keys.clear();
+    for (const auto& [pk, w] : out.weights) {
+        (void)w;
+        const auto it = m_bls.find(pk);
+        if (it != m_bls.end()) {
+            out.bls_keys.emplace(pk, it->second);
+            continue;
+        }
+        const auto it2 = m_bls_utxo.find(pk);
+        if (it2 != m_bls_utxo.end() && !it2->second.empty()) {
+            out.bls_keys.emplace(pk, it2->second.rbegin()->second.first);
+        }
+    }
+    out.has_local_overrides = !m_config.empty() || !m_bls.empty();
+}
+
 uint256 ComputePosSeed(const uint256& parent_anchor_hash, uint32_t height)
 {
     CSHA256 sha;
@@ -263,6 +285,106 @@ PosCommitteeSeats PosPublicCommitteeSeats(const StakeRegistry& registry, const u
     if (g_committee_cache.size() >= COMMITTEE_CACHE_ENTRIES) g_committee_cache.erase(g_committee_cache.begin());
     g_committee_cache.emplace_back(key, out);
     return out;
+}
+
+PosCommitteeSeats PosComputePublicCommitteeSeatsFromInputs(
+    const std::map<CPubKey, uint64_t>& weights,
+    const std::map<CPubKey, std::vector<unsigned char>>& bls_keys,
+    const uint256& seed,
+    int height)
+{
+    PosCommitteeSeats out;
+    if (!PosSeatsActiveAt(height)) {
+        std::vector<std::pair<arith_uint256, CPubKey>> ranked;
+        ranked.reserve(weights.size());
+        for (const auto& entry : weights) {
+            if (!PosIsEligibleStake(entry.second)) continue;
+            ranked.emplace_back(WeightedTicket(seed, entry.first, entry.second), entry.first);
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+        const size_t cap = (size_t)std::max(g_pos_committee_size, 0);
+        for (const auto& r : ranked) {
+            if (!bls_keys.count(r.second)) continue;
+            out.members.push_back(r.second);
+            if (out.members.size() >= cap) break;
+        }
+        out.seats.assign(out.members.size(), 1);
+        out.total = (int)out.members.size();
+        return out;
+    }
+    const uint64_t K = (uint64_t)std::max(g_pos_committee_size, 0);
+    std::vector<std::pair<uint256, std::pair<CPubKey, uint64_t>>> pool;
+    uint64_t W = 0;
+    for (const auto& [pk, w] : weights) {
+        if (!PosIsEligibleStake(w) || !bls_keys.count(pk)) continue;
+        CHashWriter ss(SER_GETHASH, 0);
+        ss << std::string("SEQSEAT") << seed << pk;
+        pool.push_back({ss.GetHash(), {pk, w}});
+        W += w;
+    }
+    if (K == 0 || pool.empty() || W == 0) return out;
+    const uint64_t seats_total = std::min<uint64_t>(K, pool.size());
+    std::sort(pool.begin(), pool.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second.first < b.second.first;
+    });
+    std::vector<uint64_t> whole(pool.size()), rem(pool.size());
+    uint64_t assigned = 0;
+    for (size_t i = 0; i < pool.size(); ++i) {
+        const unsigned __int128 n = (unsigned __int128)seats_total * pool[i].second.second;
+        whole[i] = (uint64_t)(n / W);
+        rem[i] = (uint64_t)(n % W);
+        assigned += whole[i];
+    }
+    const uint64_t left = seats_total - assigned;
+    CHashWriter us(SER_GETHASH, 0);
+    us << std::string("SEQSEATOFFSET") << seed;
+    const uint256 offset_hash = us.GetHash();
+    unsigned __int128 wide = 0;
+    for (int b = 0; b < 16; ++b) wide = (wide << 8) | offset_hash.begin()[b];
+    const uint64_t u = (uint64_t)(wide % W);
+    unsigned __int128 cum = 0;
+    uint64_t drawn = 0;
+    for (size_t i = 0; i < pool.size(); ++i) {
+        const unsigned __int128 lo = cum, hi = cum + rem[i];
+        cum = hi;
+        int seats = (int)whole[i];
+        if (drawn < left) {
+            const unsigned __int128 t = (unsigned __int128)u + (unsigned __int128)drawn * W;
+            if (t >= lo && t < hi) {
+                ++seats;
+                ++drawn;
+            }
+        }
+        if (seats > 0) {
+            out.members.push_back(pool[i].second.first);
+            out.seats.push_back(seats);
+            out.total += seats;
+        }
+    }
+    return out;
+}
+
+int PosComputeSlotQuorumFromInputs(
+    const std::map<CPubKey, uint64_t>& weights,
+    const std::map<CPubKey, std::vector<unsigned char>>& bls_keys,
+    int height)
+{
+    (void)height;
+    if (g_pos_public_committee) {
+        size_t pool = 0;
+        for (const auto& entry : weights) {
+            if (PosIsEligibleStake(entry.second) && bls_keys.count(entry.first)) {
+                ++pool;
+            }
+        }
+        const int actual = (int)std::min<size_t>(pool, (size_t)std::max(g_pos_committee_size, 0));
+        return PosPublicQuorum(actual);
+    }
+    return PosQuorum((size_t)std::max(g_pos_committee_size, 1));
 }
 
 PosCommitteeSeats PosPublicCommitteeSeatsUncached(const StakeRegistry& registry, const uint256& seed, int height)

@@ -14,6 +14,7 @@
 #include <anchor.h>
 #include <pos.h>
 #include <supervision.h>
+#include <pos_cert_service.h>
 #include <pos_producer.h>
 #include <pos_signing_record.h>
 #include <key_io.h>
@@ -252,6 +253,7 @@ void Shutdown(NodeContext& node)
         node.pos_producer->Stop();
         node.pos_producer.reset();
     }
+    PosCertificateService::GetInstance().Stop();
     // The signing check's links to the network and the parent chain go before
     // the connection manager does.
     PosSigningSetNetwork(nullptr, nullptr);
@@ -2416,6 +2418,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         const StakeRegistry& reg = StakeRegistry::GetInstance();
         LogPrintf("PoS: stake registry loaded: %u staker(s), total weight %llu\n",
                   (unsigned)reg.Size(), (unsigned long long)PosTotalWeight(reg));
+    }
+    if (g_con_pos) {
+        PosCertificateService::GetInstance().Start(chainman, chainparams, node.connman.get(), node.peerman.get());
+        PosCertificateService::GetInstance().SeedStartupTip();
     }
 
     // SEQUENTIA PoS: start the autonomous block producer if configured. With

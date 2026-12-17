@@ -37,6 +37,7 @@
 #include <bls.h>
 #include <musig.h>
 #include <pos.h>
+#include <pos_cert_service.h>
 #include <pos_signing_record.h>
 #include <vrf.h>
 #include <policy/value.h>
@@ -581,7 +582,8 @@ static uint64_t PosRevivalOf(const CBlockIndex* p) EXCLUSIVE_LOCKS_REQUIRED(::cs
 //! number and stamps it on every entry at or above one of them. One pass over
 //! the index, as the clearing itself makes; each entry above the lowest
 //! revived block is walked once (the answers are remembered on the way down).
-static bool PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cleared)
+static bool PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cleared,
+                            std::vector<uint256>* revived_hashes_out = nullptr)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     std::unordered_map<const CBlockIndex*, bool> above; // at or above a revived block
@@ -594,7 +596,7 @@ static bool PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cl
     if (above.empty()) return false;
     const uint64_t call = ++g_pos_revival_calls;
     std::vector<const CBlockIndex*> path;
-    for (auto& [_, entry] : index) {
+    for (auto& [bhash, entry] : index) {
         if (entry->nHeight < lowest) continue;
         bool revived = false;
         path.clear();
@@ -607,7 +609,12 @@ static bool PosStampRevived(BlockMap& index, const std::vector<CBlockIndex*>& cl
             path.push_back(q);
         }
         for (const CBlockIndex* q : path) above.emplace(q, revived);
-        if (revived) entry->m_pos_revived = call;
+        if (revived) {
+            entry->m_pos_revived = call;
+            if (revived_hashes_out && !(entry->nStatus & BLOCK_FAILED_MASK)) {
+                revived_hashes_out->push_back(bhash);
+            }
+        }
     }
     return true;
 }
@@ -5740,6 +5747,10 @@ class PosRivalVerifier
             if (connected) {
                 PosApplyBlockStake(block, undo, p->nHeight);
                 if (SupervisionActive(p->nHeight)) SupervisionApplyBlock(block, undo);
+                RawElectionInputs raw;
+                m_stake->CaptureRawElectionInputs(raw);
+                PosCertificateService::GetInstance().NotifyRivalSnapshot(
+                    p->GetBlockHash(), p->nHeight, p->m_anchor_hash, PosSeedForChild(p), std::move(raw));
             }
         }
         UncacheBlockCoins(chainstate.CoinsTip(), block);
@@ -6331,6 +6342,15 @@ bool CChainState::DisconnectTip(BlockValidationState& state, DisconnectedBlockTr
         }
     }
 
+    if (g_con_pos && this == &m_chainman.ActiveChainstate() && pindexDelete->pprev != nullptr &&
+        (!IsInitialBlockDownload() || (pindexDelete->pprev->nHeight == 0 && !fImporting && !fReindex))) {
+        const CBlockIndex* new_tip = pindexDelete->pprev;
+        RawElectionInputs raw;
+        StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw);
+        PosCertificateService::GetInstance().NotifyActiveTipSnapshot(
+            new_tip->GetBlockHash(), new_tip->nHeight, new_tip->m_anchor_hash, PosSeedForChild(new_tip), std::move(raw));
+    }
+
     // Let wallets know transactions went from 1-confirmed to
     // 0-confirmed or conflicted:
     GetMainSignals().BlockDisconnected(pblock, pindexDelete);
@@ -6582,6 +6602,10 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
         if (PosIndexCertifies(pindexNew)) {
             PosNoteVerifiedCertificate(pindexNew, PosCertRoute::CONNECTED);
+            if (!IsInitialBlockDownload()) {
+                PosCertificateService::GetInstance().NoteLocalCertificate(
+                    blockConnecting.GetBlockHeader(), pindexNew->nHeight, pindexNew->m_pos_countersigs, pindexNew->nHeight);
+            }
         } else {
             PosSigningNoteTipConnected(pindexNew->nHeight, pindexNew->GetBlockHash(), pindexNew->m_anchor_height);
         }
@@ -6656,6 +6680,12 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
                 m_mempool->removeStaleSupervision(mempool_view);
             }
         }
+    }
+    if (g_con_pos && this == &m_chainman.ActiveChainstate() && !IsInitialBlockDownload()) {
+        RawElectionInputs raw;
+        StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw);
+        PosCertificateService::GetInstance().NotifyActiveTipSnapshot(
+            pindexNew->GetBlockHash(), pindexNew->nHeight, pindexNew->m_anchor_hash, PosSeedForChild(pindexNew), std::move(raw));
     }
     // A stake statement names the last height it is valid in, so a transaction
     // waiting past it cannot be mined unless the chain reorganizes back below
@@ -7257,9 +7287,11 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
 
         if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
             PosSigningNoteInvalidated(to_mark_failed->GetBlockHash());
+            PosCertificateService::GetInstance().NotifyBlockInvalidated(to_mark_failed->GetBlockHash());
             for (const auto& [bhash, entry] : m_blockman.m_block_index) {
                 if (entry->nHeight > pindex->nHeight && entry->GetAncestor(pindex->nHeight) == pindex) {
                     PosSigningNoteInvalidated(bhash);
+                    PosCertificateService::GetInstance().NotifyBlockInvalidated(bhash);
                 }
             }
         }
@@ -7277,8 +7309,10 @@ void CChainState::ResetBlockFailureFlags(CBlockIndex *pindex) {
     AssertLockHeld(cs_main);
     std::vector<CBlockIndex*> cleared;
     ClearBlockFailureFlags(pindex, cleared);
-    if (PosStampRevived(m_blockman.m_block_index, cleared)) {
+    std::vector<uint256> revived_hashes;
+    if (PosStampRevived(m_blockman.m_block_index, cleared, &revived_hashes)) {
         PosSigningNoteBindingChange();
+        PosCertificateService::GetInstance().NotifyBlocksRevived(std::move(revived_hashes));
     }
 }
 
@@ -7359,8 +7393,10 @@ std::vector<CBlockIndex*> CChainState::ReconsiderAnchoredBlock(CBlockIndex* pind
         setBlockIndexCandidates.erase(entry);
     }
     // Only now, once the blocks still off Bitcoin are failed again.
-    if (PosStampRevived(m_blockman.m_block_index, cleared)) {
+    std::vector<uint256> revived_hashes;
+    if (PosStampRevived(m_blockman.m_block_index, cleared, &revived_hashes)) {
         PosSigningNoteBindingChange();
+        PosCertificateService::GetInstance().NotifyBlocksRevived(std::move(revived_hashes));
     }
     return roots;
 }
@@ -8201,6 +8237,9 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
         }
     }
     CBlockIndex* pindex{m_blockman.AddToBlockIndex(block)};
+    if (g_con_pos && pindex) {
+        PosCertificateService::GetInstance().NotifyBlockIndexed(pindex->GetBlockHash());
+    }
 
     if (ppindex)
         *ppindex = pindex;

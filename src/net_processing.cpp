@@ -18,6 +18,7 @@
 #include <merkleblock.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
+#include <pos_cert_service.h>
 #include <pos_producer.h>
 #include <pos_signing_record.h>
 #include <node/blockstorage.h>
@@ -312,6 +313,7 @@ public:
     PeerManagerImpl(const CChainParams& chainparams, CConnman& connman, AddrMan& addrman,
                     BanMan* banman, ChainstateManager& chainman,
                     CTxMemPool& pool, bool ignore_incoming_txs);
+    ~PeerManagerImpl() override;
 
     /** Overridden from CValidationInterface. */
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexConnected) override;
@@ -1304,8 +1306,9 @@ void PeerManagerImpl::ReattemptInitialBroadcast(CScheduler& scheduler)
 void PeerManagerImpl::FinalizeNode(const CNode& node)
 {
     NodeId nodeid = node.GetId();
-    // SEQUENTIA: a peer that leaves is no source of proposal bodies any more.
+    // SEQUENTIA: a peer that leaves is no source of proposal bodies or pending certificates any more.
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->ForgetProposalPeer(nodeid);
+    PosCertificateService::GetInstance().NotifyPeerDisconnected(nodeid);
     int misbehavior{0};
     {
     LOCK(cs_main);
@@ -1518,7 +1521,11 @@ bool PeerManagerImpl::BlockRequestAllowed(const CBlockIndex* pindex)
 {
     AssertLockHeld(cs_main);
     if (m_chainman.ActiveChain().Contains(pindex)) return true;
-    return pindex->IsValid(BLOCK_VALID_SCRIPTS) && (pindexBestHeader != nullptr) &&
+    const bool allowed_valid =
+        pindex->IsValid(BLOCK_VALID_SCRIPTS) ||
+        (g_con_pos && pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && !(pindex->nStatus & BLOCK_FAILED_MASK) &&
+         PosCertificateService::GetInstance().HasAdmittedCert(pindex->GetBlockHash()));
+    return allowed_valid && (pindexBestHeader != nullptr) &&
            (pindexBestHeader->GetBlockTime() - pindex->GetBlockTime() < STALE_RELAY_AGE_LIMIT) &&
            (GetBlockProofEquivalentTime(*pindexBestHeader, *pindex, *pindexBestHeader, m_chainparams.GetConsensus()) < STALE_RELAY_AGE_LIMIT);
 }
@@ -1577,6 +1584,12 @@ PeerManagerImpl::PeerManagerImpl(const CChainParams& chainparams, CConnman& conn
       m_mempool(pool),
       m_ignore_incoming_txs(ignore_incoming_txs)
 {
+    PosCertificateService::GetInstance().Start(m_chainman, m_chainparams, &m_connman, this);
+}
+
+PeerManagerImpl::~PeerManagerImpl()
+{
+    PosCertificateService::GetInstance().Stop();
 }
 
 void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
@@ -1652,10 +1665,21 @@ void PeerManagerImpl::PosActivateAfterCertificateUpgrade()
 
 void PeerManagerImpl::PosCertificateToRelay(const CBlockHeader& header)
 {
-    // Ours: an echo of it from a peer is not verified again. (A producer
-    // drops the echo too: the block is held and the count is not larger.
-    // Its gossip lock is not taken here, under cs_main.)
     (void)PosCertificateSeenBefore(header);
+    int height = (int)header.block_height;
+    int signer_count = 0;
+    int tip_height = -1;
+    {
+        LOCK(cs_main);
+        tip_height = m_chainman.ActiveChain().Height();
+        if (const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(header.GetHash())) {
+            height = pindex->nHeight;
+            signer_count = pindex->m_pos_countersigs;
+        }
+    }
+    if (signer_count > 0) {
+        PosCertificateService::GetInstance().NoteLocalCertificate(header, height, signer_count, tip_height);
+    }
     m_connman.ForEachNode([&](CNode* pnode) {
         m_connman.PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));
     });
@@ -1663,8 +1687,11 @@ void PeerManagerImpl::PosCertificateToRelay(const CBlockHeader& header)
 
 void PeerManagerImpl::PosBlockDataDiscarded(const uint256& hash)
 {
-    LOCK(cs_main);
-    mapBlockSource.erase(hash);
+    {
+        LOCK(cs_main);
+        mapBlockSource.erase(hash);
+    }
+    PosCertificateService::GetInstance().NotifyBlockDataDiscarded(hash);
 }
 
 /**
@@ -4124,12 +4151,13 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         bool full_block_requested = false;
         bool new_source = false;
         const uint256 hash(pblock->GetHash());
+        const bool cert_requested = PosCertificateService::GetInstance().ConsumeRequestedBlock(hash, pfrom.GetId());
         {
             LOCK(cs_main);
             // Always process the block if we requested it, since we may
             // need it even when it's not a candidate for a new best tip.
-            forceProcessing = IsBlockRequested(hash);
-            full_block_requested = IsFullBlockRequestedFromPeer(hash, pfrom.GetId());
+            forceProcessing = IsBlockRequested(hash) || cert_requested;
+            full_block_requested = IsFullBlockRequestedFromPeer(hash, pfrom.GetId()) || cert_requested;
             RemoveBlockRequest(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and
@@ -4517,103 +4545,22 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     }
 
     if (msg_type == NetMsgType::GETPOSCERT) {
-        // A share-locked member asking whether anyone certified `hash` (3B):
-        // answer with the certificate if we hold one; silence otherwise.
+        // Unified GETPOSCERT serving for both producers and non-producers from
+        // PosCertificateService::m_verified_certs with block-index fallback.
         uint256 hash;
         vRecv >> hash;
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) return;
-        if (std::optional<CBlockHeader> cert = prod->GetCertificate(hash)) {
+        if (std::optional<CBlockHeader> cert = PosCertificateService::GetInstance().GetCertificate(hash)) {
             m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSCERT, *cert));
         }
         return;
     }
 
     if (msg_type == NetMsgType::POSCERT) {
-        // The header of a quorum-certified block: the certificate is its proof
-        // solution (3A). Verified and pinned by the producer; relayed onward
-        // so it crosses partitions that the full block could not; the body is
-        // fetched from the sender when we lack it.
+        // Unified POSCERT admission, fair pairing scheduling, cert-before-parent
+        // queueing, and delivery for both producers and non-producers.
         CBlockHeader header;
         vRecv >> header;
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) {
-            // No producer: still verify, so a competing certificate holds this
-            // node's finality (validation.h), relay it, and fetch the block.
-            // Each certificate once: verifying one costs pairings, and a peer
-            // could otherwise make us repeat that for the same bytes at will.
-            // A certificate for a block whose parent we do not know yet cannot
-            // be judged: leave it unrecorded so a later copy, once the parent
-            // has arrived, still pins finality and fetches the block.
-            {
-                LOCK(cs_main);
-                if (!m_chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock)) return;
-            }
-            if (PosCertificateSeenBefore(header)) return;
-            int height = 0;
-            const uint256 hash = header.GetHash();
-            switch (PosVerifyCertificate(header, m_chainman, m_chainparams.GetConsensus(), height)) {
-            case PosGossipAction::Invalid:
-                Misbehaving(pfrom.GetId(), 10, "invalid poscert");
-                break;
-            case PosGossipAction::Relay:
-                // The signing check: a certificate decides its height.
-                PosSigningNoteCertificate(PosCertifiedBlock{hash, height, header.hashPrevBlock, header.m_anchor_height, header.m_anchor_hash},
-                                          PosCertRoute::CERTIFICATE);
-                if (!PosSigningFlushPendingHold()) {
-                    LogPrintf("PoS gossip: failed to flush durable certificate hold marker for %s at height %d\n",
-                              hash.GetHex(), height);
-                }
-                // A fuller certificate for a block we hold: adopt it, which
-                // relays it on (PosCertificateToRelay), and choose again.
-                if (PosUpgradeCertificate(m_chainman, header)) {
-                    PosActivateAfterCertificateUpgrade();
-                    break;
-                }
-                if (!PosNoteCompetingCertificate(hash, height)) break; // already known
-                m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(
-                    NetMsgType::GETDATA, std::vector<CInv>{CInv(MSG_BLOCK | MSG_WITNESS_FLAG, hash)}));
-                m_connman.ForEachNode([&](CNode* pnode) {
-                    if (pnode->GetId() == pfrom.GetId()) return;
-                    m_connman.PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));
-                });
-                break;
-            case PosGossipAction::Ignore:
-                break;
-            }
-            return;
-        }
-        switch (prod->OnCertificate(header)) {
-        case PosGossipAction::Invalid:
-            Misbehaving(pfrom.GetId(), 10, "invalid poscert");
-            break;
-        case PosGossipAction::Relay: {
-            if (PosUpgradeCertificate(m_chainman, header)) {
-                PosActivateAfterCertificateUpgrade();
-                break;
-            }
-            const uint256 hash = header.GetHash();
-            bool have_body = prod->GetProposalBlock(hash) != nullptr;
-            if (!have_body) {
-                LOCK(cs_main);
-                const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);
-                have_body = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
-            }
-            if (!have_body) {
-                prod->NoteProposalSource(hash, header.hashPrevBlock, pfrom.GetId());
-                prod->FetchProposal(hash);
-                m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(
-                    NetMsgType::GETDATA, std::vector<CInv>{CInv(MSG_BLOCK | MSG_WITNESS_FLAG, hash)}));
-            }
-            m_connman.ForEachNode([&](CNode* pnode) {
-                if (pnode->GetId() == pfrom.GetId()) return;
-                m_connman.PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));
-            });
-            break;
-        }
-        case PosGossipAction::Ignore:
-            break;
-        }
+        (void)PosCertificateService::GetInstance().SubmitCertificate(header, pfrom.GetId());
         return;
     }
 

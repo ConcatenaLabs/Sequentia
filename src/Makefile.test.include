@@ -122,6 +122,7 @@ BITCOIN_TESTS =\
   test/pos_fault_switch_tests.cpp \
   test/pos_rival_per_peer_tests.cpp \
   test/musig_tests.cpp \
+  test/pos_cert_service_tests.cpp \
   test/pos_gossip_tests.cpp \
   test/pos_tests.cpp \
   test/pos_signing_record_tests.cpp \

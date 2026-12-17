@@ -470,11 +470,16 @@ private:
     std::map<CAsset, Entry> m_assets GUARDED_BY(m_mutex);
 
 public:
+    static SupervisionRegistry& GetCanonicalInstance()
+    {
+        static SupervisionRegistry instance;
+        return instance;
+    }
+
     static SupervisionRegistry& GetInstance()
     {
         if (t_scratch) return *t_scratch;
-        static SupervisionRegistry instance;
-        return instance;
+        return GetCanonicalInstance();
     }
 
     //! While set, GetInstance() on this thread answers with this copy (see

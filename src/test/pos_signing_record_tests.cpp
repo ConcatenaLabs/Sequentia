@@ -14,6 +14,7 @@
 #include <rpc/client.h>
 #include <rpc/request.h>
 #include <rpc/server.h>
+#include <shutdown.h>
 #include <test/util/setup_common.h>
 #include <univalue.h>
 #include <util/strencodings.h>
@@ -3888,6 +3889,139 @@ BOOST_AUTO_TEST_CASE(cert_hold_file_uses_hld2_magic)
     BOOST_CHECK_EQUAL(magic[3], '2');
 
     if (!backup_copy.empty()) fs::remove(fs::PathFromString(backup_copy));
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(hold_path);
+}
+
+BOOST_AUTO_TEST_CASE(sticky_unknown_damaged_hold_anchor_ignores_possigned_anchor_when_zero_certs_parsed)
+{
+    AnchoredChain anchored;
+    std::string error;
+    const fs::path hold_path = gArgs.GetDataDirNet() / "poscerts.hold";
+
+    Fresh();
+    // Append an anchored entry to possigned.dat (anchor_height = 2500).
+    BOOST_REQUIRE(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 150, 0x33, 0xb3, 2500)));
+    // Persist 1 certificate to poscerts.dat (at higher anchor 4000) and corrupt it so 0 anchors parse.
+    Certify(0x77, 160, 0xd7, 4000, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    PosSigningRecordResetForTesting();
+
+    {
+        FILE* cf = fsbridge::fopen(CertsFile(), "r+b");
+        BOOST_REQUIRE(cf != nullptr);
+        BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+        const int last_byte = fgetc(cf);
+        BOOST_REQUIRE_EQUAL(fseek(cf, -1, SEEK_END), 0);
+        fputc(last_byte ^ 0x01, cf);
+        fclose(cf);
+    }
+
+    BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
+    const std::string backup_copy = PosSigningGetCertsDamagedHold().copy;
+    BOOST_REQUIRE(PosSigningGetCertsDamagedHold().active);
+    BOOST_CHECK_EQUAL(PosSigningGetCertsDamagedHold().floor, 150);
+    // Must remain -1 (unknown), NOT 2500 from possigned.dat!
+    BOOST_CHECK_EQUAL(PosSigningGetCertsDamagedHold().floor_anchor_height, -1);
+
+    PosSigningNoteStartupTip(/*tip_height=*/180, /*tip_anchor_height=*/2600);
+    PosSigningFlushCertsForTesting();
+    BOOST_CHECK_EQUAL(PosSigningGetCertsDamagedHold().floor_anchor_height, -1);
+
+    // Advancing far beyond 2500 + POS_SIGNING_RECORD_WINDOW (even past 6000) MUST NOT release the hold.
+    PosSigningPruneCertsWindow(500, 6000);
+    PosSigningNoteTipConnected(501, Hash32(0xfe), 6001);
+    BOOST_CHECK_EQUAL(PosSigningGetCertsDamagedHold().floor_anchor_height, -1);
+    BOOST_CHECK(PosSigningGetCertsDamagedHold().active);
+
+    // Reloading from disk MUST keep floor_anchor_height == -1 and window release false.
+    BOOST_REQUIRE(Reload(error));
+    BOOST_CHECK(PosSigningGetCertsDamagedHold().active);
+    BOOST_CHECK_EQUAL(PosSigningGetCertsDamagedHold().floor_anchor_height, -1);
+    PosSigningPruneCertsWindow(600, 7000);
+    BOOST_CHECK(PosSigningGetCertsDamagedHold().active);
+
+    if (!backup_copy.empty()) fs::remove(fs::PathFromString(backup_copy));
+    PosSigningRecordResetForTesting();
+    fs::remove(RecordFile());
+    fs::remove(CertsFile());
+    fs::remove(hold_path);
+}
+
+BOOST_AUTO_TEST_CASE(flush_pending_hold_wakes_within_100ms_slice_on_shutdown_without_notify)
+{
+    AnchoredChain anchored;
+    const fs::path hold_path = gArgs.GetDataDirNet() / "poscerts.hold";
+    (void)InitShutdownState();
+    AbortShutdown();
+
+    Fresh();
+
+    std::mutex hook_m;
+    std::condition_variable hook_cv;
+    bool in_hook = false;
+    bool release_hook = false;
+    PosSigningSetCertSyncHookForTesting([&](FILE*) {
+        std::unique_lock<std::mutex> lk(hook_m);
+        in_hook = true;
+        hook_cv.notify_all();
+        hook_cv.wait(lk, [&] { return release_hook; });
+        return true;
+    });
+
+    // Overflow runtime capacity (> POS_MAX_PERSISTED_CERTS) so a durable hold write is scheduled on pos-cert-io.
+    for (size_t i = 0; i <= POS_MAX_PERSISTED_CERTS; ++i) {
+        uint256 bh;
+        bh.begin()[0] = (uint8_t)(i & 0xff);
+        bh.begin()[1] = (uint8_t)((i >> 8) & 0xff);
+        bh.begin()[2] = 0xa5;
+        PosSigningNoteCertificate(
+            PosCertifiedBlock{bh, 100 + (int)i, uint256(), 3000 + (uint32_t)i, Hash32(0xc1)},
+            PosCertRoute::CERTIFICATE);
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(hook_m);
+        BOOST_REQUIRE(hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_hook; }));
+    }
+
+    std::atomic<bool> waiter_started{false};
+    std::atomic<bool> waiter_done{false};
+    std::atomic<bool> flush_ret{true};
+    std::thread waiter([&] {
+        waiter_started.store(true);
+        flush_ret.store(PosSigningFlushPendingHold());
+        waiter_done.store(true);
+    });
+
+    while (!waiter_started.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    BOOST_CHECK(!waiter_done.load());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    // Request shutdown WITHOUT notifying g_cert_flush_cv: the 100 ms wait_for slice must wake waiter promptly.
+    StartShutdown();
+    waiter.join();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    BOOST_CHECK(waiter_done.load());
+    BOOST_CHECK(!flush_ret.load());
+    BOOST_CHECK_LT(elapsed_ms, 500);
+
+    AbortShutdown();
+    {
+        std::lock_guard<std::mutex> lk(hook_m);
+        release_hook = true;
+    }
+    hook_cv.notify_all();
+    PosSigningSetCertSyncHookForTesting(nullptr);
+    PosSigningFlushCertsForTesting();
+
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
     fs::remove(CertsFile());

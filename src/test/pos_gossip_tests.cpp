@@ -13,6 +13,7 @@
 #include <node/miner.h>
 #include <policy/policy.h>
 #include <pos.h>
+#include <pos_cert_service.h>
 #include <pos_producer.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
@@ -1078,6 +1079,7 @@ BOOST_FIXTURE_TEST_CASE(certified_caches_protect_next_height_earliest_arrivals_a
         cert_stream << cert_hdr;
         std::atomic<bool> intr{false};
         m_node.peerman->ProcessMessage(*peer, NetMsgType::POSCERT, cert_stream, std::chrono::microseconds{0}, intr);
+        PosCertificateService::GetInstance().FlushForTesting();
 
         CNodeStats st;
         peer->CopyStats(st);

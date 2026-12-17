@@ -2010,14 +2010,19 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
 
         const auto persist_startup_damaged_hold = [&](bool is_unrecoverable) {
             int computed_floor = std::max(initial_signed_floor, (int)hold_record.floor_height);
-            const bool prior_anchor_unknown = certs_damaged_from_hold && hold_record.floor_anchor_height < 0;
-            int32_t computed_floor_anchor = prior_anchor_unknown ? -1 : std::max(initial_signed_anchor, hold_record.floor_anchor_height);
+            int32_t parsed_certs_anchor = -1;
             for (const PosCertRecord& r : valid_certs) {
                 computed_floor = std::max(computed_floor, (int)r.height);
-                if (!prior_anchor_unknown && (!r.anchor_hash.IsNull() || r.anchor_height > 0)) {
-                    computed_floor_anchor = std::max<int32_t>(computed_floor_anchor, (int32_t)r.anchor_height);
+                if (!r.anchor_hash.IsNull() || r.anchor_height > 0) {
+                    parsed_certs_anchor = std::max<int32_t>(parsed_certs_anchor, (int32_t)r.anchor_height);
                 }
             }
+            const bool prior_anchor_unknown = certs_damaged_from_hold && hold_record.floor_anchor_height < 0;
+            const bool first_load_anchor_unknown = !certs_damaged_from_hold && parsed_certs_anchor < 0;
+            const int32_t computed_floor_anchor =
+                (prior_anchor_unknown || first_load_anchor_unknown)
+                    ? -1
+                    : std::max({initial_signed_anchor, hold_record.floor_anchor_height, parsed_certs_anchor});
             hold_record.flags |= POS_CERT_HOLD_DAMAGED;
             hold_record.floor_height = computed_floor;
             hold_record.floor_anchor_height = computed_floor_anchor;
@@ -2323,12 +2328,11 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         LOCK(g_mutex);
         g_record_loaded = true;
         int certs_floor = std::max(initial_signed_floor, (int)hold_record.floor_height);
-        const bool prior_anchor_unknown = certs_damaged_from_hold && hold_record.floor_anchor_height < 0;
-        int32_t certs_floor_anchor = prior_anchor_unknown ? -1 : std::max(initial_signed_anchor, hold_record.floor_anchor_height);
+        int32_t parsed_certs_anchor = -1;
         for (const PosCertRecord& rec : valid_certs) {
             certs_floor = std::max(certs_floor, (int)rec.height);
-            if (!prior_anchor_unknown && (!rec.anchor_hash.IsNull() || rec.anchor_height > 0)) {
-                certs_floor_anchor = std::max<int32_t>(certs_floor_anchor, (int32_t)rec.anchor_height);
+            if (!rec.anchor_hash.IsNull() || rec.anchor_height > 0) {
+                parsed_certs_anchor = std::max<int32_t>(parsed_certs_anchor, (int32_t)rec.anchor_height);
             }
             g_cert_records[rec.block_hash] = rec;
             if (certs_file_created) {
@@ -2341,6 +2345,11 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             if (h.parent.IsNull()) h.parent = rec.parent_hash;
             h.certified = true;
         }
+        const bool prior_anchor_unknown = certs_damaged_from_hold && hold_record.floor_anchor_height < 0;
+        const bool first_load_anchor_unknown = certs_damaged && !certs_damaged_from_hold && parsed_certs_anchor < 0;
+        const bool anchor_unknown = prior_anchor_unknown || first_load_anchor_unknown;
+        const int32_t certs_floor_anchor =
+            anchor_unknown ? -1 : std::max({initial_signed_anchor, hold_record.floor_anchor_height, parsed_certs_anchor});
         g_certs_last_good_len = certs_last_good_len;
         g_certs_file_created = certs_file_created;
         g_certs_write_failed = certs_write_failed;
@@ -2367,7 +2376,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 g_cert_hold_record.floor_height = certs_floor;
                 g_cert_hold_write_needed = true;
             }
-            if (!prior_anchor_unknown && certs_floor_anchor >= 0 && certs_floor_anchor > g_cert_hold_record.floor_anchor_height) {
+            if (!anchor_unknown && certs_floor_anchor >= 0 && certs_floor_anchor > g_cert_hold_record.floor_anchor_height) {
                 g_cert_hold_record.floor_anchor_height = certs_floor_anchor;
                 g_cert_hold_write_needed = true;
             }
@@ -2639,9 +2648,10 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
     }
 }
 
-bool PosSigningFlushPendingHold() LOCKS_EXCLUDED(g_mutex)
+bool PosSigningFlushPendingHold() LOCKS_EXCLUDED(::cs_main)
 {
     AssertLockNotHeld(::cs_main);
+    AssertLockNotHeld(g_mutex);
     WAIT_LOCK(g_mutex, lock);
     if (!g_cert_hold_write_needed) return true;
     if (!g_cert_io_active) return false;
@@ -2649,12 +2659,15 @@ bool PosSigningFlushPendingHold() LOCKS_EXCLUDED(g_mutex)
     if (g_cert_hold_committed_seq >= target) return true;
     g_cert_io_poke = true;
     g_cert_io_cv.notify_one();
-    g_cert_flush_cv.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(g_mutex) {
+    const auto done = [&]() EXCLUSIVE_LOCKS_REQUIRED(g_mutex) {
         return g_cert_hold_committed_seq >= target ||
                g_cert_hold_failed_seq >= target ||
                !g_cert_io_active ||
                ShutdownRequested();
-    });
+    };
+    while (!done()) {
+        g_cert_flush_cv.wait_for(lock, std::chrono::milliseconds(100), done);
+    }
     return g_cert_hold_committed_seq >= target;
 }
 

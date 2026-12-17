@@ -224,6 +224,15 @@ public:
     //! block is completed and connected on the spot. Returns the relay/penalty
     //! action; the caller fetches the body via getposproposal when we lack it.
     PosGossipAction OnCertificate(const CBlockHeader& header);
+    //! Record an already-verified full-quorum certificate delivered by
+    //! PosCertificateService, attempt immediate completion from any held
+    //! proposal body, and wake the producer loop.
+    void OnVerifiedCertificate(const CBlockHeader& header, int height, int signer_count);
+    //! Reset proposal-fetch completion state for `hash` after its stored block
+    //! body was discarded or revived lacking data, and trigger a fresh fetch.
+    void RearmProposalFetch(const uint256& hash);
+    //! Wake the producer thread when external certificate or pin state changes.
+    void WakeFromCertService() { Wake(); }
     //! The certificate (certified header) we hold for `hash`, to answer a
     //! peer's getposcert, or nullopt. Served from the recent-certificate
     //! cache, which keeps certificates we verified OR assembled ourselves.
