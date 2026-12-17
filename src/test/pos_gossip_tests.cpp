@@ -683,15 +683,22 @@ BOOST_FIXTURE_TEST_CASE(certified_body_completion_pin_fallthrough_and_cooldown_r
     {
         PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), &connman, {});
         const uint256 prop_hash = InsecureRand256();
-        producer.NoteProposalSource(prop_hash, tip->GetBlockHash(), 77);
-        producer.FetchProposal(prop_hash, /*now_ms_override=*/1000);
-        BOOST_CHECK(producer.IsProposalFetchPendingForTesting(prop_hash));
-
         const auto get_sent_bytes = [&]() {
             CNodeStats st;
             peer->CopyStats(st);
             return st.mapSendBytesPerMsgCmd[NetMsgType::GETPOSPROPOSAL];
         };
+
+        // Recording a compact announcer mark alone must not trigger a full-body fetch
+        // on background RetryProposalFetches ticks before FetchProposal is requested.
+        producer.NoteProposalSource(prop_hash, tip->GetBlockHash(), 77);
+        producer.RetryProposalFetchesForTesting(/*now_ms_override=*/500);
+        BOOST_CHECK(!producer.IsProposalFetchPendingForTesting(prop_hash));
+        BOOST_CHECK_EQUAL(get_sent_bytes(), 0U);
+
+        producer.FetchProposal(prop_hash, /*now_ms_override=*/1000);
+        BOOST_CHECK(producer.IsProposalFetchPendingForTesting(prop_hash));
+
         const uint64_t one_req_bytes = get_sent_bytes();
         BOOST_REQUIRE_GT(one_req_bytes, 0U);
 
@@ -1055,6 +1062,7 @@ BOOST_FIXTURE_TEST_CASE(certified_caches_protect_next_height_earliest_arrivals_a
 
         auto active_prod = std::make_shared<PosProducer>(*m_node.chainman, *m_node.mempool, Params(), &connman, std::vector<CKey>{});
         BOOST_REQUIRE(active_prod->Start());
+        PosCertificateService::GetInstance().SeedStartupTip();
 
         CBlockHeader cert_hdr;
         cert_hdr.nVersion = 0x20000000;

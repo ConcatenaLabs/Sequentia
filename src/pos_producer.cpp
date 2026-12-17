@@ -1963,29 +1963,40 @@ void PosProducer::ResetRound()
     m_refusal_logged_round = -1;
 }
 
-//! Submit an assembled block and flood its certificate. Whether it was accepted.
-bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n)
+//! Submit an assembled block and, when it satisfies full quorum, flood its certificate. Whether it was accepted.
+bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
+                                  int height,
+                                  int round_index,
+                                  size_t members_n,
+                                  int signer_units,
+                                  bool carries_quorum)
 {
     const uint256 final_hash = final_block->GetHash();
     if (m_chainman.ProcessNewBlock(m_chainparams, final_block, /*force_processing=*/true, nullptr)) {
         LogPrintf("PoS gossip: certified block %s at height %d (round %d, %d committee member(s))\n",
                   final_hash.GetHex(), height, round_index, (int)members_n);
-        // The signing check learned this certificate when the block
-        // connected (PosNoteVerifiedCertificate, ConnectTip).
-        // Flood the certificate (the certified header) as its own small
-        // object (3A Tier 1): the full block can be lost to a partition
-        // or a slow flood; the ~few-hundred-byte certificate crosses on
-        // any surviving path and pins every member that share-signed
-        // the proposal — they already hold the body and connect on
-        // receipt, so no rival is ever minted at this height.
-        const int active_tip_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
+        int active_tip_height = -1;
+        bool verified_quorum = carries_quorum;
         {
-            std::lock_guard<std::mutex> lock(m_gossip_mutex);
-            RememberRecentCertLocked(final_hash, height, final_block->GetBlockHeader(), active_tip_height);
+            LOCK(cs_main);
+            active_tip_height = m_chainman.ActiveChain().Height();
+            if (const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(final_hash)) {
+                if (pindex->m_pos_cert_known) {
+                    verified_quorum = pindex->m_pos_certified;
+                }
+            }
         }
-        PosCertificateService::GetInstance().NoteLocalCertificate(
-            final_block->GetBlockHeader(), height, (int)members_n, active_tip_height);
-        BroadcastCertificate(final_block->GetBlockHeader());
+        // Only record and broadcast as a quorum POSCERT when the assembled certificate
+        // actually satisfies full quorum (never for sub-quorum escaping-stall blocks).
+        if (verified_quorum) {
+            {
+                std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                RememberRecentCertLocked(final_hash, height, final_block->GetBlockHeader(), active_tip_height);
+            }
+            PosCertificateService::GetInstance().NoteLocalCertificate(
+                final_block->GetBlockHeader(), height, signer_units, active_tip_height);
+            BroadcastCertificate(final_block->GetBlockHeader());
+        }
         return true;
     }
     LogPrint(BCLog::VALIDATION, "PoS gossip: assembled block %s was not accepted\n", final_hash.GetHex());
@@ -1996,15 +2007,18 @@ bool PosProducer::AssembleAtQuorum(const CBlock& backed, const CBlockIndex* tip,
 {
     std::shared_ptr<CBlock> final_block;
     size_t members_n = 0;
+    int signer_units = 0;
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         const int quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
-        if (m_round_height == height && m_backed_hash == backed.GetHash() && CollectedSeats(tip, height) >= quorum) {
+        const int seats = CollectedSeats(tip, height);
+        if (m_round_height == height && m_backed_hash == backed.GetHash() && seats >= quorum) {
+            signer_units = seats;
             final_block = AssembleCollected(backed, tip, height, members_n);
         }
     }
     if (!final_block) return false;
-    return SubmitAssembled(final_block, height, round_index, members_n);
+    return SubmitAssembled(final_block, height, round_index, members_n, signer_units, /*carries_quorum=*/true);
 }
 
 bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index)
@@ -2028,13 +2042,17 @@ bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block,
     }
     std::shared_ptr<CBlock> final_block;
     size_t members_n = 0;
+    int signer_units = 0;
+    bool carries_quorum = false;
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         if (m_round_height != height || m_backed_hash != block->GetHash() || m_collected.empty()) return false;
+        signer_units = CollectedSeats(tip, height);
+        carries_quorum = (signer_units >= PosSlotQuorumAt(StakeRegistry::GetInstance(), height));
         final_block = AssembleCollected(*block, tip, height, members_n);
     }
     if (!final_block) return false;
-    if (SubmitAssembled(final_block, height, round_index, members_n)) return true;
+    if (SubmitAssembled(final_block, height, round_index, members_n, signer_units, carries_quorum)) return true;
     // Refused. Why, on this node's view of Bitcoin now: the same validation,
     // asked again for its reason (ProcessNewBlock gives only the refusal).
     std::string reason;
@@ -2401,6 +2419,7 @@ int64_t PosProducer::DriveRound()
                 if (auto parts = ParsePosBlockChallenge(backed->proof.challenge)) DropCandidate(parts->leader);
                 m_seen_proposals.erase(PosGossipContentId(*backed));
                 if (auto f = m_fetches.find(bhash); f != m_fetches.end()) {
+                    f->second.wanted = true;
                     f->second.done = false;
                     f->second.pending.reset();
                     f->second.asked.clear();
@@ -2594,6 +2613,7 @@ void PosProducer::FetchProposal(const uint256& hash, int64_t now_ms_override)
         if (it == m_fetches.end()) return;
         ProposalFetch& f = it->second;
         if (f.done) return;
+        f.wanted = true;
         if (f.pending && now_ms - f.pending_ms < AnswerMs()) return;
         f.pending.reset();
         for (const int64_t s : f.sources) {
@@ -2632,6 +2652,7 @@ void PosProducer::RearmProposalFetch(const uint256& hash)
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         auto it = m_fetches.find(hash);
         if (it == m_fetches.end()) return;
+        it->second.wanted = true;
         it->second.done = false;
         it->second.pending.reset();
         it->second.asked.clear();
@@ -2647,7 +2668,7 @@ void PosProducer::RetryProposalFetches(int64_t now_ms_override)
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         for (const auto& [hash, f] : m_fetches) {
-            if (f.done) continue;
+            if (f.done || !f.wanted) continue;
             if (f.pending) {
                 if (now_ms - f.pending_ms >= AnswerMs()) late.push_back(hash);
                 continue;
@@ -2700,6 +2721,7 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
                 if (auto f = m_fetches.find(hash); f != m_fetches.end()) {
                     f->second.done = true;
+                    f->second.wanted = false;
                     f->second.pending.reset();
                 }
             };
@@ -2854,6 +2876,7 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
         }
         if (auto f = m_fetches.find(hash); f != m_fetches.end()) {
             f->second.done = true;
+            f->second.wanted = false;
             f->second.pending.reset();
         }
         return inserted;
@@ -3284,6 +3307,7 @@ bool PosProducer::TryConnectCertified()
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
             if (auto f = m_fetches.find(item.hash); f != m_fetches.end()) {
                 f->second.done = true;
+                f->second.wanted = false;
                 f->second.pending.reset();
             }
         }

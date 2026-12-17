@@ -5026,6 +5026,9 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
 
     const bool carried = pindex->PosCarriesQuorum();
     pindex->m_pos_countersigs = (uint16_t)members;
+    if (pindex->trimmed() && chainman.m_blockman.m_block_tree_db) {
+        pindex->untrim();
+    }
     (void)pindex->SetProofSolution(header.proof.solution);
     // Judged again against the quorum of the parent's stake state, exactly as
     // on arrival; PosSetCertified keeps the candidate sets ordered.
@@ -6603,8 +6606,18 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         if (PosIndexCertifies(pindexNew)) {
             PosNoteVerifiedCertificate(pindexNew, PosCertRoute::CONNECTED);
             if (!IsInitialBlockDownload()) {
+                CBlockHeader cert_hdr = blockConnecting.GetBlockHeader();
+                if (!pindexNew->trimmed() && !pindexNew->get_proof().solution.empty()) {
+                    cert_hdr.proof.solution = pindexNew->get_proof().solution;
+                } else if (pindexNew->trimmed() && m_chainman.m_blockman.m_block_tree_db) {
+                    CBlockIndex tmp;
+                    const CBlockIndex* full = m_chainman.m_blockman.m_block_tree_db->RegenerateFullIndex(pindexNew, &tmp);
+                    if (full && !full->trimmed() && !full->get_proof().solution.empty()) {
+                        cert_hdr.proof.solution = full->get_proof().solution;
+                    }
+                }
                 PosCertificateService::GetInstance().NoteLocalCertificate(
-                    blockConnecting.GetBlockHeader(), pindexNew->nHeight, pindexNew->m_pos_countersigs, pindexNew->nHeight);
+                    cert_hdr, pindexNew->nHeight, pindexNew->m_pos_countersigs, pindexNew->nHeight);
             }
         } else {
             PosSigningNoteTipConnected(pindexNew->nHeight, pindexNew->GetBlockHash(), pindexNew->m_anchor_height);

@@ -1673,8 +1673,10 @@ void PeerManagerImpl::PosCertificateToRelay(const CBlockHeader& header)
         LOCK(cs_main);
         tip_height = m_chainman.ActiveChain().Height();
         if (const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(header.GetHash())) {
-            height = pindex->nHeight;
-            signer_count = pindex->m_pos_countersigs;
+            if (pindex->PosCarriesQuorum()) {
+                height = pindex->nHeight;
+                signer_count = pindex->m_pos_countersigs;
+            }
         }
     }
     if (signer_count > 0) {

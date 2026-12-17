@@ -388,9 +388,14 @@ private:
     int CollectedSeats(const CBlockIndex* tip, int height) const;
     //! `backed` with a certificate from the collected shares, or nullptr.
     std::shared_ptr<CBlock> AssembleCollected(const CBlock& backed, const CBlockIndex* tip, int height, size_t& members_n);
-    //! Submit an assembled block and flood its certificate. Whether the block
-    //! was accepted.
-    bool SubmitAssembled(const std::shared_ptr<CBlock>& final_block, int height, int round_index, size_t members_n);
+    //! Submit an assembled block and, when it satisfies full quorum, flood its
+    //! certificate. Whether the block was accepted.
+    bool SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
+                         int height,
+                         int round_index,
+                         size_t members_n,
+                         int signer_units,
+                         bool carries_quorum);
     //! Clear the round state of the height being collected, as after a parent-
     //! chain rollback; the signing record is untouched. m_gossip_mutex held.
     void ResetRound();
@@ -526,6 +531,7 @@ private:
         std::map<int64_t, int64_t> asked;              //!< announcer -> when asked (seconds)
         std::optional<int64_t> pending;                //!< the announcer asked last, while unanswered
         int64_t pending_ms{0};
+        bool wanted{false};                            //!< FetchProposal requested the full body
         bool done{false};                              //!< a body that passed the header check is in
         uint256 parent;                                //!< the block the proposal builds on
     };
