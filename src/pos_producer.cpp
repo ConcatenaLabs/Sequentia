@@ -3299,15 +3299,28 @@ static int PopulatedSignerCount(const CBlockHeader& header)
     return 0;
 }
 
+static bool InsertBoundedSeenCert(std::unordered_set<uint256, SaltedTxidHasher>& set,
+                                  std::deque<uint256>& order,
+                                  const uint256& cid,
+                                  size_t max_entries)
+{
+    if (!set.insert(cid).second) return false;
+    order.push_back(cid);
+    while (order.size() > max_entries) {
+        set.erase(order.front());
+        order.pop_front();
+    }
+    return true;
+}
+
 bool PosCertificateSeenBefore(const CBlockHeader& header)
 {
     static Mutex mutex;
-    static std::set<uint256> seen GUARDED_BY(mutex);
+    static std::unordered_set<uint256, SaltedTxidHasher> seen GUARDED_BY(mutex);
+    static std::deque<uint256> order GUARDED_BY(mutex);
     const uint256 id = PosGossipContentId(header);
     LOCK(mutex);
-    if (!seen.insert(id).second) return true;
-    if (seen.size() > 20000) seen.clear();
-    return false;
+    return !InsertBoundedSeenCert(seen, order, id, PosProducer::POS_MAX_SEEN_CERTS);
 }
 
 PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManager& chainman,
@@ -3544,7 +3557,10 @@ void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const C
                            hash, height, header, active_tip_height,
                            [this](const CBlockHeader& evicted, bool allow_replay) {
                                const uint256 cid = PosGossipContentId(evicted);
-                               if (allow_replay) m_seen_certs.erase(cid);
+                               if (allow_replay && m_seen_certs.erase(cid) > 0) {
+                                   const auto it = std::find(m_seen_certs_order.begin(), m_seen_certs_order.end(), cid);
+                                   if (it != m_seen_certs_order.end()) m_seen_certs_order.erase(it);
+                               }
                                m_connect_attempted_certs.erase(cid);
                            });
     RememberRecentCertLocked(hash, height, header, active_tip_height);
@@ -3553,6 +3569,7 @@ void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const C
 PosGossipAction PosProducer::OnCertificate(const CBlockHeader& header)
 {
     const uint256 hash = header.GetHash();
+    const uint256 cid = PosGossipContentId(header);
     // Deduplicate on the certificate, not just the block hash it certifies: the
     // hash excludes the proof solution, so a malleated certificate shares it with
     // the genuine one, and keying on the hash let whichever arrived first shut
@@ -3560,19 +3577,34 @@ PosGossipAction PosProducer::OnCertificate(const CBlockHeader& header)
     // the finality signal it carries) at every producer it reached first.
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        if (!m_seen_certs.insert(PosGossipContentId(header)).second) return PosGossipAction::Ignore;
-        if (m_seen_certs.size() > 20000) m_seen_certs.clear();
+        if (m_seen_certs.count(cid) > 0 || m_seen_invalid_certs.count(cid) > 0) {
+            return PosGossipAction::Ignore;
+        }
     }
     int height = 0;
     const PosGossipAction verdict = PosVerifyCertificate(header, m_chainman, m_chainparams.GetConsensus(), height);
+    if (verdict == PosGossipAction::Invalid) {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        InsertBoundedSeenCert(m_seen_invalid_certs, m_seen_invalid_certs_order, cid, POS_MAX_SEEN_INVALID_CERTS);
+        return PosGossipAction::Invalid;
+    }
     if (verdict != PosGossipAction::Relay) return verdict;
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (!InsertBoundedSeenCert(m_seen_certs, m_seen_certs_order, cid, POS_MAX_SEEN_CERTS)) {
+            return PosGossipAction::Ignore;
+        }
+    }
     // A competing certificate holds this node's finality at that height until
     // its block has been received and judged (validation.h).
     PosNoteCompetingCertificate(hash, height);
     // The signing check: a verified certificate decides its height.
     PosSigningNoteCertificate(PosCertifiedBlock{hash, height, header.hashPrevBlock, header.m_anchor_height, header.m_anchor_hash},
                               PosCertRoute::CERTIFICATE);
-    PosSigningFlushPendingHold();
+    if (!PosSigningFlushPendingHold()) {
+        LogPrintf("PoS gossip: failed to flush durable certificate hold marker for %s at height %d\n",
+                  hash.GetHex(), height);
+    }
     const int signer_count = PopulatedSignerCount(header);
     // A verified quorum certificate: pin this height. No rival will be
     // proposed, backed or signed here (Step/DriveRound), and the block is

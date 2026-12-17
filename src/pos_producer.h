@@ -27,6 +27,7 @@
 #include <pubkey.h>
 #include <serialize.h>
 #include <uint256.h>
+#include <util/hasher.h>
 #include <validationinterface.h>
 
 #include <condition_variable>
@@ -38,6 +39,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -312,6 +314,8 @@ public:
     }
     static constexpr size_t POS_MAX_CACHED_CERTS = 100;
     static constexpr size_t POS_MAX_CERTS_PER_HEIGHT = 16;
+    static constexpr size_t POS_MAX_SEEN_CERTS = 20000;
+    static constexpr size_t POS_MAX_SEEN_INVALID_CERTS = 4096;
     static constexpr int64_t POS_CERT_CONNECT_RETRY_MS = 5000;
 
     void RecordCertifiedForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
@@ -539,7 +543,10 @@ private:
     // body is deliberately withheld degrades into a bounded pause, never a
     // deadlock: the share-lock (Tier 2) is where the stronger guarantee
     // lands. State under m_gossip_mutex.
-    std::set<uint256> m_seen_certs;                         //!< certificate dedup, by block hash AND certificate
+    std::unordered_set<uint256, SaltedTxidHasher> m_seen_certs;         //!< verified certificate dedup, by block hash AND certificate
+    std::deque<uint256> m_seen_certs_order;                             //!< FIFO eviction order for m_seen_certs
+    std::unordered_set<uint256, SaltedTxidHasher> m_seen_invalid_certs; //!< invalid certificate dedup (isolated from m_seen_certs)
+    std::deque<uint256> m_seen_invalid_certs_order;                     //!< FIFO eviction order for m_seen_invalid_certs
     std::map<uint256, int64_t> m_connect_attempted_certs;   //!< content id -> steady ms of last TryConnectCertified attempt
     std::map<uint256, CBlockHeader> m_certified;            //!< block hash -> certified header (the certificate)
     std::map<int, std::set<uint256>> m_certified_heights;   //!< height -> certified block hashes

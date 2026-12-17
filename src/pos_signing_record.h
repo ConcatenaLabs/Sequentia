@@ -91,6 +91,7 @@
 
 class CBlock;
 class ChainstateManager;
+extern RecursiveMutex cs_main;
 
 /** What a signing record entry's signature was. */
 enum class PosSignKind : uint8_t {
@@ -235,10 +236,11 @@ static constexpr int64_t POS_CERT_HOLD_MS = 30000;
 void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute route);
 
 /** Flush any pending durable `poscerts.hold` write (e.g. after runtime capacity
- *  overflow) via condition-variable barrier on `pos-cert-io`. Returns immediately
- *  when no hold write is pending, on write error, or on shutdown. Call strictly
- *  outside `cs_main` and `g_mutex`. */
-void PosSigningFlushPendingHold();
+ *  overflow) via condition-variable barrier on `pos-cert-io`. Returns true if
+ *  no hold write is pending or the target hold sequence committed durably, and
+ *  false on write failure, inactive I/O thread, or shutdown. Call strictly
+ *  outside `cs_main` and the record lock. */
+bool PosSigningFlushPendingHold() LOCKS_EXCLUDED(::cs_main);
 
 /** Note an effective chain-state binding change (block revival or active-chain
  *  certificate upgrade). Takes only the record's lock; cs_main may be held. */

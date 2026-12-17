@@ -4560,7 +4560,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // The signing check: a certificate decides its height.
                 PosSigningNoteCertificate(PosCertifiedBlock{hash, height, header.hashPrevBlock, header.m_anchor_height, header.m_anchor_hash},
                                           PosCertRoute::CERTIFICATE);
-                PosSigningFlushPendingHold();
+                if (!PosSigningFlushPendingHold()) {
+                    LogPrintf("PoS gossip: failed to flush durable certificate hold marker for %s at height %d\n",
+                              hash.GetHex(), height);
+                }
                 // A fuller certificate for a block we hold: adopt it, which
                 // relays it on (PosCertificateToRelay), and choose again.
                 if (PosUpgradeCertificate(m_chainman, header)) {
