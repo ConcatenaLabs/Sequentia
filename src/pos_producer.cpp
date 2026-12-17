@@ -1993,9 +1993,7 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
                 active_tip_height = m_chainman.ActiveChain().Height();
                 if (const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(final_hash)) {
                     int req_quorum = -1;
-                    if (!g_pos_public_committee) {
-                        req_quorum = PosSlotQuorum(StakeRegistry::GetInstance());
-                    } else if (pindex->pprev) {
+                    if (pindex->pprev) {
                         req_quorum = pindex->pprev->m_pos_child_quorum;
                         if (req_quorum <= 0 && m_chainman.ActiveChain().Tip() == pindex->pprev) {
                             req_quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
@@ -3610,11 +3608,14 @@ bool PosProducer::CheckCertCacheConsistencyForTesting()
 
 void PosProducer::RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height)
 {
-    auto existing = m_recent_certs.find(hash);
-    if (existing != m_recent_certs.end()) {
-        const int existing_signers = PosCertificateMembers(existing->second);
-        const int incoming_signers = PosCertificateMembers(header);
-        if (incoming_signers < existing_signers) {
+    const int incoming_signers = PosCertificateMembers(header);
+    if (const auto existing_recent = m_recent_certs.find(hash); existing_recent != m_recent_certs.end()) {
+        if (incoming_signers < PosCertificateMembers(existing_recent->second)) {
+            return;
+        }
+    }
+    if (const auto existing_cert = m_certified.find(hash); existing_cert != m_certified.end()) {
+        if (incoming_signers < PosCertificateMembers(existing_cert->second)) {
             return;
         }
     }

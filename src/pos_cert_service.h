@@ -603,7 +603,8 @@ private:
         const uint256& rules_id,
         int64_t* retry_backoff_ms_out = nullptr);
     void UpdateAuthoritativeTipLocked(const uint256& tip_hash, int tip_height) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
-    void StoreActiveSnapshotLocked(std::shared_ptr<const PosElectionSnapshot> snap) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void StoreActiveSnapshotLocked(std::shared_ptr<const PosElectionSnapshot> snap, int64_t now_ms)
+        EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void StoreActiveSnapshot(std::shared_ptr<const PosElectionSnapshot> snap);
     void StoreRivalSnapshot(std::shared_ptr<const PosElectionSnapshot> snap);
     size_t ComputeInflightOnlySnapshotBytesLocked(
@@ -621,6 +622,8 @@ private:
     void InsertTerminalLocked(const TerminalKey& key, TerminalVerdict verdict, const uint256& block_hash = uint256())
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void EraseTerminalLocked(const TerminalKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    bool HasVerifiedQuorumForBlockLocked(const uint256& block_hash, const uint256& content_id = uint256()) const
+        EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void RecordVerifiedCertLocked(const CBlockHeader& header,
                                   const uint256& content_id,
                                   int height,
@@ -651,10 +654,12 @@ private:
     // Fair m_pending, m_wake_parents, retry & m_ready (under m_mutex)
     bool CanAdmitOrReplacePerBlockContentLocked(const uint256& block_hash,
                                                 const uint256& content_id,
-                                                int parsed_signers) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+                                                int parsed_signers,
+                                                NodeId peer_id) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool EnsurePerBlockContentSlotLocked(const uint256& block_hash,
                                          const uint256& content_id,
-                                         int parsed_signers) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+                                         int parsed_signers,
+                                         NodeId peer_id) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void ClearPendingProvisionalBaseLocked(const uint256& content_id, const ProvisionalBaseKey& base)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void ReAdmitAuthoritativePendingLocked(const InflightKey* active_job_key,
@@ -768,6 +773,7 @@ private:
     // Terminal cache (cap 20,000, O(1) incremental LRU)
     std::list<TerminalKey> m_terminal_lru GUARDED_BY(m_mutex);
     std::unordered_map<TerminalKey, TerminalEntry, TerminalKeyHasher> m_terminal_cache GUARDED_BY(m_mutex);
+    std::unordered_map<uint256, size_t, SaltedTxidHasher> m_terminal_verified_block_refcount GUARDED_BY(m_mutex);
 
     // Verified quorum certificates (cap 256 hashes, coordinated eviction)
     uint64_t m_next_verified_seq GUARDED_BY(m_mutex){0};
@@ -811,7 +817,7 @@ private:
     std::deque<RawSnapshotIngress> m_raw_rival_ingress GUARDED_BY(m_mutex);
 
     // Dedicated rate limiters: depth-0/provisional tip capture (burst 8, 4/s), ancestor undo recovery (burst 8, 4/s, max 1 concurrent),
-    // and rare GETPOSCERT disk fallback (burst 4, 2/s).
+    // and rare GETPOSCERT disk fallback (global burst 8 / refill 4/s + per-peer burst 2 / refill 1/s).
     double m_tip_capture_tokens GUARDED_BY(m_mutex){TIP_CAPTURE_BURST};
     int64_t m_tip_capture_last_refill_ms GUARDED_BY(m_mutex){0};
     double m_recovery_tokens GUARDED_BY(m_mutex){ANCESTOR_RECOVERY_BURST};

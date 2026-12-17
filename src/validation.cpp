@@ -4987,13 +4987,13 @@ static bool PosMayEscapeStall(const CBlockIndex* pindex)
 }
 
 //! The stored block a fuller certificate can replace: its body is here, its
-//! keys were measured, it has not failed, and it is not known to carry its
-//! parent's quorum. Fork choice and finality never read the count beyond that
-//! answer, so for a block already certified a larger count changes nothing,
-//! and adopting it would only cost a relay and a disk write each time two
-//! members assemble different certificates for one block, which honest
-//! members do. That also leaves out every block whose headers certify it.
-//! nullptr otherwise.
+//! keys were measured, neither it nor any off-chain ancestor has failed, and it
+//! is not known to carry its parent's quorum. Fork choice and finality never
+//! read the count beyond that answer, so for a block already certified a larger
+//! count changes nothing, and adopting it would only cost a relay and a disk
+//! write each time two members assemble different certificates for one block,
+//! which honest members do. That also leaves out every block whose headers
+//! certify it. nullptr otherwise.
 static CBlockIndex* PosUpgradableBlock(ChainstateManager& chainman, const uint256& hash)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
@@ -5002,6 +5002,12 @@ static CBlockIndex* PosUpgradableBlock(ChainstateManager& chainman, const uint25
     if (!(pindex->nStatus & BLOCK_HAVE_DATA) || (pindex->nStatus & BLOCK_FAILED_MASK)) return nullptr;
     if (pindex->m_pos_countersigs == 0) return nullptr;
     if (pindex->PosCarriesQuorum()) return nullptr;
+    const CChain& active = chainman.ActiveChain();
+    const CBlockIndex* const fork = active.FindFork(pindex->pprev);
+    if (fork && (fork->nStatus & BLOCK_FAILED_MASK)) return nullptr;
+    for (const CBlockIndex* cur = pindex->pprev; cur && cur != fork; cur = cur->pprev) {
+        if (cur->nStatus & BLOCK_FAILED_MASK) return nullptr;
+    }
     return pindex;
 }
 
@@ -8464,12 +8470,13 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
         return AbortNode(state, std::string("System error: ") + e.what());
     }
     if (g_con_pos) {
-        if (std::optional<CBlockHeader> fuller_hdr =
-                PosCertificateService::GetInstance().GetFullerVerifiedHeader(
-                    pindex->GetBlockHash(), pindex->m_pos_countersigs)) {
-            (void)PosUpgradeCertificate(m_chainman, *fuller_hdr);
+        const std::optional<CBlockHeader> fuller_hdr =
+            PosCertificateService::GetInstance().GetFullerVerifiedHeader(
+                pindex->GetBlockHash(), pindex->m_pos_countersigs);
+        const bool upgraded = fuller_hdr && PosUpgradeCertificate(m_chainman, *fuller_hdr);
+        if (!upgraded) {
+            PosAnnounceStallEscapeCertificate(*this, pindex, block.GetBlockHeader());
         }
-        PosAnnounceStallEscapeCertificate(*this, pindex, block.GetBlockHeader());
     }
 
     FlushStateToDisk(state, FlushStateMode::NONE);
