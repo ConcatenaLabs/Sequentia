@@ -9,6 +9,7 @@
 #include <key.h>
 #include <net.h>
 #include <net_processing.h>
+#include <netmessagemaker.h>
 #include <node/miner.h>
 #include <policy/policy.h>
 #include <pos.h>
@@ -534,14 +535,14 @@ BOOST_FIXTURE_TEST_CASE(multi_hash_certified_heights_and_recent_certs_evict_by_l
         BOOST_REQUIRE(h100_small.GetHash() < h1_b.GetHash());
         BOOST_REQUIRE(h1_a.GetHash() != h1_b.GetHash());
 
-        producer.RecordCertifiedForTesting(h1_a, 1);
-        producer.RecordCertifiedForTesting(h1_b, 1);
+        producer.RecordCertifiedForTesting(h1_a, 1, /*active_tip_height=*/100);
+        producer.RecordCertifiedForTesting(h1_b, 1, /*active_tip_height=*/100);
         BOOST_CHECK_EQUAL(producer.CertifiedAtHeightForTesting(1).size(), 2U);
 
         std::vector<uint256> kept_hashes;
         for (int height = 2; height <= 99; ++height) {
             CBlockHeader hdr = make_hdr(3000 + (uint32_t)height);
-            producer.RecordCertifiedForTesting(hdr, height);
+            producer.RecordCertifiedForTesting(hdr, height, /*active_tip_height=*/100);
             kept_hashes.push_back(hdr.GetHash());
         }
         // Total certified hashes so far: 2 (at height 1) + 98 (heights 2..99) = 100.
@@ -549,9 +550,10 @@ BOOST_FIXTURE_TEST_CASE(multi_hash_certified_heights_and_recent_certs_evict_by_l
         BOOST_CHECK(producer.HasCertifiedForTesting(h1_b.GetHash()));
 
         // Inserting height 100 (101st hash, with numerically smaller hash than h1_a/h1_b)
-        // MUST evict BOTH h1_a and h1_b at height 1 together, keeping height 100 intact!
-        producer.RecordCertifiedForTesting(h100_small, 100);
+        // when active_tip_height = 100 MUST evict BOTH stale h1_a and h1_b at height 1 together!
+        producer.RecordCertifiedForTesting(h100_small, 100, /*active_tip_height=*/100);
         kept_hashes.push_back(h100_small.GetHash());
+        BOOST_CHECK(producer.CheckCertCacheConsistencyForTesting());
 
         BOOST_CHECK(producer.CertifiedAtHeightForTesting(1).empty());
         BOOST_CHECK(!producer.HasCertifiedForTesting(h1_a.GetHash()));
@@ -564,19 +566,20 @@ BOOST_FIXTURE_TEST_CASE(multi_hash_certified_heights_and_recent_certs_evict_by_l
             BOOST_CHECK(producer.GetCertificate(kh).has_value());
         }
 
-        // SubmitAssembled's RememberRecentCertLocked path also evicts by lowest height, not hash order.
+        // SubmitAssembled's RememberRecentCertLocked path also evicts stale heights by lowest height, not hash order.
         PosProducer recent_only(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
-        recent_only.RememberRecentCertForTesting(h1_a, 1);
+        recent_only.RememberRecentCertForTesting(h1_a, 1, /*active_tip_height=*/101);
         for (int height = 2; height <= 100; ++height) {
-            recent_only.RememberRecentCertForTesting(make_hdr(5000 + (uint32_t)height), height);
+            recent_only.RememberRecentCertForTesting(make_hdr(5000 + (uint32_t)height), height, /*active_tip_height=*/101);
         }
-        recent_only.RememberRecentCertForTesting(h100_small, 101);
+        recent_only.RememberRecentCertForTesting(h100_small, 101, /*active_tip_height=*/101);
+        BOOST_CHECK(recent_only.CheckCertCacheConsistencyForTesting());
         BOOST_CHECK(!recent_only.GetCertificate(h1_a.GetHash()).has_value());
         BOOST_CHECK(recent_only.GetCertificate(h100_small.GetHash()).has_value());
     }
 
     // 2. End-to-end OnCertificate with >100 valid BLS sibling certificates at tip+1
-    // retains the current height and newly verified certificate.
+    // preserves the earliest verified arrivals up to POS_MAX_CERTS_PER_HEIGHT.
     {
         const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
         BOOST_REQUIRE(tip != nullptr);
@@ -584,6 +587,7 @@ BOOST_FIXTURE_TEST_CASE(multi_hash_certified_heights_and_recent_certs_evict_by_l
         BOOST_REQUIRE_EQUAL(committee.members.size(), 2U);
 
         PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        CBlockHeader first_hdr;
         CBlockHeader last_hdr;
         for (uint32_t i = 0; i < 102; ++i) {
             CBlockHeader hdr;
@@ -605,11 +609,14 @@ BOOST_FIXTURE_TEST_CASE(multi_hash_certified_heights_and_recent_certs_evict_by_l
             PosBitfieldSet(bf, 1);
             hdr.proof.solution = BuildPosBlsBitfieldSolution(lsig, *agg, bf, PosSeatsActiveAt(tip->nHeight + 1) ? committee.total : -1);
             BOOST_REQUIRE(producer.OnCertificate(hdr) == PosGossipAction::Relay);
+            if (i == 0) first_hdr = hdr;
             last_hdr = hdr;
         }
-        BOOST_CHECK(producer.HasCertifiedForTesting(last_hdr.GetHash()));
-        BOOST_CHECK(producer.GetCertificate(last_hdr.GetHash()).has_value());
-        BOOST_CHECK(!producer.CertifiedAtHeightForTesting(tip->nHeight + 1).empty());
+        BOOST_CHECK(producer.CheckCertCacheConsistencyForTesting());
+        BOOST_CHECK(producer.HasCertifiedForTesting(first_hdr.GetHash()));
+        BOOST_CHECK(producer.GetCertificate(first_hdr.GetHash()).has_value());
+        BOOST_CHECK(!producer.HasCertifiedForTesting(last_hdr.GetHash()));
+        BOOST_CHECK_EQUAL(producer.CertifiedAtHeightForTesting(tip->nHeight + 1).size(), PosProducer::POS_MAX_CERTS_PER_HEIGHT);
     }
 
     PosSigningRecordResetForTesting();
@@ -821,6 +828,266 @@ BOOST_FIXTURE_TEST_CASE(certified_body_completion_pin_fallthrough_and_cooldown_r
 
     m_node.peerman->FinalizeNode(*peer);
     connman.ClearTestNodes();
+    PosSigningRecordResetForTesting();
+    reg.Clear();
+    g_signed_blocks = saved_signed;
+    g_con_bitcoin_anchor = saved_anchor;
+    g_validate_anchor = saved_validate;
+    g_con_pos = saved_pos;
+    g_pos_vrf = saved_vrf;
+    g_pos_bls = saved_bls;
+    g_pos_agg_committee = saved_agg;
+    g_pos_public_committee = saved_public;
+    g_pos_committee_size = saved_comm;
+}
+
+BOOST_FIXTURE_TEST_CASE(certified_caches_protect_next_height_earliest_arrivals_and_evict_stale_first, ElementsPosSetup)
+{
+    const bool saved_signed = g_signed_blocks;
+    const bool saved_anchor = g_con_bitcoin_anchor;
+    const bool saved_validate = g_validate_anchor;
+    const bool saved_pos = g_con_pos;
+    const bool saved_vrf = g_pos_vrf;
+    const bool saved_bls = g_pos_bls;
+    const bool saved_agg = g_pos_agg_committee;
+    const bool saved_public = g_pos_public_committee;
+    const int saved_comm = g_pos_committee_size;
+    g_signed_blocks = true;
+    g_con_bitcoin_anchor = false;
+    g_validate_anchor = false;
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_agg_committee = false;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 2;
+
+    PosSigningRecordResetForTesting();
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    CKey key_a, key_b;
+    key_a.MakeNewKey(true);
+    key_b.MakeNewKey(true);
+    const std::vector<unsigned char> bls_a = PosBlsSeedFromKey(key_a);
+    const std::vector<unsigned char> bls_b = PosBlsSeedFromKey(key_b);
+    reg.SetStake(key_a.GetPubKey(), 100 * COIN);
+    reg.SetStake(key_b.GetPubKey(), 100 * COIN);
+    reg.SetBls(key_a.GetPubKey(), *BlsDerivePubKey(bls_a));
+    reg.SetBls(key_b.GetPubKey(), *BlsDerivePubKey(bls_b));
+
+    const auto make_hdr = [](uint32_t ntime) {
+        CBlockHeader h;
+        h.nVersion = 0x20000000;
+        h.nTime = ntime;
+        return h;
+    };
+
+    // 1. Higher-height flood (100 certified headers at tip+2..tip+101):
+    // inserting the honest certificate at tip+1 MUST retain tip+1 and evict the
+    // highest future height (tip+101) in both m_certified and m_recent_certs!
+    {
+        const int tip_h = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height());
+        BOOST_CHECK_EQUAL(tip_h, 0);
+
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        std::map<int, uint256> future_hash_at;
+        for (int h = tip_h + 2; h <= tip_h + 101; ++h) {
+            const CBlockHeader hdr = make_hdr(10000 + (uint32_t)h);
+            producer.RecordCertifiedForTesting(hdr, h);
+            future_hash_at[h] = hdr.GetHash();
+        }
+        const CBlockHeader honest_tip1 = make_hdr(9999);
+        producer.RecordCertifiedForTesting(honest_tip1, tip_h + 1);
+        BOOST_CHECK(producer.CheckCertCacheConsistencyForTesting());
+
+        BOOST_CHECK(producer.HasCertifiedForTesting(honest_tip1.GetHash()));
+        BOOST_CHECK(producer.GetCertificate(honest_tip1.GetHash()).has_value());
+        BOOST_CHECK_EQUAL(producer.CertifiedAtHeightForTesting(tip_h + 1).count(honest_tip1.GetHash()), 1U);
+        // Furthest future height (tip+101) was evicted instead of tip+1!
+        BOOST_CHECK(!producer.HasCertifiedForTesting(future_hash_at[tip_h + 101]));
+        BOOST_CHECK(!producer.GetCertificate(future_hash_at[tip_h + 101]).has_value());
+        BOOST_CHECK(producer.CertifiedAtHeightForTesting(tip_h + 101).empty());
+        // Direct RememberRecentCertLocked path enforces the same protection.
+        PosProducer recent_prod(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        for (int h = tip_h + 2; h <= tip_h + 101; ++h) {
+            recent_prod.RememberRecentCertForTesting(make_hdr(20000 + (uint32_t)h), h);
+        }
+        recent_prod.RememberRecentCertForTesting(honest_tip1, tip_h + 1);
+        BOOST_CHECK(recent_prod.GetCertificate(honest_tip1.GetHash()).has_value());
+    }
+
+    // 2. Same-height rival flood (100 later rival certificates at tip+1):
+    // MUST preserve the earliest honest certificate at tip+1!
+    {
+        const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+        BOOST_REQUIRE(tip != nullptr);
+        const int height = tip->nHeight + 1;
+        const auto committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), height);
+        BOOST_REQUIRE_EQUAL(committee.members.size(), 2U);
+
+        std::vector<CBlockHeader> signed_hdrs;
+        signed_hdrs.reserve(105);
+        for (uint32_t i = 0; i < 105; ++i) {
+            CBlockHeader hdr;
+            hdr.nVersion = 0x20000000;
+            hdr.hashPrevBlock = tip->GetBlockHash();
+            hdr.nTime = tip->GetBlockTime() + 60 + i;
+            hdr.block_height = height;
+            hdr.proof.challenge = BuildPosBlsChallenge(key_a.GetPubKey());
+            const uint256 h = hdr.GetHash();
+            std::vector<unsigned char> lsig;
+            BOOST_REQUIRE(key_a.Sign(h, lsig));
+            auto s1 = BlsSign(bls_a, Span<const unsigned char>(h.begin(), 32));
+            auto s2 = BlsSign(bls_b, Span<const unsigned char>(h.begin(), 32));
+            BOOST_REQUIRE(s1 && s2);
+            auto agg = BlsAggregate({*s1, *s2});
+            BOOST_REQUIRE(agg.has_value());
+            std::vector<unsigned char> bf;
+            PosBitfieldSet(bf, 0);
+            PosBitfieldSet(bf, 1);
+            hdr.proof.solution = BuildPosBlsBitfieldSolution(lsig, *agg, bf, PosSeatsActiveAt(height) ? committee.total : -1);
+            signed_hdrs.push_back(std::move(hdr));
+        }
+        // Sort so index 0 has the numerically smallest uint256 hash (which old
+        // hash-order begin() eviction would immediately evict once >100 rivals arrive!).
+        std::sort(signed_hdrs.begin(), signed_hdrs.end(), [](const CBlockHeader& a, const CBlockHeader& b) {
+            return a.GetHash() < b.GetHash();
+        });
+
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        for (const CBlockHeader& hdr : signed_hdrs) {
+            BOOST_REQUIRE(producer.OnCertificate(hdr) == PosGossipAction::Relay);
+        }
+        const CBlockHeader& earliest_honest = signed_hdrs.front();
+        const CBlockHeader& late_rival = signed_hdrs.back();
+        BOOST_CHECK(producer.CheckCertCacheConsistencyForTesting());
+        BOOST_CHECK(producer.HasCertifiedForTesting(earliest_honest.GetHash()));
+        BOOST_CHECK(producer.GetCertificate(earliest_honest.GetHash()).has_value());
+        BOOST_CHECK(!producer.HasCertifiedForTesting(late_rival.GetHash()));
+        BOOST_CHECK(!producer.GetCertificate(late_rival.GetHash()).has_value());
+    }
+
+    // 3. Once the active tip advances, heights < active_tip_height ARE evicted
+    // first (lowest height first) before any height >= active_tip_height!
+    {
+        PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        std::map<int, uint256> hash_at;
+        for (int h = 1; h <= 100; ++h) {
+            const CBlockHeader hdr = make_hdr(30000 + (uint32_t)h);
+            producer.RecordCertifiedForTesting(hdr, h);
+            hash_at[h] = hdr.GetHash();
+        }
+
+        // Advance active chain tip synthetically to height 10, then insert height 101:
+        // height 1 (< active_tip_height 10) MUST be evicted first, keeping height 100 & 101!
+        std::vector<std::unique_ptr<CBlockIndex>> made;
+        std::vector<uint256> added;
+        CBlockIndex* old_tip = nullptr;
+        {
+            LOCK(cs_main);
+            old_tip = m_node.chainman->ActiveChain().Tip();
+            CBlockIndex* prev = old_tip;
+            for (int h = prev->nHeight + 1; h <= 10; ++h) {
+                made.push_back(std::make_unique<CBlockIndex>());
+                CBlockIndex* p = made.back().get();
+                p->pprev = prev;
+                p->nHeight = h;
+                p->nChainWork = (prev ? prev->nChainWork : arith_uint256{0}) + 1;
+                p->nStatus = BLOCK_VALID_TREE;
+                const auto it = m_node.chainman->m_blockman.m_block_index.emplace(GetRandHash(), p).first;
+                p->phashBlock = &it->first;
+                p->BuildSkip();
+                added.push_back(it->first);
+                prev = p;
+            }
+            m_node.chainman->ActiveChain().SetTip(prev);
+        }
+
+        const CBlockHeader hdr101 = make_hdr(30101);
+        producer.RecordCertifiedForTesting(hdr101, 101);
+        BOOST_CHECK(producer.CheckCertCacheConsistencyForTesting());
+
+        BOOST_CHECK(!producer.HasCertifiedForTesting(hash_at[1]));
+        BOOST_CHECK(!producer.GetCertificate(hash_at[1]).has_value());
+        BOOST_CHECK(producer.HasCertifiedForTesting(hash_at[10]));
+        BOOST_CHECK(producer.HasCertifiedForTesting(hash_at[11]));
+        BOOST_CHECK(producer.HasCertifiedForTesting(hash_at[100]));
+        BOOST_CHECK(producer.HasCertifiedForTesting(hdr101.GetHash()));
+
+        {
+            LOCK(cs_main);
+            m_node.chainman->ActiveChain().SetTip(old_tip);
+            for (const uint256& h : added) m_node.chainman->m_blockman.m_block_index.erase(h);
+        }
+    }
+
+    // 4. Producer POSCERT !have_body handler sends GETDATA(MSG_BLOCK | MSG_WITNESS_FLAG)
+    // alongside GETPOSPROPOSAL so non-producer relay peers holding the full block answer too.
+    {
+        ConnmanTestMsg& connman = static_cast<ConnmanTestMsg&>(*m_node.connman);
+        in_addr raw_addr{};
+        raw_addr.s_addr = htonl(0x7f000059);
+        CNode* peer = new CNode(89, ServiceFlags(NODE_NETWORK | NODE_WITNESS), nullptr,
+                                CAddress{CService{CNetAddr{raw_addr}, 8333}, ServiceFlags(NODE_NETWORK | NODE_WITNESS)},
+                                89, 0, CAddress{}, std::string{}, ConnectionType::INBOUND, false);
+        peer->SetCommonVersion(PROTOCOL_VERSION);
+        m_node.peerman->InitializeNode(peer);
+        connman.AddTestNode(*peer);
+        {
+            const CNetMsgMaker maker{PROTOCOL_VERSION};
+            const uint64_t services = uint64_t(NODE_NETWORK | NODE_WITNESS);
+            const CService peer_us{CNetAddr{raw_addr}, 8333};
+            const auto ver = maker.Make(NetMsgType::VERSION, PROTOCOL_VERSION, services, int64_t{GetTime()}, services, peer_us);
+            CDataStream ver_s{MakeByteSpan(ver.data), SER_NETWORK, PROTOCOL_VERSION};
+            std::atomic<bool> intr{false};
+            m_node.peerman->ProcessMessage(*peer, NetMsgType::VERSION, ver_s, std::chrono::microseconds{0}, intr);
+            const auto verack = maker.Make(NetMsgType::VERACK);
+            CDataStream verack_s{MakeByteSpan(verack.data), SER_NETWORK, PROTOCOL_VERSION};
+            m_node.peerman->ProcessMessage(*peer, NetMsgType::VERACK, verack_s, std::chrono::microseconds{0}, intr);
+            BOOST_REQUIRE(peer->fSuccessfullyConnected);
+        }
+
+        const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+        const int height = tip->nHeight + 1;
+        const auto committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), height);
+
+        auto active_prod = std::make_shared<PosProducer>(*m_node.chainman, *m_node.mempool, Params(), &connman, std::vector<CKey>{});
+        BOOST_REQUIRE(active_prod->Start());
+
+        CBlockHeader cert_hdr;
+        cert_hdr.nVersion = 0x20000000;
+        cert_hdr.hashPrevBlock = tip->GetBlockHash();
+        cert_hdr.nTime = tip->GetBlockTime() + 500;
+        cert_hdr.block_height = height;
+        cert_hdr.proof.challenge = BuildPosBlsChallenge(key_a.GetPubKey());
+        {
+            const uint256 h = cert_hdr.GetHash();
+            std::vector<unsigned char> lsig;
+            BOOST_REQUIRE(key_a.Sign(h, lsig));
+            auto s1 = BlsSign(bls_a, Span<const unsigned char>(h.begin(), 32));
+            auto s2 = BlsSign(bls_b, Span<const unsigned char>(h.begin(), 32));
+            auto agg = BlsAggregate({*s1, *s2});
+            std::vector<unsigned char> bf;
+            PosBitfieldSet(bf, 0);
+            PosBitfieldSet(bf, 1);
+            cert_hdr.proof.solution = BuildPosBlsBitfieldSolution(lsig, *agg, bf, PosSeatsActiveAt(height) ? committee.total : -1);
+        }
+
+        CDataStream cert_stream{SER_NETWORK, PROTOCOL_VERSION};
+        cert_stream << cert_hdr;
+        std::atomic<bool> intr{false};
+        m_node.peerman->ProcessMessage(*peer, NetMsgType::POSCERT, cert_stream, std::chrono::microseconds{0}, intr);
+
+        CNodeStats st;
+        peer->CopyStats(st);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::GETPOSPROPOSAL], 0U);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::GETDATA], 0U);
+
+        active_prod->Stop();
+        m_node.peerman->FinalizeNode(*peer);
+        connman.ClearTestNodes();
+    }
+
     PosSigningRecordResetForTesting();
     reg.Clear();
     g_signed_blocks = saved_signed;

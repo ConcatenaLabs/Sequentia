@@ -310,16 +310,12 @@ public:
         const auto it = m_fetches.find(hash);
         return it != m_fetches.end() && it->second.pending.has_value();
     }
-    void RecordCertifiedForTesting(const CBlockHeader& header, int height)
-    {
-        std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        RecordCertifiedLocked(header.GetHash(), height, header);
-    }
-    void RememberRecentCertForTesting(const CBlockHeader& header, int height)
-    {
-        std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        RememberRecentCertLocked(header.GetHash(), height, header);
-    }
+    static constexpr size_t POS_MAX_CACHED_CERTS = 100;
+    static constexpr size_t POS_MAX_CERTS_PER_HEIGHT = 16;
+
+    void RecordCertifiedForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
+    void RememberRecentCertForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
+    bool CheckCertCacheConsistencyForTesting();
     bool HasCertifiedForTesting(const uint256& hash)
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
@@ -529,8 +525,8 @@ private:
     bool DropProposalMark(int64_t peer, const uint256& hash);
     //! Ask the due announcers again whose answers are late or out of cooldown (the thread loop).
     void RetryProposalFetches(int64_t now_ms_override = -1);
-    void RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header);
-    void RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header);
+    void RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height);
+    void RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height);
     std::set<uint256> m_seen_shares;                   //!< share dedup, by hash of the whole share
 
     // Certificate gossip (honest-splits fix 3A, Tier 1). A verified quorum
@@ -549,7 +545,7 @@ private:
     int m_cert_hold_height{0};                              //!< height the current hold was logged for
     int64_t m_cert_hold_since_ms{0};                        //!< when the hold started
     bool m_cert_hold_logged{false};
-    std::map<uint256, CBlockHeader> m_recent_certs;         //!< certificates verified or assembled (serves getposcert; lowest-height evicted)
+    std::map<uint256, CBlockHeader> m_recent_certs;         //!< certificates verified or assembled (serves getposcert; per-height capped, stale heights evicted first)
     std::map<int, std::set<uint256>> m_recent_cert_heights; //!< height -> hashes in m_recent_certs
     std::map<uint256, int> m_recent_cert_height_of;         //!< hash -> height in m_recent_cert_heights
     std::set<uint256> m_pop_verified;                  //!< H(bls_pubkey||pop) pairs that verified: a member's PoP is identical every block, so cache the pairing (registry-held BLS keys retire this entirely)

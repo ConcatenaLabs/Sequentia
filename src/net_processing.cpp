@@ -4598,6 +4598,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             if (!have_body) {
                 prod->NoteProposalSource(hash, header.hashPrevBlock, pfrom.GetId());
                 prod->FetchProposal(hash);
+                m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(
+                    NetMsgType::GETDATA, std::vector<CInv>{CInv(MSG_BLOCK | MSG_WITNESS_FLAG, hash)}));
             }
             m_connman.ForEachNode([&](CNode* pnode) {
                 if (pnode->GetId() == pfrom.GetId()) return;

@@ -6290,6 +6290,9 @@ bool CChainState::DisconnectTip(BlockValidationState& state, DisconnectedBlockTr
     }
 
     m_chain.SetTip(pindexDelete->pprev);
+    if (this == &m_chainman.ActiveChainstate()) {
+        PosSigningNoteBindingChange();
+    }
 
     UpdateTip(pindexDelete->pprev);
 

@@ -1733,7 +1733,10 @@ Bitcoin blocks (a day) below the tip's (on a chain without anchors, 144 blocks
 below the tip). Nothing else drops one: a signature on a block that lost its
 height to a certified sibling stays, since it binds again if Bitcoin replaces
 the sibling's anchor and not its own. Certified blocks are kept in memory and
-in `poscerts.dat` for the same window, pruned only when they pass below that
+in `poscerts.dat` for the same window (at most 4,096 distinct certified blocks,
+with startup reads bounded at 8 MiB and producer signing halted fail-closed if
+capacity is exceeded or a certificate write cannot be committed), pruned only
+when they pass below that
 window; reading them from the block index at the start takes about 25 ms on an
 index of 214,000 blocks. `possigned.dat` is append-only and is rewritten
 without the dropped entries whenever they make up more than half of it, so it

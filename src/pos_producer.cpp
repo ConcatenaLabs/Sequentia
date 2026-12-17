@@ -1960,9 +1960,10 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block, in
         // any surviving path and pins every member that share-signed
         // the proposal — they already hold the body and connect on
         // receipt, so no rival is ever minted at this height.
+        const int active_tip_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
         {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
-            RememberRecentCertLocked(final_hash, height, final_block->GetBlockHeader());
+            RememberRecentCertLocked(final_hash, height, final_block->GetBlockHeader(), active_tip_height);
         }
         BroadcastCertificate(final_block->GetBlockHeader());
         return true;
@@ -3325,75 +3326,138 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
     return PosGossipAction::Relay;
 }
 
-void PosProducer::RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header)
+namespace {
+
+void InsertBoundedCertCache(std::map<uint256, CBlockHeader>& certs,
+                            std::map<int, std::set<uint256>>& heights,
+                            std::map<uint256, int>& height_of,
+                            const uint256& hash, int height, const CBlockHeader& header,
+                            int active_tip_height)
 {
-    auto [it_h, inserted] = m_recent_cert_height_of.emplace(hash, height);
-    if (!inserted && it_h->second != height) {
-        auto old_it = m_recent_cert_heights.find(it_h->second);
-        if (old_it != m_recent_cert_heights.end()) {
-            old_it->second.erase(hash);
-            if (old_it->second.empty()) m_recent_cert_heights.erase(old_it);
-        }
-        it_h->second = height;
-    }
-    m_recent_certs[hash] = header;
-    m_recent_cert_heights[height].insert(hash);
-    while ((m_recent_certs.size() > 100 || m_recent_cert_heights.size() > 100) && !m_recent_cert_heights.empty()) {
-        auto lowest = m_recent_cert_heights.begin();
-        if (m_recent_cert_heights.size() == 1) {
-            for (auto sit = lowest->second.begin(); sit != lowest->second.end() && m_recent_certs.size() > 100;) {
-                if (*sit == hash) {
-                    ++sit;
-                    continue;
-                }
-                m_recent_certs.erase(*sit);
-                m_recent_cert_height_of.erase(*sit);
-                sit = lowest->second.erase(sit);
+    const auto existing = height_of.find(hash);
+    if (existing != height_of.end()) {
+        if (existing->second != height) {
+            const auto target_it = heights.find(height);
+            if (target_it != heights.end() && target_it->second.size() >= PosProducer::POS_MAX_CERTS_PER_HEIGHT) {
+                return;
             }
-            break;
+            const auto old_it = heights.find(existing->second);
+            if (old_it != heights.end()) {
+                old_it->second.erase(hash);
+                if (old_it->second.empty()) heights.erase(old_it);
+            }
+            existing->second = height;
+            heights[height].insert(hash);
         }
-        for (const uint256& h : lowest->second) {
-            m_recent_certs.erase(h);
-            m_recent_cert_height_of.erase(h);
-        }
-        m_recent_cert_heights.erase(lowest);
+        certs[hash] = header;
+        return;
     }
+
+    // 1. Per-height cap preserving earliest verified certificates at this height.
+    const auto hit = heights.find(height);
+    if (hit != heights.end() && hit->second.size() >= PosProducer::POS_MAX_CERTS_PER_HEIGHT) {
+        return;
+    }
+
+    // 2. Total capacity eviction across heights:
+    //    First evict heights strictly < active_tip_height (lowest height first).
+    while (certs.size() >= PosProducer::POS_MAX_CACHED_CERTS && !heights.empty() &&
+           heights.begin()->first < active_tip_height) {
+        if (height < heights.begin()->first) {
+            return;
+        }
+        auto lowest = heights.begin();
+        for (const uint256& h : lowest->second) {
+            certs.erase(h);
+            height_of.erase(h);
+        }
+        heights.erase(lowest);
+    }
+
+    //    Second, if all remaining heights are >= active_tip_height and the cache
+    //    is still at capacity, evict from the furthest future height
+    //    (std::prev(heights.end())), never evicting tip+1.
+    if (certs.size() >= PosProducer::POS_MAX_CACHED_CERTS && !heights.empty()) {
+        auto highest = std::prev(heights.end());
+        if (height >= highest->first) {
+            return;
+        }
+        while (certs.size() >= PosProducer::POS_MAX_CACHED_CERTS && !heights.empty()) {
+            highest = std::prev(heights.end());
+            if (height >= highest->first) {
+                return;
+            }
+            auto victim_it = std::prev(highest->second.end());
+            certs.erase(*victim_it);
+            height_of.erase(*victim_it);
+            highest->second.erase(victim_it);
+            if (highest->second.empty()) {
+                heights.erase(highest);
+            }
+        }
+    }
+
+    certs[hash] = header;
+    heights[height].insert(hash);
+    height_of.emplace(hash, height);
 }
 
-void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header)
+bool CheckCertMapsConsistent(const std::map<uint256, CBlockHeader>& certs,
+                             const std::map<int, std::set<uint256>>& heights,
+                             const std::map<uint256, int>& height_of)
 {
-    auto [it_h, inserted] = m_certified_height_of.emplace(hash, height);
-    if (!inserted && it_h->second != height) {
-        auto old_it = m_certified_heights.find(it_h->second);
-        if (old_it != m_certified_heights.end()) {
-            old_it->second.erase(hash);
-            if (old_it->second.empty()) m_certified_heights.erase(old_it);
+    if (certs.size() != height_of.size() || certs.size() > PosProducer::POS_MAX_CACHED_CERTS) return false;
+    size_t total = 0;
+    for (const auto& [h, set] : heights) {
+        if (set.empty() || set.size() > PosProducer::POS_MAX_CERTS_PER_HEIGHT) return false;
+        total += set.size();
+        for (const uint256& hash : set) {
+            if (!certs.count(hash)) return false;
+            const auto it = height_of.find(hash);
+            if (it == height_of.end() || it->second != h) return false;
         }
-        it_h->second = height;
     }
-    m_certified[hash] = header;
-    m_certified_heights[height].insert(hash);
-    while ((m_certified.size() > 100 || m_certified_heights.size() > 100) && !m_certified_heights.empty()) {
-        auto lowest = m_certified_heights.begin();
-        if (m_certified_heights.size() == 1) {
-            for (auto sit = lowest->second.begin(); sit != lowest->second.end() && m_certified.size() > 100;) {
-                if (*sit == hash) {
-                    ++sit;
-                    continue;
-                }
-                m_certified.erase(*sit);
-                m_certified_height_of.erase(*sit);
-                sit = lowest->second.erase(sit);
-            }
-            break;
-        }
-        for (const uint256& h : lowest->second) {
-            m_certified.erase(h);
-            m_certified_height_of.erase(h);
-        }
-        m_certified_heights.erase(lowest);
+    return total == certs.size();
+}
+
+} // namespace
+
+void PosProducer::RecordCertifiedForTesting(const CBlockHeader& header, int height, int active_tip_height)
+{
+    if (active_tip_height < 0) {
+        active_tip_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
     }
-    RememberRecentCertLocked(hash, height, header);
+    std::lock_guard<std::mutex> lock(m_gossip_mutex);
+    RecordCertifiedLocked(header.GetHash(), height, header, active_tip_height);
+}
+
+void PosProducer::RememberRecentCertForTesting(const CBlockHeader& header, int height, int active_tip_height)
+{
+    if (active_tip_height < 0) {
+        active_tip_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
+    }
+    std::lock_guard<std::mutex> lock(m_gossip_mutex);
+    RememberRecentCertLocked(header.GetHash(), height, header, active_tip_height);
+}
+
+bool PosProducer::CheckCertCacheConsistencyForTesting()
+{
+    std::lock_guard<std::mutex> lock(m_gossip_mutex);
+    return CheckCertMapsConsistent(m_certified, m_certified_heights, m_certified_height_of) &&
+           CheckCertMapsConsistent(m_recent_certs, m_recent_cert_heights, m_recent_cert_height_of);
+}
+
+void PosProducer::RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height)
+{
+    InsertBoundedCertCache(m_recent_certs, m_recent_cert_heights, m_recent_cert_height_of,
+                           hash, height, header, active_tip_height);
+}
+
+void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height)
+{
+    InsertBoundedCertCache(m_certified, m_certified_heights, m_certified_height_of,
+                           hash, height, header, active_tip_height);
+    RememberRecentCertLocked(hash, height, header, active_tip_height);
 }
 
 PosGossipAction PosProducer::OnCertificate(const CBlockHeader& header)
@@ -3422,9 +3486,10 @@ PosGossipAction PosProducer::OnCertificate(const CBlockHeader& header)
     // A verified quorum certificate: pin this height. No rival will be
     // proposed, backed or signed here (Step/DriveRound), and the block is
     // completed on the spot if we hold its validated proposal body.
+    const int active_tip_height = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Height());
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        RecordCertifiedLocked(hash, height, header);
+        RecordCertifiedLocked(hash, height, header, active_tip_height);
     }
     LogPrintf("PoS gossip: certificate received for block %s at height %d (%d members)\n",
               hash.GetHex(), height, signer_count);

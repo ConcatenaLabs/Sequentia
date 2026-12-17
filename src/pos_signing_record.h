@@ -233,8 +233,8 @@ static constexpr int64_t POS_CERT_HOLD_MS = 30000;
  *  Takes the record's lock; cs_main may be held. */
 void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute route);
 
-/** Note an effective chain-state binding change (block revival). Takes only
- *  the record's lock; cs_main may be held. */
+/** Note an effective chain-state binding change (tip disconnect or block revival).
+ *  Takes only the record's lock; cs_main may be held. */
 void PosSigningNoteBindingChange();
 
 /** Note that `hash` at `height` just connected to the active tip; bumps the
@@ -450,6 +450,11 @@ void PosSigningRecordIndexWritten(int tip_height, uint32_t tip_anchor_height, co
 
 /** How far below the tip an entry is kept at most, in Bitcoin blocks (one day). */
 static constexpr uint32_t POS_SIGNING_RECORD_WINDOW = 144;
+
+/** Hard startup read cap for `poscerts.dat` (8 MiB) and maximum distinct
+ *  persisted certificate records retained within `POS_SIGNING_RECORD_WINDOW`. */
+static constexpr uint64_t POS_MAX_POSCERTS_FILE_BYTES = 8 * 1024 * 1024;
+static constexpr size_t POS_MAX_PERSISTED_CERTS = 4096;
 
 /** For getsigningrecord and the tests: the entries now in the record. */
 std::vector<PosSigningEntry> PosSigningRecordEntries();
