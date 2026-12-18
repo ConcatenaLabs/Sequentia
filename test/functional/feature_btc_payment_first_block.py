@@ -39,7 +39,13 @@ OP_TRUE_WSH = b"\x00\x20" + hashlib.sha256(b"\x51").digest()
 HELD_EARLY = -37
 
 
-class TxServer(P2PInterface):
+class QuietPeer(P2PInterface):
+    """A P2P peer that sends transactions without requesting announced blocks."""
+    def on_inv(self, message):
+        pass
+
+
+class TxServer(QuietPeer):
     """A peer that announces transactions by wtxid and serves them when asked, and keeps what it was asked for."""
     def __init__(self):
         super().__init__()
@@ -636,7 +642,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         self.send_held(b2, honest)
         self.wait_held(2, honest.hash)
         fake = self.fake_claim(attacker_lock, bh, h + 1)
-        peer = b2.add_p2p_connection(P2PInterface())
+        peer = b2.add_p2p_connection(QuietPeer())
         t0 = time.time()
         peer.send_message(msg_tx(fake))
         peer.sync_with_ping()
@@ -689,7 +695,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         (claim,), bh, h = self.early_claims([lk], [5000])
         kid = self.child_of(claim, 0, 3000)
         time.sleep(2)
-        peer = n0.add_p2p_connection(P2PInterface())
+        peer = n0.add_p2p_connection(QuietPeer())
         peer.send_message(msg_tx(kid))
         peer.sync_with_ping()
         assert kid.hash not in self.early_txids(0)
@@ -870,7 +876,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         (real,), bh, h = self.early_claims([lk], [20000])
         fake = self.fake_claim(lk, bh, h + 1)
         assert_equal(fake.hash, real.hash)
-        peer = b2.add_p2p_connection(P2PInterface())
+        peer = b2.add_p2p_connection(QuietPeer())
         self.send_p2p(peer, fake)
         assert_equal(self.wait_held(2, fake.hash, verified=False)["wtxid"], fake.getwtxid())
         self.send_held(b2, real)
@@ -921,7 +927,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         (high, r), bh, h = self.early_claims([lb, la], [100000, 40000])
         u = self.fake_claim(la, bh, h + 1)
         assert u.hash != r.hash
-        peer = b2.add_p2p_connection(P2PInterface())
+        peer = b2.add_p2p_connection(QuietPeer())
         self.send_p2p(peer, u)
         self.wait_held(2, u.hash, verified=False)
         self.send_held(b2, high)
@@ -1098,7 +1104,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         locks = self.locks(5)
         bh = self.btc_rpc().getbestblockhash()
         h = self.btc_rpc().getblockcount()
-        peer = b2.add_p2p_connection(P2PInterface())
+        peer = b2.add_p2p_connection(QuietPeer())
         self.send_p2p(peer, *[self.fake_claim(lk, bh, h + 1) for lk in locks[:4]])
         self.wait_for(lambda: self.early(2)["unchecked_count"] == 4, "the connection holds its share")
         variants = [self.fake_claim(locks[4], bh, h + 1, nonce=1000 + k) for k in range(300)]
@@ -1143,16 +1149,16 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         h = self.btc_rpc().getblockcount()
         fakes = [self.fake_claim(lk, bh, h + 1) for lk in locks[:n]]
         honest, blkhex = self.prebuilt_claim(locks[n], 5000)
-        peers = [b2.add_p2p_connection(P2PInterface()) for _ in range(n)]
+        peers = [b2.add_p2p_connection(QuietPeer()) for _ in range(n)]
         for peer, f in zip(peers, fakes):
             peer.send_message(msg_tx(f))
         for peer in peers:
             peer.sync_with_ping()
         self.wait_for(lambda: self.early(2)["unchecked_count"] == n, "%d sources hold one made-up claim each" % n)
         if honest_outbound:
-            hp = b2.add_outbound_p2p_connection(P2PInterface(), p2p_idx=1, connection_type="outbound-full-relay")
+            hp = b2.add_outbound_p2p_connection(QuietPeer(), p2p_idx=1, connection_type="outbound-full-relay")
         else:
-            hp = b2.add_p2p_connection(P2PInterface())
+            hp = b2.add_p2p_connection(QuietPeer())
         self.send_p2p(hp, honest)
         self.wait_held(2, honest.hash, verified=False)
         new_bh = self.btc_rpc().submitblock(blkhex) or self.btc_rpc().getbestblockhash()
@@ -1198,7 +1204,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
             sets.append([f, c1, c2, c3])
         last = self.fake_claim(locks[rounds], bh, h + 1)
         for r in range(0, rounds, 5):
-            peers = [b2.add_p2p_connection(P2PInterface()) for _ in range(5)]
+            peers = [b2.add_p2p_connection(QuietPeer()) for _ in range(5)]
             for peer, txs in zip(peers, sets[r:r + 5]):
                 self.send_p2p(peer, *txs)
             for peer in peers:
@@ -1207,7 +1213,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
                 peer.wait_for_disconnect()
         self.wait_for(lambda: self.early(2)["unchecked_count"] == cap, "the bound full of disconnected sources' entries")
         oldest = sets[0][0].hash
-        newcomer = b2.add_p2p_connection(P2PInterface())
+        newcomer = b2.add_p2p_connection(QuietPeer())
         self.send_p2p(newcomer, last)
         self.wait_held(2, last.hash, verified=False)
         assert oldest not in self.early_txids(2)
@@ -1262,7 +1268,7 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         c2 = self.child_of(c1, 0, 300)
         c3 = self.child_of(c2, 0, 300)
         fifth = self.fake_claim(locks[1], bh, h + 1)
-        peer = b2.add_p2p_connection(P2PInterface())
+        peer = b2.add_p2p_connection(QuietPeer())
         self.send_p2p(peer, f, c1, c2, c3)
         self.wait_for(lambda: self.early(2)["unchecked_count"] == 4, "the connection holds its share")
         self.send_p2p(peer, fifth)
@@ -1292,8 +1298,8 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         c3 = self.child_of(c2, 0, 300)
         f5 = self.child_of(c1, 1, 200)
         c2b = self.child_of(c1, 0, 3000)
-        source = b2.add_p2p_connection(P2PInterface())
-        other = b2.add_p2p_connection(P2PInterface())
+        source = b2.add_p2p_connection(QuietPeer())
+        other = b2.add_p2p_connection(QuietPeer())
         self.send_p2p(source, f, c1, c2, c3)
         self.wait_for(lambda: self.early(2)["unchecked_count"] == 4, "the claim's source holds its share")
         self.send_p2p(other, f5)

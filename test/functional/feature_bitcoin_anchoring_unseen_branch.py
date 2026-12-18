@@ -251,7 +251,8 @@ class UnseenBranchTest(BitcoinTestFramework):
                 "-validatepegin=0", "-initialfreecoins=0", "-con_blocksubsidy=5000000000",
                 "-anyonecanspendaremine=1", "-con_signed_blocks=0", "-blindedaddresses=0"]
 
-    def seq_args(self, i, poll, parent_port=None):
+    def seq_args(self, i, poll, parent_port=None, rpc_auth=None):
+        rpc_u, rpc_p = rpc_auth or (self.rpc_u, self.rpc_p)
         return ["-port=%d" % p2p_port(i), "-rpcport=%d" % rpc_port(i),
                 "-validatepegin=0", "-initialfreecoins=0", "-con_blocksubsidy=5000000000",
                 "-anyonecanspendaremine=1", "-signblockscript=51", "-blindedaddresses=0",
@@ -259,7 +260,7 @@ class UnseenBranchTest(BitcoinTestFramework):
                 "-con_bitcoin_anchor=1", "-validateanchor=1", "-anchorminconf=1",
                 "-anchorpollinterval=%d" % poll, "-debug=validation",
                 "-mainchainrpchost=127.0.0.1", "-mainchainrpcport=%d" % (parent_port or rpc_port(0)),
-                "-mainchainrpcuser=%s" % self.rpc_u, "-mainchainrpcpassword=%s" % self.rpc_p,
+                "-mainchainrpcuser=%s" % rpc_u, "-mainchainrpcpassword=%s" % rpc_p,
                 "-parentgenesisblockhash=%s" % self.parentgenesis]
 
     def setup_network(self, split=False):
@@ -647,19 +648,37 @@ class UnseenBranchTest(BitcoinTestFramework):
             self.restart_node(2, extra_args=self.validator_args)
             proxy.stop()
 
+    def produce_on_node3(self, expect_anchor):
+        """Produce a block anchored at node3's tip (`expect_anchor`), then leave
+        the producer invalidated back to its parent and pointed at node0 again.
+        When the producer already signed a block at this height whose anchor was
+        replaced, it intentionally anchors its rebuild at the parent's best tip
+        (AnchorAtBestTipScope), so producing against node3 at `expect_anchor`
+        keeps the anchor at the exact height needed without weakening that rule."""
+        prod = self.nodes[1]
+        auth3 = get_auth_cookie(get_datadir_path(self.options.tmpdir, 3), CHAIN)
+        self.restart_node(1, extra_args=self.seq_args(1, 1, parent_port=rpc_port(3), rpc_auth=auth3)
+                          + ["-anchoravoidcontested=0"])
+        try:
+            y, y_hex = self.produce(expect_anchor)
+            prod.invalidateblock(y)
+            return y, y_hex
+        finally:
+            self.restart_node(1, extra_args=self.seq_args(1, 1) + ["-anchoravoidcontested=0"])
+
     def withheld_tip(self):
         """Case 8: the replacing branch's last block was held as a header."""
         p, prod, v, q = self.nodes[0], self.nodes[1], self.nodes[2], self.nodes[3]
         name = "replacing branch held as a header before"
-        # The producer anchors one block below the parent's tip, so that the
-        # blocks of this case sit at a height a plain extension keeps.
-        self.restart_node(1, extra_args=self.seq_args(1, 1) + ["-anchoravoidcontested=0", "-anchorminconf=2"])
         self.settle()
         f = p.getblockcount()
         self.sync_node3(f)
-        a1, a2 = self.mine(2)
+        # Produce X anchored at A1 (height f+1) and extend parent to A2 (f+2),
+        # so both X (f+1) and Y (B2 at f+2) sit at heights a plain extension keeps.
+        a1 = self.mine()[0]
         x, x_hex = self.produce(a1)
         prod.invalidateblock(x)
+        a2 = self.mine()[0]
         # On node3: A3, A4 on A2, and B1..B4 on the fork point.
         for h in (a1, a2):
             q.submitblock(p.getblock(h, 0))
@@ -668,7 +687,10 @@ class UnseenBranchTest(BitcoinTestFramework):
         q.invalidateblock(a1)
         self.node3_to(p.getblockhash(f))
         # To a fresh address: B1 must not be the A1 just invalidated.
-        bs = self.generatetoaddress(q, 4, p.getnewaddress(), sync_fun=self.no_op)
+        b_addr = p.getnewaddress()
+        bs = self.generatetoaddress(q, 2, b_addr, sync_fun=self.no_op)
+        y, y_hex = self.produce_on_node3(bs[1])
+        bs += self.generatetoaddress(q, 2, b_addr, sync_fun=self.no_op)
         b_raw = [q.getblock(h, 0) for h in bs]
         # The parent learns B's headers only, before the window.
         for h in bs:
@@ -683,7 +705,6 @@ class UnseenBranchTest(BitcoinTestFramework):
         for raw in b_raw[:3]:
             p.submitblock(raw)
         assert_equal(p.getbestblockhash(), bs[2])
-        y, y_hex = self.produce(bs[1])
         during = (v.submitblock(x_hex), v.submitblock(y_hex))
         for raw in a_raw:
             p.submitblock(raw)
@@ -719,16 +740,20 @@ class UnseenBranchTest(BitcoinTestFramework):
             self.settle()
             f = p.getblockcount()
             self.sync_node3(f)
-            a1, a2 = self.mine(2)
+            a1 = self.mine()[0]
             x, x_hex = self.produce(a1)
             prod.invalidateblock(x)
+            a2 = self.mine()[0]
             for h in (a1, a2):
                 q.submitblock(p.getblock(h, 0))
             a3, a4 = self.mine(2, node=q)
             a_raw = [q.getblock(h, 0) for h in (a3, a4)]
             q.invalidateblock(a1)
             self.node3_to(p.getblockhash(f))
-            bs = self.generatetoaddress(q, 3, p.getnewaddress(), sync_fun=self.no_op)
+            b_addr = p.getnewaddress()
+            bs = self.generatetoaddress(q, 2, b_addr, sync_fun=self.no_op)
+            y, y_hex = self.produce_on_node3(bs[1])
+            bs += self.generatetoaddress(q, 1, b_addr, sync_fun=self.no_op)
             b_raw = [q.getblock(h, 0) for h in bs]
             assert_equal(p.getbestblockhash(), a2)
             self.settle()
@@ -741,7 +766,6 @@ class UnseenBranchTest(BitcoinTestFramework):
             for raw in b_raw:
                 p.submitblock(raw)
             assert_equal(p.getbestblockhash(), bs[2])
-            y, y_hex = self.produce(bs[1])
             during = (v.submitblock(x_hex), v.submitblock(y_hex))
             for raw in a_raw:
                 p.submitblock(raw)

@@ -2159,6 +2159,7 @@ void AnchorWatchTask(ChainstateManager& chainman)
     MainchainChainTips reading;
     bool have_reading = false;
     int64_t reading_started_ms = 0;
+    bool extension = false;
 
     if (tip_changed) {
         // The parent chain moved, so some anchor verdicts may be stale: anchors
@@ -2181,7 +2182,6 @@ void AnchorWatchTask(ChainstateManager& chainman)
         // and keeps the verdicts the move provably cannot have touched; see
         // there for why that is sound, and note it drops re-verification only —
         // section 2 below still descends to height 1 every tick.
-        bool extension = false;
         std::optional<arith_uint256> old_tip_work;
         keep_up_to = MainchainUnchangedHeight(old_tip, &extension, &old_tip_work);
         if (!extension) moved_below = keep_up_to;
@@ -2269,6 +2269,20 @@ void AnchorWatchTask(ChainstateManager& chainman)
                 last_height = g_last_btc_tip_height;
             }
             if (last_height >= 0) UpdatePosFinality(chainman, last_height);
+        }
+    }
+    if (tip_changed) {
+        int observed_tip_height = -1;
+        if (have_reading) {
+            const auto active_it = reading.find(best);
+            if (active_it != reading.end()) observed_tip_height = active_it->second.height;
+        }
+        if (observed_tip_height < 0 && g_con_pos) {
+            LOCK(g_anchor_mutex);
+            observed_tip_height = g_last_btc_tip_height;
+        }
+        if (observed_tip_height >= 0) {
+            BtcPayEarlyNoteMainchainTip(chainman, observed_tip_height, best, extension, keep_up_to);
         }
     }
     // 1) Reconsider blocks we invalidated earlier whose anchors are canonical
