@@ -11,6 +11,7 @@
 #include <uint256.h>
 
 #include <QDialog>
+#include <QPointer>
 #include <QString>
 
 #include <cstdint>
@@ -75,7 +76,7 @@ private:
     CAsset pinnedAsset() const;
     bool parsedAmount(CAmount& out) const;
 
-    WalletModel* const m_model;
+    QPointer<WalletModel> m_model;
     const uint256 m_parent_hash;
     bool m_usable{false};
 

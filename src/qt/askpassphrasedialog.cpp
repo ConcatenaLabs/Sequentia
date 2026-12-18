@@ -99,6 +99,9 @@ void AskPassphraseDialog::accept()
 
     secureClearPassFields();
 
+    const QPointer<AskPassphraseDialog> self(this);
+    const QPointer<WalletModel> wm(model);
+
     switch(mode)
     {
     case Encrypt: {
@@ -107,10 +110,12 @@ void AskPassphraseDialog::accept()
             // Cannot encrypt with empty passphrase
             break;
         }
-        QMessageBox::StandardButton retval = QMessageBox::question(this, tr("Confirm wallet encryption"),
+        const QMessageBox::StandardButton retval = GUIUtil::ShowMessageBox(
+                 this, QMessageBox::Question, tr("Confirm wallet encryption"),
                  tr("Warning: If you encrypt your wallet and lose your passphrase, you will <b>LOSE ALL OF YOUR BITCOINS</b>!") + "<br><br>" + tr("Are you sure you wish to encrypt your wallet?"),
                  QMessageBox::Yes|QMessageBox::Cancel,
                  QMessageBox::Cancel);
+        if (!self) return;
         if(retval == QMessageBox::Yes)
         {
             if(newpass1 == newpass2)
@@ -119,33 +124,34 @@ void AskPassphraseDialog::accept()
                 "your bitcoins from being stolen by malware infecting your computer.");
                 if (m_passphrase_out) {
                     m_passphrase_out->assign(newpass1);
-                    QMessageBox::warning(this, tr("Wallet to be encrypted"),
-                                         "<qt>" +
-                                         tr("Your wallet is about to be encrypted. ") + encryption_reminder +
-                                         "</b></qt>");
+                    GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Wallet to be encrypted"),
+                                            "<qt>" +
+                                            tr("Your wallet is about to be encrypted. ") + encryption_reminder +
+                                            "</b></qt>");
                 } else {
-                    assert(model != nullptr);
-                    if (model->setWalletEncrypted(newpass1)) {
-                        QMessageBox::warning(this, tr("Wallet encrypted"),
-                                             "<qt>" +
-                                             tr("Your wallet is now encrypted. ") + encryption_reminder +
-                                             "<br><br><b>" +
-                                             tr("IMPORTANT: Any previous backups you have made of your wallet file "
-                                             "should be replaced with the newly generated, encrypted wallet file. "
-                                             "For security reasons, previous backups of the unencrypted wallet file "
-                                             "will become useless as soon as you start using the new, encrypted wallet.") +
-                                             "</b></qt>");
+                    if (!wm) return;
+                    if (wm->setWalletEncrypted(newpass1)) {
+                        GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Wallet encrypted"),
+                                                "<qt>" +
+                                                tr("Your wallet is now encrypted. ") + encryption_reminder +
+                                                "<br><br><b>" +
+                                                tr("IMPORTANT: Any previous backups you have made of your wallet file "
+                                                "should be replaced with the newly generated, encrypted wallet file. "
+                                                "For security reasons, previous backups of the unencrypted wallet file "
+                                                "will become useless as soon as you start using the new, encrypted wallet.") +
+                                                "</b></qt>");
                     } else {
-                        QMessageBox::critical(this, tr("Wallet encryption failed"),
-                                             tr("Wallet encryption failed due to an internal error. Your wallet was not encrypted."));
+                        GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Wallet encryption failed"),
+                                                tr("Wallet encryption failed due to an internal error. Your wallet was not encrypted."));
                     }
                 }
+                if (!self) return;
                 QDialog::accept(); // Success
             }
             else
             {
-                QMessageBox::critical(this, tr("Wallet encryption failed"),
-                                     tr("The supplied passphrases do not match."));
+                GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Wallet encryption failed"),
+                                        tr("The supplied passphrases do not match."));
             }
         }
         else
@@ -156,13 +162,13 @@ void AskPassphraseDialog::accept()
     case Unlock:
         try {
             if (!model->setWalletLocked(false, oldpass)) {
-                QMessageBox::critical(this, tr("Wallet unlock failed"),
-                                      tr("The passphrase entered for the wallet decryption was incorrect."));
+                GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Wallet unlock failed"),
+                                        tr("The passphrase entered for the wallet decryption was incorrect."));
             } else {
                 QDialog::accept(); // Success
             }
         } catch (const std::runtime_error& e) {
-            QMessageBox::critical(this, tr("Wallet unlock failed"), e.what());
+            GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Wallet unlock failed"), e.what());
         }
         break;
     case ChangePass:
@@ -170,20 +176,21 @@ void AskPassphraseDialog::accept()
         {
             if(model->changePassphrase(oldpass, newpass1))
             {
-                QMessageBox::information(this, tr("Wallet encrypted"),
-                                     tr("Wallet passphrase was successfully changed."));
+                GUIUtil::ShowMessageBox(this, QMessageBox::Information, tr("Wallet encrypted"),
+                                        tr("Wallet passphrase was successfully changed."));
+                if (!self) return;
                 QDialog::accept(); // Success
             }
             else
             {
-                QMessageBox::critical(this, tr("Wallet encryption failed"),
-                                     tr("The passphrase entered for the wallet decryption was incorrect."));
+                GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Wallet encryption failed"),
+                                        tr("The passphrase entered for the wallet decryption was incorrect."));
             }
         }
         else
         {
-            QMessageBox::critical(this, tr("Wallet encryption failed"),
-                                 tr("The supplied passphrases do not match."));
+            GUIUtil::ShowMessageBox(this, QMessageBox::Critical, tr("Wallet encryption failed"),
+                                    tr("The supplied passphrases do not match."));
         }
         break;
     }

@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <qt/guiutil.h>
 #include <qt/notificator.h>
 
 #include <QApplication>
@@ -245,7 +246,7 @@ void Notificator::notify(Class cls, const QString &title, const QString &text, c
         if(cls == Critical)
         {
             // Fall back to old fashioned pop-up dialog if critical and no other notification available
-            QMessageBox::critical(parent, title, text, QMessageBox::Ok, QMessageBox::Ok);
+            GUIUtil::ShowMessageBox(parent, QMessageBox::Critical, title, text, QMessageBox::Ok, QMessageBox::Ok);
         }
         break;
     }

@@ -21,6 +21,7 @@
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QObject>
+#include <QPointer>
 #include <QProgressBar>
 #include <QString>
 #include <QTableView>
@@ -682,6 +683,22 @@ namespace GUIUtil
      * Shows a QDialog instance asynchronously, and deletes it on close.
      */
     void ShowModalDialogAsynchronously(QDialog* dialog);
+
+    /**
+     * Show a modal QMessageBox allocated on the heap and guarded by a QPointer.
+     * Unlike QMessageBox::information/warning/critical/question (which allocate
+     * a parented QMessageBox on the stack in Qt 5), destroying parent while
+     * exec() runs deletes the child box cleanly once instead of double-freeing
+     * a stack object. Callers must still guard post-exec() accesses to this or
+     * parent with a QPointer.
+     */
+    QMessageBox::StandardButton ShowMessageBox(
+        QWidget* parent,
+        QMessageBox::Icon icon,
+        const QString& title,
+        const QString& text,
+        QMessageBox::StandardButtons buttons = QMessageBox::Ok,
+        QMessageBox::StandardButton default_button = QMessageBox::NoButton);
 
     /**
      * For a shutdown that was requested while the window may still have popups or

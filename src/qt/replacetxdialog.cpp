@@ -54,6 +54,12 @@ QString refFigure(double value) { return QString::number(value, 'f', 8); }
 ReplaceTxDialog::ReplaceTxDialog(WalletModel* model, const uint256& hash, Mode mode, QWidget* parent)
     : QDialog(parent), m_model(model), m_hash(hash), m_mode(mode)
 {
+    if (m_model) {
+        connect(m_model, &QObject::destroyed, this, [this] {
+            if (m_debounce) m_debounce->stop();
+            reject();
+        });
+    }
     setWindowTitle(m_mode == Mode::Bump ? tr("Increase transaction fee (RBF)")
                                         : tr("Replace transaction (RBF)"));
     buildUi();
@@ -188,6 +194,7 @@ void ReplaceTxDialog::buildUi()
 
 bool ReplaceTxDialog::loadOriginal()
 {
+    if (!m_model) return false;
     m_orig = m_model->wallet().getTx(m_hash);
     if (!m_orig) return false;
 
@@ -342,6 +349,7 @@ CAsset ReplaceTxDialog::selectedFeeAsset() const
 
 bool ReplaceTxDialog::parsedAmount(CAmount& out) const
 {
+    if (!m_model || !m_model->getOptionsModel()) return false;
     return GUIUtil::parseAssetAmount(selectedSendAsset(), m_amount->text(),
                                      m_model->getOptionsModel()->getDisplayUnit(), &out) && out > 0;
 }
@@ -361,12 +369,12 @@ CAsset ReplaceTxDialog::sendAsset() const { return selectedSendAsset(); }
 CAmount ReplaceTxDialog::amount() const { CAmount a = 0; parsedAmount(a); return a; }
 CAsset ReplaceTxDialog::feeAsset() const { return selectedFeeAsset(); }
 
-void ReplaceTxDialog::onRecipientEdited() { if (m_debounce) m_debounce->start(); }
-void ReplaceTxDialog::onFeeAssetChanged() { if (m_debounce) m_debounce->start(); }
+void ReplaceTxDialog::onRecipientEdited() { if (m_model && m_debounce) m_debounce->start(); }
+void ReplaceTxDialog::onFeeAssetChanged() { if (m_model && m_debounce) m_debounce->start(); }
 
 void ReplaceTxDialog::onFeeCellEdited()
 {
-    if (m_updating) return;
+    if (m_updating || !m_model) return;
     auto* source = qobject_cast<QLineEdit*>(sender());
     if (!source) return;
     const CAsset asset = selectedFeeAsset();

@@ -118,15 +118,15 @@ std::atomic<bool> g_idle_shutting_down{false};
 //! here it guards moving real funds.
 int AskCentred(QWidget* parent, const QString& title, const QString& text, std::function<bool()> abort = {})
 {
-    QWidget* top = parent ? parent->window() : nullptr;
-    QMessageBox box(QMessageBox::Question, title, text,
-                    QMessageBox::Yes | QMessageBox::Cancel, top);
-    box.setDefaultButton(QMessageBox::Cancel);
-    QPointer<QMessageBox> guard(&box);
+    const QPointer<QWidget> top(parent ? parent->window() : nullptr);
+    const QPointer<QMessageBox> guard = new QMessageBox(
+        QMessageBox::Question, title, text,
+        QMessageBox::Yes | QMessageBox::Cancel, top);
+    guard->setDefaultButton(QMessageBox::Cancel);
     // Shutdown hides the windows but cannot end this event loop: close the box
     // then, so the program can exit, only when it is the topmost modal.
     QTimer closer;
-    QObject::connect(&closer, &QTimer::timeout, &box, [guard, abort] {
+    QObject::connect(&closer, &QTimer::timeout, guard, [guard, abort] {
         if (guard && QApplication::activeModalWidget() == guard &&
             (g_idle_shutting_down || (abort && abort()))) {
             guard->done(QMessageBox::Cancel);
@@ -135,7 +135,7 @@ int AskCentred(QWidget* parent, const QString& title, const QString& text, std::
     closer.start(250);
     // Only once exec() has laid the dialog out does it have a real size to
     // centre, so do it on the next turn of the event loop.
-    QTimer::singleShot(0, &box, [guard, top] {
+    QTimer::singleShot(0, guard, [guard, top] {
         if (!guard) return;
         if (top && top->isVisible()) {
             QRect g = guard->frameGeometry();
@@ -155,7 +155,9 @@ int AskCentred(QWidget* parent, const QString& title, const QString& text, std::
         guard->raise();
         guard->activateWindow();
     });
-    return box.exec();
+    const int ret = guard->exec();
+    delete guard;
+    return ret;
 }
 } // namespace
 
@@ -1654,12 +1656,15 @@ StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::
                                              StakingStep::Built& sent, QString& err, const QString& again,
                                              bool renews_statements)
 {
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     bool relocked = false;
     for (;;) {
-        if (stopping()) { err.clear(); return StepResult::CANCELLED; }
+        if (!self || !wm || stopping()) { err.clear(); return StepResult::CANCELLED; }
         // Building anew signs again: the passphrase is asked for again.
         if (relocked) {
             unlock = m_wallet_model->requestUnlock();
+            if (!self || !wm) { err.clear(); return StepResult::CANCELLED; }
             if (!unlock.isValid()) {
                 err = tr("the wallet is still locked");
                 return stopping() ? StepResult::CANCELLED : StepResult::FAILED;
@@ -1681,7 +1686,9 @@ StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::
             err = tr("the wallet built something this page cannot describe, so nothing was sent");
             return StepResult::FAILED;
         }
-        if (confirmBox(title, text) != QMessageBox::Yes || stopping()) {
+        const int confirmed = confirmBox(title, text);
+        if (!self || !wm) { err.clear(); return StepResult::CANCELLED; }
+        if (confirmed != QMessageBox::Yes || stopping()) {
             dropStep(built);
             err.clear();
             return StepResult::CANCELLED;
@@ -1724,7 +1731,9 @@ StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::
             err = StakingStep::NoStartAgainText(why);
             return StepResult::FAILED;
         }
-        if (confirmBox(tr("Nothing was sent"), StakingStep::StartAgainText(why, kind)) != QMessageBox::Yes) {
+        const int retry = confirmBox(tr("Nothing was sent"), StakingStep::StartAgainText(why, kind));
+        if (!self || !wm) { err.clear(); return StepResult::CANCELLED; }
+        if (retry != QMessageBox::Yes) {
             err = tr("Nothing was sent: %1").arg(why);
             return StepResult::FAILED;
         }
@@ -1935,8 +1944,11 @@ void StakingPage::refreshUnbonding()
 void StakingPage::onClaimUnbonded()
 {
     if (!m_wallet_model) return;
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     const QString ticker = BitcoinUnits::policyAssetTicker();
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
     if (!unlock.isValid()) {
         setCardResult(m_unstake_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
@@ -1949,6 +1961,7 @@ void StakingPage::onClaimUnbonded()
         [&](StakingStep::Built& b, QString& e) { return buildStep("claimunbonded", UniValue(UniValue::VARR), b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::ClaimText(b, words(false)); },
         {}, done, err);
+    if (!self || !wm) return;
     if (m_claim_button) m_claim_button->setEnabled(true);
     if (step != StepResult::SENT) {
         if (!err.isEmpty()) setCardResult(m_unstake_result, tr("Nothing was claimed: %1").arg(err), true);
@@ -2157,8 +2170,11 @@ void StakingPage::onUnstakeMax()
 void StakingPage::onUnstakeBump()
 {
     if (!m_wallet_model) return;
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     const QString ticker = BitcoinUnits::policyAssetTicker();
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
     if (!unlock.isValid()) {
         setCardResult(m_unstake_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
@@ -2171,6 +2187,7 @@ void StakingPage::onUnstakeBump()
         [&](StakingStep::Built& b, QString& e) { return buildStep("bumpwithdrawstakefee", UniValue(UniValue::VARR), b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::SpeedUpText(b, words(false)); },
         {}, done, err, QString(), /*renews_statements=*/false);
+    if (!self || !wm) return;
     if (m_unstake_bump) m_unstake_bump->setEnabled(true);
     if (step != StepResult::SENT) {
         if (!err.isEmpty()) setCardResult(m_unstake_result, tr("Could not speed up the withdrawal: %1").arg(err), true);
@@ -2207,7 +2224,10 @@ void StakingPage::onUnstake()
         return;
     }
     refreshUnstakeInfo();
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
     if (!unlock.isValid()) {
         setCardResult(m_unstake_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
@@ -2229,6 +2249,7 @@ void StakingPage::onUnstake()
         [&](StakingStep::Built& b, QString& e) { return buildStep("withdrawstake", params, b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::WithdrawText(b, words(false)); },
         {}, done, err);
+    if (!self || !wm) return;
     if (m_unstake_button) m_unstake_button->setEnabled(true);
     if (step != StepResult::SENT) {
         if (!err.isEmpty()) setCardResult(m_unstake_result, tr("Nothing was withdrawn: %1").arg(err), true);
@@ -2434,7 +2455,10 @@ void StakingPage::onDelegate()
     }
     // A locked wallet is unlocked to build the step, which signs it, and locked
     // again as soon as the step is held (runStep): sending needs no key.
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
     if (!unlock.isValid()) {
         setCardResult(m_deleg_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
@@ -2452,6 +2476,7 @@ void StakingPage::onDelegate()
         [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(false), QString()); },
         third, done, err, tr("press \"Delegate to this pool\" again. It builds the whole step anew, with a new "
                              "payment, and shows it to you first."));
+    if (!self || !wm) return;
     if (step == StepResult::PARTIAL) {
         setCardResult(m_deleg_result, err, true);
         refresh();
@@ -2489,7 +2514,10 @@ void StakingPage::onDelegate()
 void StakingPage::onUndelegate()
 {
     if (!m_wallet_model) return;
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
     if (!unlock.isValid()) {
         setCardResult(m_deleg_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
@@ -2503,6 +2531,7 @@ void StakingPage::onUndelegate()
         [&](StakingStep::Built& b, QString& e) { return buildStep("undelegatestake", UniValue(UniValue::VARR), b, e); },
         [&](const StakingStep::Built& b) { return StakingStep::LeaveText(b, words(false)); },
         {}, done, err);
+    if (!self || !wm) return;
     if (step != StepResult::SENT) {
         if (!err.isEmpty()) setCardResult(m_deleg_result, tr("Could not leave the pool: %1").arg(err), true);
         return;
@@ -2784,7 +2813,10 @@ void StakingPage::onAnnouncePayout()
 
     // Said plainly before it is sent, from what was built: it binds every
     // future block and cannot be revoked in less than the notice period.
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
     WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
     if (!unlock.isValid()) {
         setCardResult(m_payout_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
@@ -2797,6 +2829,7 @@ void StakingPage::onAnnouncePayout()
         [&](const StakingStep::Built& b) { return StakingStep::AnnounceText(b, words(false)); },
         {}, done, err, tr("press \"Announce this policy\" again. It builds the whole step anew, with a new "
                           "payment, and shows it to you first."));
+    if (!self || !wm) return;
     if (step == StepResult::PARTIAL) {
         setCardResult(m_payout_result, err, true);
         refresh();
@@ -3452,16 +3485,17 @@ void StakingPage::askAboutIdleStake(const IdleStake::Stake& stake, int index, in
     // With more than one wallet open the question says which one it is about:
     // every answer acts on this page's wallet, and only on it.
     const bool name_wallet = wallets > 1;
-    QWidget* top = window() != this ? window() : nullptr;
-    QDialog dlg(top);
+    const QPointer<StakingPage> self(this);
+    const QPointer<QWidget> top(window() != this ? window() : nullptr);
+    const QPointer<QDialog> dlg = new QDialog(top);
     QString title = name_wallet ? tr("Your stake in %1 is earning nothing").arg(walletLabel())
                                 : tr("Your stake is earning nothing");
     if (count > 1) title += QStringLiteral(" ") + tr("(%1 of %2)").arg(index).arg(count);
-    dlg.setWindowTitle(title);
-    dlg.setModal(true);
-    QVBoxLayout* outer = new QVBoxLayout(&dlg);
+    dlg->setWindowTitle(title);
+    dlg->setModal(true);
+    QVBoxLayout* outer = new QVBoxLayout(dlg);
     // A small screen must still reach every answer: the body scrolls.
-    QScrollArea* scroll = new QScrollArea(&dlg);
+    QScrollArea* scroll = new QScrollArea(dlg);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -3534,7 +3568,7 @@ void StakingPage::askAboutIdleStake(const IdleStake::Stake& stake, int index, in
                 : tr("No pool is making blocks right now. You can delegate later from the Staking pool card."));
     } else {
         describe_pool();
-        connect(pool_box, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [describe_pool](int) { describe_pool(); });
+        connect(pool_box, QOverload<int>::of(&QComboBox::currentIndexChanged), dlg, [describe_pool](int) { describe_pool(); });
     }
 
     // Sign with it yourself.
@@ -3588,19 +3622,19 @@ void StakingPage::askAboutIdleStake(const IdleStake::Stake& stake, int index, in
     v->addStretch();
 
     // What happened, where the person is looking.
-    QLabel* result = new QLabel(&dlg);
+    QLabel* result = new QLabel(dlg);
     result->setWordWrap(true);
     result->setTextInteractionFlags(Qt::TextSelectableByMouse);
     result->setVisible(false);
     outer->addWidget(result);
 
-    QPushButton* not_now = new QPushButton(tr("&Not now"), &dlg);
+    QPushButton* not_now = new QPushButton(tr("&Not now"), dlg);
     not_now->setToolTip(stake.eligible
         ? tr("Do not ask about this stake again while it stays as it is. Every choice stays on this page: the "
              "Staking pool card, \"Start producing blocks\" and the Withdraw stake card.")
         : tr("Do not ask about this stake again while it stays as it is. Every choice stays on this page: the "
              "Staking pool card and the Withdraw stake card."));
-    QPushButton* close = new QPushButton(tr("Close"), &dlg);
+    QPushButton* close = new QPushButton(tr("Close"), dlg);
     close->setToolTip(tr("Close without answering. The question comes back the next time this page opens."));
     {
         QHBoxLayout* h = new QHBoxLayout();
@@ -3635,75 +3669,86 @@ void StakingPage::askAboutIdleStake(const IdleStake::Stake& stake, int index, in
     };
     const QString nothing_to_do = tr("Nothing to do:");
 
-    connect(delegate_button, &QPushButton::clicked, &dlg, [&] {
+    connect(delegate_button, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
         const std::string signer = pool_box->currentData().toString().toStdString();
         if (signer.empty()) return;
         QString msg;
         if (idleDelegate(stake, signer, msg)) {
+            if (!self || !dlg) return;
             show_result(msg, false);
             finish(IdleStake::Answer::Delegated);
             setStatus(tr("Delegation sent. It takes effect once the transaction confirms."), false);
         } else {
+            if (!self || !dlg) return;
             show_result(msg, true);
             if (msg.startsWith(nothing_to_do)) no_longer_idle();
         }
     });
-    connect(sign_button, &QPushButton::clicked, &dlg, [&] {
+    connect(sign_button, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
         QString msg;
         if (idleSignYourself(stake, msg)) {
+            if (!self || !dlg) return;
             show_result(msg, false);
             finish(IdleStake::Answer::Signing);
             setStatus(g_pos_public_committee
                           ? tr("This computer signs blocks with your stake once the transaction confirms.")
                           : tr("This computer now produces blocks with your stake."), false);
         } else {
+            if (!self || !dlg) return;
             show_result(msg, true);
             if (msg.startsWith(nothing_to_do)) no_longer_idle();
         }
     });
-    connect(withdraw_button, &QPushButton::clicked, &dlg, [&] {
+    connect(withdraw_button, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
         QString msg;
         if (idleWithdraw(stake, msg)) {
+            if (!self || !dlg) return;
             show_result(msg, false);
             finish(IdleStake::Answer::Withdrawn);
             setStatus(tr("Withdrawal sent. Your stake updates when the transaction confirms."), false);
         } else {
+            if (!self || !dlg) return;
             show_result(msg, true);
             if (msg.startsWith(nothing_to_do)) no_longer_idle();
         }
     });
-    connect(not_now, &QPushButton::clicked, &dlg, [&] {
+    connect(not_now, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
         IdleStake::Remember(chainId(), walletName(), stake, IdleStake::Answer::NotNow);
-        dlg.accept();
+        dlg->accept();
     });
-    connect(close, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(close, &QPushButton::clicked, dlg, &QDialog::reject);
     // Shutdown hides the windows but cannot end this event loop, and the wallet
     // model may be deleted under it: close the question then, only when no
     // nested modal (unlock or confirmation) sits on top of it.
     QTimer closer;
-    connect(&closer, &QTimer::timeout, &dlg, [this, &dlg] {
-        if (stopping() && QApplication::activeModalWidget() == &dlg) dlg.reject();
+    connect(&closer, &QTimer::timeout, dlg, [self, dlg] {
+        if (dlg && (!self || self->stopping()) && QApplication::activeModalWidget() == dlg) dlg->reject();
     });
     closer.start(250);
 
     // Wide enough to read, never taller than the screen it is on.
-    dlg.resize(620, 0);
+    dlg->resize(620, 0);
     if (QScreen* screen = top && top->screen() ? top->screen() : QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
         const int width = std::min(620, avail.width() - 40);
         // The wrapped text's real height at this width, plus the result line and the buttons.
         const int body_height = v->totalHeightForWidth(width - 40);
         const int want = (body_height > 0 ? body_height : body->sizeHint().height()) + 110;
-        dlg.resize(width, std::min(want, avail.height() - 40));
+        dlg->resize(width, std::min(want, avail.height() - 40));
         if (top && top->isVisible()) {
-            QRect g = dlg.frameGeometry();
+            QRect g = dlg->frameGeometry();
             g.moveCenter(top->frameGeometry().center());
             QPoint tl = g.topLeft();
             tl.setX(qBound(avail.left(), tl.x(), qMax(avail.left(), avail.right() - g.width() + 1)));
             tl.setY(qBound(avail.top(), tl.y(), qMax(avail.top(), avail.bottom() - g.height() + 1)));
-            dlg.move(tl);
+            dlg->move(tl);
         }
     }
-    dlg.exec();
-    handBackFocusIfUnloading();
+    dlg->exec();
+    delete dlg;
+    if (self) handBackFocusIfUnloading();
 }

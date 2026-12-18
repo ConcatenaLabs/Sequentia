@@ -44,23 +44,27 @@ void TransactionDescDialog::abandon()
 {
     if (!m_wallet_model) return;
 
+    const QPointer<TransactionDescDialog> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+
     // Abandoning is not undoable from here, and it is not always the right
     // answer: a refusal can be lifted, and a transaction merely waiting to be
     // relayed is perfectly good. Say so before doing it.
-    const QMessageBox::StandardButton answer = QMessageBox::question(this,
+    const QMessageBox::StandardButton answer = GUIUtil::ShowMessageBox(this,
+        QMessageBox::Question,
         tr("Abandon transaction"),
         tr("Give up on this payment?\n\n"
            "The funds it was using become spendable again. The payment is marked "
            "abandoned and will not be sent — though if the network has already "
            "seen it, it could still be confirmed."),
         QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-    if (answer != QMessageBox::Yes) return;
+    if (!self || !wm || answer != QMessageBox::Yes) return;
 
-    if (!m_wallet_model->wallet().abandonTransaction(m_txid)) {
-        QMessageBox::warning(this, tr("Abandon transaction"),
+    if (!wm->wallet().abandonTransaction(m_txid)) {
+        GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Abandon transaction"),
             tr("This transaction can no longer be abandoned — the network has taken it "
                "in the meantime."));
-        if (m_abandon_button) m_abandon_button->setEnabled(false);
+        if (self && m_abandon_button) m_abandon_button->setEnabled(false);
         return;
     }
     // Close rather than redraw: the description is rendered once at construction,

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <QClipboard>
+#include <QPointer>
 
 SignVerifyMessageDialog::SignVerifyMessageDialog(const PlatformStyle *_platformStyle, QWidget *parent) :
     QDialog(parent, GUIUtil::dialog_flags),
@@ -92,12 +93,15 @@ void SignVerifyMessageDialog::on_addressBookButton_SM_clicked()
     if (model && model->getAddressTableModel())
     {
         model->refresh(/* pk_hash_only */ true);
-        AddressBookPage dlg(platformStyle, AddressBookPage::ForSelection, AddressBookPage::ReceivingTab, this);
-        dlg.setModel(model->getAddressTableModel());
-        if (dlg.exec())
-        {
-            setAddress_SM(dlg.getReturnValue());
-        }
+        const QPointer<SignVerifyMessageDialog> self(this);
+        const QPointer<AddressBookPage> dlg = new AddressBookPage(platformStyle, AddressBookPage::ForSelection, AddressBookPage::ReceivingTab, this);
+        dlg->setModel(model->getAddressTableModel());
+        const int ret = dlg->exec();
+        const bool accepted = ret && dlg;
+        const QString value = accepted ? dlg->getReturnValue() : QString();
+        delete dlg;
+        if (!self || !accepted) return;
+        setAddress_SM(value);
     }
 }
 
@@ -185,12 +189,15 @@ void SignVerifyMessageDialog::on_addressBookButton_VM_clicked()
 {
     if (model && model->getAddressTableModel())
     {
-        AddressBookPage dlg(platformStyle, AddressBookPage::ForSelection, AddressBookPage::SendingTab, this);
-        dlg.setModel(model->getAddressTableModel());
-        if (dlg.exec())
-        {
-            setAddress_VM(dlg.getReturnValue());
-        }
+        const QPointer<SignVerifyMessageDialog> self(this);
+        const QPointer<AddressBookPage> dlg = new AddressBookPage(platformStyle, AddressBookPage::ForSelection, AddressBookPage::SendingTab, this);
+        dlg->setModel(model->getAddressTableModel());
+        const int ret = dlg->exec();
+        const bool accepted = ret && dlg;
+        const QString value = accepted ? dlg->getReturnValue() : QString();
+        delete dlg;
+        if (!self || !accepted) return;
+        setAddress_VM(value);
     }
 }
 

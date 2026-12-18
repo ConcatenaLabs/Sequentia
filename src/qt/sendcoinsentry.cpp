@@ -18,6 +18,7 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QPointer>
 
 #include <policy/policy.h>
 #include <chainparams.h>
@@ -71,13 +72,16 @@ void SendCoinsEntry::on_addressBookButton_clicked()
 {
     if(!model)
         return;
-    AddressBookPage dlg(platformStyle, AddressBookPage::ForSelection, AddressBookPage::SendingTab, this);
-    dlg.setModel(model->getAddressTableModel());
-    if(dlg.exec())
-    {
-        ui->payTo->setText(dlg.getReturnValue());
-        ui->payAmount->setFocus();
-    }
+    const QPointer<SendCoinsEntry> self(this);
+    const QPointer<AddressBookPage> dlg = new AddressBookPage(platformStyle, AddressBookPage::ForSelection, AddressBookPage::SendingTab, this);
+    dlg->setModel(model->getAddressTableModel());
+    const int ret = dlg->exec();
+    const bool accepted = ret && dlg;
+    const QString value = accepted ? dlg->getReturnValue() : QString();
+    delete dlg;
+    if (!self || !accepted) return;
+    ui->payTo->setText(value);
+    ui->payAmount->setFocus();
 }
 
 void SendCoinsEntry::on_payTo_textChanged(const QString &address)

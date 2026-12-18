@@ -53,6 +53,12 @@ constexpr int64_t kChildSizeGuess = 1100;
 ChildPaysDialog::ChildPaysDialog(WalletModel* model, const uint256& parent_hash, QWidget* parent)
     : QDialog(parent), m_model(model), m_parent_hash(parent_hash)
 {
+    if (m_model) {
+        connect(m_model, &QObject::destroyed, this, [this] {
+            if (m_debounce) m_debounce->stop();
+            reject();
+        });
+    }
     setWindowTitle(tr("Speed up (child pays for parent)"));
     buildUi();
     m_usable = loadParent();
@@ -172,6 +178,7 @@ void ChildPaysDialog::buildUi()
 
 bool ChildPaysDialog::loadParent()
 {
+    if (!m_model) return false;
     interfaces::WalletTxStatus st;
     interfaces::WalletOrderForm of;
     bool in_mempool = false;
@@ -293,6 +300,7 @@ CAsset ChildPaysDialog::selectedFeeAsset() const { return feeAsset(); }
 
 bool ChildPaysDialog::parsedAmount(CAmount& out) const
 {
+    if (!m_model || !m_model->getOptionsModel()) return false;
     return GUIUtil::parseAssetAmount(pinnedAsset(), m_amount->text(),
                                      m_model->getOptionsModel()->getDisplayUnit(), &out) && out > 0;
 }
@@ -301,6 +309,7 @@ CAmount ChildPaysDialog::amount() const { CAmount a = 0; parsedAmount(a); return
 
 void ChildPaysDialog::onOutputChanged()
 {
+    if (!m_model || !m_model->getOptionsModel()) return;
     const int i = m_output->currentIndex();
     if (i < 0 || i >= (int)m_candidates.size()) return;
     const Candidate& c = m_candidates[i];
@@ -314,12 +323,12 @@ void ChildPaysDialog::onOutputChanged()
     if (m_debounce) m_debounce->start();
 }
 
-void ChildPaysDialog::onRecipientEdited() { if (m_debounce) m_debounce->start(); }
-void ChildPaysDialog::onFeeAssetChanged() { if (m_debounce) m_debounce->start(); }
+void ChildPaysDialog::onRecipientEdited() { if (m_model && m_debounce) m_debounce->start(); }
+void ChildPaysDialog::onFeeAssetChanged() { if (m_model && m_debounce) m_debounce->start(); }
 
 void ChildPaysDialog::onFeeCellEdited()
 {
-    if (m_updating) return;
+    if (m_updating || !m_model) return;
     auto* source = qobject_cast<QLineEdit*>(sender());
     if (!source) return;
     const CAsset asset = selectedFeeAsset();
