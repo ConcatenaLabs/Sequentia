@@ -19,11 +19,15 @@
 #include <node/miner.h>
 #include <pos.h>
 #include <pos_cert_service.h>
+#include <pos_round_engine.h>
+#include <pos_round_nominate.h>
+#include <pos_round_voter.h>
 #include <pos_signing_record.h>
 #include <primitives/block.h>
 #include <protocol.h>
 #include <random.h>
 #include <script/generic.hpp>
+#include <vrf.h>
 #include <script/sign.h>
 #include <timedata.h>
 #include <txmempool.h>
@@ -37,6 +41,8 @@
 #include <atomic>
 
 #include <algorithm>
+#include <functional>
+#include <limits>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -771,6 +777,154 @@ static int64_t SteadyProducerMillis()
         .count();
 }
 
+//! The node, as the round engine sees it (pos_round_engine.h).
+static int64_t GossipStampFloor(const Consensus::Params& cparams, const CBlockIndex* tip,
+                                int64_t median_time_past, int height, uint64_t slot);
+
+class ProducerRoundEnv final : public PosRoundEnv
+{
+public:
+    using BodySourceFn = std::function<void(const uint256&, const uint256&, int64_t)>;
+    ProducerRoundEnv(ChainstateManager& chainman, const CChainParams& params, CConnman* connman, BodySourceFn body_source)
+        : m_chainman(chainman), m_params(params), m_connman(connman), m_body_source(std::move(body_source)) {}
+
+    void BodySource(const uint256& block, const uint256& parent, int64_t peer) override
+    {
+        if (m_body_source) m_body_source(block, parent, peer);
+    }
+
+    uint256 Genesis() const override { return m_params.GetConsensus().hashGenesisBlock; }
+    int64_t NowMs() const override { return GetTimeMillis(); }
+    int64_t SteadyMs() const override
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    std::optional<Work> ActiveWork() const override
+    {
+        // The tip and the registry together: the registry mirrors the tip, and
+        // both change under cs_main (ConnectTip / DisconnectTip), so a
+        // committee read here belongs to the parent read with it.
+        LOCK(cs_main);
+        const CBlockIndex* tip = m_chainman.ActiveChain().Tip();
+        if (!tip) return std::nullopt;
+        // The engine works only where the round-bound forms are the rule.
+        if (!PosRoundCertsApply(Genesis(), tip->nHeight + 1)) return std::nullopt;
+        Work w;
+        w.parent.hash = tip->GetBlockHash();
+        w.parent.height = (uint32_t)tip->nHeight;
+        w.parent.time = tip->GetBlockTime();
+        w.parent.mtp = tip->GetMedianTimePast();
+        w.parent.anchor_height = tip->m_anchor_height;
+        w.parent.anchor_hash = tip->m_anchor_hash;
+        // E: the earliest stamp consensus allows a slot-0 leader on this
+        // parent, the same for every member; round 0 opens with today's window.
+        w.parent.origin_ms = 1000 * GossipStampFloor(m_params.GetConsensus(), tip, w.parent.mtp, tip->nHeight + 1, 0);
+        w.parent.window_ms = PosRoundWindowMs();
+        const StakeRegistry& reg = StakeRegistry::GetInstance();
+        const PosCommitteeSeats seats = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), tip->nHeight + 1);
+        PosRoundCommitteeView view;
+        view.seats = seats.seats;
+        view.members = seats.members;
+        for (const CPubKey& m : seats.members) view.bls.push_back(reg.GetBls(m));
+        w.committee = std::move(view);
+        // Round proposers: every eligible stake at the parent's state, and the
+        // slot seed of its child.
+        w.seed = PosSeedForChild(tip);
+        // W as the leader election counts it (PosTotalWeight), and each key's w
+        // as eligible stake: one function, so the two elections never differ.
+        for (const auto& [key, weight] : reg.Weights()) {
+            if (PosIsEligibleStake(weight)) w.stake.emplace(key, weight);
+        }
+        w.total_stake = PosTotalWeight(reg);
+        return w;
+    }
+
+    std::vector<int64_t> Peers() const override
+    {
+        std::vector<int64_t> out;
+        if (!m_connman) return out;
+        m_connman->ForEachNode([&](CNode* pnode) {
+            if (pnode->fSuccessfullyConnected && !pnode->fDisconnect) out.push_back(pnode->GetId());
+        });
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    void Broadcast(const PosVote& vote, int64_t except) override
+    {
+        if (!m_connman) return;
+        const char* type = TypeOf(vote);
+        m_connman->ForEachNode([&](CNode* pnode) {
+            if (pnode->GetId() == except) return;
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(type, vote));
+        });
+    }
+
+    void SendVote(int64_t peer, const PosVote& vote) override
+    {
+        if (!m_connman) return;
+        m_connman->ForNode(peer, [&](CNode* pnode) {
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(TypeOf(vote), vote));
+            return true;
+        });
+    }
+
+    void AskRound(int64_t peer, const PosRoundQuery& query) override
+    {
+        if (!m_connman) return;
+        m_connman->ForNode(peer, [&](CNode* pnode) {
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::GETPOSROUND, query));
+            return true;
+        });
+    }
+
+    std::optional<uint32_t> RecordedRound(uint32_t height, const uint256& parent) const override
+    {
+        return PosSigningHighestRound((int)height, parent);
+    }
+
+    void BroadcastNomination(const PosNomination& nom, int64_t except) override
+    {
+        if (!m_connman) return;
+        m_connman->ForEachNode([&](CNode* pnode) {
+            if (pnode->GetId() == except) return;
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSNOMINATE, nom));
+        });
+    }
+
+    void SendNomination(int64_t peer, const PosNomination& nom) override
+    {
+        if (!m_connman) return;
+        m_connman->ForNode(peer, [&](CNode* pnode) {
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSNOMINATE, nom));
+            return true;
+        });
+    }
+
+    void Fetch(int64_t peer, const std::vector<uint256>& hashes) override
+    {
+        if (!m_connman) return;
+        m_connman->ForNode(peer, [&](CNode* pnode) {
+            m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::GETPOSMSGS, hashes));
+            return true;
+        });
+    }
+
+private:
+    static const char* TypeOf(const PosVote& vote)
+    {
+        return vote.kind == PosVoteKind::PREVOTE ? NetMsgType::POSPREVOTE
+             : vote.kind == PosVoteKind::PRECOMMIT ? NetMsgType::POSPRECOMMIT
+                                                   : NetMsgType::POSVALVESIG;
+    }
+
+    ChainstateManager& m_chainman;
+    const CChainParams& m_params;
+    CConnman* m_connman;
+    BodySourceFn m_body_source;
+};
+
 PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
                          const CChainParams& chainparams, CConnman* connman, std::vector<CKey> keys)
     : m_chainman(chainman), m_mempool(mempool), m_chainparams(chainparams),
@@ -793,6 +947,17 @@ PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
         m_debug_sign_delay_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posdebugsigndelayms", 0), 0, 10000);
         m_gossip_no_body_check = gArgs.GetBoolArg("-posgossipnobodycheck", false);
         m_gossip_stale_once = gArgs.GetBoolArg("-posgossipstaleonce", false);
+        m_test_late_prevote_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posroundtestlateprevotems", 0), 0, 600000);
+        m_test_split_nomination = gArgs.GetBoolArg("-posroundtestsplitnomination", false);
+        m_test_future_flood = (int)std::clamp<int64_t>(gArgs.GetIntArg("-posroundtestfutureflood", 0), 0, 100);
+        m_test_relabel = gArgs.GetBoolArg("-posroundtestrelabel", false);
+    }
+    {
+        const std::string net = chainparams.NetworkIDString();
+        if ((net == "test" || net == "sequentia") && gArgs.GetIntArg("-poswindowms", 0) > 0) {
+            LogPrintf("PoS: -poswindowms has no effect at round-certificate heights on %s: round 0's window is the chain's (%d ms)\n",
+                      net, (int)PosRoundWindowMsFor(net, 0, g_pos_committee_size));
+        }
     }
     m_recovery_wait_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posanchorrecoverywait", 30), 0, 3600) * 1000;
     // Local liveness timings, NOT consensus rules (every node derives the
@@ -802,6 +967,11 @@ PosProducer::PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
     // formula default (500+25/member window, 700+35/member rounds).
     m_window_override_ms = std::clamp<int64_t>(gArgs.GetIntArg("-poswindowms", 0), 0, 60000);
     m_round_override_ms = std::clamp<int64_t>(gArgs.GetIntArg("-posroundms", 0), 0, 60000);
+    m_round_env = std::make_unique<ProducerRoundEnv>(chainman, chainparams, connman,
+                                                     [this](const uint256& block, const uint256& parent, int64_t peer) {
+                                                         NoteRoundBodySource(block, parent, peer);
+                                                     });
+    m_round = std::make_unique<PosRoundEngine>(*m_round_env);
 }
 
 PosProducer::~PosProducer() { Stop(); }
@@ -870,11 +1040,20 @@ size_t PosProducer::AddKeys(const std::vector<CKey>& keys)
 
 void PosProducer::UpdatedBlockTip(const CBlockIndex*, const CBlockIndex*, bool)
 {
+    // The tip-change signal drives the round engine's parent, not the votes
+    // that arrive (a vote for another parent costs no tip read).
+    if (m_round) m_round->FollowTip();
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_wake = true;
     }
     m_cv.notify_all();
+}
+
+void PosProducer::BlockDisconnected(const std::shared_ptr<const CBlock>&, const CBlockIndex*)
+{
+    if (m_round) m_round->FollowTip();
+    Wake();
 }
 
 void PosProducer::ThreadLoop()
@@ -916,6 +1095,11 @@ int64_t PosProducer::Step()
         tip = m_chainman.ActiveChain().Tip();
     }
     if (!tip) return POS_PRODUCER_POLL_MS;
+
+    // The round engine follows the tip (also from UpdatedBlockTip; here it
+    // retries a committee it could not compute) and does its periodic work.
+    m_round->FollowTip();
+    m_round->Tick();
 
     // A parent-chain (Bitcoin) reorganization can roll our anchored tip BACKWARD
     // (validation.cpp invalidates every block whose anchor left the parent's best
@@ -1103,7 +1287,15 @@ int64_t PosProducer::Step()
             best_slot = slot;
         }
     }
-    if (best_idx < 0) return POS_PRODUCER_POLL_MS; // none of our keys is an eligible staker
+    if (best_idx < 0) {
+        // None of our keys is an eligible staker. From the round-certificate
+        // height any node assembles (A.19): the round step still runs, and with
+        // no seat of its own it only assembles certificates from what it holds.
+        if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, tip->nHeight + 1)) {
+            return std::min<int64_t>(DriveRoundEngine(tip), POS_PRODUCER_POLL_MS);
+        }
+        return POS_PRODUCER_POLL_MS;
+    }
 
     const int quorum = PosSlotQuorumAt(registry, tip->nHeight + 1);
     // The quorum is in seats under the public committee: weigh our own keys so.
@@ -1169,9 +1361,15 @@ int64_t PosProducer::Step()
     // lowest-VRF proposal once the collection window closes, and assemble once
     // the backed proposal (ours or another leader's) has a quorum of shares —
     // and propose when our slot is due if no round has started yet.
-    if (g_pos_bls && g_pos_committee_size > 1 && (local_committee_eligible < quorum || others_can_lead)) {
+    // From the round-certificate height the rounds are the only way to certify
+    // (both engines in one binary, §14): never today's collection, nor a host
+    // certifying alone with its own keys; leaders still propose at round 0.
+    // Where the round forms are the rule (PosRoundCertsApply) the rounds run, and
+    // a host holding a quorum of the seats by itself certifies alone through them.
+    const bool round_height = PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, tip->nHeight + 1);
+    if (round_height || (g_pos_bls && g_pos_committee_size > 1 && (local_committee_eligible < quorum || others_can_lead))) {
         const int height = tip->nHeight + 1;
-        int64_t round_poll = DriveRound();
+        int64_t round_poll = round_height ? DriveRoundEngine(tip) : DriveRound();
         // The round schedule is anchored to the round-0 block's timestamp, which
         // is whole seconds. A proposal sent at a fractional second carries the
         // second already begun, so every node's collection window opened before
@@ -1190,7 +1388,7 @@ int64_t PosProducer::Step()
         {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
             proposed = m_proposed_height >= height;
-            if (m_propose_at_height != height && !proposed && connected &&
+            if (m_propose_at_height != height && !proposed && (connected || round_height) &&
                 now_ms > propose_ms + WindowMs() / 2) {
                 const std::optional<int64_t> active_origin =
                     (m_round_height == height) ? ScheduleOriginMs() : std::nullopt;
@@ -1206,7 +1404,9 @@ int64_t PosProducer::Step()
             if (m_propose_at_height == height) propose_ms = std::max(propose_ms, m_propose_at_ms);
         }
         const int64_t propose_now_ms = GetTimeMillis();
-        if (propose_now_ms >= propose_ms && connected) {
+        // From the round-certificate height a host with no peer proposes too: it
+        // may hold a quorum of the seats itself (a fresh chain on one node).
+        if (propose_now_ms >= propose_ms && (connected || round_height)) {
             bool start;
             bool check_disk_proposal = false;
             int proposed_before;
@@ -1217,7 +1417,10 @@ int64_t PosProducer::Step()
                 // the round-robin leader order — is complete and common to all.
                 proposed_before = m_proposed_height;
                 start = (m_proposed_height < height);
-                check_disk_proposal = start && (m_disk_proposal_checked_height < height);
+                // From the round-certificate height a leader proposes again,
+                // anchored at its daemon's new tip, whenever that tip moves (§6).
+                if (!start && round_height && !MainchainLastTip().IsNull() && MainchainLastTip() != m_round_proposed_tip) start = true;
+                check_disk_proposal = start && !round_height && (m_disk_proposal_checked_height < height);
             }
             if (check_disk_proposal) {
                 std::set<CPubKey> own_pubs;
@@ -1267,7 +1470,10 @@ int64_t PosProducer::Step()
                 PosSigningEntry probe;
                 probe.kind = (uint8_t)PosSignKind::PROPOSAL;
                 probe.height = height;
-                const PosSignCheck check = PosSigningCheckNow(probe, PosSigningSteadyMs());
+                const int64_t steady_now = PosSigningSteadyMs();
+                const PosSignCheck check = PosSigningCheckNow(probe, steady_now);
+                // §12, the second arm: no lead at a round height either.
+                if (check.ok && round_height && RoundArmHolds(tip, steady_now)) start = false;
                 if (!check.ok) {
                     start = false;
                     if (m_proposal_refused_height != height) {
@@ -1278,8 +1484,12 @@ int64_t PosProducer::Step()
             }
             if (start) {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
-                start = (m_proposed_height < height);
-                if (start) m_proposed_height = height;
+                const bool reproposal = round_height && m_proposed_height >= height && MainchainLastTip() != m_round_proposed_tip;
+                start = (m_proposed_height < height) || reproposal;
+                if (start) {
+                    m_proposed_height = height;
+                    if (round_height) m_round_proposed_tip = MainchainLastTip();
+                }
             }
             if (start) {
                 if (!ProposeGossip(keys[best_idx])) {
@@ -1355,6 +1565,7 @@ std::shared_ptr<const CBlock> PosProducer::GetProposalBlock(const uint256& hash)
     for (const auto& [leader, cand] : m_candidates) {
         if (cand.block->GetHash() == hash) return cand.block;
     }
+    if (auto it = m_round_candidates.find(hash); it != m_round_candidates.end()) return it->second.second.block;
     return nullptr;
 }
 
@@ -1449,6 +1660,8 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
         }
         m_candidates.clear();
         m_empty_origin_ms.reset();
+        m_round_candidates.clear();
+        m_round_store.PruneBelow((uint32_t)height);
         m_excluded.clear();
         for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
             it = it->first.first < height ? m_stale_proposals.erase(it) : std::next(it);
@@ -1462,6 +1675,13 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
     // A leader excluded for equivocation (proposing two blocks this height) is
     // never recorded — the committee backs neither of its blocks.
     if (m_excluded.count(leader)) return;
+    if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height)) {
+        // One proposal per (leader, anchor) (§6); the store has judged it.
+        if (m_round_candidates.size() >= 8 * (size_t)MAX_POS_AGG_COMMITTEE_SIZE) return;
+        m_round_candidates.emplace(block->GetHash(), std::make_pair(leader, RoundCandidate{block, leader_beta,
+                                                                 PosRoundOriginMs(block->GetBlockTime(), GetTimeMillis() + m_debug_round_skew_ms)}));
+        return;
+    }
     auto it = m_candidates.find(leader);
     if (it != m_candidates.end()) return;                       // already have this leader's block
     if (m_candidates.size() >= (size_t)MAX_POS_AGG_COMMITTEE_SIZE) return;
@@ -1518,7 +1738,7 @@ std::vector<const PosProducer::RoundCandidate*> PosProducer::RankedCandidates(bo
 {
     // m_gossip_mutex held. The election order BackedForRound describes.
     std::vector<const RoundCandidate*> out;
-    if (m_candidates.empty()) return out;
+    if (m_candidates.empty() && m_round_candidates.empty()) return out;
 
     const bool exprace = PosExpRaceActive(m_chainparams.GetConsensus(), m_round_height);
     const StakeRegistry& registry = StakeRegistry::GetInstance();
@@ -1537,6 +1757,13 @@ std::vector<const PosProducer::RoundCandidate*> PosProducer::RankedCandidates(bo
         arith_uint256 score;
         if (exprace) score = PosVrfScoreExp(cand.beta, registry.GetWeight(leader), total_weight);
         ordered.push_back({&cand, score});
+    }
+    for (const auto& [hash, lc] : m_round_candidates) {
+        if (!include_deferred && m_anchor_deferred.count(lc.first)) continue;
+        if (m_excluded.count(lc.first)) continue;
+        arith_uint256 score;
+        if (exprace) score = PosVrfScoreExp(lc.second.beta, registry.GetWeight(lc.first), total_weight);
+        ordered.push_back({&lc.second, score});
     }
     std::sort(ordered.begin(), ordered.end(),
               [exprace, &ranked_anchor](const Entry& a, const Entry& b) {
@@ -1747,6 +1974,24 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     // and ships that signature inside the proposal — staged in the otherwise-empty
     // proof solution, which is excluded from the hash — so any node that later
     // gathers a quorum of shares can assemble the certificate without us.
+    // From the round-certificate height (§6) a leader keeps one proposal per
+    // (height, parent, anchor): back on an anchor it already proposed on, its
+    // daemon having returned there, it sends the stored one again.
+    const bool round_height = PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height);
+    if (round_height) {
+        std::shared_ptr<const CBlock> stored;
+        {
+            std::lock_guard<std::mutex> lock(m_gossip_mutex);
+            if (auto it = m_own_round_proposals.find({height, block->hashPrevBlock, block->m_anchor_hash}); it != m_own_round_proposals.end()) stored = it->second;
+        }
+        if (stored) {
+            LogPrintf("PoS gossip: proposing again stored block %s at height %d (anchor %s)\n", stored->GetHash().GetHex(), height,
+                      block->m_anchor_hash.GetHex().substr(0, 16));
+            FloodProposal(*stored);
+            FloodCompactProposal(*stored);
+            return true;
+        }
+    }
     const uint256 hash = block->GetHash();
     std::vector<unsigned char> leader_sig;
     if (!leader_key.Sign(hash, leader_sig)) {
@@ -1757,7 +2002,11 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     // The signing record (pos_signing_record.h): the proposal is recorded
     // before it can leave, whether flooded or assembled into a certificate.
     const auto record = [&](const CBlock& b) {
-        PosSigningGate gate(PosSigningEntryFor(PosSignKind::PROPOSAL, b, height, {leader_key.GetPubKey()}), PosSigningSteadyMs());
+        // At a round height the entry is the stored proposal on its anchor (kind 12).
+        PosSigningGate gate(round_height ? PosSigningRoundEntryFor(PosSignKind::STORED_PROPOSAL, height, b.hashPrevBlock, 0, b.GetHash(),
+                                                                   b.m_anchor_height, b.m_anchor_hash, leader_key.GetPubKey())
+                                         : PosSigningEntryFor(PosSignKind::PROPOSAL, b, height, {leader_key.GetPubKey()}),
+                            PosSigningSteadyMs());
         if (!gate.Allowed()) {
             LogPrintf("PoS gossip: not proposing at height %d: %s\n", height, gate.Check().why);
             return false;
@@ -1802,6 +2051,12 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         remember_own_proposal(*block);
         RecordCandidate(block, leader_key.GetPubKey(), own_beta, height);
+        if (round_height) {
+            for (auto it = m_own_round_proposals.begin(); it != m_own_round_proposals.end();) {
+                it = std::get<0>(it->first) < height ? m_own_round_proposals.erase(it) : std::next(it);
+            }
+            m_own_round_proposals[{height, block->hashPrevBlock, block->m_anchor_hash}] = block;
+        }
     }
 
     if (m_byzantine_equivocate) {
@@ -1995,7 +2250,7 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
             if (g_pos_bls && g_pos_committee_size > 1) {
                 header_ok = ParsePosCertHeader(submitted_hdr, m_chainparams.GetConsensus(), actual_signers);
             } else {
-                actual_signers = PosCertificateMembers(submitted_hdr);
+                actual_signers = PosCertificateMembers(submitted_hdr, height);
                 if (actual_signers <= 0) actual_signers = (int)members_n;
                 header_ok = !submitted_hdr.proof.solution.empty() && actual_signers > 0;
             }
@@ -2125,6 +2380,524 @@ bool PosProducer::AssembleEndedRound(const std::shared_ptr<const CBlock>& block,
         }
     }
     return false;
+}
+
+bool PosProducer::RoundBlockValid(const CBlock& block)
+{
+    LOCK(cs_main);
+    CBlockIndex* tip = m_chainman.ActiveChain().Tip();
+    if (!tip || block.hashPrevBlock != tip->GetBlockHash()) return false;
+    // A verdict holds only under the Bitcoin view it was reached under: the
+    // key carries the parent chain's tip as the anchor watcher last saw it.
+    const auto key = std::make_tuple(tip->GetBlockHash(), block.GetHash(), MainchainLastTip());
+    if (auto it = m_round_valid.find(key); it != m_round_valid.end()) return it->second;
+    BlockValidationState state;
+    const bool valid = TestBlockValidity(state, m_chainparams, m_chainman.ActiveChainstate(), block, tip,
+                                         /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true);
+    // A refusal that is only provisional (an anchor this node cannot verify
+    // yet) is never kept: the block is judged again once the view catches up.
+    if (!valid && PosAnchorRejectIsProvisional(state.GetRejectReason())) return false;
+    if (m_round_valid.size() > 1000) m_round_valid.clear();
+    m_round_valid[key] = valid;
+    return valid;
+}
+
+std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t now_ms, int64_t round_ms, bool anchoring,
+                                              const std::function<bool()>& parent_final, const std::function<bool()>& evidence)
+{
+    // The block this member signed (precommitted, escape-signed or, below the
+    // round height, shared) at the parent's height, other than the parent, that
+    // still binds: its anchor stands or is undecided, and it has not escaped. A
+    // block whose anchor Bitcoin replaced frees the member for a parent that
+    // cannot share a Bitcoin history with it (R1's tests), judged by the
+    // parent's anchor, which every block built on it extends.
+    // A damaged record entry is to count here too, as a precommit on an unknown
+    // block at each height it covers: the recovery package's, through
+    // PosSigningBoundAt (pos_signing_record.cpp, ReportDamaged). The
+    // share-lock's escape (a query and a silent round) frees nothing here: §12
+    // names the arm's releases in full, all keyed on the parent chain.
+    const std::optional<PosBoundBlock> rival = PosSigningRoundArmBound(tip->nHeight, tip->GetBlockHash(), tip->m_anchor_height,
+                                                                       tip->m_anchor_hash, now_ms);
+    if (!rival) return std::nullopt;
+    // The releases (PosRoundArmHolds): the parent final here; its escaping-stall
+    // evidence (its anchor three Bitcoin blocks and 600 s of median time past
+    // its own parent's); without anchoring, today's grace of two rounds.
+    const bool final_here = !rival->undecided && parent_final();
+    const bool stall = !rival->undecided && !final_here && anchoring && evidence();
+    const bool grace = now_ms - rival->grace_start_ms >= 2 * round_ms;
+    if (!PosRoundArmHolds(true, rival->undecided, final_here, anchoring, stall, grace)) return std::nullopt;
+    return rival;
+}
+
+PosRoundOwnVoteParts PosRoundGateParts(PosSigningGate& gate, int height, uint32_t round, PosVoteKind kind)
+{
+    PosRoundOwnVoteParts parts;
+    parts.allowed = [&gate] { return gate.Allowed(); };
+    parts.record = [&gate, height] {
+        const PosSignRecordResult rec = gate.Record();
+        if (rec == PosSignRecordResult::OK) return true;
+        if (rec == PosSignRecordResult::WRITE_ERROR) {
+            LogPrintf("PoS rounds: not voting at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
+        } else {
+            LogPrintf("PoS rounds: not voting at height %d: signing state changed before durability barrier completed\n", height);
+        }
+        return false;
+    };
+    parts.withhold = [&gate, height, round, kind] {
+        LogPrint(BCLog::VALIDATION, "PoS rounds: %s at height %d round %u recorded and withheld (not sent)\n",
+                 kind == PosVoteKind::PREVOTE ? "prevote" : kind == PosVoteKind::PRECOMMIT ? "precommit" : "escape signature", height, round);
+        if (!gate.Withhold()) LogPrintf("PoS rounds: the withheld mark at height %d: %s\n", height, POS_SIGNING_RECORD_WRITE_ERROR);
+    };
+    return parts;
+}
+
+bool PosProducer::RoundArmHolds(const CBlockIndex* tip, int64_t now_ms)
+{
+    const std::optional<PosBoundBlock> rival = PosRoundArmRival(
+        tip, now_ms, RoundMs(), g_con_bitcoin_anchor, [&] { return PosIsImmediatelyFinal(m_chainman, tip); },
+        [&] {
+            return tip->pprev && PosEscapingStallAllowed(tip->pprev->m_anchor_height, tip->m_anchor_height) &&
+                   CheckEscapingStallMtpGap(tip->pprev->m_anchor_hash, tip->m_anchor_hash, tip->nHeight,
+                                            /*record_unverified=*/false) == EscapeStallTimeVerdict::ALLOWED;
+        });
+    if (!rival) return false;
+    const auto once = std::make_pair(tip->nHeight + 1, tip->GetBlockHash());
+    if (m_arm_logged != once) {
+        m_arm_logged = once;
+        LogPrintf("PoS rounds: height %d: this member signed %s, a rival of its parent %s; it neither votes nor leads here until that parent is final or carries the escape evidence%s\n",
+                  tip->nHeight + 1, rival->hash.GetHex(), tip->GetBlockHash().GetHex(), rival->undecided ? " (the signed block's anchor is undecided)" : "");
+    }
+    return true;
+}
+
+int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
+{
+    PosRoundEngine& e = *m_round;
+    const int height = tip->nHeight + 1;
+    const uint256 parent = tip->GetBlockHash();
+    const auto working = e.Working();
+    if (!working || working->second != parent) return 100;
+    const std::optional<PosRoundSchedule> sched = e.Schedule();
+    const std::optional<PosRoundSchedule::Position> pos = e.ActingPosition();
+    if (!sched || !pos) return 100; // before the origin, or the clock behind a round already acted in
+    const int64_t now = GetTimeMillis();
+    const uint256 genesis = m_chainparams.GetConsensus().hashGenesisBlock;
+    const uint32_t r = pos->round;
+    // Test only: own prevotes held back by -posroundtestlateprevotems go out now.
+    for (auto it = m_late_votes.begin(); it != m_late_votes.end();) {
+        if (it->first > now) {
+            ++it;
+            continue;
+        }
+        e.OnOwnVote(it->second);
+        it = m_late_votes.erase(it);
+    }
+
+    // The committee of the child, and this node's members in it.
+    const uint256 seed = PosSeedForChild(tip);
+    // The committee as the engine snapshotted it with its parent (under cs_main).
+    const std::optional<PosRoundCommitteeView> view = e.CommitteeView();
+    if (!view) return 100;
+    PosCommitteeSeats committee;
+    committee.members = view->members;
+    committee.seats = view->seats;
+    for (const int s : view->seats) committee.total += s;
+    const int quorum = PosPublicQuorum(committee.total);
+    struct Mine {
+        CKey key;
+        uint16_t index;
+        std::vector<unsigned char> bls_seed;
+    };
+    std::vector<Mine> mine;
+    for (const CKey& k : Keys()) {
+        const CPubKey pub = k.GetPubKey();
+        for (size_t i = 0; i < committee.members.size(); ++i) {
+            if (committee.members[i] == pub) mine.push_back(Mine{k, (uint16_t)i, PosBlsSeedFromKey(k)});
+        }
+    }
+    // The candidates this node holds, in today's election order.
+    std::vector<std::shared_ptr<const CBlock>> ranked;
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_round_height == height) {
+            for (const RoundCandidate* c : RankedCandidates(false)) ranked.push_back(c->block);
+        }
+    }
+    auto body_of = [&](const uint256& hash) -> std::shared_ptr<const CBlock> {
+        for (const auto& b : ranked) {
+            if (b->GetHash() == hash) return b;
+        }
+        return nullptr;
+    };
+    auto as_round_block = [](const CBlock& b, uint32_t round) {
+        return PosRoundBlock{b.GetHash(), b.m_anchor_height, b.m_anchor_hash, round};
+    };
+    const PosAnchorRelate relate = PosSigningAnchorRelate();
+    auto sign_vote = [&](const Mine& m, PosVoteKind kind, const CBlock& block) -> bool {
+        PosVote v;
+        v.kind = kind;
+        v.height = (uint32_t)height;
+        v.parent = parent;
+        v.round = kind == PosVoteKind::VALVE ? 0 : r; // an escape signature has no round
+        v.block = block.GetHash();
+        v.member = m.index;
+        // Sign, append, sync, send (§4): the entry is durable before the vote leaves.
+        const PosSignKind sk = kind == PosVoteKind::PREVOTE ? PosSignKind::PREVOTE
+                             : kind == PosVoteKind::PRECOMMIT ? PosSignKind::PRECOMMIT
+                                                              : PosSignKind::ESCAPE_SIG;
+        PosSigningGate gate(PosSigningRoundEntryFor(sk, height, parent, r, v.block, block.m_anchor_height, block.m_anchor_hash,
+                                                    m.key.GetPubKey()),
+                            PosSigningSteadyMs());
+        const uint256 digest = v.Digest(genesis);
+        // The sink, built from the engine's tallies and the schedule (RV141 M1).
+        PosRoundOwnVoteParts parts = PosRoundGateParts(gate, height, r, kind);
+        parts.sign = [&] { return BlsSignIn(v.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32)); };
+        parts.clock = [] { return GetTimeMillis(); };
+        if (kind == PosVoteKind::PREVOTE && m_test_late_prevote_ms > 0) {
+            parts.divert = [&](const PosVote& vote) {
+                m_late_votes.emplace_back(GetTimeMillis() + m_test_late_prevote_ms, vote); // test only: shown late
+                return true;
+            };
+        }
+        const PosRoundVoteSink sink = PosRoundOwnVoteSink(e, *sched, v, r, quorum, std::move(parts));
+        if (!PosRoundSignRecordSend(sink)) return false;
+        LogPrint(BCLog::VALIDATION, "PoS rounds: %s %s at height %d round %u\n",
+                 kind == PosVoteKind::PREVOTE ? "prevote" : kind == PosVoteKind::PRECOMMIT ? "precommit" : "escape signature",
+                 v.block.GetHex(), height, r);
+        return true;
+    };
+
+    // The escape (§8, A.47). The Bitcoin condition on this member's view: its
+    // daemon's tip 3 blocks and 600 s of median time past the parent's anchor,
+    // read only from an answer its daemon gave after the member entered the
+    // height (the engine attached the parent: a new tip, a restart, a return
+    // to p); a tip cached from before is no reading. The stop is the later of
+    // the boundary after the member first sees the condition and the end of
+    // the second round it joins, counted from that first answer
+    // (PosRoundEscapeStopFrom). From it the member sends no prevote, precommit
+    // or nomination at (h, p) and gives its escape signature; until the answer
+    // it votes as usual and gives none. While the condition does not hold,
+    // rounds resume at the next boundary.
+    const auto hp = std::make_pair(height, parent);
+    for (auto it = m_escape_seen.begin(); it != m_escape_seen.end();) it = it->first.first < height ? m_escape_seen.erase(it) : std::next(it);
+    for (auto it = m_escape_resume.begin(); it != m_escape_resume.end();) it = it->first.first < height ? m_escape_resume.erase(it) : std::next(it);
+    for (auto it = m_escape_answer.begin(); it != m_escape_answer.end();) it = it->first.first < height ? m_escape_answer.erase(it) : std::next(it);
+    for (auto it = m_escape_entry.begin(); it != m_escape_entry.end();) it = it->first.first < height ? m_escape_entry.erase(it) : std::next(it);
+    for (auto it = m_escape_logged.begin(); it != m_escape_logged.end();) it = it->first.first < height ? m_escape_logged.erase(it) : std::next(it);
+    const std::optional<int64_t> entered = e.EnteredMs();
+    if (!m_escape_entry.count(hp) || m_escape_entry.at(hp) != entered.value_or(0)) {
+        // An entry counts afresh; what was signed before binds through the record.
+        m_escape_entry[hp] = entered.value_or(0);
+        m_escape_seen.erase(hp);
+        m_escape_resume.erase(hp);
+        m_escape_answer.erase(hp);
+    }
+    const MainchainAnswer answer = MainchainLastAnswer();
+    if (entered && !m_escape_answer.count(hp) && answer.asked_ms > *entered) {
+        m_escape_answer[hp] = PosDaemonAnswer{answer.asked_ms, answer.arrived_ms};
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin daemon's first answer since entry, to a query sent %d ms after it, arrived %d ms after it\n",
+                 height, answer.asked_ms - *entered, answer.arrived_ms - *entered);
+    }
+    const bool fresh = m_escape_answer.count(hp) > 0;
+    bool condition = false;
+    if (g_con_bitcoin_anchor && fresh) {
+        const int daemon_height = MainchainKnownHeight();
+        const uint256 daemon_tip = MainchainLastTip();
+        if (daemon_height >= 0 && !daemon_tip.IsNull() && PosEscapingStallAllowed(tip->m_anchor_height, (uint32_t)daemon_height)) {
+            condition = CheckEscapingStallMtpGap(tip->m_anchor_hash, daemon_tip, height, /*record_unverified=*/false) ==
+                        EscapeStallTimeVerdict::ALLOWED;
+        }
+    }
+    if (condition) {
+        m_escape_resume.erase(hp);
+        if (!m_escape_seen.count(hp)) m_escape_seen[hp] = r;
+    } else if (auto it = m_escape_seen.find(hp); it != m_escape_seen.end()) {
+        m_escape_resume[hp] = PosRoundAfter(r, 1); // withdrawn: rounds resume at the next boundary
+        m_escape_seen.erase(it);
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition withdrawn in round %u; rounds resume at the next boundary\n", height, r);
+    }
+    std::optional<uint32_t> seen_in;
+    if (auto it = m_escape_seen.find(hp); it != m_escape_seen.end()) seen_in = it->second;
+    const std::optional<uint64_t> stop_from = entered ? PosRoundEscapeStopFrom(*sched, *entered, fresh ? std::optional<PosDaemonAnswer>{m_escape_answer.at(hp)} : std::nullopt, seen_in)
+                                                      : std::nullopt;
+    if (stop_from && !m_escape_logged.count({hp, *stop_from})) {
+        m_escape_logged.insert({hp, *stop_from});
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d: the Bitcoin condition holds, seen in round %u; no vote from round %u\n",
+                 height, *seen_in, (unsigned long long)*stop_from);
+    }
+    // §12, the second arm: a member that precommitted, escape-signed or shared
+    // a rival of this parent at its height neither votes, nor escape-signs, nor
+    // leads here until the parent is released (RoundArmHolds).
+    const bool arm = RoundArmHolds(tip, PosSigningSteadyMs());
+    const bool escaping = !arm && stop_from && r >= *stop_from;
+    const bool stopped = arm || escaping || (m_escape_resume.count(hp) && r < m_escape_resume.at(hp));
+    // The step's decisions (§5 to §8) are PosRoundStepDecide's, whole; here
+    // everything it reads is gathered, and what it decides is carried out.
+    PosRoundStepIn in;
+    in.round = r;
+    in.step = pos->step;
+    in.now_ms = now;
+    in.quorum = quorum;
+    in.stopped = stopped;
+    in.escaping = escaping;
+    in.nominate_due = r >= 1 && pos->step == PosRoundSchedule::Step::PROPOSE && now >= sched->NominateAtMs(r) &&
+                      !m_round_nominated.count({(uint32_t)height, parent, r});
+    in.relate = relate;
+    // Validity on this view is asked only by a step that decides on it (each
+    // verdict is cached per Bitcoin view); the escape's anchor test only at the stop.
+    const bool judge = escaping || in.nominate_due || pos->step == PosRoundSchedule::Step::PREVOTE ||
+                       pos->step == PosRoundSchedule::Step::PRECOMMIT;
+    for (const auto& b : ranked) {
+        PosRoundStepCandidate c;
+        c.block = as_round_block(*b, 0);
+        c.stamp_s = b->GetBlockTime();
+        c.valid = judge && RoundBlockValid(*b);
+        c.valve_eligible = escaping && PosEscapingStallAllowed(tip->m_anchor_height, b->m_anchor_height) &&
+                           CheckEscapingStallMtpGap(tip->m_anchor_hash, b->m_anchor_hash, height, false) == EscapeStallTimeVerdict::ALLOWED;
+        in.ranked.push_back(c);
+    }
+    for (uint64_t pr64 = 0; pr64 <= r; ++pr64) { // wider: no wrap at the top round
+        const uint32_t pr = (uint32_t)pr64;
+        for (const PosVote& v : e.Votes(pr, PosVoteKind::PREVOTE)) in.prevote_seats[{pr, v.block}] = e.Seats(pr, PosVoteKind::PREVOTE, v.block);
+        for (const PosVote& v : e.Votes(pr, PosVoteKind::PRECOMMIT)) in.precommit_seats[{pr, v.block}] = e.Seats(pr, PosVoteKind::PRECOMMIT, v.block);
+    }
+    for (const PosVote& v : e.Votes(0, PosVoteKind::VALVE)) in.escape_blocks.insert(v.block);
+    if (r >= 1) {
+        if (const std::optional<PosNomination> best = e.BestNomination(r)) in.nomination = std::make_pair(best->block, best->vr);
+    }
+    for (const Mine& m : mine) {
+        const CPubKey pub = m.key.GetPubKey();
+        PosRoundStepMember sm;
+        sm.lock = PosSigningRoundLockState(pub, height, parent);
+        sm.prevoted = PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, pub, height, parent, r);
+        sm.precommitted = PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, pub, height, parent, r);
+        sm.escape_signed = PosSigningRoundRecorded((uint8_t)PosSignKind::ESCAPE_SIG, pub, height, parent, 0);
+        for (const PosRoundBlock& pc : sm.lock.precommits) {
+            if (!sm.last_precommit || pc.round > *sm.last_precommit) sm.last_precommit = pc.round;
+        }
+        in.members.push_back(std::move(sm));
+    }
+    const PosRoundStepOut out = PosRoundStepDecide(in);
+
+    // Once per (height, round): what this node held when its prevote step came,
+    // and the best tally when its precommit step came.
+    if (out.prevote_step && m_round_logged != std::make_tuple(height, r, 1)) {
+        m_round_logged = std::make_tuple(height, r, 1);
+        std::string why;
+        if (out.prevote_choice) why = "prevoting " + out.prevote_choice->GetHex();
+        else if (r == 0) why = ranked.empty() ? "no proposal held" : "no held proposal valid and in time";
+        else why = in.nomination ? "nominee's body missing or invalid" : "no nomination received in time";
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u prevote step (+%d ms from E): %u candidate(s); %s\n",
+                 height, r, (int)(now - sched->origin_ms), (unsigned)ranked.size(), why);
+    }
+    if (!stopped && pos->step == PosRoundSchedule::Step::PRECOMMIT && m_round_logged != std::make_tuple(height, r, 2)) {
+        m_round_logged = std::make_tuple(height, r, 2);
+        int best = 0;
+        for (const auto& [rb, seats] : in.prevote_seats) {
+            if (rb.first == r) best = std::max(best, seats);
+        }
+        LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u precommit step: best prevoted block holds %d of %d seats (Q %d)\n",
+                 height, r, best, committee.total, quorum);
+    }
+
+    auto leader_sig_of = [](const CBlock& body, std::vector<unsigned char>& sig) {
+        CScript::const_iterator pc = body.proof.solution.begin();
+        opcodetype op;
+        return body.proof.solution.GetOp(pc, op, sig) && !sig.empty();
+    };
+    auto assemble_escape = [&](const uint256& b) {
+        // The escape form, fuller as more signatures arrive.
+        const std::shared_ptr<const CBlock> body = body_of(b);
+        std::vector<unsigned char> leader_sig;
+        if (!body || !leader_sig_of(*body, leader_sig)) return;
+        const std::optional<PosRoundCert> cert = PosRoundAssembleEscape(*view, e.Votes(0, PosVoteKind::VALVE), b, leader_sig);
+        if (!cert) return;
+        auto it = m_escape_assembled.find(b);
+        if (it != m_escape_assembled.end() && it->second >= cert->seats) return;
+        if (auto t = m_round_assembly_tried.find(b); t != m_round_assembly_tried.end() && now - t->second < 2000) return;
+        auto final_block = std::make_shared<CBlock>(*body);
+        final_block->proof.solution = BuildPosRoundCertSolution(*cert, committee.members.size());
+        const bool held = WITH_LOCK(cs_main, const CBlockIndex* pi = m_chainman.m_blockman.LookupBlockIndex(b); return pi && (pi->nStatus & BLOCK_HAVE_DATA));
+        const bool ok = held ? PosUpgradeCertificate(m_chainman, final_block->GetBlockHeader())
+                             : SubmitAssembled(final_block, height, -1, (size_t)PosBitfieldPopcount(cert->bitfield),
+                                               cert->seats, /*carries_quorum=*/false);
+        if (ok) {
+            m_escape_assembled[b] = cert->seats;
+            LogPrint(BCLog::VALIDATION, "PoS rounds: escape certificate of %s at height %d, %d seat(s)\n", b.GetHex(), height, cert->seats);
+        } else {
+            m_round_assembly_tried[b] = now;
+        }
+    };
+    auto assemble = [&](uint32_t cr, const uint256& b) {
+        // Q seats' precommits of round cr for b: any node assembles.
+        if (m_round_assembled.count(b)) return;
+        // A refused assembly is tried again, but not at every tick.
+        if (auto t = m_round_assembly_tried.find(b); t != m_round_assembly_tried.end() && now - t->second < 2000) return;
+        const std::shared_ptr<const CBlock> body = body_of(b);
+        // The leader's signature rides in the proposal's staging solution.
+        std::vector<unsigned char> leader_sig;
+        if (!body || !leader_sig_of(*body, leader_sig)) return;
+        // Every precommit held at this height, any round: the assembler takes this round's.
+        std::vector<PosVote> held;
+        for (uint64_t any = 0; any <= r; ++any) {
+            for (const PosVote& v : e.Votes(any, PosVoteKind::PRECOMMIT)) held.push_back(v);
+        }
+        const std::optional<PosRoundCert> assembled = PosRoundAssemble(*view, held, cr, b, leader_sig, quorum);
+        if (!assembled) return;
+        const size_t signers = PosBitfieldPopcount(assembled->bitfield);
+        auto final_block = std::make_shared<CBlock>(*body);
+        final_block->proof.solution = BuildPosRoundCertSolution(*assembled, committee.members.size());
+        // Marked only once accepted: one refused during a tip change is built again.
+        if (SubmitAssembled(final_block, height, (int)cr, signers, assembled->seats, /*carries_quorum=*/true)) {
+            if (m_round_assembled.size() > 1000) m_round_assembled.clear();
+            m_round_assembled.insert(b);
+        } else {
+            if (m_round_assembly_tried.size() > 1000) m_round_assembly_tried.clear();
+            m_round_assembly_tried[b] = now;
+        }
+    };
+    auto nominate = [&](const uint256& block, int32_t vr) {
+        // Sent by this node's first key elected a round proposer, with stake as
+        // snapshotted with the parent, the state the members check against.
+        const auto stake = e.StakeView();
+        if (!stake) return;
+        const auto once = std::make_tuple(height, r, parent);
+        const bool log_miss = m_nominate_logged != once;
+        m_nominate_logged = once;
+        const uint64_t total = stake->second;
+        for (const CKey& k : Keys()) {
+            const CPubKey pub = k.GetPubKey();
+            const auto wi = stake->first.find(pub);
+            const uint64_t w = wi == stake->first.end() ? 0 : wi->second;
+            if (!PosIsEligibleStake(w)) continue;
+            const auto proof = VrfProve(k, PosRoundVrfAlpha(seed, r));
+            if (!proof) continue;
+            const std::optional<uint256> beta = VrfProofToHash(*proof);
+            if (!beta || !PosRoundProposerEligible(PosRoundProposerScore(*beta, w, total))) continue;
+            PosNomination n;
+            n.height = (uint32_t)height;
+            n.parent = parent;
+            n.round = r;
+            n.block = block;
+            n.vr = vr;
+            if (n.vr >= 0) {
+                const auto pp = e.PolkaProof((uint32_t)n.vr, n.block);
+                if (!pp) return;
+                n.polka_agg = pp->first;
+                n.polka_bitfield = pp->second;
+            }
+            n.staker = pub;
+            n.vrf_proof = *proof;
+            if (!k.Sign(n.Digest(genesis), n.sig)) return;
+            m_round_nominated.insert({(uint32_t)height, parent, r});
+            if (m_test_split_nomination) {
+                // Test only: a second nomination on another valid block, and
+                // each half of the peers gets one of the two.
+                std::shared_ptr<const CBlock> other;
+                for (const auto& b : ranked) {
+                    if (b->GetHash() != n.block && RoundBlockValid(*b)) {
+                        other = b;
+                        break;
+                    }
+                }
+                if (other) {
+                    PosNomination n2 = n;
+                    n2.block = other->GetHash();
+                    n2.vr = -1;
+                    n2.polka_agg.clear();
+                    n2.polka_bitfield.clear();
+                    n2.body.clear();
+                    n2.sig.clear();
+                    if (k.Sign(n2.Digest(genesis), n2.sig)) {
+                        const std::vector<int64_t> peers = m_round_env->Peers();
+                        for (size_t i = 0; i < peers.size(); ++i) m_round_env->SendNomination(peers[i], i % 2 ? n2 : n);
+                        LogPrintf("PoS rounds: test split nomination at height %d round %u: %s to half the peers, %s to the other\n",
+                                  height, r, n.block.GetHex(), n2.block.GetHex());
+                        return;
+                    }
+                }
+            }
+            e.OnNomination(n, -1, true);
+            LogPrint(BCLog::VALIDATION, "PoS rounds: nominated %s (vr %d) at height %d round %u\n", n.block.GetHex(), n.vr, height, r);
+            return; // one nomination per node per round
+        }
+        if (log_miss) LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u: no key of this node is a round proposer\n", height, r);
+    };
+    if (!stopped && in.nominate_due && pos->step == PosRoundSchedule::Step::PROPOSE && m_nominate_logged != std::make_tuple(height, r, parent)) {
+        bool any = false;
+        for (const PosRoundStepAction& a : out.actions) any |= a.kind == PosRoundStepAction::Kind::NOMINATE;
+        if (!any) {
+            m_nominate_logged = std::make_tuple(height, r, parent);
+            LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u: no nominee (no polka block and no valid proposal held)\n", height, r);
+        }
+    }
+    for (const PosRoundStepAction& a : out.actions) {
+        using K = PosRoundStepAction::Kind;
+        // Deciding can take time (validity checks, the daemon): an action whose
+        // step has ended meanwhile is dropped, so nothing is signed after the
+        // edge it was due before, a stop's included (KR188 H5).
+        if (!PosRoundActionDue(*sched, a, r, GetTimeMillis())) {
+            LogPrint(BCLog::VALIDATION, "PoS rounds: height %d round %u: an action decided in the step was due before an edge now passed; dropped\n", height, r);
+            continue;
+        }
+        switch (a.kind) {
+        case K::ESCAPE_SIG:
+            if (const auto body = body_of(a.block); body && sign_vote(mine[a.who], PosVoteKind::VALVE, *body)) {
+                LogPrint(BCLog::VALIDATION, "PoS rounds: escape signature on %s at height %d (round %u)\n", a.block.GetHex(), height, r);
+            }
+            break;
+        case K::ASSEMBLE_ESCAPE: assemble_escape(a.block); break;
+        case K::ASSEMBLE: assemble(a.round, a.block); break;
+        case K::NOMINATE: nominate(a.block, a.vr); break;
+        case K::PREVOTE:
+            if (m_test_relabel) break; // test only: the copier sends no votes of its own
+            if (const auto body = body_of(a.block)) sign_vote(mine[a.who], PosVoteKind::PREVOTE, *body);
+            break;
+        case K::PRECOMMIT:
+            if (m_test_relabel) break;
+            if (const auto body = body_of(a.block)) sign_vote(mine[a.who], PosVoteKind::PRECOMMIT, *body);
+            break;
+        }
+    }
+    // Test only (-posroundtestfutureflood): prevotes for the next rounds,
+    // signed and sent unrecorded, once a round.
+    if (m_test_future_flood > 0 && !ranked.empty() && m_flooded.insert({height, parent, r}).second) {
+        for (const Mine& m : mine) {
+            for (int k = 2; k <= 1 + m_test_future_flood; ++k) {
+                PosVote fv;
+                fv.kind = PosVoteKind::PREVOTE;
+                fv.height = (uint32_t)height;
+                fv.parent = parent;
+                fv.round = (uint32_t)std::min<uint64_t>((uint64_t)r + k, std::numeric_limits<uint32_t>::max());
+                fv.block = ranked.front()->GetHash();
+                fv.member = m.index;
+                const uint256 digest = fv.Digest(genesis);
+                const auto sig = BlsSignIn(fv.Domain(), m.bls_seed, Span<const unsigned char>(digest.begin(), 32));
+                if (!sig) continue;
+                fv.sig = *sig;
+                m_round_env->Broadcast(fv, -1);
+            }
+        }
+    }
+    // Test only (-posroundtestrelabel): the votes of another member registered
+    // with this member's BLS key, re-sent under this member's index.
+    if (m_test_relabel) {
+        for (const Mine& m : mine) {
+            for (const PosVoteKind kind : {PosVoteKind::PREVOTE, PosVoteKind::PRECOMMIT, PosVoteKind::VALVE}) {
+                for (const PosVote& v : e.Votes(kind == PosVoteKind::VALVE ? 0 : r, kind)) {
+                    if (v.member == m.index || v.member >= view->bls.size() || m.index >= view->bls.size()) continue;
+                    if (view->bls[v.member] != view->bls[m.index]) continue;
+                    PosVote copy = v;
+                    copy.member = m.index;
+                    if (!m_relabelled.insert(copy.Id()).second) continue;
+                    m_round_env->Broadcast(copy, -1);
+                }
+            }
+        }
+    }
+    // Wake at the next step edge, or soon.
+    const int64_t next = std::max<int64_t>(pos->step_end_ms - now, 20);
+    return std::min<int64_t>(next, 250);
 }
 
 int64_t PosProducer::DriveRound()
@@ -2639,6 +3412,21 @@ void PosProducer::ForgetProposalPeer(int64_t peer)
     for (const uint256& hash : moved) FetchProposal(hash);
 }
 
+void PosProducer::NoteRoundBodySource(const uint256& block, const uint256& parent, int64_t peer)
+{
+    // A round message names a block: its sender announced it, the same as a
+    // compact proposal or a certificate does, so it goes in the one fetch book
+    // and the body is asked of the first announcer that may be asked.
+    if (GetProposalBlock(block)) return;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(block);
+        if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA)) return;
+    }
+    NoteProposalSource(block, parent, peer);
+    FetchProposal(block);
+}
+
 void PosProducer::FetchProposal(const uint256& hash, int64_t now_ms_override)
 {
     std::optional<int64_t> ask;
@@ -2955,7 +3743,43 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                 restart_lock = RestartCollection(height, now);
             }
         }
-        if (m_round_height == height) {
+        if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height)) {
+            // From the round-certificate height (§6): a leader proposes again on
+            // each new anchor, so a second block is equivocation only on one
+            // (leader, height, parent, anchor); the store keeps at most 8 anchors
+            // per leader and always the one on this node's daemon's current tip.
+            if (m_excluded.count(parts->leader)) {
+                mark_seen_and_fetched();
+                return PosGossipAction::Ignore;
+            }
+            if (m_round_height < height) {
+                m_round_height = height;
+                m_candidates.clear();
+                m_empty_origin_ms.reset();
+                m_round_candidates.clear();
+                m_excluded.clear();
+                m_anchor_deferred.clear();
+                m_round_store.PruneBelow((uint32_t)height);
+            }
+            const int known = MainchainKnownHeight();
+            switch (m_round_store.Add(parts->leader, (uint32_t)height, block->hashPrevBlock, block->m_anchor_height, block->m_anchor_hash,
+                                      hash, known >= 0 ? (uint32_t)known : 0, MainchainLastTip())) {
+            case PosProposalStore::Verdict::KEPT: break;
+            case PosProposalStore::Verdict::DUPLICATE:
+                mark_seen_and_fetched();
+                return PosGossipAction::Ignore;
+            case PosProposalStore::Verdict::IGNORED:
+                return PosGossipAction::Ignore; // ignored, not punished
+            case PosProposalStore::Verdict::EQUIVOCATION:
+                mark_seen_and_fetched();
+                m_excluded.insert(parts->leader);
+                for (auto it = m_round_candidates.begin(); it != m_round_candidates.end();) {
+                    it = it->second.first == parts->leader ? m_round_candidates.erase(it) : std::next(it);
+                }
+                equivocation_evidence = true;
+                break;
+            }
+        } else if (m_round_height == height) {
             if (m_excluded.count(parts->leader)) {
                 mark_seen_and_fetched();
                 return PosGossipAction::Ignore;
@@ -3128,6 +3952,14 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
 PosGossipAction PosProducer::OnShare(const PosShare& share)
 {
     if (m_debug_share_delay_ms > 0) UninterruptibleSleep(std::chrono::milliseconds{m_debug_share_delay_ms});
+    // From the round-certificate height a legacy share counts nowhere (A.30).
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip = m_chainman.ActiveChain().Tip();
+        if (tip && PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, tip->nHeight + 1)) {
+            return PosGossipAction::Ignore;
+        }
+    }
     // Deduplicate on the share's whole content, never on (block, member) alone:
     // anyone can sign a share for a block under a key of their own and name a
     // committee member as its author, and keying on the pair let that forgery
@@ -3156,6 +3988,22 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
         const std::vector<unsigned char> registered = StakeRegistry::GetInstance().GetBls(share.pubkey);
         if (registered.empty() || registered != share.bls_pubkey) return PosGossipAction::Ignore;
         pop_known = true;
+    }
+    // Test only (-posroundtestrelabel): the share of another staker registered
+    // with one of this producer's BLS keys, re-sent under this producer's key.
+    if (m_test_relabel && g_pos_public_committee) {
+        const CBlockIndex* tip = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Tip());
+        for (const CKey& k : Keys()) {
+            const CPubKey pub = k.GetPubKey();
+            if (pub == share.pubkey || StakeRegistry::GetInstance().GetBls(pub) != share.bls_pubkey || !tip) continue;
+            PosShare copy = share;
+            copy.pubkey = pub;
+            const uint256 seed = PosSeedForChild(tip);
+            const auto proof = VrfProve(k, Span<const unsigned char>(seed.begin(), 32));
+            if (!proof) continue;
+            copy.vrf_proof = *proof;
+            if (m_relabelled.insert(SerializeHash(copy)).second) FloodShare(copy);
+        }
     }
     // Classify the share BEFORE any pairing: for the proposal we are backing
     // this round, for some other known candidate (a different round's leader —
@@ -3362,6 +4210,7 @@ bool PosProducer::TryConnectCertified()
 //! How many committee members a certificate names (for logging only).
 static int PopulatedSignerCount(const CBlockHeader& header)
 {
+    if (auto cert = ParsePosRoundCertSolution(header.proof.solution)) return cert->seats;
     if (auto cert = ParsePosBlsBitfieldSolution(header.proof.solution)) {
         return cert->seats >= 0 ? cert->seats : (int)PosBitfieldPopcount(cert->bitfield);
     }
@@ -3393,6 +4242,16 @@ bool PosCertificateSeenBefore(const CBlockHeader& header)
     return !InsertBoundedSeenCert(seen, order, id, PosProducer::POS_MAX_SEEN_CERTS);
 }
 
+PosCertJudge PosCertificateJudge(bool parent_is_tip, bool held, bool record_present)
+{
+    // Whether the block is held does not enter: a held child of the tip is
+    // transient (between a disconnect and the next ActivateBestChain, which
+    // connects it), and the parent's state is the same either way.
+    (void)held;
+    if (parent_is_tip) return PosCertJudge::REGISTRY;
+    return record_present ? PosCertJudge::RECORD : PosCertJudge::IGNORE;
+}
+
 PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManager& chainman,
                                      const Consensus::Params& consensus, int& height_out)
 {
@@ -3407,10 +4266,13 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
     // certificate on an unknown branch cannot be verified — neither pin nor relay.
     const CBlockIndex* parent;
     bool parent_is_tip = false;
+    bool already_have = false;
     {
         LOCK(cs_main);
         parent = chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock);
         parent_is_tip = parent && parent == chainman.ActiveChain().Tip();
+        const CBlockIndex* self = chainman.m_blockman.LookupBlockIndex(hash);
+        already_have = self && (self->nStatus & BLOCK_HAVE_DATA);
     }
     if (!parent) return PosGossipAction::Ignore;
     const int height = parent->nHeight + 1;
@@ -3423,7 +4285,53 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
     // block is deliberately second-class (never immediately final, loses
     // fork-choice to quorum siblings) and must not suppress production.
     int signer_count = 0;
-    if (g_pos_public_committee) {
+    if (g_pos_public_committee && PosRoundCertsActiveAt(consensus.hashGenesisBlock, height)) {
+        // Round-bound forms, verified by the same helper as ConnectBlock, and
+        // judged as the bitfield form below: only a structure that does not
+        // decode is objective; the rest is the registry's, so it is the peer's
+        // fault only for a child of our tip. Only the quorum form pins anyone:
+        // an escape certificate is uncertified, like a below-quorum one.
+        std::string reason;
+        PosRoundCertForm form{PosRoundCertForm::QUORUM};
+        int seats;
+        std::optional<PosRoundCommitteeRecord> record;
+        if (!parent_is_tip) record = PosRoundCommitteeOf(header.hashPrevBlock);
+        const PosCertJudge judge = PosCertificateJudge(parent_is_tip, already_have, record.has_value());
+        if (judge == PosCertJudge::IGNORE) return PosGossipAction::Ignore;
+        if (judge == PosCertJudge::RECORD) {
+            // A parent that is not the tip: judged by the committee its state
+            // leaves, from the record written when a child of it was checked
+            // (a sibling of the tip is the competing certificate the hold
+            // exists for).
+            seats = PosVerifyAdoptedRoundCertificate(header, *record, reason);
+            if (seats < 0) return reason == "bad-posround-malformed" ? PosGossipAction::Invalid : PosGossipAction::Ignore;
+            height_out = height;
+            if (already_have) return PosGossipAction::Relay;
+            signer_count = seats;
+        } else {
+        // The parent is the tip, so the registry is that parent's state, for a
+        // block held (stored, not connected) or not: verify against it, and
+        // record that parent's committee then.
+        PosRoundCommitteeRecord committee;
+        seats = PosVerifyRoundCertificate(header, parent, reg, reason, &form, &committee);
+        if (seats < 0) {
+            if (reason == "bad-posround-malformed") return PosGossipAction::Invalid;
+            {
+                LOCK(cs_main);
+                if (parent == chainman.ActiveChain().Tip()) return PosGossipAction::Invalid;
+            }
+            return PosGossipAction::Ignore;
+        }
+        PosRecordRoundCommittee(committee);
+        if (already_have) {
+            if (form != PosRoundCertForm::QUORUM) return PosGossipAction::Ignore;
+            height_out = height;
+            return PosGossipAction::Relay;
+        }
+        if (form != PosRoundCertForm::QUORUM) return PosGossipAction::Ignore;
+        signer_count = seats;
+        }
+    } else if (g_pos_public_committee) {
         // Bitfield certificate: aggregate + membership verified against the
         // registry via the SAME helper as ConnectBlock (so gossip-accept and
         // block-validation cannot diverge). Registry-dependent failures are
@@ -3620,14 +4528,14 @@ bool PosProducer::CheckCertCacheConsistencyForTesting()
 
 void PosProducer::RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height)
 {
-    const int incoming_signers = PosCertificateMembers(header);
+    const int incoming_signers = PosCertificateMembers(header, height);
     if (const auto existing_recent = m_recent_certs.find(hash); existing_recent != m_recent_certs.end()) {
-        if (incoming_signers < PosCertificateMembers(existing_recent->second)) {
+        if (incoming_signers < PosCertificateMembers(existing_recent->second, height)) {
             return;
         }
     }
     if (const auto existing_cert = m_certified.find(hash); existing_cert != m_certified.end()) {
-        if (incoming_signers < PosCertificateMembers(existing_cert->second)) {
+        if (incoming_signers < PosCertificateMembers(existing_cert->second, height)) {
             return;
         }
     }
@@ -3639,8 +4547,8 @@ void PosProducer::RecordCertifiedLocked(const uint256& hash, int height, const C
 {
     auto existing = m_certified.find(hash);
     if (existing != m_certified.end()) {
-        const int existing_signers = PosCertificateMembers(existing->second);
-        const int incoming_signers = PosCertificateMembers(header);
+        const int existing_signers = PosCertificateMembers(existing->second, height);
+        const int incoming_signers = PosCertificateMembers(header, height);
         if (incoming_signers < existing_signers) {
             RememberRecentCertLocked(hash, height, header, active_tip_height);
             return;

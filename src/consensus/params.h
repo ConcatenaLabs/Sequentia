@@ -558,6 +558,23 @@ struct Params {
         if (!split_payout_chain_genesis.IsNull() && split_payout_chain_genesis != hashGenesisBlock) return true;
         return height >= split_payout_height;
     }
+    //! SEQUENTIA: the height from which a block's committee certificate is a
+    //! quorum of precommits of one round, or an escape certificate, instead of
+    //! the bitfield certificate over the bare block hash (pos.h PosRoundCert).
+    //! It changes what a valid certificate is, so it is a hard fork with a
+    //! flag day: every node, not only the committee, must run a binary that
+    //! knows the new forms before the height, and below it the bitfield
+    //! certificate stays the rule for good (a block is judged by the rule of
+    //! its own height, also after a reorganization back below it).
+    //! std::numeric_limits<int>::max() (pos.h POS_ROUND_CERTS_NEVER): not
+    //! scheduled. 0: from the first block, the shape for a fresh chain.
+    //! Mirrored into pos.h's g_pos_round_certs_* by SelectParams; read it
+    //! through PosRoundCertsActiveAt.
+    int pos_round_certs_height{std::numeric_limits<int>::max()};
+    //! Genesis hash of the chain the height above was written for (null: none).
+    //! On another chain the height does not apply and the rule holds from that
+    //! chain's first block.
+    uint256 pos_round_certs_chain_genesis;
     CAmount genesis_subsidy;
     //! SEQUENTIA: per-chain maximum block weight (BIP141 weight units). 0 means
     //! "use the global MAX_BLOCK_WEIGHT". Sequentia sets this to 400,000 (a

@@ -107,6 +107,12 @@ how many jobs to run, append `--jobs=n`
 The individual tests and the test_runner harness have many command-line
 options. Run `test/functional/test_runner.py -h` to see them all.
 
+To run the proof-of-stake tests at the testnet's block timing, set
+`SEQUENTIA_TEST_TESTNET_TIMING=1`: every node started with `-con_pos=1` then
+runs with 60 s block spacing from height 1 and a 6,750 ms collection window,
+whatever the test asks for. Tests take far longer this way; raise
+`--timeout-factor` to match.
+
 #### Troubleshooting and debugging test failures
 
 ##### Resource contention

@@ -21,6 +21,7 @@
 #include <bls.h>
 #include <pos.h>
 #include <pos_producer.h>
+#include <pos_round_engine.h>
 #include <pos_signing_record.h>
 #include <vrf.h>
 #include <node/context.h>
@@ -1988,6 +1989,136 @@ static RPCHelpMan musigpartialsign()
     };
 }
 
+static RPCHelpMan getposcommittee()
+{
+    return RPCHelpMan{"getposcommittee",
+        "\nThe public committee of the active tip's child: its members in their committee order (the order of a\n"
+        "certificate's bitfield), each with its seats and its registered BLS key, as the stake state the tip\n"
+        "leaves elects them.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::NUM, "height", "the height the committee signs"},
+                {RPCResult::Type::NUM, "seats", "the committee's seats in all"},
+                {RPCResult::Type::ARR, "members", "in committee order", {
+                    {RPCResult::Type::OBJ, "", "", {
+                        {RPCResult::Type::STR_HEX, "pubkey", "the member's staking key"},
+                        {RPCResult::Type::NUM, "seats", "its seats"},
+                        {RPCResult::Type::STR_HEX, "bls", "its registered BLS public key"},
+                    }},
+                }},
+            }},
+        RPCExamples{HelpExampleCli("getposcommittee", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            if (!g_con_pos || !g_pos_public_committee) throw JSONRPCError(RPC_MISC_ERROR, "Not a public proof-of-stake committee");
+            ChainstateManager& chainman = EnsureAnyChainman(request.context);
+            // The registry mirrors the tip and changes under cs_main: one state.
+            LOCK(cs_main);
+            const CBlockIndex* tip = chainman.ActiveChain().Tip();
+            if (!tip) throw JSONRPCError(RPC_MISC_ERROR, "No tip");
+            const StakeRegistry& reg = StakeRegistry::GetInstance();
+            const PosCommitteeSeats committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), tip->nHeight + 1);
+            UniValue members(UniValue::VARR);
+            for (size_t i = 0; i < committee.members.size(); ++i) {
+                UniValue m(UniValue::VOBJ);
+                m.pushKV("pubkey", HexStr(committee.members[i]));
+                m.pushKV("seats", i < committee.seats.size() ? committee.seats[i] : 0);
+                m.pushKV("bls", HexStr(reg.GetBls(committee.members[i])));
+                members.push_back(m);
+            }
+            UniValue out(UniValue::VOBJ);
+            out.pushKV("height", tip->nHeight + 1);
+            out.pushKV("seats", committee.total);
+            out.pushKV("members", members);
+            return out;
+        },
+    };
+}
+
+static RPCHelpMan getposround()
+{
+    return RPCHelpMan{"getposround",
+        "\nSEQUENTIA: where this node's round engine stands at the next height: the\n"
+        "parent it works on, the clock's round and step, and what it holds of each\n"
+        "round (prevotes and precommits per block, in seats; nominations; escape\n"
+        "signatures). Empty where the round-bound certificate forms are not the rule\n"
+        "at the next height, or without a producer (-posproducer).\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "active", "whether the engine works on a height"},
+                {RPCResult::Type::NUM, "height", /*optional=*/true, "the height worked on"},
+                {RPCResult::Type::STR_HEX, "parent", /*optional=*/true, "its parent, the active tip"},
+                {RPCResult::Type::NUM, "round", /*optional=*/true, "the clock's round"},
+                {RPCResult::Type::STR, "step", /*optional=*/true, "before, propose, prevote or precommit"},
+                {RPCResult::Type::NUM, "step_end", /*optional=*/true, "when the step ends (ms since the epoch)"},
+                {RPCResult::Type::BOOL, "acting", /*optional=*/true, "false while the clock is behind a round this node already acted in"},
+                {RPCResult::Type::ARR, "rounds", /*optional=*/true, "the rounds up to the current one", {
+                    {RPCResult::Type::OBJ, "", "", {
+                        {RPCResult::Type::NUM, "round", "the round"},
+                        {RPCResult::Type::OBJ_DYN, "prevotes", "seats per block", {{RPCResult::Type::NUM, "block", "seats"}}},
+                        {RPCResult::Type::OBJ_DYN, "precommits", "seats per block", {{RPCResult::Type::NUM, "block", "seats"}}},
+                        {RPCResult::Type::STR_HEX, "nominee", /*optional=*/true, "the block of the best nomination received in time"},
+                    }},
+                }},
+                {RPCResult::Type::NUM, "valve_signatures", /*optional=*/true, "escape signatures held"},
+                {RPCResult::Type::OBJ, "held", /*optional=*/true, "what the engine keeps", {
+                    {RPCResult::Type::NUM, "fetches", "hashes being fetched"},
+                    {RPCResult::Type::NUM, "queries_pending", "catch-up queries not answered"},
+                    {RPCResult::Type::NUM, "waiting", "messages waiting for the verification budget"},
+                    {RPCResult::Type::NUM, "failed_last_second", "failed verifications in the last second"},
+                }},
+            }},
+        RPCExamples{HelpExampleCli("getposround", "") + HelpExampleRpc("getposround", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            UniValue result(UniValue::VOBJ);
+            const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+            const auto working = prod ? prod->RoundEngine().Working() : std::nullopt;
+            result.pushKV("active", working.has_value());
+            if (!working) return result;
+            PosRoundEngine& e = prod->RoundEngine();
+            result.pushKV("height", (int)working->first);
+            result.pushKV("parent", working->second.GetHex());
+            const auto pos = e.Position();
+            const uint32_t current = pos ? pos->round : 0;
+            if (pos) {
+                static const char* const names[] = {"before", "propose", "prevote", "precommit"};
+                result.pushKV("round", (int64_t)pos->round);
+                result.pushKV("step", names[(int)pos->step]);
+                result.pushKV("step_end", pos->step_end_ms);
+                result.pushKV("acting", e.ActingPosition().has_value());
+            }
+            UniValue rounds(UniValue::VARR);
+            for (uint32_t r = current > 16 ? current - 16 : 0; r <= current; ++r) {
+                UniValue o(UniValue::VOBJ);
+                o.pushKV("round", (int64_t)r);
+                for (const PosVoteKind kind : {PosVoteKind::PREVOTE, PosVoteKind::PRECOMMIT}) {
+                    UniValue blocks(UniValue::VOBJ);
+                    std::set<uint256> seen;
+                    for (const PosVote& v : e.Votes(r, kind)) {
+                        if (seen.insert(v.block).second) blocks.pushKV(v.block.GetHex(), e.Seats(r, kind, v.block));
+                    }
+                    o.pushKV(kind == PosVoteKind::PREVOTE ? "prevotes" : "precommits", blocks);
+                }
+                if (r >= 1) {
+                    if (const auto best = e.BestNomination(r)) o.pushKV("nominee", best->block.GetHex());
+                }
+                rounds.push_back(o);
+            }
+            result.pushKV("rounds", rounds);
+            result.pushKV("valve_signatures", (int64_t)e.Votes(0, PosVoteKind::VALVE).size());
+            const PosRoundEngine::Stats st = e.GetStats();
+            UniValue held(UniValue::VOBJ);
+            held.pushKV("fetches", (int64_t)st.fetches);
+            held.pushKV("queries_pending", (int64_t)st.queries_pending);
+            held.pushKV("waiting", (int64_t)st.waiting);
+            held.pushKV("failed_last_second", (int64_t)e.FailedLastSecond());
+            result.pushKV("held", held);
+            return result;
+        },
+    };
+}
+
 static RPCHelpMan getsigningrecord()
 {
     return RPCHelpMan{"getsigningrecord",
@@ -1996,7 +2127,10 @@ static RPCHelpMan getsigningrecord()
                 {},
                 RPCResult{RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::ARR, "entries", "", {{RPCResult::Type::OBJ, "", "", {
-                        {RPCResult::Type::STR, "kind", "share, proposal, certified, leader, partial, recertify, or unreadable (the stand-in for an unreadable last entry)"},
+                        {RPCResult::Type::STR, "kind", "share, proposal, certified, leader, partial, recertify, or unreadable (the stand-in for an unreadable last entry); "
+                                                       "from the round-certificate height also prevote, precommit, escape or storedproposal"},
+                        {RPCResult::Type::BOOL, "withheld", /*optional=*/true, "true: not a vote but the mark that the vote of this kind before it was recorded and never sent"},
+                        {RPCResult::Type::NUM, "round", /*optional=*/true, "the round of a prevote or a precommit"},
                         {RPCResult::Type::STR_HEX, "hash", "the block signed"},
                         {RPCResult::Type::NUM, "height", "its height, -1 when unknown"},
                         {RPCResult::Type::STR_HEX, "parent", "its parent"},
@@ -2037,11 +2171,16 @@ static RPCHelpMan getsigningrecord()
                 RPCExamples{HelpExampleCli("getsigningrecord", "")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
-    static const char* const kinds[] = {"?", "share", "proposal", "certified", "leader", "partial", "recertify", "unreadable", "chain"};
+    static const char* const kinds[] = {"?", "share", "proposal", "certified", "leader", "partial", "recertify", "unreadable", "chain",
+                                        "prevote", "precommit", "escape", "storedproposal"};
     UniValue entries(UniValue::VARR);
     for (const PosSigningEntry& e : PosSigningRecordEntries()) {
         UniValue o(UniValue::VOBJ);
-        o.pushKV("kind", kinds[e.kind < 9 ? e.kind : 0]);
+        const uint8_t base = PosSigningRoundKind(e.kind) ? (uint8_t)(e.kind & ~POS_SIGN_WITHHELD) : e.kind;
+        o.pushKV("kind", kinds[base < 13 ? base : 0]);
+        // The mark that the vote of that kind, recorded, was never sent (RV141 L1).
+        if (base != e.kind) o.pushKV("withheld", true);
+        if (PosSigningKindHasRound(e.kind)) o.pushKV("round", (uint64_t)e.round);
         o.pushKV("hash", e.block_hash.GetHex());
         o.pushKV("height", e.height);
         o.pushKV("parent", e.parent_hash.GetHex());
@@ -2531,6 +2670,132 @@ static RPCHelpMan recertifyposblock()
     };
 }
 
+static RPCHelpMan signposroundcert()
+{
+    return RPCHelpMan{"signposroundcert",
+                "\nCUSTOM CHAINS ONLY, for tests of the round-bound certificate rule; refused on test, sequentia and main. "
+                "It bypasses a member's lock and its one-vote-per-round rule (it signs any block and round with the keys "
+                "given), so it stands in for lying seats. Sign precommits of one round, or "
+                "escape signatures, for a block with the given committee members' staking keys, record each signature "
+                "in the signing record (synced before this call returns), and return the block carrying the "
+                "certificate they make. The leader signature is the one the block already carries. The block hash is "
+                "unchanged, since the certificate lies outside it. The block's parent must be the active tip, whose "
+                "stake state names the committee. Refused on test, sequentia and main.\n",
+                {
+                    {"blockhex", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The block, hex-encoded, its solution starting with the leader's signature."},
+                    {"form", RPCArg::Type::STR, RPCArg::Optional::NO, "\"quorum\" (precommits of one round) or \"escape\" (escape signatures)."},
+                    {"round", RPCArg::Type::NUM, RPCArg::Optional::NO, "The precommits' round (ignored for the escape form)."},
+                    {"committeekeys", RPCArg::Type::ARR, RPCArg::Optional::NO, "WIF private keys of the committee members who sign.",
+                        {
+                            {"", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "WIF private key"},
+                        },
+                    },
+                },
+                RPCResult{
+                    RPCResult::Type::OBJ, "", "",
+                    {
+                        {RPCResult::Type::STR_HEX, "hex", "the block with the round-bound certificate"},
+                        {RPCResult::Type::STR_HEX, "hash", "its hash, the same as before"},
+                        {RPCResult::Type::STR_HEX, "header", "its header with the certificate, as a certificate message carries it"},
+                        {RPCResult::Type::NUM, "seats", "the seats the certificate carries"},
+                        {RPCResult::Type::NUM, "signers", "the committee members who signed"},
+                        {RPCResult::Type::STR_HEX, "bitfield", "the signer bitfield (bit i: committee member i signed)"},
+                    }},
+                RPCExamples{HelpExampleCli("signposroundcert", "\"<blockhex>\" \"quorum\" 0 '[\"cV...\"]'")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    if (!PosRoundTestSignerAllowed(Params().NetworkIDString())) {
+        throw JSONRPCError(RPC_METHOD_NOT_FOUND, "signposroundcert is for custom chains only");
+    }
+    if (!g_con_pos || !g_pos_bls || !g_pos_public_committee) {
+        throw JSONRPCError(RPC_MISC_ERROR, "signposroundcert needs the public BLS committee");
+    }
+    CBlock block;
+    if (!DecodeHexBlk(block, request.params[0].get_str())) {
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Block decode failed");
+    }
+    const std::string form = request.params[1].get_str();
+    if (form != "quorum" && form != "escape") throw JSONRPCError(RPC_INVALID_PARAMETER, "form must be quorum or escape");
+    const bool quorum = form == "quorum";
+    const int64_t round = request.params[2].get_int64();
+    if (round < 0 || round > (int64_t)std::numeric_limits<uint32_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "round must be from 0 to 2^32 - 1");
+    }
+    std::vector<CKey> keys;
+    for (const UniValue& wif : request.params[3].get_array().getValues()) {
+        CKey key = DecodeSecret(wif.get_str());
+        if (!key.IsValid()) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid committee private key");
+        keys.push_back(key);
+    }
+    std::vector<unsigned char> leader_sig;
+    {
+        CScript::const_iterator pc = block.proof.solution.begin();
+        opcodetype op;
+        if (!block.proof.solution.GetOp(pc, op, leader_sig) || leader_sig.empty()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "The block carries no leader signature");
+        }
+    }
+    ChainstateManager& chainman = EnsureAnyChainman(request.context);
+    const CBlockIndex* tip = WITH_LOCK(cs_main, return chainman.ActiveChain().Tip());
+    if (!tip || block.hashPrevBlock != tip->GetBlockHash()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "The block's parent must be the active tip");
+    }
+    const int height = tip->nHeight + 1;
+    // Round entries are written only where the round forms are the rule.
+    if (!PosRoundCertsApply(Params().GetConsensus().hashGenesisBlock, height)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "The block's height is below the round-certificate height");
+    }
+    const StakeRegistry& reg = StakeRegistry::GetInstance();
+    const PosCommitteeSeats committee = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), height);
+    const uint256 hash = block.GetHash();
+    const uint256 genesis = Params().GetConsensus().hashGenesisBlock;
+    const uint256 digest = quorum ? PosPrecommitDigest(genesis, (uint32_t)height, tip->GetBlockHash(), (uint32_t)round, hash)
+                                  : PosValveDigest(genesis, hash);
+    PosRoundCert cert;
+    cert.form = quorum ? PosRoundCertForm::QUORUM : PosRoundCertForm::ESCAPE;
+    cert.leader_sig = leader_sig;
+    cert.round = quorum ? (uint32_t)round : 0;
+    cert.bitfield = PosRoundBitfield(committee.members.size());
+    std::vector<std::vector<unsigned char>> sigs;
+    std::vector<PosSigningEntry> entries;
+    for (size_t i = 0; i < committee.members.size(); ++i) {
+        const auto key = std::find_if(keys.begin(), keys.end(), [&](const CKey& k) { return k.GetPubKey() == committee.members[i]; });
+        if (key == keys.end()) continue;
+        auto sig = BlsSignIn(quorum ? BlsDomain::PRECOMMIT : BlsDomain::VALVE, PosBlsSeedFromKey(*key),
+                             Span<const unsigned char>(digest.begin(), 32));
+        if (!sig) throw JSONRPCError(RPC_MISC_ERROR, "Failed to sign");
+        sigs.push_back(std::move(*sig));
+        PosBitfieldSet(cert.bitfield, i);
+        cert.seats += committee.seats[i];
+        entries.push_back(PosSigningRoundEntryFor(quorum ? PosSignKind::PRECOMMIT : PosSignKind::ESCAPE_SIG, height,
+                                                  tip->GetBlockHash(), (uint32_t)round, hash, block.m_anchor_height,
+                                                  block.m_anchor_hash, key->GetPubKey()));
+    }
+    if (sigs.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "None of the keys is a committee member for this block");
+    const auto agg = BlsAggregate(sigs);
+    if (!agg) throw JSONRPCError(RPC_MISC_ERROR, "Failed to aggregate");
+    cert.agg_sig = *agg;
+    // Sign, append, sync, send: nothing leaves before every signature is recorded.
+    for (const PosSigningEntry& e : entries) {
+        if (!PosSigningRecordAppend(e)) throw JSONRPCError(RPC_MISC_ERROR, POS_SIGNING_RECORD_WRITE_ERROR);
+    }
+    block.proof.solution = BuildPosRoundCertSolution(cert, committee.members.size());
+    CDataStream ss(SER_NETWORK, PROTOCOL_VERSION | RPCSerializationFlags());
+    ss << block;
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("hex", HexStr(ss));
+    result.pushKV("hash", hash.GetHex());
+    CDataStream sh(SER_NETWORK, PROTOCOL_VERSION);
+    sh << block.GetBlockHeader();
+    result.pushKV("header", HexStr(sh));
+    result.pushKV("seats", cert.seats);
+    result.pushKV("signers", (int)sigs.size());
+    result.pushKV("bitfield", HexStr(cert.bitfield));
+    return result;
+},
+    };
+}
+
 static RPCHelpMan getcompactsketch()
 {
     return RPCHelpMan{"getcompactsketch",
@@ -2855,12 +3120,15 @@ static const CRPCCommand commands[] =
     { "hidden",              &generatetodescriptor,    },
     { "hidden",              &generateblock,           },
     { "hidden",              &getsigningrecord,        },
+    { "mining",              &getposround,             },
+    { "mining",              &getposcommittee,         },
 
     { "util",                &estimatesmartfee,        },
 
     { "hidden",              &estimaterawfee,          },
     { "hidden",              &generate,                },
     { "hidden",              &recertifyposblock,       },
+    { "hidden",              &signposroundcert,        },
 };
 // clang-format on
     for (const auto& c : commands) {

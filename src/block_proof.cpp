@@ -111,6 +111,23 @@ static bool CheckProofGeneric(const CBlockHeader& block, const uint32_t max_bloc
     return GenericVerifyScript(scriptSig, witness, challenge, proof_flags, block);
 }
 
+bool PosRoundLeaderSigCanonical(const std::vector<unsigned char>& sig)
+{
+    // The one encoding of a leader's signature, as the proposal path checks it
+    // (P7): one helper, so the round forms and gossip never disagree.
+    return IsStrictLowSEcdsaSignature(sig);
+}
+
+bool PosRoundLeaderSigRefused(const CBlockHeader& block, const Consensus::Params& params)
+{
+    if (!g_signed_blocks || !g_con_pos || !g_pos_bls || !g_pos_public_committee || !block.m_dynafed_params.IsNull()) return false;
+    if (!g_con_blockheightinheader || !PosRoundCertsActiveAt(params.hashGenesisBlock, (int)block.block_height)) return false;
+    const std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(block.proof.challenge);
+    if (!parts || !parts->is_bls) return false;
+    const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(block.proof.solution);
+    return cert && !PosRoundLeaderSigCanonical(cert->leader_sig);
+}
+
 bool CheckProof(const CBlockHeader& block, const Consensus::Params& params)
 {
     if (g_signed_blocks) {
@@ -154,6 +171,24 @@ bool CheckProof(const CBlockHeader& block, const Consensus::Params& params)
                     // Here, verify only the self-contained parts: the size bound
                     // and the leader's ECDSA signature over the block hash.
                     if (block.proof.solution.size() > params.max_block_signature_size) return false;
+                    // From the round-certificate height the certificate is
+                    // one of the round-bound forms instead, chosen by the
+                    // height the header states (ContextualCheckBlockHeader
+                    // holds that to the real one). A chain whose headers carry
+                    // no height accepts either form here; the certificate check
+                    // at connect (CheckPosStakeRules) parses the form of the
+                    // block's real height, and fails any other.
+                    const bool round_forms = g_con_blockheightinheader
+                        ? PosRoundCertsActiveAt(params.hashGenesisBlock, (int)block.block_height)
+                        : g_pos_round_certs_height != POS_ROUND_CERTS_NEVER && !ParsePosBlsBitfieldSolution(block.proof.solution);
+                    if (round_forms) {
+                        std::optional<PosRoundCert> rcert = ParsePosRoundCertSolution(block.proof.solution);
+                        if (!rcert) return false;
+                        // One encoding: the round forms' leader signature is
+                        // strict DER with a low S (PosRoundLeaderSigCanonical).
+                        if (!PosRoundLeaderSigCanonical(rcert->leader_sig)) return false;
+                        return parts->leader.Verify(block.GetHash(), rcert->leader_sig);
+                    }
                     std::optional<PosBlsBitfieldCert> cert = ParsePosBlsBitfieldSolution(block.proof.solution);
                     if (!cert) return false;
                     return parts->leader.Verify(block.GetHash(), cert->leader_sig);

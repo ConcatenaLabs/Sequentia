@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <pos.h>
+#include <chainparamsbase.h>
 
 #include <arith_uint256.h>
 #include <chain.h>
@@ -24,6 +25,7 @@
 #include <util/strencodings.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 // g_con_pos is defined in primitives/block.cpp (the consensus library) so the
@@ -1061,6 +1063,188 @@ std::optional<PosBlsBitfieldCert> ParsePosBlsBitfieldSolution(const CScript& sol
         cert.seats = (int)seats;
         if (pc != solution.end()) return std::nullopt; // trailing data
     }
+    return cert;
+}
+
+// --- Round-bound certificates ---
+
+int g_pos_round_certs_height = POS_ROUND_CERTS_NEVER;
+uint256 g_pos_round_certs_genesis;
+
+namespace {
+//! SHA256 of `tag` followed by the fields, written as pos.h lays them out.
+class RoundDigest
+{
+    CSHA256 m_h;
+
+public:
+    explicit RoundDigest(const char* tag) { m_h.Write((const unsigned char*)tag, strlen(tag)); }
+    RoundDigest& Hash(const uint256& h)
+    {
+        m_h.Write(h.begin(), 32);
+        return *this;
+    }
+    RoundDigest& U32(uint32_t v)
+    {
+        unsigned char b[4];
+        WriteLE32(b, v);
+        m_h.Write(b, 4);
+        return *this;
+    }
+    uint256 Final()
+    {
+        uint256 out;
+        m_h.Finalize(out.begin());
+        return out;
+    }
+};
+} // namespace
+
+uint256 PosPrevoteDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block)
+{
+    return RoundDigest("SEQ/PREVOTE/1").Hash(genesis).U32(height).Hash(parent).U32(round).Hash(block).Final();
+}
+
+uint256 PosPrecommitDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block)
+{
+    return RoundDigest("SEQ/PRECOMMIT/1").Hash(genesis).U32(height).Hash(parent).U32(round).Hash(block).Final();
+}
+
+uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round,
+                          const uint256& block, int32_t vr)
+{
+    // vr as the two's-complement bits of an int32, little-endian: -1 is ff ff ff ff.
+    return RoundDigest("SEQ/NOMINATE/1").Hash(genesis).U32(height).Hash(parent).U32(round).Hash(block).U32((uint32_t)vr).Final();
+}
+
+uint256 PosValveDigest(const uint256& genesis, const uint256& block)
+{
+    return RoundDigest("SEQ/VALVE/1").Hash(genesis).Hash(block).Final();
+}
+
+bool PosRoundTestSignerAllowed(const std::string& network)
+{
+    return network != CBaseChainParams::TESTNET && network != CBaseChainParams::SEQUENTIA && network != CBaseChainParams::MAIN;
+}
+
+bool PosRoundCertsApply(const uint256& genesis, int height)
+{
+    return g_pos_bls && g_pos_public_committee && g_pos_committee_size > 1 && PosRoundCertsActiveAt(genesis, height);
+}
+
+bool PosRoundCertsActiveAt(const uint256& genesis, int height)
+{
+    if (g_pos_round_certs_height == POS_ROUND_CERTS_NEVER) return false;
+    if (!g_pos_round_certs_genesis.IsNull() && g_pos_round_certs_genesis != genesis) return true;
+    return height >= g_pos_round_certs_height;
+}
+
+namespace {
+//! Push `data` the shortest way (CheckMinimalPush): a single byte from 1 to 16
+//! as OP_1..OP_16 and 0x81 as OP_1NEGATE, anything else as a data push.
+void PushMinimal(CScript& s, const std::vector<unsigned char>& data)
+{
+    if (data.size() == 1 && data[0] >= 1 && data[0] <= 16) {
+        s << (opcodetype)(OP_1 + data[0] - 1);
+    } else if (data.size() == 1 && data[0] == 0x81) {
+        s << OP_1NEGATE;
+    } else {
+        s << data;
+    }
+}
+
+//! The bytes a minimal push pushes (the inverse of PushMinimal).
+std::vector<unsigned char> PushedBytes(opcodetype op, const std::vector<unsigned char>& data)
+{
+    if (op >= OP_1 && op <= OP_16) return {(unsigned char)(op - OP_1 + 1)};
+    if (op == OP_1NEGATE) return {0x81};
+    return data;
+}
+} // namespace
+
+std::vector<unsigned char> PosRoundBitfield(size_t members)
+{
+    return std::vector<unsigned char>((members + 7) / 8, 0);
+}
+
+CScript BuildPosRoundCertSolution(const PosRoundCert& cert, size_t members)
+{
+    PosRoundCert sized = cert;
+    if (sized.bitfield.size() < (members + 7) / 8) sized.bitfield.resize((members + 7) / 8, 0);
+    return EncodePosRoundCertSolution(sized);
+}
+
+CScript EncodePosRoundCertSolution(const PosRoundCert& cert)
+{
+    CScript s;
+    PushMinimal(s, cert.leader_sig);
+    if (cert.form == PosRoundCertForm::ESCAPE) {
+        s << std::vector<unsigned char>{POS_ESCAPE_CERT_MARKER};
+    } else {
+        std::vector<unsigned char> round(4);
+        WriteLE32(round.data(), cert.round);
+        s << round;
+    }
+    s << cert.agg_sig;
+    PushMinimal(s, cert.bitfield);
+    s << (int64_t)cert.seats;
+    return s;
+}
+
+std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution)
+{
+    std::vector<std::pair<opcodetype, std::vector<unsigned char>>> pushes;
+    CScript::const_iterator pc = solution.begin();
+    while (pc != solution.end()) {
+        opcodetype opcode;
+        std::vector<unsigned char> data;
+        if (!solution.GetOp(pc, opcode, data)) return std::nullopt;
+        // Pushes only (OP_0, data pushes, OP_1NEGATE, OP_1..OP_16), each the
+        // shortest encoding of what it pushes.
+        if (opcode > OP_16 || opcode == OP_RESERVED) return std::nullopt;
+        if (opcode <= OP_PUSHDATA4 && !CheckMinimalPush(data, opcode)) return std::nullopt;
+        if (pushes.size() == 5) return std::nullopt; // a sixth push, or anything trailing
+        pushes.emplace_back(opcode, std::move(data));
+    }
+    if (pushes.size() != 5) return std::nullopt;
+    PosRoundCert cert;
+    // Minimal pushes put a single byte from 1 to 16 as OP_1..OP_16 and 0x81 as
+    // OP_1NEGATE, so a one-byte bitfield comes as an opcode: read every field as
+    // the bytes its push pushes. (The round is four bytes and the marker 0x56,
+    // so both are always data pushes.)
+    for (auto& [op, data] : pushes) data = PushedBytes(op, data);
+    if (pushes[0].second.empty()) return std::nullopt;
+    cert.leader_sig = pushes[0].second;
+    const auto& mark = pushes[1];
+    if (mark.first == 4 && mark.second.size() == 4) {
+        cert.form = PosRoundCertForm::QUORUM;
+        cert.round = ReadLE32(mark.second.data());
+    } else if (mark.first == 1 && mark.second.size() == 1 && mark.second[0] == POS_ESCAPE_CERT_MARKER) {
+        cert.form = PosRoundCertForm::ESCAPE;
+    } else {
+        return std::nullopt;
+    }
+    if (pushes[2].second.size() != BLS_SIG_SIZE) return std::nullopt;
+    cert.agg_sig = pushes[2].second;
+    if (pushes[3].second.empty()) return std::nullopt;
+    if (pushes[3].second.size() > (size_t)(MAX_POS_PUBLIC_COMMITTEE_SIZE + 7) / 8) return std::nullopt;
+    cert.bitfield = pushes[3].second;
+    // The seat total: OP_1..OP_16, or a minimal script number of at most four bytes.
+    const auto& [op, num] = pushes[4];
+    int64_t seats;
+    if (op >= OP_1 && op <= OP_16) {
+        seats = (int)op - (int)(OP_1 - 1);
+    } else if (op <= OP_PUSHDATA4 && op != OP_0 && num.size() <= 4) {
+        try {
+            seats = CScriptNum(num, /*fRequireMinimal=*/true, 4).getint();
+        } catch (const scriptnum_error&) {
+            return std::nullopt;
+        }
+    } else {
+        return std::nullopt; // OP_0 (no seats), OP_1NEGATE, or a longer number
+    }
+    if (seats < 1 || seats > MAX_POS_PUBLIC_COMMITTEE_SIZE) return std::nullopt;
+    cert.seats = (int)seats;
     return cert;
 }
 

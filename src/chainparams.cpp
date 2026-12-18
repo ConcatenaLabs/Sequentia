@@ -461,6 +461,10 @@ public:
         // a chain with no history can simply have. Mainnet has a placeholder
         // genesis and no blocks yet; were it ever launched from an existing
         // history, both heights below must be set past that history.
+        // Round-bound certificates (params.h) are not scheduled yet: no
+        // released binary carries the round engine that produces them. Once one
+        // does, a chain with no history takes them from its first block (0).
+        consensus.pos_round_certs_height = POS_ROUND_CERTS_NEVER;
         consensus.pos_hardening_height = 1;
         g_pos_hardening_height = consensus.pos_hardening_height;
         // Second-generation stake records (params.h), from the first block.
@@ -574,7 +578,7 @@ public:
         // this node accepts: the first decides whether a sub-quorum block is
         // rejected as bad-pos-escape-stall-too-soon, the second how much of the
         // parent chain is searched for the checkpoints behind the finality floor.
-        for (const char* flag : {"-posbls", "-pospubliccommittee", "-poscommitteesize", "-posvrf", "-posaggcommittee", "-posunbonding", "-posminstake", "-pospayoutnotice", "-posslotinterval", "-poscheckpointdepth", "-posescapestallmtpgap", "-poscheckpointscan", "-con_max_block_sig_size"}) {
+        for (const char* flag : {"-posbls", "-pospubliccommittee", "-poscommitteesize", "-posvrf", "-posaggcommittee", "-posunbonding", "-posminstake", "-pospayoutnotice", "-posslotinterval", "-poscheckpointdepth", "-posescapestallmtpgap", "-poscheckpointscan", "-con_max_block_sig_size", "-con_pos_round_certs_height"}) {
             if (args.IsArgSet(flag)) {
                 throw std::runtime_error(strprintf("%s is a consensus rule of the Sequentia network and cannot be overridden; remove it from the configuration", flag));
             }
@@ -1128,6 +1132,15 @@ public:
             // decides whether a sub-quorum block is rejected outright
             // (bad-pos-escape-stall-too-soon), so a different value forks.
             refuse_int("-posescapestallmtpgap", (int64_t)DEFAULT_POS_ESCAPE_STALL_MTP_GAP);
+            // Read on custom chains only. The round-certificate height is not
+            // scheduled here (below), so only a value meaning "not scheduled"
+            // (negative, as on a custom chain) agrees with the network.
+            if (args.IsArgSet("-con_pos_round_certs_height") && args.GetIntArg("-con_pos_round_certs_height", -1) >= 0) {
+                throw std::runtime_error(
+                    "-con_pos_round_certs_height is a consensus rule of the Sequentia testnet, which has no round-certificate "
+                    "height scheduled; a different value forks this node off in silence. Remove it from the configuration, "
+                    "or use -chain=regtest / a custom chain to experiment.");
+            }
             // A wider checkpoint scan only finds more checkpoints, which can only
             // raise the finality floor; a narrower one can miss the checkpoint
             // that holds it, and accept forks the network refuses.
@@ -1350,6 +1363,16 @@ public:
         consensus.split_payout_height = 102150;
         consensus.split_payout_chain_genesis = expected_genesis;
         g_split_payout_height = consensus.split_payout_height;
+
+        // SEQUENTIA: round-bound certificates (params.h pos_round_certs_height)
+        // are NOT scheduled on this chain. The height is a flag day for every
+        // node of the running testnet, so it is set by the owner and the
+        // co-founder, with runway agreed with the operators, and only once a
+        // released binary carries the round engine and every node runs it. It
+        // is bound to this chain's genesis hash already, so a re-genesis drops
+        // whatever height is written here.
+        consensus.pos_round_certs_height = POS_ROUND_CERTS_NEVER;
+        consensus.pos_round_certs_chain_genesis = expected_genesis;
 
         // SEQUENTIA: ONE-TIME treasury UTXO recovery. Read this before touching it.
         //
@@ -2166,6 +2189,15 @@ protected:
         // arg-readable so tests can exercise both sides of the activation.
         consensus.pos_hardening_height = (int)args.GetIntArg("-poshardeningheight", 1);
         g_pos_hardening_height = consensus.pos_hardening_height;
+        // Round-bound certificates (params.h), for the tests of the certificate
+        // rule: -con_pos_round_certs_height=N takes them from height N (0: from
+        // the first block). Not scheduled by default, nor for any negative N,
+        // since no engine produces them yet.
+        {
+            const int64_t h = args.GetIntArg("-con_pos_round_certs_height", -1);
+            consensus.pos_round_certs_height = (h < 0 || h >= POS_ROUND_CERTS_NEVER) ? POS_ROUND_CERTS_NEVER : (int)h;
+            consensus.pos_round_certs_chain_genesis.SetNull();
+        }
         consensus.pos_records_v2_height = (int)args.GetIntArg("-posrecordsv2height", 1);
         g_pos_records_v2_height = consensus.pos_records_v2_height;
         consensus.pos_stake_auth_height = (int)args.GetIntArg("-posstakeauthheight", 1);
@@ -3122,7 +3154,9 @@ bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, st
                              "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
                              "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck",
                              "-posgossipstaleonce", "-posreconcilestepsperpoll", "-posreconcilereleasedelayms",
-                             "-btcpayearlynocheck", "-btcpayearlynoholdcheck"}) {
+                             "-btcpayearlynocheck", "-btcpayearlynoholdcheck",
+                             "-posroundtestlateprevotems", "-posroundtestsplitnomination",
+                             "-posroundtestfutureflood", "-posroundtestrelabel"}) {
         if (args.IsArgSet(flag)) {
             error = strprintf("%s is a test-only fault injection and is refused on the %s", flag, net_label);
             return false;
@@ -3135,6 +3169,10 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
 {
     // Reserved names for non-custom chains
     if (chain == CBaseChainParams::MAIN) {
+        // Bitcoin's own rules: it has no committee certificates to schedule.
+        if (args.IsArgSet("-con_pos_round_certs_height")) {
+            throw std::runtime_error("-con_pos_round_certs_height is only available on custom chains");
+        }
         return std::unique_ptr<CChainParams>(new CMainParams());
     } else if (chain == CBaseChainParams::SEQUENTIA) {
         return std::unique_ptr<CChainParams>(new CSequentiaParams(args));
@@ -3159,6 +3197,11 @@ void SelectParams(const std::string& network)
 {
     SelectBaseParams(network);
     globalChainParams = CreateChainParams(gArgs, network);
+    // SEQUENTIA: mirror the round-certificate height for the common layer
+    // (pos.h), from the chain actually selected, so no earlier selection leaks.
+    static_assert(POS_ROUND_CERTS_NEVER == std::numeric_limits<int>::max());
+    g_pos_round_certs_height = globalChainParams->GetConsensus().pos_round_certs_height;
+    g_pos_round_certs_genesis = globalChainParams->GetConsensus().pos_round_certs_chain_genesis;
 
     // SEQUENTIA: the open fee market FOLLOWS elements mode, and is settled HERE,
     // deliberately, for the chain actually selected.

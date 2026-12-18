@@ -71,6 +71,7 @@ struct PosCertCheapParsed {
     int set_bits{0};
     int parsed_signers{0};
     std::optional<PosBlsBitfieldCert> bitfield_cert;
+    std::optional<PosRoundCert> round_cert;
     std::optional<PosBlsCertificate> full_cert;
 };
 
@@ -126,6 +127,13 @@ struct PosElectionSnapshot {
     {
         const auto it = bls_keys.find(pk);
         return it != bls_keys.end() && it->second.size() == BLS_PK_SIZE;
+    }
+
+    const std::vector<unsigned char>* GetRawBlsKey(const CPubKey& pk) const
+    {
+        const auto it = bls_keys.find(pk);
+        if (it == bls_keys.end() || it->second.size() != BLS_PK_SIZE) return nullptr;
+        return &it->second;
     }
 
     std::shared_ptr<const BlsDecodedPubKey> DecodeBlsKey(const CPubKey& pk) const

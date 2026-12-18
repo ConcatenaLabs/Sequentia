@@ -4,6 +4,7 @@
 
 #include <pos_signing_record.h>
 
+#include <chainparams.h>
 #include <clientversion.h>
 #include <fs.h>
 #include <hash.h>
@@ -19,6 +20,7 @@
 #include <validation.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -85,6 +87,21 @@ struct PosCertRecord {
     }
 };
 
+//! The round-bound kinds' frame ("SGR2"), whose header has a checksum of its own
+//! so that a damaged entry can still say what and where it was:
+//!   magic(4) | header(46) | header checksum(4) | body | entry checksum(4)
+//! header: version(1) kind(1) height(i32) parent(32) round(u32; ROUND_NONE for a
+//!         kind without one, whether a kind has one is the kind's) body length(u32)
+//! body:   block(32) anchor height(u32) anchor hash(32) time(i64) signers
+//! The entry checksum covers everything after the magic. A binary that knows
+//! only "SGR1" refuses a file holding one of these (a newer format), so a member
+//! that recorded a vote cannot be started on a binary that would ignore it.
+constexpr uint32_t FRAME_MAGIC_V2 = 0x32524753; // "SGR2"
+constexpr uint8_t ROUND_ENTRY_VERSION = 1;
+constexpr size_t V2_HEADER = 1 + 1 + 4 + 32 + 4 + 4;
+constexpr size_t V2_FIXED = 4 + V2_HEADER + 4;       //!< magic, header, header checksum
+constexpr uint32_t ROUND_NONE = 0xffffffff; //!< the round field of a kind without one (PosSigningKindHasRound)
+
 struct Stored {
     PosSigningEntry entry;
     uint64_t bytes{0};
@@ -128,6 +145,8 @@ struct Held {
     bool certified{false};       //!< this node holds a verified full certificate for it
     int64_t certified_seen_ms{0}; //!< monotonic steady ms on first live verified arrival (never refreshed)
     bool pin_invalidated{false}; //!< dropped from fast producer pin cache on InvalidateBlock
+    bool escape_signed{false};   //!< this member's escape signature is on it (§8: it binds every vote at its height)
+    bool precommitted{false};    //!< this member precommitted it
     std::string state{"not judged"};
 };
 
@@ -151,6 +170,36 @@ uint64_t g_file_bytes GUARDED_BY(g_mutex){0};
 uint64_t g_dropped_bytes GUARDED_BY(g_mutex){0};
 bool g_failed GUARDED_BY(g_mutex){false};
 PosSigningRecordStats g_stats GUARDED_BY(g_mutex);
+std::vector<PosSigningDamage> g_damage GUARDED_BY(g_mutex);
+std::map<std::pair<int, uint256>, uint32_t> g_high_round GUARDED_BY(g_mutex);
+
+void NoteRound(int height, const uint256& parent, uint32_t round) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    auto [it, fresh] = g_high_round.emplace(std::make_pair(height, parent), round);
+    if (!fresh) it->second = std::max(it->second, round);
+}
+
+//! SEAM (the recovery of a damaged record, a later phase): every damaged entry
+//! the load finds is reported here, with what its header still tells. The
+//! recovery that belongs here is that the member sits out: it sends no
+//! prevote, precommit or nomination at any height the entry may cover, on any
+//! parent, while that height is open or can reopen inside the record's window,
+//! and votes again above those heights, with no operator. With a trustworthy
+//! header the entry covers its own height; without one, every height in the
+//! window. None of that is built in this phase: the load goes on with today's
+//! behaviour after this call (a damaged entry before the last stops the
+//! start, a damaged last entry holds the next height).
+//! The same package holds the entry for today's cross-height rules (§12): at
+//! every covered height and parent it counts as a precommit and an escape
+//! signature on an unknown block, in the signing check across parents
+//! (RunCheck, beside the round votes' rules) and for the second arm at the height
+//! above (PosSigningBoundAt), so the arm binds at the height above the mark.
+void ReportDamaged(PosSigningDamage d) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    LogPrintf("Signing record: %s\n", d.Describe());
+    if (d.header_trusted && d.round) NoteRound(d.height, d.parent, *d.round);
+    g_damage.push_back(std::move(d));
+}
 
 // Window-retained poscerts.dat state guarded by g_mutex; disk I/O runs strictly
 // outside g_mutex under PosCertPersistence::m_io_mutex on pos-cert-io.
@@ -212,8 +261,27 @@ uint32_t Checksum(Span<const std::byte> payload)
     return c;
 }
 
+std::vector<std::byte> FrameV2(const PosSigningEntry& entry)
+{
+    CDataStream body(SER_DISK, CLIENT_VERSION);
+    body << entry.block_hash << entry.anchor_height << entry.anchor_hash << entry.time << entry.signers;
+    CDataStream head(SER_DISK, CLIENT_VERSION);
+    head << ROUND_ENTRY_VERSION << entry.kind << entry.height << entry.parent_hash
+         << (PosSigningKindHasRound(entry.kind) ? entry.round : ROUND_NONE) << (uint32_t)body.size();
+    assert(head.size() == V2_HEADER);
+    CDataStream out(SER_DISK, CLIENT_VERSION);
+    out << FRAME_MAGIC_V2;
+    out.write(MakeByteSpan(head));
+    out << Checksum(MakeByteSpan(head));
+    out.write(MakeByteSpan(body));
+    const std::vector<std::byte> sofar(MakeByteSpan(out).begin() + 4, MakeByteSpan(out).end());
+    out << Checksum(sofar);
+    return std::vector<std::byte>(MakeByteSpan(out).begin(), MakeByteSpan(out).end());
+}
+
 std::vector<std::byte> Frame(const PosSigningEntry& entry)
 {
+    if (PosSigningRoundKind(entry.kind)) return FrameV2(entry);
     CDataStream payload(SER_DISK, CLIENT_VERSION);
     payload << entry;
     CDataStream out(SER_DISK, CLIENT_VERSION);
@@ -392,8 +460,14 @@ Held& HeldFor(const uint256& hash, int height, const uint256& parent, uint32_t a
 void HoldEntry(const PosSigningEntry& e, bool from_disk) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     if (!e.Locks()) return;
+    // A legacy share for a block at a round-certificate height counts nowhere
+    // (§14): the rounds alone certify there.
+    if (e.kind == (uint8_t)PosSignKind::SHARE && PosRoundCertsApply(g_genesis, e.height)) return;
     bool cleared_from_disk = false;
-    HeldFor(e.block_hash, e.height, e.parent_hash, e.anchor_height, e.anchor_hash, from_disk, &cleared_from_disk).signed_here = true;
+    Held& h = HeldFor(e.block_hash, e.height, e.parent_hash, e.anchor_height, e.anchor_hash, from_disk, &cleared_from_disk);
+    h.signed_here = true;
+    if (e.kind == (uint8_t)PosSignKind::ESCAPE_SIG) h.escape_signed = true;
+    if (e.kind == (uint8_t)PosSignKind::PRECOMMIT) h.precommitted = true;
     if (cleared_from_disk) ++g_binding_epoch;
 }
 
@@ -1296,6 +1370,18 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, const PosTip
     // height is decided, and a proposal there is a leader's signature on a
     // rival of a certified block.
     const bool proposal = entry.kind == (uint8_t)PosSignKind::PROPOSAL;
+    // A leader's stored proposal binds nothing either, and is refused only by a
+    // certified block (§12).
+    const bool certified_only = proposal || entry.kind == (uint8_t)PosSignKind::STORED_PROPOSAL;
+    // The round votes (§8, §12), each held block judged as today's share-lock
+    // judges a share, with its query and silent round:
+    //  - an escape signature binds every later prevote, precommit and escape
+    //    signature at its height, on any parent;
+    //  - a precommit binds an escape signature on any parent, and a precommit
+    //    on another parent (within its own parent the lock decides, §7);
+    //  - a prevote is bound only by an escape signature or a certified block.
+    const bool prevote = entry.kind == (uint8_t)PosSignKind::PREVOTE;
+    const bool precommit = entry.kind == (uint8_t)PosSignKind::PRECOMMIT;
     const bool bare = entry.height < 0;
     // The check a producer runs before it has built its proposal names no
     // block: what it could conflict with is judged when the proposal is made.
@@ -1344,7 +1430,9 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, const PosTip
                 already_signed = self != at->second.end() && self->second.signed_here;
                 for (const auto& [hash, h] : at->second) {
                     if (hash == entry.block_hash) continue;
-                    if (proposal && !h.certified) continue;
+                    if (certified_only && !h.certified) continue;
+                    if (prevote && !h.certified && !h.escape_signed) continue;
+                    if (precommit && !h.certified && !h.escape_signed && h.parent == entry.parent_hash) continue;
                     held.emplace_back(hash, h);
                     if (h.certified) out.checked_certified_hashes.insert(hash);
                 }
@@ -1401,9 +1489,42 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, const PosTip
             out.why = std::move(why);
         };
         if (v.anchor == PosAnchorStanding::GONE) {
-            if (h.state != "anchor gone") {
+            // §8, read as the lead ruled: an escape signature (never in a quorum
+            // certificate, and its block losing to any quorum certificate at
+            // its height) is released by its query and one silent round even
+            // when its anchor was replaced and the block to sign could share
+            // its Bitcoin history. A share, a precommit or a certified block
+            // keeps R1's hold with no timer: revived, it could still gather a
+            // quorum.
+            const bool escape_only = h.escape_signed && !h.precommitted && !h.certified;
+            const bool timed = !other_branch[i] && escape_only && !bare;
+            if (h.state != "anchor gone" && h.state != "anchor gone, escape timed") {
                 LogPrintf("Signing record: %s %s at height %d; Bitcoin replaced its anchor %s at %u, or one below it: it binds nothing for a block that cannot share a Bitcoin history with it\n",
                           h.signed_here ? "signed" : "certified", held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height);
+            }
+            if (timed) {
+                if (h.state != "anchor gone, escape timed") {
+                    h.state = "anchor gone, escape timed";
+                    h.escaped = false;
+                    h.grace_start_ms = now_ms;
+                    h.queried = false;
+                }
+                if (h.escaped) continue;
+                if (!h.queried) {
+                    h.queried = true;
+                    queries.push_back(held[i].first);
+                }
+                if (now_ms - h.grace_start_ms >= round_ms) {
+                    LogPrintf("Signing record: no certificate for %s at height %d within a round; its escape signature no longer holds the height\n",
+                              held[i].first.GetHex(), h.height);
+                    h.escaped = true;
+                    continue;
+                }
+                refuse(strprintf("this member escape-signed %s at height %d, whose Bitcoin anchor %s at %u was replaced; it asked "
+                                 "its peers for that block's certificate and signs no other block there for %d ms more",
+                                 held[i].first.GetHex(), h.height, h.anchor_hash.GetHex(), h.anchor_height,
+                                 (int)(h.grace_start_ms + round_ms - now_ms)));
+                continue;
             }
             h.state = "anchor gone";
             h.escaped = false;
@@ -1556,9 +1677,219 @@ std::mutex g_gate_mutex;
 bool PosSigningEntry::Locks() const
 {
     if (height < 0) return false;
+    // From the round-certificate height "signed" means precommitted,
+    // escape-signed or shared (§12): a precommit and an escape signature hold
+    // their height like a share, across parents and for the second arm.
     return kind == (uint8_t)PosSignKind::SHARE || kind == (uint8_t)PosSignKind::CERTIFIED ||
            kind == (uint8_t)PosSignKind::LEADER || kind == (uint8_t)PosSignKind::PARTIAL ||
-           kind == (uint8_t)PosSignKind::RECERTIFY;
+           kind == (uint8_t)PosSignKind::RECERTIFY || kind == (uint8_t)PosSignKind::PRECOMMIT ||
+           kind == (uint8_t)PosSignKind::ESCAPE_SIG;
+}
+
+bool PosSigningRoundKind(uint8_t kind)
+{
+    if (kind & POS_SIGN_WITHHELD) {
+        const uint8_t vote = kind & ~POS_SIGN_WITHHELD;
+        return vote == (uint8_t)PosSignKind::PREVOTE || vote == (uint8_t)PosSignKind::PRECOMMIT ||
+               vote == (uint8_t)PosSignKind::ESCAPE_SIG;
+    }
+    return kind == (uint8_t)PosSignKind::PREVOTE || kind == (uint8_t)PosSignKind::PRECOMMIT ||
+           kind == (uint8_t)PosSignKind::ESCAPE_SIG || kind == (uint8_t)PosSignKind::STORED_PROPOSAL;
+}
+
+bool PosSigningKindHasRound(uint8_t kind)
+{
+    if (kind & POS_SIGN_WITHHELD) {
+        if (!PosSigningRoundKind(kind)) return false;
+        kind &= ~POS_SIGN_WITHHELD;
+    }
+    return kind == (uint8_t)PosSignKind::PREVOTE || kind == (uint8_t)PosSignKind::PRECOMMIT;
+}
+
+bool PosSigningRecordWithheld(const PosSigningEntry& vote)
+{
+    if (!PosSigningRoundKind(vote.kind) || (vote.kind & POS_SIGN_WITHHELD) || vote.kind == (uint8_t)PosSignKind::STORED_PROPOSAL) return false;
+    PosSigningEntry mark = vote;
+    mark.kind = vote.kind | POS_SIGN_WITHHELD;
+    return PosSigningRecordAppend(mark);
+}
+
+bool PosSigningRoundWithheld(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round,
+                             const uint256& block)
+{
+    const uint8_t mark = kind | POS_SIGN_WITHHELD;
+    const uint32_t r = PosSigningKindHasRound(kind) ? round : 0;
+    LOCK(g_mutex);
+    for (const Stored& s : g_entries) {
+        const PosSigningEntry& e = s.entry;
+        if (s.dropped || e.kind != mark || e.height != height || e.parent_hash != parent || e.round != r || e.block_hash != block) continue;
+        if (std::find(e.signers.begin(), e.signers.end(), key) != e.signers.end()) return true;
+    }
+    return false;
+}
+
+PosSigningEntry PosSigningRoundEntryFor(PosSignKind kind, int height, const uint256& parent, uint32_t round,
+                                        const uint256& block, uint32_t anchor_height, const uint256& anchor_hash,
+                                        const CPubKey& key)
+{
+    assert(PosSigningRoundKind((uint8_t)kind));
+    PosSigningEntry e;
+    e.kind = (uint8_t)kind;
+    e.block_hash = block;
+    e.height = height;
+    e.parent_hash = parent;
+    e.round = PosSigningKindHasRound(e.kind) ? round : 0;
+    e.anchor_height = anchor_height;
+    e.anchor_hash = anchor_hash;
+    e.time = GetTime();
+    e.signers = {key};
+    return e;
+}
+
+std::optional<uint32_t> PosSigningHighestRound(int height, const uint256& parent)
+{
+    LOCK(g_mutex);
+    const auto it = g_high_round.find(std::make_pair(height, parent));
+    if (it == g_high_round.end()) return std::nullopt;
+    return it->second;
+}
+
+std::string PosSigningDamage::Describe() const
+{
+    if (!header_trusted) {
+        return strprintf("an entry damaged at byte %u, header not trustworthy%s", (unsigned)offset, last ? " (the last entry)" : "");
+    }
+    return strprintf("an entry damaged at byte %u: kind %d at (height %d, parent %s, round %s)%s", (unsigned)offset, (int)kind,
+                     height, parent.GetHex(), round ? strprintf("%u", *round) : std::string("none"), last ? " (the last entry)" : "");
+}
+
+std::vector<PosSigningDamage> PosSigningRecordDamage()
+{
+    LOCK(g_mutex);
+    return g_damage;
+}
+
+PosAnchorRelation PosAnchorsRelate(const PosAnchorAncestorReader& reader, uint32_t a_height, const uint256& a,
+                                   uint32_t b_height, const uint256& b)
+{
+    if (a_height == b_height) return a == b ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::INCOMPARABLE;
+    if (!reader) return PosAnchorRelation::UNKNOWN;
+    const bool a_higher = a_height > b_height;
+    const std::optional<uint256> at = a_higher ? reader(a_height, a, b_height) : reader(b_height, b, a_height);
+    if (!at) return PosAnchorRelation::UNKNOWN;
+    return *at == (a_higher ? b : a) ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::INCOMPARABLE;
+}
+
+PosAnchorRelate PosSigningAnchorRelate()
+{
+    PosAnchorAncestorReader reader;
+    {
+        LOCK(g_mutex);
+        reader = g_ancestor;
+    }
+    return [reader](uint32_t a_height, const uint256& a, uint32_t b_height, const uint256& b) {
+        if (!reader) return a_height == b_height && a == b ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::UNKNOWN;
+        return PosAnchorsRelate(reader, a_height, a, b_height, b);
+    };
+}
+
+PosLockState PosSigningRoundLockState(const CPubKey& key, int height, const uint256& parent)
+{
+    PosLockState st;
+    std::vector<std::pair<uint256, std::pair<uint32_t, uint256>>> signed_blocks;
+    PosAnchorJudge judge;
+    {
+        LOCK(g_mutex);
+        judge = g_judge;
+        for (const Stored& s : g_entries) {
+            const PosSigningEntry& e = s.entry;
+            if (s.dropped || e.height != height) continue;
+            if (std::find(e.signers.begin(), e.signers.end(), key) == e.signers.end()) continue;
+            if (e.kind == (uint8_t)PosSignKind::PRECOMMIT && e.parent_hash == parent) {
+                st.precommits.push_back(PosRoundBlock{e.block_hash, e.anchor_height, e.anchor_hash, e.round});
+            }
+            if (e.kind == (uint8_t)PosSignKind::PRECOMMIT || e.kind == (uint8_t)PosSignKind::ESCAPE_SIG) {
+                signed_blocks.push_back({e.block_hash, {e.anchor_height, e.anchor_hash}});
+            }
+        }
+    }
+    std::vector<std::pair<uint32_t, uint256>> anchors;
+    for (const auto& [block, anchor] : signed_blocks) anchors.push_back(anchor);
+    std::optional<std::vector<PosAnchorStanding>> standings;
+    if (judge && !anchors.empty()) standings = judge(anchors);
+    for (size_t i = 0; i < signed_blocks.size(); ++i) {
+        // A judge that answers nothing: the node does not watch Bitcoin
+        // (-validateanchor=0), and follows plain fork choice; its anchors are
+        // not "undecided" (the daemon's own UNDECIDED answers are).
+        const PosAnchorStanding standing = standings && i < standings->size() ? (*standings)[i] : PosAnchorStanding::STANDS;
+        st.signed_at_height.emplace_back(signed_blocks[i].first, standing);
+    }
+    return st;
+}
+
+bool PosSigningRoundRecorded(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round)
+{
+    LOCK(g_mutex);
+    for (const Stored& s : g_entries) {
+        const PosSigningEntry& e = s.entry;
+        if (s.dropped || e.kind != kind || e.height != height || e.parent_hash != parent || e.round != round) continue;
+        if (std::find(e.signers.begin(), e.signers.end(), key) != e.signers.end()) return true;
+    }
+    return false;
+}
+
+PosLockAnswer PosRoundLockAllows(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate)
+{
+    PosLockAnswer out;
+    for (const auto& [block, standing] : st.signed_at_height) {
+        if (standing == PosAnchorStanding::UNDECIDED) {
+            out.verdict = PosLockVerdict::UNDECIDED_ANCHOR;
+            out.binding = block;
+            return out;
+        }
+    }
+    const auto rel = [&](const PosRoundBlock& x, const PosRoundBlock& y) {
+        return relate(x.anchor_height, x.anchor_hash, y.anchor_height, y.anchor_hash);
+    };
+    // ru: the last round each block was precommitted in.
+    std::map<uint256, const PosRoundBlock*> last;
+    for (const PosRoundBlock& p : st.precommits) {
+        auto [it, fresh] = last.emplace(p.block, &p);
+        if (!fresh && p.round > it->second->round) it->second = &p;
+    }
+    for (const auto& [block, u] : last) {
+        if (block == v.block) continue;
+        if (rel(*u, v) == PosAnchorRelation::INCOMPARABLE) continue; // (i)
+        bool justified = false;                                      // (ii)
+        for (const PosRoundBlock& w : st.polkas) {
+            if (w.round < u->round || w.round >= r || w.block == u->block) continue;
+            if (rel(w, *u) == PosAnchorRelation::COMPARABLE) {
+                justified = true;
+                break;
+            }
+        }
+        if (!justified) {
+            out.verdict = PosLockVerdict::LOCKED;
+            out.binding = u->block;
+            out.binding_round = u->round;
+            return out;
+        }
+    }
+    return out;
+}
+
+PosLockAnswer PosRoundMayPrecommit(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate)
+{
+    bool polka = false;
+    for (const PosRoundBlock& w : st.polkas) polka |= w.block == v.block && w.round == r;
+    if (!polka) {
+        PosLockAnswer out;
+        out.verdict = PosLockVerdict::NO_POLKA;
+        out.binding = v.block;
+        out.binding_round = r;
+        return out;
+    }
+    return PosRoundLockAllows(st, v, r, relate);
 }
 
 PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int height, std::vector<CPubKey> signers)
@@ -1591,6 +1922,19 @@ int64_t PosSigningWindowMs()
     return o > 0 ? o : 500 + 25 * (int64_t)g_pos_committee_size;
 }
 
+int64_t PosRoundWindowMsFor(const std::string& network, int64_t option_ms, int committee_cap)
+{
+    const bool fixed = network == "test" || network == "sequentia";
+    if (!fixed && option_ms > 0) return option_ms;
+    return 500 + 25 * (int64_t)committee_cap;
+}
+
+int64_t PosRoundWindowMs()
+{
+    return PosRoundWindowMsFor(Params().NetworkIDString(), std::clamp<int64_t>(gArgs.GetIntArg("-poswindowms", 0), 0, 60000),
+                               g_pos_committee_size);
+}
+
 int64_t PosSigningDaemonBudgetMs()
 {
     const int64_t timeout_ms = 1000 * std::clamp<int64_t>(gArgs.GetIntArg("-mainchainrpctimeout", DEFAULT_MAINCHAIN_RPC_TIMEOUT),
@@ -1609,6 +1953,8 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         g_runtime_certified_heights.clear();
         g_hold = PosSigningDamagedHold{};
         g_certs_damaged_hold = PosSigningDamagedHold{};
+        g_damage.clear();
+        g_high_round.clear();
         g_cert_gen = 0;
         g_binding_epoch = 0;
         g_genesis = genesis;
@@ -1670,11 +2016,12 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 std::memcpy(&m, &data[at], 4);
                 return m;
             };
-            // A frame mark of a later format: "SGR" followed by a digit above 1.
+            // A frame mark of a later format: "SGR" followed by a digit above 2.
             const auto newer = [](uint32_t m) {
                 const uint8_t v = m >> 24;
-                return (m & 0x00FFFFFF) == (FRAME_MAGIC & 0x00FFFFFF) && v > '1' && v <= '9';
+                return (m & 0x00FFFFFF) == (FRAME_MAGIC & 0x00FFFFFF) && v > '2' && v <= '9';
             };
+            const auto any_frame = [](uint32_t m) { return m == FRAME_MAGIC || m == FRAME_MAGIC_V2; };
             size_t pos = 0;
             bool torn = false;
             bool damaged = false;
@@ -1689,6 +2036,112 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                                       "Start that version again; or, once every height this member signed is certified and "
                                       "buried, move the file aside to start without it", where, (char)(magic >> 24));
                     return false;
+                }
+                if (left >= 4 && magic == FRAME_MAGIC_V2) {
+                    // A round-bound entry (FrameV2). Cut short inside its fixed part,
+                    // or before the end its trusted header gives: a write that never
+                    // completed, as below.
+                    if (left < V2_FIXED) {
+                        torn = true;
+                        LogPrintf("Signing record: dropping a last entry cut short (%u bytes): a write that never completed\n",
+                                  (unsigned)left);
+                        break;
+                    }
+                    const Span<const std::byte> head(&data[pos + 4], V2_HEADER);
+                    uint32_t head_sum;
+                    std::memcpy(&head_sum, &data[pos + 4 + V2_HEADER], 4);
+                    PosSigningEntry e;
+                    uint8_t version = 0;
+                    uint32_t round = 0, body_len = 0;
+                    bool head_ok = Checksum(head) == head_sum;
+                    if (head_ok) {
+                        CDataStream hs(head, SER_DISK, CLIENT_VERSION);
+                        hs >> version >> e.kind >> e.height >> e.parent_hash >> round >> body_len;
+                        // A trustworthy header that names a later entry version, or a
+                        // kind this version does not know, was written by a newer
+                        // version of this software: never read it as damage (that
+                        // would cut out what may be a vote that left), and never
+                        // rewrite the file. Refused whether the entry is whole or cut
+                        // short: either way a newer binary wrote this record, and
+                        // running an older one on it is the downgrade to refuse.
+                        if (version > ROUND_ENTRY_VERSION || !PosSigningRoundKind(e.kind)) {
+                            error = strprintf("the signing record %s was written by a newer version of this software (entry format 2, "
+                                              "version %u, kind %u, at byte %u). Start that version again; or, once every height this "
+                                              "member signed is certified and buried, move the file aside to start without it",
+                                              where, (unsigned)version, (unsigned)e.kind, (unsigned)pos);
+                            return false;
+                        }
+                        head_ok = body_len <= MAX_PAYLOAD;
+                    }
+                    if (head_ok && left < V2_FIXED + (size_t)body_len + 4) {
+                        torn = true;
+                        LogPrintf("Signing record: dropping a last entry cut short (%u bytes): a write that never completed\n",
+                                  (unsigned)left);
+                        break;
+                    }
+                    bool good = false;
+                    if (head_ok && version == ROUND_ENTRY_VERSION && PosSigningRoundKind(e.kind) &&
+                        // Whether an entry has a round is its kind's: every value of a
+                        // prevote's or precommit's round is a round, 2^32 - 1 included.
+                        (PosSigningKindHasRound(e.kind) || round == ROUND_NONE)) {
+                        uint32_t v2_sum;
+                        std::memcpy(&v2_sum, &data[pos + V2_FIXED + body_len], 4);
+                        if (Checksum(Span<const std::byte>(&data[pos + 4], V2_HEADER + 4 + body_len)) == v2_sum) {
+                            try {
+                                CDataStream bs(Span<const std::byte>(&data[pos + V2_FIXED], body_len), SER_DISK, CLIENT_VERSION);
+                                bs >> e.block_hash >> e.anchor_height >> e.anchor_hash >> e.time >> e.signers;
+                                good = bs.empty();
+                            } catch (const std::exception&) {
+                                good = false;
+                            }
+                        }
+                    }
+                    if (!good) {
+                        PosSigningDamage d;
+                        d.header_trusted = head_ok;
+                        d.offset = pos;
+                        if (head_ok) {
+                            d.kind = e.kind;
+                            d.height = e.height;
+                            d.parent = e.parent_hash;
+                            if (PosSigningKindHasRound(e.kind)) d.round = round;
+                            d.last = pos + V2_FIXED + (size_t)body_len + 4 == data.size();
+                        } else {
+                            d.last = true;
+                            for (size_t at = pos + 1; at + 4 <= data.size(); ++at) {
+                                if (any_frame(magic_at(at))) {
+                                    d.last = false;
+                                    break;
+                                }
+                            }
+                        }
+                        const bool last = d.last;
+                        ReportDamaged(std::move(d));
+                        // Today's behaviour, as for a legacy entry (below).
+                        if (!last) {
+                            error = strprintf("the signing record %s is damaged at byte %u. Once every height this member signed is "
+                                              "certified and buried, move the file aside to start without it", where, (unsigned)pos);
+                            return false;
+                        }
+                        damaged = true;
+                        damaged_bytes = left;
+                        break;
+                    }
+                    if (!chain_seen) {
+                        error = strprintf("the signing record %s names no chain. Move it aside if it is not this chain's; if it "
+                                          "is, start without it only once every height this member signed is certified and buried", where);
+                        return false;
+                    }
+                    e.round = PosSigningKindHasRound(e.kind) ? round : 0;
+                    if (PosSigningKindHasRound(e.kind)) NoteRound(e.height, e.parent_hash, e.round);
+                    Stored st;
+                    st.entry = std::move(e);
+                    st.bytes = V2_FIXED + (size_t)body_len + 4;
+                    st.from_disk = true;
+                    g_file_bytes += st.bytes;
+                    g_entries.push_back(std::move(st));
+                    pos += V2_FIXED + (size_t)body_len + 4;
+                    continue;
                 }
                 if (left >= 8) std::memcpy(&len, &data[pos + 4], 4);
                 // Cut short: fewer bytes than any whole entry, or a frame whose length
@@ -1729,12 +2182,17 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     } else {
                         last = true;
                         for (size_t at = pos + 1; at + 4 <= data.size(); ++at) {
-                            if (magic_at(at) == FRAME_MAGIC) {
+                            if (any_frame(magic_at(at))) {
                                 last = false;
                                 break;
                             }
                         }
                     }
+                    // A legacy frame has no header checksum: nothing in it can be trusted.
+                    PosSigningDamage d;
+                    d.offset = pos;
+                    d.last = last;
+                    ReportDamaged(std::move(d));
                     if (!last) {
                         error = strprintf("the signing record %s is damaged at byte %u. Once every height this member signed is "
                                           "certified and buried, move the file aside to start without it", where, (unsigned)pos);
@@ -2453,6 +2911,7 @@ bool AppendEntryLocked(const PosSigningEntry& entry, bool& abort) EXCLUSIVE_LOCK
     g_file_bytes += s.bytes;
     g_entries.push_back(std::move(s));
     HoldEntry(entry, /*from_disk=*/false);
+    if (PosSigningKindHasRound(entry.kind)) NoteRound(entry.height, entry.parent_hash, entry.round);
     const int64_t us = SteadyUs() - t0;
     ++g_stats.appends;
     g_stats.last_append_us = us;
@@ -2956,7 +3415,8 @@ PosSignRecordResult PosSigningGate::Record()
     return result;
 }
 
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t steady_ms)
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t steady_ms,
+                                               bool escape_frees)
 {
     const int64_t now_ms = EffectiveSteadyMs(steady_ms);
     PosAnchorJudge judge;
@@ -3006,7 +3466,10 @@ std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except
             // Replaced, but the block to sign could stand on its history: it
             // binds that block as any held block does, and says so.
             if (v.anchor == PosAnchorStanding::GONE) h.state = "anchor gone, binds a block on its history";
-            if (EscapeHolds(h, v) && v.anchor == PosAnchorStanding::STANDS) continue;
+            // The share-lock's timed release (a query and a silent round) frees
+            // today's arm; the round arm is keyed on the parent chain alone
+            // (§12), so for it the escape frees nothing.
+            if (escape_frees && EscapeHolds(h, v) && v.anchor == PosAnchorStanding::STANDS) continue;
             if (h.escaped && !EscapeHolds(h, v)) {
                 h.escaped = false;
                 h.grace_start_ms = 0;
@@ -3291,6 +3754,8 @@ void PosSigningRecordResetForTesting()
     g_failed = false;
     g_stats = PosSigningRecordStats{};
     g_steady_clock = nullptr;
+    g_damage.clear();
+    g_high_round.clear();
     g_cert_enqueued_seq = 0;
     g_cert_committed_seq = 0;
     g_cert_io_attempts = 0;
@@ -3382,4 +3847,13 @@ void PosSigningSetBeforeRecordHookForTesting(std::function<void(const PosSigning
 {
     LOCK(g_mutex);
     g_before_record_hook = std::move(hook);
+}
+
+std::optional<PosBoundBlock> PosSigningRoundArmBound(int parent_height, const uint256& parent, uint32_t anchor_height,
+                                                     const uint256& anchor_hash, int64_t steady_ms)
+{
+    // Judged by the parent's anchor, which every block built on it extends.
+    const PosSigningEntry probe = PosSigningRoundEntryFor(PosSignKind::PRECOMMIT, parent_height + 1, parent, 0, parent,
+                                                          anchor_height, anchor_hash, CPubKey());
+    return PosSigningBoundAt(parent_height, parent, probe, steady_ms, /*escape_frees=*/false);
 }

@@ -5,6 +5,7 @@
 #include <pos_signing_record.h>
 
 #include <pos.h>
+#include <pos_producer.h>
 
 #include <chain.h>
 #include <fs.h>
@@ -319,6 +320,7 @@ BOOST_AUTO_TEST_CASE(a_record_of_another_chain_or_a_newer_format_stops_the_start
     BOOST_CHECK(!PosSigningRecordLoad(Hash32(0xdd), error));
     BOOST_CHECK(error.find("belongs to another chain") != std::string::npos);
     // A later format's mark on the last entry: refused, not dropped as torn.
+    // ("SGR2" is the round-bound entries' frame, which this version reads.)
     BOOST_REQUIRE(Reload(error));
     const long entry_at = (long)(fs::file_size(RecordFile()) - PosSigningRecordGetStats().live_bytes);
     FILE* f = fsbridge::fopen(RecordFile(), "r+b");
@@ -326,7 +328,7 @@ BOOST_AUTO_TEST_CASE(a_record_of_another_chain_or_a_newer_format_stops_the_start
     BOOST_REQUIRE_EQUAL(fseek(f, entry_at + 3, SEEK_SET), 0);
     BOOST_REQUIRE_EQUAL(fgetc(f), '1');
     BOOST_REQUIRE_EQUAL(fseek(f, entry_at + 3, SEEK_SET), 0);
-    fputc('2', f);
+    fputc('3', f);
     fclose(f);
     BOOST_CHECK(!Reload(error));
     BOOST_CHECK(error.find("newer version") != std::string::npos);
@@ -4026,6 +4028,276 @@ BOOST_AUTO_TEST_CASE(flush_pending_hold_wakes_within_100ms_slice_on_shutdown_wit
     fs::remove(RecordFile());
     fs::remove(CertsFile());
     fs::remove(hold_path);
+}
+
+namespace {
+//! A round-bound entry for block `tag` at (height, parent `parent_tag`), anchored at `anchor_tag`.
+PosSigningEntry RoundVote(PosSignKind kind, int height, unsigned char parent_tag, unsigned char tag, unsigned char anchor_tag,
+                          uint32_t anchor_height, uint32_t round = 0)
+{
+    return PosSigningRoundEntryFor(kind, height, Hash32(parent_tag), round, Hash32(tag), anchor_height, Hash32(anchor_tag), CPubKey());
+}
+} // namespace
+
+// §12 across parents at one height: a precommit, and an escape signature, hold
+// their height as today's share does, for a vote on another parent: a query
+// and one silent round free it. On the vote's own parent the lock decides
+// (§7), so the check does not hold it there. A prevote binds nothing and only
+// a certified block refuses it.
+BOOST_AUTO_TEST_CASE(round_precommits_hold_their_height_across_parents)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 60, 0x51, 0x61, 0xa1, 500, 1)));
+    // Another parent at 60: a precommit and an escape signature wait one round.
+    const PosSigningEntry y = RoundVote(PosSignKind::PRECOMMIT, 60, 0x52, 0x62, 0xa1, 500, 0);
+    PosSignCheck c = PosSigningCheckNow(y, 10000);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x61));
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::ESCAPE_SIG, 60, 0x52, 0x62, 0xa1, 500), 10000 + round - 1).ok);
+    BOOST_CHECK(PosSigningCheckNow(y, 10000 + round).ok);
+    // The same parent: the lock's business, not the share-lock's.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 60, 0x51, 0x61, 0xa1, 500, 1)));
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 60, 0x51, 0x63, 0xa1, 500, 2), 10000).ok);
+    // A prevote on another parent: free.
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 60, 0x52, 0x62, 0xa1, 500, 0), 10000).ok);
+    // An escape signature binds like a precommit.
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 61, 0x61, 0x71, 0xa2, 503)));
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 61, 0x64, 0x72, 0xa2, 503, 0), 20000).ok);
+    // A certified block at 62 binds the height for good, on its own parent too,
+    // for a prevote as for a precommit.
+    Certify(0x81, 62, 0xa2, 503, PosCertRoute::CONNECTED, Hash32(0x71));
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 62, 0x71, 0x82, 0xa2, 503, 3), 30000).ok);
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 62, 0x71, 0x82, 0xa2, 503, 3), 30000 + 10 * round).ok);
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 62, 0x71, 0x81, 0xa2, 503, 3), 30000).ok); // the certified block itself
+}
+
+// §12, the second arm: what a member precommitted, escape-signed or (below
+// the round height) shared at H binds it at H + 1 on a parent that is a rival
+// of that block (PosSigningBoundAt), until it escapes; a block whose anchor
+// Bitcoin replaced binds nothing for a parent that cannot share its history.
+BOOST_AUTO_TEST_CASE(round_votes_bind_the_second_arm)
+{
+    AnchoredChain anchored;
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 70, 0x51, 0x61, 0xa1, 500, 2)));
+    // At 71 on parent P (0x62, a rival of 0x61 at 70): bound by 0x61.
+    const PosSigningEntry on_p = RoundVote(PosSignKind::PRECOMMIT, 71, 0x62, 0x62, 0xa1, 500);
+    std::optional<PosBoundBlock> b = PosSigningBoundAt(70, Hash32(0x62), on_p, 10000);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x61));
+    // On the signed block itself as parent: nothing binds.
+    BOOST_CHECK(!PosSigningBoundAt(70, Hash32(0x61), RoundVote(PosSignKind::PRECOMMIT, 71, 0x61, 0x61, 0xa1, 500), 10000));
+    // A prevote binds no arm.
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PREVOTE, 72, 0x51, 0x65, 0xa1, 500, 0)));
+    BOOST_CHECK(!PosSigningBoundAt(72, Hash32(0x66), RoundVote(PosSignKind::PRECOMMIT, 73, 0x66, 0x66, 0xa1, 500), 10000));
+    // Bitcoin replaces 0x61's anchor, and P's anchor is on another branch: free.
+    g_verdicts[Hash32(0xa1)] = PosAnchorStanding::GONE;
+    PosSigningParentMoved(499);
+    g_ancestors[{Hash32(0xa3), 500}] = Hash32(0xa9);
+    BOOST_CHECK(!PosSigningBoundAt(70, Hash32(0x62), RoundVote(PosSignKind::PRECOMMIT, 71, 0x62, 0x62, 0xa3, 501), 20000));
+    // A legacy share at the height below the round height binds the arm there.
+    Fresh();
+    g_verdicts.clear();
+    BOOST_CHECK(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 79, 0x91, 0xa4, 510)));
+    b = PosSigningBoundAt(79, Hash32(0x92), RoundVote(PosSignKind::PRECOMMIT, 80, 0x92, 0x92, 0xa4, 510), 30000);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x91));
+}
+
+// KR188 H2 / RV136 M1, §8: an escape signature on W binds as today's share:
+// no prevote, precommit or escape signature at its height, on its own parent
+// as on another, until W's certificate was asked for and one round passed
+// with none. KR188 H3: a precommit on X releases an escape signature on its
+// own parent only the same way (query, one silent round), not by round
+// arithmetic alone.
+BOOST_AUTO_TEST_CASE(round_escape_signature_binds_as_a_share)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 90, 0x51, 0x61, 0xa1, 500)));
+    // The condition withdrawn, rounds resume at (90, 0x51): Y is not voted at once.
+    PosSignCheck c = PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 90, 0x51, 0x62, 0xa1, 500, 6), 10000);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x61));
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 90, 0x51, 0x62, 0xa1, 500, 6), 10000).ok);
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 90, 0x52, 0x63, 0xa1, 500, 0), 10000).ok); // another parent
+    // One silent round after the query: free.
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 90, 0x51, 0x62, 0xa1, 500, 6), 10000 + round - 1).ok);
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 90, 0x51, 0x62, 0xa1, 500, 6), 10000 + round).ok);
+    // H3: a precommit on X at (91, 0x61), then an escape signature on Y there:
+    // only after the query and one silent round.
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 91, 0x61, 0x71, 0xa2, 503, 2)));
+    c = PosSigningCheckNow(RoundVote(PosSignKind::ESCAPE_SIG, 91, 0x61, 0x72, 0xa2, 503), 20000);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x71));
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::ESCAPE_SIG, 91, 0x61, 0x72, 0xa2, 503), 20000 + round).ok);
+    // A precommit on its own parent stays the lock's business.
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 91, 0x61, 0x73, 0xa2, 503, 4), 30000).ok);
+}
+
+// KR188 H1 (the lead's ruling): the share-lock's timed release at H frees the
+// same-height check, never the round arm at H + 1, whose releases are keyed on
+// the parent chain (§12). Today's arm (escape_frees) keeps its behaviour.
+BOOST_AUTO_TEST_CASE(round_arm_is_not_freed_by_the_timed_release)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 100, 0x51, 0x61, 0xa1, 500, 1)));
+    // At 100 on another parent: refused, a query, then free after a silent round.
+    const PosSigningEntry rival = RoundVote(PosSignKind::PRECOMMIT, 100, 0x52, 0x62, 0xa1, 500, 0);
+    BOOST_CHECK(!PosSigningCheckNow(rival, 10000).ok);
+    BOOST_CHECK(PosSigningCheckNow(rival, 10000 + round).ok);
+    BOOST_CHECK_EQUAL(StateOf(Hash32(0x61)), "escaped");
+    // At 101 on P (0x62, a rival of 0x61): the round arm still binds.
+    const PosSigningEntry on_p = RoundVote(PosSignKind::PRECOMMIT, 101, 0x62, 0x62, 0xa1, 500);
+    const std::optional<PosBoundBlock> b = PosSigningBoundAt(100, Hash32(0x62), on_p, 10000 + 2 * round, /*escape_frees=*/false);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x61));
+    // Today's arm is freed by that escape.
+    BOOST_CHECK(!PosSigningBoundAt(100, Hash32(0x62), on_p, 10000 + 2 * round));
+}
+
+// The lead's ruling on §8's first bullet: an escape signature on W whose
+// Bitcoin anchor was replaced releases after its query and one silent round,
+// even for a block that could share W's Bitcoin history; a precommit (or a
+// share) on such a block keeps R1's hold with no timer.
+BOOST_AUTO_TEST_CASE(round_escape_released_after_its_anchor_is_replaced)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 110, 0x51, 0x61, 0xa1, 500)));
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 111, 0x52, 0x71, 0xa1, 500, 2)));
+    // Bitcoin replaces A (500); the blocks to sign are anchored at 499, below
+    // it on its own ancestry, so they can share A's history.
+    g_verdicts[Hash32(0xa1)] = PosAnchorStanding::GONE;
+    PosSigningParentMoved(498);
+    g_ancestors[{Hash32(0xa1), 499}] = Hash32(0xa0);
+    const PosSigningEntry y = RoundVote(PosSignKind::PREVOTE, 110, 0x51, 0x62, 0xa0, 499, 3);
+    PosSignCheck c = PosSigningCheckNow(y, 10000);
+    BOOST_CHECK(!c.ok);
+    BOOST_CHECK(c.bound == Hash32(0x61));
+    BOOST_CHECK(!PosSigningCheckNow(y, 10000 + round - 1).ok);
+    BOOST_CHECK(PosSigningCheckNow(y, 10000 + round).ok); // the escape signer resumes
+    BOOST_CHECK(PosSigningCheckNow(y, 10000 + 3 * round).ok);
+    // The precommit signer is still held, however long, for a block on A's history.
+    const PosSigningEntry z = RoundVote(PosSignKind::PRECOMMIT, 111, 0x53, 0x72, 0xa0, 499, 3);
+    BOOST_CHECK(!PosSigningCheckNow(z, 10000).ok);
+    BOOST_CHECK(!PosSigningCheckNow(z, 10000 + 10 * round).ok);
+}
+
+// RV138 M1: the timed release after a replaced anchor is for an escape
+// signature alone. On W itself, an escape signature beside this member's own
+// precommit on W, or beside a certificate it holds for W, keeps R1's hold.
+BOOST_AUTO_TEST_CASE(round_escape_release_excludes_own_precommit_and_certificate)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 120, 0x51, 0x61, 0xa1, 500, 2)));
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 120, 0x51, 0x61, 0xa1, 500)));
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::ESCAPE_SIG, 121, 0x52, 0x71, 0xa1, 500)));
+    Certify(0x71, 121, 0xa1, 500, PosCertRoute::CONNECTED, Hash32(0x52));
+    g_verdicts[Hash32(0xa1)] = PosAnchorStanding::GONE;
+    PosSigningParentMoved(498);
+    g_ancestors[{Hash32(0xa1), 499}] = Hash32(0xa0);
+    for (const int64_t later : {round, 10 * round}) {
+        BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 120, 0x51, 0x62, 0xa0, 499, 3), 10000).ok);
+        BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 120, 0x51, 0x62, 0xa0, 499, 3), 10000 + later).ok);
+        BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 121, 0x52, 0x72, 0xa0, 499, 3), 10000 + later).ok);
+    }
+}
+
+// RV138 M2: the round arm's own lookup (the producer's RoundArmHolds calls
+// exactly this) after a timed release at H still finds the signed block.
+BOOST_AUTO_TEST_CASE(round_arm_lookup_after_a_timed_release)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 130, 0x51, 0x61, 0xa1, 500, 1)));
+    const PosSigningEntry rival = RoundVote(PosSignKind::PRECOMMIT, 130, 0x52, 0x62, 0xa1, 500, 0);
+    BOOST_CHECK(!PosSigningCheckNow(rival, 10000).ok);
+    BOOST_CHECK(PosSigningCheckNow(rival, 10000 + round).ok); // released at H
+    const std::optional<PosBoundBlock> b = PosSigningRoundArmBound(130, Hash32(0x62), 500, Hash32(0xa1), 10000 + 2 * round);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x61));
+}
+
+// RV141 M1: the producer's arm (PosRoundArmRival, which RoundArmHolds calls)
+// after a timed release at H still holds the member on the parent P.
+BOOST_AUTO_TEST_CASE(round_arm_rival_after_a_timed_release)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const int64_t round = PosSigningRoundMs();
+    BOOST_CHECK(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 130, 0x51, 0x61, 0xa1, 500, 1)));
+    const PosSigningEntry rival = RoundVote(PosSignKind::PRECOMMIT, 130, 0x52, 0x62, 0xa1, 500, 0);
+    BOOST_CHECK(!PosSigningCheckNow(rival, 10000).ok);
+    BOOST_CHECK(PosSigningCheckNow(rival, 10000 + round).ok); // released at H
+    const uint256 p_hash = Hash32(0x62);
+    CBlockIndex p;
+    p.phashBlock = &p_hash;
+    p.nHeight = 130;
+    p.m_anchor_height = 500;
+    p.m_anchor_hash = Hash32(0xa1);
+    const auto no = [] { return false; };
+    const std::optional<PosBoundBlock> b = PosRoundArmRival(&p, 10000 + 2 * round, round, true, no, no);
+    BOOST_REQUIRE(b);
+    BOOST_CHECK(b->hash == Hash32(0x61));
+    // Its releases: P final here, or P carrying the escaping-stall evidence.
+    BOOST_CHECK(!PosRoundArmRival(&p, 10000 + 2 * round, round, true, [] { return true; }, no));
+    BOOST_CHECK(!PosRoundArmRival(&p, 10000 + 2 * round, round, true, no, [] { return true; }));
+}
+
+// RV141 L1: a recorded vote that was never sent carries a withheld mark, which
+// survives a restart, binds nothing of its own and leaves the vote binding.
+BOOST_AUTO_TEST_CASE(round_withheld_mark)
+{
+    AnchoredChain anchored;
+    Fresh();
+    const PosSigningEntry esc = RoundVote(PosSignKind::ESCAPE_SIG, 140, 0x51, 0x61, 0xa1, 500);
+    const PosSigningEntry pre = RoundVote(PosSignKind::PREVOTE, 140, 0x51, 0x63, 0xa1, 500, 2);
+    BOOST_CHECK(PosSigningRecordAppend(esc));
+    BOOST_CHECK(PosSigningRecordAppend(pre));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::ESCAPE_SIG, CPubKey(), 140, Hash32(0x51), 0, Hash32(0x61)));
+    BOOST_CHECK(PosSigningRecordWithheld(esc));
+    BOOST_CHECK(!PosSigningRecordWithheld(PosSigningRoundEntryFor(PosSignKind::STORED_PROPOSAL, 140, Hash32(0x51), 0, Hash32(0x64), 500,
+                                                                   Hash32(0xa1), CPubKey())));
+    BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::ESCAPE_SIG, CPubKey(), 140, Hash32(0x51), 0, Hash32(0x61)));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::PREVOTE, CPubKey(), 140, Hash32(0x51), 2, Hash32(0x63)));
+    std::string error;
+    BOOST_REQUIRE(Reload(error));
+    BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::ESCAPE_SIG, CPubKey(), 140, Hash32(0x51), 0, Hash32(0x61)));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::PREVOTE, CPubKey(), 140, Hash32(0x51), 2, Hash32(0x63)));
+    // The escape signature, withheld, still binds its height as if sent: a
+    // prevote on another block at 140 is refused.
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PREVOTE, 140, 0x51, 0x65, 0xa1, 500, 3), 10000).ok);
+    // The record lists the mark beside its vote.
+    size_t marks = 0;
+    for (const PosSigningEntry& e : PosSigningRecordEntries()) marks += e.kind == ((uint8_t)PosSignKind::ESCAPE_SIG | POS_SIGN_WITHHELD);
+    BOOST_CHECK_EQUAL(marks, 1u);
+}
+
+// RV145 L2: the producer's record parts (PosRoundGateParts): the gate's check
+// and append, and a recorded vote not sent gets the gate's withheld mark.
+BOOST_AUTO_TEST_CASE(round_gate_parts_mark_a_withheld_vote)
+{
+    AnchoredChain anchored;
+    Fresh();
+    PosSigningGate gate(RoundVote(PosSignKind::PRECOMMIT, 150, 0x51, 0x61, 0xa1, 500, 1), 10000);
+    PosRoundOwnVoteParts parts = PosRoundGateParts(gate, 150, 1, PosVoteKind::PRECOMMIT);
+    BOOST_CHECK(parts.allowed());
+    BOOST_CHECK(parts.record());
+    BOOST_CHECK(PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 150, Hash32(0x51), 1));
+    BOOST_CHECK(!PosSigningRoundWithheld((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 150, Hash32(0x51), 1, Hash32(0x61)));
+    parts.withhold();
+    BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 150, Hash32(0x51), 1, Hash32(0x61)));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

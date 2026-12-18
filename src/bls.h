@@ -24,6 +24,7 @@
 
 #include <span.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -89,5 +90,34 @@ std::shared_ptr<const BlsDecodedPubKey> BlsDecodePubKey(Span<const unsigned char
 bool BlsFastAggregateVerifyDecoded(const std::vector<const BlsDecodedPubKey*>& pks,
                                    Span<const unsigned char> msg32,
                                    Span<const unsigned char> aggsig);
+
+/** SEQUENTIA: the signature domains of the round-bound committee (a
+ *  certificate is a quorum of precommits of one round). Each kind of committee
+ *  vote is signed under its own domain separation tag, so a signature of one
+ *  kind never verifies as another kind or as a legacy share (which keeps the
+ *  IETF POP tag that BlsSign uses). The digests a vote signs are tagged as well
+ *  (pos.h PosPrevoteDigest and its siblings); the tags here are defence in
+ *  depth on top of them. */
+enum class BlsDomain : uint8_t {
+    PREVOTE,    //!< SEQ_PREVOTE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+    PRECOMMIT,  //!< SEQ_PRECOMMIT_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+    VALVE,      //!< SEQ_VALVE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+};
+
+/** The domain separation tag of `domain`. */
+const char* BlsDomainTag(BlsDomain domain);
+
+/** BlsSign under `domain`'s tag instead of the legacy share's. */
+std::optional<std::vector<unsigned char>> BlsSignIn(BlsDomain domain, Span<const unsigned char> sk,
+                                                    Span<const unsigned char> msg32);
+
+/** BlsVerify under `domain`'s tag. */
+bool BlsVerifyIn(BlsDomain domain, Span<const unsigned char> pk, Span<const unsigned char> msg32,
+                 Span<const unsigned char> sig);
+
+/** BlsFastAggregateVerify under `domain`'s tag: holds iff every listed key
+ *  signed exactly `msg32` in that domain. */
+bool BlsFastAggregateVerifyIn(BlsDomain domain, const std::vector<std::vector<unsigned char>>& pks,
+                              Span<const unsigned char> msg32, Span<const unsigned char> aggsig);
 
 #endif // BITCOIN_BLS_H

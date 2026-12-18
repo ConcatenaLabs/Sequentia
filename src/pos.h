@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <atomic>
 #include <optional>
@@ -263,7 +264,6 @@ struct RawElectionInputs {
     std::map<CPubKey, std::vector<unsigned char>> bls_keys;
     bool has_local_overrides{false};
 };
-
 class StakeRegistry
 {
 private:
@@ -398,6 +398,7 @@ private:
 public:
     static StakeRegistry& GetCanonicalInstance()
     {
+        if (t_scratch) return *t_scratch;
         static StakeRegistry instance;
         return instance;
     }
@@ -407,7 +408,6 @@ public:
         if (t_scratch) return *t_scratch;
         return GetCanonicalInstance();
     }
-
     //! While set, GetInstance() on this thread answers with this copy, so the
     //! ordinary validation code can judge a block off the active chain against
     //! the stake state its own parent leaves (PosVerifyRivalBranches).
@@ -1309,12 +1309,197 @@ std::optional<PosBlsBitfieldCert> ParsePosBlsBitfieldSolution(const CScript& sol
 int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
                                  const StakeRegistry& registry, std::string& reason);
 
+/** The round-bound counterpart of PosVerifyBitfieldCertificate, for a block at
+ *  or above the round-certificate height: decodes the certificate, derives the
+ *  committee and its quorum from the registry at `pindexPrev`'s stake state,
+ *  and applies PosCheckRoundCertificate with the anchor-height half of valve
+ *  eligibility (the caller checks the parent-chain time half for the escape
+ *  form). Sets `form` when the certificate decodes. Returns the seat total, or
+ *  -1 with `reason` set (bad-posround-malformed when it does not decode). */
+enum class PosRoundCertForm : uint8_t;
+struct PosRoundCommitteeRecord;
+int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
+                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form = nullptr,
+                              PosRoundCommitteeRecord* committee_out = nullptr);
+
 /** Test bit i (LSB-first) of a signer bitfield. */
 bool PosBitfieldTest(const std::vector<unsigned char>& bitfield, size_t i);
 /** Set bit i (LSB-first) of a signer bitfield, growing it as needed. */
 void PosBitfieldSet(std::vector<unsigned char>& bitfield, size_t i);
 /** Count set bits in a signer bitfield. */
 int PosBitfieldPopcount(const std::vector<unsigned char>& bitfield);
+
+// --- Round-bound certificates (from the round-certificate height) ---
+//
+// A certificate is a quorum of PRECOMMITS OF ONE ROUND: a member prevotes a
+// block in a numbered round, precommits it only on a quorum of prevotes of that
+// round (a polka), and a block is certified by a quorum of one round's
+// precommits. Message delay alone then cannot certify two blocks at one height
+// and parent: that takes seats that sign twice in one round, or that leave a
+// block they precommitted with no polka of that round or a later one to justify
+// it (the lock, PosRoundLockAllows in pos_signing_record.h). Below the
+// activation height the bitfield certificate over the bare block hash
+// (PosBlsBitfieldCert) stays the rule, for ever: a block is judged by the rule
+// of its own height (PosRoundCertsActiveAt).
+//
+// What each committee message signs is SHA256 of a tag and its fields, in this
+// order, every integer little-endian at a fixed width and every hash in the
+// node's internal byte order (uint256 as stored); `genesis` is the chain's
+// genesis block hash, which binds every vote to one chain:
+//   prevote    "SEQ/PREVOTE/1"   || genesis || height(u32) || parent || round(u32) || block
+//   precommit  "SEQ/PRECOMMIT/1" || genesis || height(u32) || parent || round(u32) || block
+//   nominate   "SEQ/NOMINATE/1"  || genesis || height(u32) || parent || round(u32) || block || vr(i32, -1 = none)
+//   valve      "SEQ/VALVE/1"     || genesis || block
+// A vote also carries its signer's member index (its place in the committee's
+// member list, as in the certificate's bitfield); the index is not signed, and
+// one key signs once for all the seats it holds. Each vote kind is signed under
+// its own BLS domain as well (bls.h BlsDomain).
+uint256 PosPrevoteDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block);
+uint256 PosPrecommitDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block);
+uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round,
+                          const uint256& block, int32_t vr);
+uint256 PosValveDigest(const uint256& genesis, const uint256& block);
+
+/** The round-certificate height, mirrored from Consensus::Params by
+ *  chainparams.cpp (this module cannot see chainparams), and the genesis hash it
+ *  was written for (null: bound to none). POS_ROUND_CERTS_NEVER: not scheduled. */
+static constexpr int POS_ROUND_CERTS_NEVER = std::numeric_limits<int>::max();
+extern int g_pos_round_certs_height;
+extern uint256 g_pos_round_certs_genesis;
+
+/** Whether a block at `height` of the chain whose genesis hash is `genesis` is
+ *  certified by the round-bound forms (PosRoundCert) rather than the bitfield
+ *  certificate. Never while the height is POS_ROUND_CERTS_NEVER. A height
+ *  bound to another chain's genesis does not apply here, and the chain has the
+ *  rule from its first block, as every fresh chain should. Otherwise from the
+ *  height on; every height below keeps the bitfield certificate for good, so a
+ *  reorganization that returns below it validates by the old rule. */
+bool PosRoundCertsActiveAt(const uint256& genesis, int height);
+/** Where the round-bound forms are the rule, for the producer, the round
+ *  engine, its message handlers and its RPC: a public BLS committee with a cap
+ *  above one seat, at a scheduled height. With a cap of one there is no
+ *  committee: a block's challenge is the single signer's, its certificate the
+ *  leader's signature at every height (CheckProof), so nothing is scheduled. */
+bool PosRoundCertsApply(const uint256& genesis, int height);
+/** Whether the test-only round signer (signposroundcert, which bypasses a
+ *  member's lock) may run on the chain named `network`: never on test,
+ *  sequentia or main. */
+bool PosRoundTestSignerAllowed(const std::string& network);
+
+/** The two certificate forms from the round-certificate height. */
+enum class PosRoundCertForm : uint8_t {
+    QUORUM, //!< Q seats' precommits of one round: certified for fork choice and finality
+    ESCAPE, //!< escape signatures on a valve-eligible block: uncertified, as a below-quorum block
+};
+
+/** The escape form's marker: the one-byte push "V" where the quorum form has its round. */
+static constexpr unsigned char POS_ESCAPE_CERT_MARKER = 0x56;
+
+/** A decoded round-bound certificate, carried in the block's proof solution:
+ *      quorum: <leader_sig> <round(4, uint32 LE)> <agg_sig(96)> <bitfield> <seat total>
+ *      escape: <leader_sig> <0x56>                <agg_sig(96)> <bitfield> <seat total>
+ *  exactly five minimal pushes and nothing after them. The bitfield is the
+ *  bitfield certificate's (bit i: committee member i signed, LSB-first), and a
+ *  member's bit counts every seat it holds. */
+struct PosRoundCert {
+    PosRoundCertForm form{PosRoundCertForm::QUORUM};
+    std::vector<unsigned char> leader_sig; //!< the leader's ECDSA signature over the block hash
+    uint32_t round{0};                     //!< the precommits' round (quorum form only)
+    std::vector<unsigned char> agg_sig;    //!< 96-byte BLS aggregate of the signers' precommits or escape signatures
+    std::vector<unsigned char> bitfield;
+    int seats{0};                          //!< the seats the signers hold together
+};
+
+/** The empty signer bitfield of a committee of `members`: exactly
+ *  ceil(members / 8) zero bytes, the only length the certificate rule accepts.
+ *  An encoder sets signer bits in it; PosBitfieldSet alone grows a bitfield only
+ *  to its highest set bit, which is too short whenever no member of the last
+ *  byte signs. */
+std::vector<unsigned char> PosRoundBitfield(size_t members);
+
+/** Encode a round-bound certificate for a committee of `members` into a block
+ *  proof solution, its bitfield first brought to ceil(members / 8) bytes. */
+CScript BuildPosRoundCertSolution(const PosRoundCert& cert, size_t members);
+
+/** Encode a round-bound certificate exactly as given, bitfield and all (for
+ *  tests of the grammar and of refused encodings). */
+CScript EncodePosRoundCertSolution(const PosRoundCert& cert);
+
+/** Decode a round-bound certificate solution, or nullopt unless it is exactly
+ *  one of the two forms: five pushes, each minimal (CheckMinimalPush), the
+ *  second a four-byte round or the one byte POS_ESCAPE_CERT_MARKER, a 96-byte
+ *  aggregate, a non-empty bitfield within the committee cap, and a seat total
+ *  from 1 to the committee cap as a minimal script number. */
+std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution);
+
+/** The committee a round-bound certificate is checked against: each member's
+ *  registered BLS key (empty when it has none) and its seats, in bitfield order. */
+struct PosRoundCommittee {
+    std::vector<std::vector<unsigned char>> bls;
+    std::vector<int> seats;
+};
+
+/** What a round-bound certificate's signers must have signed, and what it must
+ *  carry, as the caller derives it from the block and its parent. */
+struct PosRoundCertContext {
+    uint256 genesis;
+    uint32_t height{0};
+    uint256 parent;
+    uint256 block;
+    int quorum{0};            //!< Q of the parent's stake state, in seats
+    bool valve_eligible{false}; //!< the block may escape a stall (the caller has checked both Bitcoin conditions)
+};
+
+/** The committee a parent's state leaves its children: what a certificate for
+ *  a child of that parent is checked against when the parent is not the tip
+ *  (validation.cpp PosRecordRoundCommittee). */
+struct PosRoundCommitteeRecord {
+    int height{0};
+    uint256 parent;
+    int quorum{0};
+    std::vector<std::vector<unsigned char>> bls;
+    std::vector<int> seats;
+    SERIALIZE_METHODS(PosRoundCommitteeRecord, obj) { READWRITE(obj.height, obj.parent, obj.quorum, obj.bls, obj.seats); }
+};
+
+/** The committee a parent's state leaves its children at a round-certificate
+ *  height, recorded by the parent's hash the first time a child is checked
+ *  against that state (connect, or the accept-time check of a tip child), and
+ *  saved with the block index's flush in posroundcommittees.dat. Every
+ *  certificate for a child of that parent, held or not, is judged by it when
+ *  the parent is not the tip. An entry goes once its children's height is
+ *  final here and the active chain's block at that height is not held with the
+ *  escape form, and always 1,440 heights below the newest. About 13 KB an entry
+ *  at 250 members: a few entries usually, about 19 MB at the 1,440 bound.
+ *  Defined in validation.cpp. */
+void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record);
+std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent);
+/** Prune (`escape_held_at(h)`: the active block at h is held with the escape
+ *  form) and save, if anything changed. Called with the block index's flush;
+ *  false when the file could not be written (the entries stay to be written
+ *  again, and the flush fails with it). */
+[[nodiscard]] bool PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at);
+size_t PosRoundCommitteesCount();
+void PosRoundCommitteesResetForTesting();
+/** A quorum certificate offered for a block held with the escape form, checked
+ *  against the committee that block was connected with. Returns the seat
+ *  total, or -1 with `reason` set. Defined in validation.cpp. */
+int PosVerifyAdoptedRoundCertificate(const CBlockHeader& header, const PosRoundCommitteeRecord& record, std::string& reason);
+
+/** The certificate rule from the round-certificate height, for a decoded
+ *  certificate against its committee. One encoding only: the leader signature
+ *  is strict DER with a low S, and the bitfield is exactly ceil(members / 8)
+ *  bytes. The bitfield names members (no bit
+ *  beyond the committee, no member without a registered key, no BLS key named
+ *  twice); the stated seat total equals the seats they hold. The quorum form:
+ *  that total is at least the quorum, and the aggregate verifies over the
+ *  precommit digest of the certificate's round and this block. The escape
+ *  form: the block is valve-eligible, at least one seat signs, and the
+ *  aggregate verifies over the valve digest. Returns the seat total, or -1
+ *  with `reason` set to a bad-posround-* string. Defined in validation.cpp,
+ *  beside PosVerifyBitfieldCertificate, so tools linking pos.o need no blst. */
+int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& committee,
+                             const PosRoundCertContext& ctx, std::string& reason);
 
 // --- On-chain stake registration (locked staking outputs) ---
 

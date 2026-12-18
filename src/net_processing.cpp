@@ -20,6 +20,7 @@
 #include <netmessagemaker.h>
 #include <pos_cert_service.h>
 #include <pos_producer.h>
+#include <pos_round_engine.h>
 #include <pos_signing_record.h>
 #include <node/blockstorage.h>
 #include <node/miner.h>
@@ -666,6 +667,8 @@ private:
     bool BlockRequestAllowed(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool AlreadyHaveBlock(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv);
+    /** SEQUENTIA: what a round vote's verdict costs or earns its sender. */
+    void PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict);
 
     /**
      * Validation logic for compact filters request handling.
@@ -1332,6 +1335,15 @@ void PeerManagerImpl::ReattemptInitialBroadcast(CScheduler& scheduler)
     scheduler.scheduleFromNow([&] { ReattemptInitialBroadcast(scheduler); }, delta);
 }
 
+namespace {
+//! Connections with no address key (local, onion, non-routable) that relayed a
+//! valid committee message: known for that connection's life, until a bad
+//! signature on it.
+Mutex g_pos_known_connections_mutex;
+PosConnectionStanding g_pos_known_connections GUARDED_BY(g_pos_known_connections_mutex);
+
+} // namespace
+
 void PeerManagerImpl::FinalizeNode(const CNode& node)
 {
     NodeId nodeid = node.GetId();
@@ -1403,6 +1415,12 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         // call Connected() for feeler connections since they don't have
         // fSuccessfullyConnected set.
         m_addrman.Connected(node.addr);
+    }
+    // SEQUENTIA: the round engine's state for the peer ends with it.
+    if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->RoundEngine().ForgetPeer(nodeid);
+    {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.Forget(nodeid);
     }
     LogPrint(BCLog::NET, "Cleared nodestate for peer=%d\n", nodeid);
 }
@@ -2198,10 +2216,20 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
     if (!(pindex->nStatus & BLOCK_HAVE_DATA)) {
         return;
     }
+    // SEQUENTIA: from the round-certificate height a block is served with the
+    // certificate its index entry holds, which may be newer than the stored
+    // body's or a cached copy's (node::PosServedCertificate): read it through
+    // ReadBlockFromDisk then, never raw from the file or from a stale cache.
+    const std::optional<CScript> pos_served = node::PosServedCertificate(pindex, m_chainparams.GetConsensus());
+    const auto pos_stale = [&](const CScript& solution) { return pos_served && solution != *pos_served; };
+    if (pos_served) {
+        LogPrint(BCLog::NET, "serving block %s with its adopted quorum certificate to peer=%d\n",
+                 pindex->GetBlockHash().ToString(), pfrom.GetId());
+    }
     std::shared_ptr<const CBlock> pblock;
-    if (a_recent_block && a_recent_block->GetHash() == pindex->GetBlockHash()) {
+    if (a_recent_block && a_recent_block->GetHash() == pindex->GetBlockHash() && !pos_stale(a_recent_block->proof.solution)) {
         pblock = a_recent_block;
-    } else if (inv.IsMsgWitnessBlk()) {
+    } else if (inv.IsMsgWitnessBlk() && !pos_served) {
         // Fast-path: in this case it is possible to serve the block directly from disk,
         // as the network format matches the format on disk
         std::vector<uint8_t> block_data;
@@ -2255,7 +2283,8 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
             bool fPeerWantsWitness = State(pfrom.GetId())->fWantsCmpctWitness;
             int nSendFlags = fPeerWantsWitness ? 0 : SERIALIZE_TRANSACTION_NO_WITNESS;
             if (CanDirectFetch() && pindex->nHeight >= m_chainman.ActiveChain().Height() - MAX_CMPCTBLOCK_DEPTH) {
-                if ((fPeerWantsWitness || !fWitnessesPresentInARecentCompactBlock) && a_recent_compact_block && a_recent_compact_block->header.GetHash() == pindex->GetBlockHash()) {
+                if ((fPeerWantsWitness || !fWitnessesPresentInARecentCompactBlock) && a_recent_compact_block && a_recent_compact_block->header.GetHash() == pindex->GetBlockHash() &&
+                    !pos_stale(a_recent_compact_block->header.proof.solution)) {
                     m_connman.PushMessage(&pfrom, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, *a_recent_compact_block));
                 } else {
                     CBlockHeaderAndShortTxIDs cmpctblock(*pblock, fPeerWantsWitness);
@@ -2958,6 +2987,130 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
             }
             m_chainman.PosNotePeerBlockDelivered(node.GetId(), pindex, /*was_requested=*/force_processing, /*stored_by_peer=*/new_block);
         }
+    }
+}
+
+namespace {
+//! SEQUENTIA: addresses that relayed a valid committee message (a round vote)
+//! in the last 24 hours, by a steady clock, at most PosCommitteeAddressBook::CAP
+//! of them. A bad round signature from any other peer, unless the operator
+//! connected it by hand, disconnects it at once (pos_round.h).
+Mutex g_pos_committee_addrs_mutex;
+PosCommitteeAddressBook g_pos_committee_addrs GUARDED_BY(g_pos_committee_addrs_mutex);
+
+int64_t PosSteadySeconds()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+//! The address a peer is known, shared and demoted by, across its
+//! connections: its IPv4 address, or its IPv6 /64 (one machine holds a whole
+//! /64). None for a local or non-routable address (every inbound onion peer
+//! arrives as 127.0.0.1): such a peer is keyed by its connection alone, with
+//! no address share, no demotion and no standing by address. Peers behind one
+//! NAT still share a key; that is a limit, not a fix.
+std::optional<std::string> PosAddressOf(const CNode& node) { return PosRoundAddressKey(node.addr); }
+
+bool PosKnownCommitteeAddress(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) {
+        if (node.IsManualConn()) return true;
+        LOCK(g_pos_known_connections_mutex);
+        return g_pos_known_connections.Known(node.GetId());
+    }
+    LOCK(g_pos_committee_addrs_mutex);
+    return PosCommitteeAddressBook::KnownPeer(node.IsManualConn(), g_pos_committee_addrs, *addr, PosSteadySeconds());
+}
+
+void PosNoteCommitteeAddress(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.Note(node.GetId());
+        return;
+    }
+    LOCK(g_pos_committee_addrs_mutex);
+    g_pos_committee_addrs.Note(*addr, PosSteadySeconds());
+}
+
+//! A bad signature from a known address: known no more, for 24 hours.
+void PosDemoteCommitteeAddress(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.Demote(node.GetId());
+        return;
+    }
+    LOCK(g_pos_committee_addrs_mutex);
+    g_pos_committee_addrs.Demote(*addr, PosSteadySeconds());
+}
+
+//! The key a peer's address counts its failed verifications under, across
+//! its connections; -1 (the connection's own) when it has no address.
+int64_t PosAddressKey(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) return -1;
+    return (int64_t)(std::hash<std::string>{}(*addr) & 0x7fffffffffffffffULL);
+}
+
+//! posround and getposmsgs carry at most POS_ROUND_MAX_HASHES hashes: the count
+//! is read, and refused, before anything is allocated for them.
+enum class PosHashesRead { OK, MALFORMED, OVERSIZED };
+PosHashesRead PosReadHashes(CDataStream& vRecv, std::vector<uint256>& out)
+{
+    try {
+        const uint64_t n = ReadCompactSize(vRecv, false);
+        if (n > POS_ROUND_MAX_HASHES) return PosHashesRead::OVERSIZED;
+        out.resize(n);
+        for (uint256& h : out) vRecv >> h;
+    } catch (const std::ios_base::failure&) {
+        return PosHashesRead::MALFORMED;
+    }
+    return vRecv.empty() ? PosHashesRead::OK : PosHashesRead::MALFORMED;
+}
+
+//! A round message decoded whole: a short one, or one with bytes left over,
+//! is malformed.
+template <typename T>
+bool PosDecodeWhole(CDataStream& vRecv, T& out)
+{
+    try {
+        vRecv >> out;
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+    return vRecv.empty();
+}
+} // namespace
+
+void PeerManagerImpl::PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict)
+{
+    switch (verdict) {
+    case PosRoundBook::Verdict::FILED:
+    case PosRoundBook::Verdict::EVIDENCE:
+        PosNoteCommitteeAddress(node);
+        break;
+    case PosRoundBook::Verdict::PENALIZE:
+        Misbehaving(node.GetId(), 10, "invalid round vote");
+        break;
+    case PosRoundBook::Verdict::BAD_SIGNATURE:
+        // A known address that sends a bad signature loses its standing (a
+        // manual connection keeps it: its operator vouches for it).
+        if (!node.IsManualConn()) PosDemoteCommitteeAddress(node);
+        Misbehaving(node.GetId(), 10, "round vote with a bad signature");
+        break;
+    case PosRoundBook::Verdict::DISCONNECT:
+        LogPrint(BCLog::NET, "round vote with a bad signature from peer=%d, disconnecting\n", node.GetId());
+        node.fDisconnect = true;
+        break;
+    case PosRoundBook::Verdict::DROP:
+    case PosRoundBook::Verdict::DUPLICATE:
+    case PosRoundBook::Verdict::QUEUED:
+        break;
     }
 }
 
@@ -4760,6 +4913,113 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
+    // SEQUENTIA, from the round-certificate height: the round engine's votes and
+    // their catch-up (pos_round.h, pos_round_engine.h). The producer judges them;
+    // a node without one neither keeps nor relays them.
+    if (msg_type == NetMsgType::POSPREVOTE || msg_type == NetMsgType::POSPRECOMMIT || msg_type == NetMsgType::POSVALVESIG) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosVote vote;
+        vote.kind = msg_type == NetMsgType::POSPREVOTE ? PosVoteKind::PREVOTE
+                  : msg_type == NetMsgType::POSPRECOMMIT ? PosVoteKind::PRECOMMIT
+                                                         : PosVoteKind::VALVE;
+        if (!PosDecodeWhole(vRecv, vote)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed round vote");
+            return;
+        }
+        const PosRoundBook::Verdict verdict = prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom));
+        // A vote counts without the body; to vote for the block a member needs
+        // it, so the engine names the voter a source of a block it files, and
+        // the body is fetched through the proposal fetch book.
+        PosApplyRoundVerdict(pfrom, verdict);
+        return;
+    }
+
+    if (msg_type == NetMsgType::POSNOMINATE) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosNomination nom;
+        if (!PosDecodeWhole(vRecv, nom)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed round nomination");
+            return;
+        }
+        const PosRoundBook::Verdict verdict = prod->RoundEngine().OnNomination(nom, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom));
+        // The nominated block's body, if this node lacks it, is fetched through
+        // the proposal fetch book, its sender named a source by the engine.
+        PosApplyRoundVerdict(pfrom, verdict);
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETPOSROUND) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosRoundQuery query;
+        if (!PosDecodeWhole(vRecv, query)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed getposround");
+            return;
+        }
+        if (const std::optional<PosRoundInventory> inv = prod->RoundEngine().AnswerQuery(query, pfrom.GetId())) {
+            m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSROUND, *inv));
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::POSROUND) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosRoundInventory inv;
+        PosHashesRead read = PosHashesRead::MALFORMED;
+        try {
+            vRecv >> inv.query;
+            read = PosReadHashes(vRecv, inv.hashes);
+        } catch (const std::ios_base::failure&) {
+        }
+        if (read == PosHashesRead::OVERSIZED) {
+            Misbehaving(pfrom.GetId(), 20, "oversized posround");
+            return;
+        }
+        if (read == PosHashesRead::MALFORMED) {
+            Misbehaving(pfrom.GetId(), 10, "malformed posround");
+            return;
+        }
+        // Counted only as the answer to this node's own query (the engine
+        // fetches what it lacks); anything else is ignored.
+        (void)prod->RoundEngine().OnInventory(inv, pfrom.GetId());
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETPOSMSGS) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        std::vector<uint256> hashes;
+        const PosHashesRead read = PosReadHashes(vRecv, hashes);
+        if (read == PosHashesRead::OVERSIZED) {
+            Misbehaving(pfrom.GetId(), 20, "oversized getposmsgs");
+            return;
+        }
+        if (read == PosHashesRead::MALFORMED) {
+            Misbehaving(pfrom.GetId(), 10, "malformed getposmsgs");
+            return;
+        }
+        for (const PosVote& vote : prod->RoundEngine().Serve(hashes, pfrom.GetId())) {
+            const char* type = vote.kind == PosVoteKind::PREVOTE ? NetMsgType::POSPREVOTE
+                             : vote.kind == PosVoteKind::PRECOMMIT ? NetMsgType::POSPRECOMMIT
+                                                                   : NetMsgType::POSVALVESIG;
+            m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(type, vote));
+        }
+        return;
+    }
+
     if (msg_type == NetMsgType::GETPOSCERT) {
         // Unified GETPOSCERT serving for both producers and non-producers from
         // PosCertificateService::m_verified_certs with block-index fallback.
@@ -5305,6 +5565,14 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     if (!pto->fSuccessfullyConnected || pto->fDisconnect)
         return true;
 
+    // SEQUENTIA: the round engine's periodic work (at most once per its tick),
+    // and the verdicts of this peer's votes that waited for verification.
+    if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) {
+        prod->RoundEngine().Tick();
+        for (const PosRoundBook::Verdict v : prod->RoundEngine().TakeOutcomes(pto->GetId())) PosApplyRoundVerdict(*pto, v);
+        if (pto->fDisconnect) return true;
+    }
+
     // If we get here, the outgoing message serialization version is set and can't change.
     const CNetMsgMaker msgMaker(pto->GetCommonVersion());
 
@@ -5367,6 +5635,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         // since moved (anchor.h, NoteAnchorDeferredBlock). Ask the peer for the
         // headers past our best one, so the block is taken now rather than at
         // the next announcement. A block still unverifiable is left aside again.
+        // An escape block deferred for its stamp (A.38) matured: ask again.
+        if (PosEscapeDeferredMatured(GetTime<std::chrono::seconds>().count())) ++g_anchor_refetch_epoch;
         const uint64_t anchor_refetch = g_anchor_refetch_epoch.load();
         if (peer->m_anchor_refetch_seen != anchor_refetch) {
             peer->m_anchor_refetch_seen = anchor_refetch;
@@ -5454,9 +5724,17 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     int nSendFlags = state.fWantsCmpctWitness ? 0 : SERIALIZE_TRANSACTION_NO_WITNESS;
 
                     bool fGotBlockFromCache = false;
+                    // SEQUENTIA: a block whose quorum certificate was adopted
+                    // after it was cached is announced with that certificate,
+                    // read through ReadBlockFromDisk (node::PosServedCertificate),
+                    // never from a cache that holds its escape form.
+                    const std::optional<CScript> pos_served = node::PosServedCertificate(pBestIndex, consensusParams);
                     {
                         LOCK(cs_most_recent_block);
-                        if (most_recent_block_hash == pBestIndex->GetBlockHash()) {
+                        const bool pos_stale = pos_served && most_recent_block &&
+                            (most_recent_block->proof.solution != *pos_served ||
+                             (most_recent_compact_block && most_recent_compact_block->header.proof.solution != *pos_served));
+                        if (most_recent_block_hash == pBestIndex->GetBlockHash() && !pos_stale) {
                             if (state.fWantsCmpctWitness || !fWitnessesPresentInMostRecentCompactBlock)
                                 m_connman.PushMessage(pto, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, *most_recent_compact_block));
                             else {

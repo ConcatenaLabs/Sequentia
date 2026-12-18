@@ -23,6 +23,8 @@ static const char* const FAULT_SWITCHES[] = {
     "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck", "-posgossipstaleonce",
     "-posreconcilestepsperpoll", "-posreconcilereleasedelayms",
     "-btcpayearlynocheck", "-btcpayearlynoholdcheck",
+    "-posroundtestlateprevotems", "-posroundtestsplitnomination", "-posroundtestfutureflood",
+    "-posroundtestrelabel",
 };
 
 BOOST_AUTO_TEST_CASE(fault_switches_are_refused_on_the_named_networks)

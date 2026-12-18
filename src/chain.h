@@ -166,6 +166,13 @@ enum BlockStatus : uint32_t {
     //! Pure bookkeeping, outside every validity and failure mask.
     BLOCK_POS_CERT_DECIDED   =  1024,
     BLOCK_POS_CERTIFIED      =  2048,
+
+    //! SEQUENTIA PoS, node-local, from the round-certificate height only: a
+    //! quorum certificate was adopted for this block after it connected with
+    //! the escape form, so its stored body still holds the escape form and the
+    //! index's proof is the one it is served by (node::PosServedCertificate).
+    //! Pure bookkeeping, outside every validity and failure mask.
+    BLOCK_POS_ADOPTED        =  4096,
 };
 
 /** The block chain is a tree shaped structure starting with the

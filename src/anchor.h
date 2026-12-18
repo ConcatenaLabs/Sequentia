@@ -230,6 +230,19 @@ void SetMainchainMoveListener(std::function<void(int unchanged_height)> listener
  *  at most every few seconds; -1 while it is unreachable or still syncing. For
  *  ranking committee proposals by anchor freshness, never a verdict. */
 int MainchainKnownHeight();
+/** The parent chain's tip as the anchor watcher last saw it (null before its
+ *  first poll): what a judgement made against Bitcoin's view is keyed by. */
+uint256 MainchainLastTip();
+/** SEQUENTIA: when the anchor watcher sent the poll its parent daemon last
+ *  answered (wall ms; 0: none since start-up). MainchainLastTip is that
+ *  answer's tip. An answer counts as a reading made after a moment only if its
+ *  query was sent after it: a poll in flight across an entry is no reading at
+ *  that entry, nor is a tip cached from before it. */
+struct MainchainAnswer {
+    int64_t asked_ms{0};   //!< when the answered poll was sent (0: none since start-up)
+    int64_t arrived_ms{0}; //!< when its answer was taken in
+};
+MainchainAnswer MainchainLastAnswer();
 
 /** A block whose anchor the daemon could not yet vouch for (NOT_FOUND, STALE or
  *  NO_CONNECTION) is rejected without being remembered, so that it can be taken

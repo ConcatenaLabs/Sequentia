@@ -164,6 +164,8 @@ constexpr size_t ANCHOR_OK_CACHE_MAX = 1u << 20;
 std::set<uint256> g_anchor_invalidated GUARDED_BY(g_anchor_mutex);
 //! Last seen parent chain tip.
 uint256 g_last_mainchain_tip GUARDED_BY(g_anchor_mutex);
+int64_t g_last_mainchain_answer_ms GUARDED_BY(g_anchor_mutex){0};
+int64_t g_last_mainchain_arrived_ms GUARDED_BY(g_anchor_mutex){0};
 //! Median-time-past of parent-chain blocks, keyed by block hash. A block's MTP
 //! is a pure function of the hash (its own and its ancestors' timestamps), so
 //! entries are immutable and the cache is never invalidated — only size-capped.
@@ -621,6 +623,18 @@ void LoadPosCheckpointState() EXCLUSIVE_LOCKS_REQUIRED(!g_anchor_mutex)
 }
 
 } // namespace
+
+uint256 MainchainLastTip()
+{
+    LOCK(g_anchor_mutex);
+    return g_last_mainchain_tip;
+}
+
+MainchainAnswer MainchainLastAnswer()
+{
+    LOCK(g_anchor_mutex);
+    return MainchainAnswer{g_last_mainchain_answer_ms, g_last_mainchain_arrived_ms};
+}
 
 int MainchainKnownHeight()
 {
@@ -1958,6 +1972,9 @@ void AnchorWatchTask(ChainstateManager& chainman)
     // make a block left aside meanwhile verifiable even with the tip unchanged.
     static bool s_daemon_was_unreachable{false};
     uint256 best;
+    // When this poll's query is sent: its answer is a reading made after that
+    // moment, never before it (§8's fresh answer, KR188 H6).
+    const int64_t asked_ms = GetTimeMillis();
     if (!GetMainchainBestBlockHash(best)) {
         s_daemon_was_unreachable = true;
         g_mainchain_failed_since_refetch = true;
@@ -2252,6 +2269,13 @@ void AnchorWatchTask(ChainstateManager& chainman)
         // The daemon moved, or answers again: the next check of its sync must
         // ask it rather than trust a snapshot saying it is behind or unreachable.
         WITH_LOCK(g_anchor_mutex, g_mainchain_sync_checked = 0);
+    }
+    // The daemon answered a query sent at asked_ms, and g_last_mainchain_tip is
+    // that answer's tip.
+    {
+        LOCK(g_anchor_mutex);
+        g_last_mainchain_answer_ms = asked_ms;
+        g_last_mainchain_arrived_ms = GetTimeMillis();
     }
     RefetchDeferredBlocks(best);
 

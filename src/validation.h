@@ -275,9 +275,10 @@ extern int64_t g_pos_finality_hold_ms;
 bool PosNoteCompetingCertificate(const uint256& hash, int height);
 
 /** The number of committee members (seats, under the public committee) a BLS
- *  certificate names, as the fork-choice keys measure it; 0 for any other
- *  form. */
-int PosCertificateMembers(const CBlockHeader& header);
+ *  certificate for a block at `height` names, as the fork-choice keys measure
+ *  it; 0 for any other form. From the round-certificate height, the seat total
+ *  of either round-bound form. */
+int PosCertificateMembers(const CBlockHeader& header, int height);
 
 /** Whether `header`'s certificate names more members than the one this node
  *  holds for the same block: true only for a block whose body is stored here,
@@ -305,6 +306,14 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
  *  parent chain daemon could not yet vouch for their anchor. net_processing
  *  sends every peer one getheaders per bump. */
 extern std::atomic<uint64_t> g_anchor_refetch_epoch;
+/** SEQUENTIA, from the round-certificate height (A.38): an escape-form block
+ *  stamped more than POS_PARENT_AHEAD_SLACK_SECONDS ahead of this node's clock
+ *  is `time-too-new`, soft. Its stamp is noted, one value (the earliest), only
+ *  once its escape certificate has verified; when the clock passes it minus
+ *  5 s, every peer is asked for headers again (g_anchor_refetch_epoch). */
+void PosNoteEscapeDeferred(int64_t stamp);
+/** Whether a noted escape block has matured by `now` (and the note cleared). */
+bool PosEscapeDeferredMatured(int64_t now);
 
 /** Immediate-finality state, for getposfinality. */
 struct PosFinalityInfo {
@@ -401,7 +410,6 @@ public:
 };
 int64_t PosCurrentP2PBlockSender();
 bool PosCurrentP2PBlockWasRequested();
-
 /** The one place a finality reconciliation release is set. In this cs_main
  *  hold it evaluates every condition again from current state: the finalized
  *  point is still `judged_final`, active and not failed; the patience has run;
