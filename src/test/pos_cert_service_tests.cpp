@@ -1410,6 +1410,7 @@ BOOST_AUTO_TEST_CASE(requested_block_intrusive_lru_and_exact_peer_attribution)
         reg.SetBls(s.pub, s.bls_pk);
     }
     svc.SeedStartupTip();
+    svc.SetBodyFetchHookForTesting([](const uint256&, NodeId) {});
 
     const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
     const uint256 seed = PosSeedForChild(tip);
@@ -1441,6 +1442,7 @@ BOOST_AUTO_TEST_CASE(requested_block_intrusive_lru_and_exact_peer_attribution)
     }
     // 1 (H) + 255 (others) == 256 <= MAX_REQUESTED_BLOCKS: H MUST still be live for Peer 701!
     BOOST_CHECK(svc.ConsumeRequestedBlock(h, 701));
+    svc.SetBodyFetchHookForTesting(nullptr);
     svc.ResetForTesting();
 }
 
@@ -5310,17 +5312,23 @@ BOOST_AUTO_TEST_CASE(request_body_unrelated_invalidation_and_producer_getcert_fa
         BOOST_CHECK(std::find(fetched_peers.begin(), fetched_peers.end(), 4301) != fetched_peers.end());
         BOOST_CHECK(std::find(fetched_peers.begin(), fetched_peers.end(), 4302) != fetched_peers.end());
 
-        // Control: invalidating target block hash itself still aborts subsequent peer fetches.
+        // Control: with an active PosProducer registered, peer 2 MUST NOT be pre-recorded before
+        // peer 1's fetch runs, and invalidating target block hash itself aborts subsequent peer fetches.
+        auto active_prod = std::make_shared<PosProducer>(*m_node.chainman, *m_node.mempool, Params(), nullptr, std::vector<CKey>{});
+        SetActivePosProducerForTesting(active_prod);
         svc.SetAutoWorkerDrainForTesting(false);
         const CBlockHeader cert_b2 = SignPublicBitfieldCert(
             genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 120,
             stakers[1], stakers, g_comm, 3);
         const uint256 bh2 = cert_b2.GetHash();
         std::vector<NodeId> aborted_peers;
+        bool peer2_pre_recorded = false;
         svc.SetBodyFetchHookForTesting([&](const uint256& req_hash, NodeId pid) {
             if (req_hash == bh2) {
                 aborted_peers.push_back(pid);
                 if (aborted_peers.size() == 1) {
+                    const NodeId other_pid = (pid == 4303) ? 4304 : 4303;
+                    peer2_pre_recorded = svc.ConsumeRequestedBlock(bh2, other_pid);
                     svc.NotifyBlockInvalidated(bh2);
                 }
             }
@@ -5330,10 +5338,36 @@ BOOST_AUTO_TEST_CASE(request_body_unrelated_invalidation_and_producer_getcert_fa
         svc.SetAutoWorkerDrainForTesting(true);
         svc.FlushForTesting();
         svc.SetBodyFetchHookForTesting(nullptr);
+        SetActivePosProducerForTesting(nullptr);
+        BOOST_CHECK(!peer2_pre_recorded);
         BOOST_CHECK_EQUAL(aborted_peers.size(), 1U);
         // Neither the invalidated first peer nor the unasked second peer may remain solicited.
         BOOST_CHECK(!svc.ConsumeRequestedBlock(bh2, 4303));
         BOOST_CHECK(!svc.ConsumeRequestedBlock(bh2, 4304));
+
+        // Parent invalidation mid-fetch MUST abort peer 2 AND clear peer 1's child solicitation entry.
+        svc.SetAutoWorkerDrainForTesting(false);
+        const CBlockHeader cert_b3 = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 150,
+            stakers[2], stakers, g_comm, 3);
+        const uint256 bh3 = cert_b3.GetHash();
+        std::vector<NodeId> parent_aborted_peers;
+        svc.SetBodyFetchHookForTesting([&](const uint256& req_hash, NodeId pid) {
+            if (req_hash == bh3) {
+                parent_aborted_peers.push_back(pid);
+                if (parent_aborted_peers.size() == 1) {
+                    svc.NotifyBlockInvalidated(genesis->GetBlockHash());
+                }
+            }
+        });
+        BOOST_REQUIRE(svc.SubmitCertificate(cert_b3, 4305) == PosCertOutcome::QueuedForVerification);
+        BOOST_REQUIRE(svc.SubmitCertificate(cert_b3, 4306) == PosCertOutcome::QueuedForVerification);
+        svc.SetAutoWorkerDrainForTesting(true);
+        svc.FlushForTesting();
+        svc.SetBodyFetchHookForTesting(nullptr);
+        BOOST_CHECK_EQUAL(parent_aborted_peers.size(), 1U);
+        BOOST_CHECK(!svc.ConsumeRequestedBlock(bh3, 4305));
+        BOOST_CHECK(!svc.ConsumeRequestedBlock(bh3, 4306));
     }
 
     // Part 2: When m_recent_certs lacks B while m_certified holds B, PosProducer::GetCertificate(B)

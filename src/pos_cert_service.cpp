@@ -1262,9 +1262,13 @@ void PosCertificateService::NotifyBlockInvalidated(const uint256& block_hash)
     LOCK(m_mutex);
     const uint64_t gen = ++m_invalidation_gen;
     RecordInvalidatedHashLocked(block_hash, gen);
-    if (const auto req_it = m_requested_blocks.find(block_hash); req_it != m_requested_blocks.end()) {
-        m_requested_blocks_lru.erase(req_it->second.lru_it);
-        m_requested_blocks.erase(req_it);
+    for (auto req_it = m_requested_blocks.begin(); req_it != m_requested_blocks.end();) {
+        if (req_it->first == block_hash || req_it->second.parent_hash == block_hash) {
+            m_requested_blocks_lru.erase(req_it->second.lru_it);
+            req_it = m_requested_blocks.erase(req_it);
+        } else {
+            ++req_it;
+        }
     }
 
     for (auto& [vh, ve] : m_verified_certs) {
@@ -1681,7 +1685,9 @@ bool PosCertificateService::HasAdmittedCert(const uint256& block_hash) const
     return false;
 }
 
-void PosCertificateService::RecordRequestedBlockLocked(const uint256& block_hash, const std::vector<NodeId>& targets)
+void PosCertificateService::RecordRequestedBlockLocked(const uint256& block_hash,
+                                                       const uint256& parent_hash,
+                                                       const std::vector<NodeId>& targets)
 {
     if (block_hash.IsNull()) return;
     std::vector<NodeId> valid_targets;
@@ -1694,6 +1700,9 @@ void PosCertificateService::RecordRequestedBlockLocked(const uint256& block_hash
     auto it = m_requested_blocks.find(block_hash);
     if (it != m_requested_blocks.end()) {
         m_requested_blocks_lru.splice(m_requested_blocks_lru.end(), m_requested_blocks_lru, it->second.lru_it);
+        if (it->second.parent_hash.IsNull() && !parent_hash.IsNull()) {
+            it->second.parent_hash = parent_hash;
+        }
         for (NodeId pid : valid_targets) {
             it->second.peers.insert(pid);
         }
@@ -1709,6 +1718,7 @@ void PosCertificateService::RecordRequestedBlockLocked(const uint256& block_hash
     m_requested_blocks_lru.push_back(block_hash);
     auto lru_it = std::prev(m_requested_blocks_lru.end());
     RequestedBlockEntry entry;
+    entry.parent_hash = parent_hash;
     entry.lru_it = lru_it;
     for (NodeId pid : valid_targets) {
         entry.peers.insert(pid);
@@ -5659,12 +5669,21 @@ void PosCertificateService::RequestBodyFromPeers(const uint256& block_hash,
                 IsInvalidatedLocked(block_hash, parent_hash)) {
                 return;
             }
-            RecordRequestedBlockLocked(block_hash, {pid});
+            if (fetch_hook || !connman) {
+                RecordRequestedBlockLocked(block_hash, parent_hash, {pid});
+            }
         }
         if (fetch_hook) fetch_hook(block_hash, pid);
         if (connman) {
             connman->ForNode(pid, [&](CNode* pnode) {
-                if (!still_valid_for_fetch()) return true;
+                {
+                    LOCK(m_mutex);
+                    if (!m_running || !m_startup_ready || m_startup_epoch != epoch ||
+                        IsInvalidatedLocked(block_hash, parent_hash)) {
+                        return true;
+                    }
+                    RecordRequestedBlockLocked(block_hash, parent_hash, {pid});
+                }
                 connman->PushMessage(
                     pnode,
                     CNetMsgMaker(pnode->GetCommonVersion()).Make(

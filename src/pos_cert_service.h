@@ -445,6 +445,7 @@ private:
     };
 
     struct RequestedBlockEntry {
+        uint256 parent_hash;
         std::set<NodeId> peers;
         std::list<uint256>::iterator lru_it;
     };
@@ -644,7 +645,7 @@ private:
     void EraseProvisionalCertLocked(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void PruneExpiredProvisionalLocked(int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void RecordProvisionalHeightPinLocked(int height, int64_t first_seen_ms) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
-    void RecordRequestedBlockLocked(const uint256& block_hash, const std::vector<NodeId>& targets)
+    void RecordRequestedBlockLocked(const uint256& block_hash, const uint256& parent_hash, const std::vector<NodeId>& targets)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void RecordInvalidatedHashLocked(const uint256& block_hash, uint64_t gen) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void EraseInvalidatedHashLocked(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);

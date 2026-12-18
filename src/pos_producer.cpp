@@ -278,6 +278,12 @@ std::shared_ptr<PosProducer> GetActivePosProducer()
     return g_active_producer;
 }
 
+void SetActivePosProducerForTesting(std::shared_ptr<PosProducer> producer)
+{
+    LOCK(g_active_producer_mutex);
+    g_active_producer = std::move(producer);
+}
+
 PosCompactProposal MakePosCompactProposal(const CBlock& block)
 {
     PosCompactProposal c;

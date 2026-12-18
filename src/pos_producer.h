@@ -649,5 +649,6 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
 /** The running producer (for net_processing to deliver gossip to), or nullptr.
  *  The caller holds a reference for as long as it uses the producer. */
 std::shared_ptr<PosProducer> GetActivePosProducer();
+void SetActivePosProducerForTesting(std::shared_ptr<PosProducer> producer);
 
 #endif // BITCOIN_POS_PRODUCER_H
