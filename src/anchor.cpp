@@ -1202,6 +1202,12 @@ static bool VerifyRawParentHeader(const UniValue& reply, const uint256& expected
     // `hashPrevBlock` from bytes [4..36] of that verified preimage.
     const std::vector<unsigned char> raw = ParseHex(hex);
     if (raw.size() < 78) return false;
+    // Unsigned Elements stand-in daemon (-con_signed_blocks=0 with block_height
+    // in header: 76-byte prefix + 4-byte nBits + 4-byte nNonce = 84 bytes).
+    if (raw.size() == 84 && Hash(raw) == expected_hash) {
+        prev_hash_out = uint256(raw.data() + 4, 32);
+        return true;
+    }
     try {
         const bool is_dyna = (raw[3] & 0x80) != 0;
         CDataStream ss(Span<const uint8_t>(raw.data() + 76, raw.size() - 76), SER_NETWORK, PROTOCOL_VERSION);
