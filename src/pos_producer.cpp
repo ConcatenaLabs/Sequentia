@@ -2017,7 +2017,7 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
         if (verified_quorum) {
             {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
-                RememberRecentCertLocked(final_hash, height, submitted_hdr, active_tip_height);
+                RecordCertifiedLocked(final_hash, height, submitted_hdr, active_tip_height);
             }
             PosCertificateService::GetInstance().NoteLocalCertificate(
                 submitted_hdr, height, actual_signers, active_tip_height);

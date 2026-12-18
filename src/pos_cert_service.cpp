@@ -535,6 +535,10 @@ void PosCertificateService::SeedStartupTip()
             LOCK(m_mutex);
             ++m_startup_epoch;
 
+            // 0. Clear pre-startup body-request allow-list so stale requests cannot match after restart.
+            m_requested_blocks_lru.clear();
+            m_requested_blocks.clear();
+
             // 1. Clear any pre-startup snapshots and raw ingress.
             m_active_snapshot_lru.clear();
             m_active_snapshots.clear();
@@ -1258,6 +1262,10 @@ void PosCertificateService::NotifyBlockInvalidated(const uint256& block_hash)
     LOCK(m_mutex);
     const uint64_t gen = ++m_invalidation_gen;
     RecordInvalidatedHashLocked(block_hash, gen);
+    if (const auto req_it = m_requested_blocks.find(block_hash); req_it != m_requested_blocks.end()) {
+        m_requested_blocks_lru.erase(req_it->second.lru_it);
+        m_requested_blocks.erase(req_it);
+    }
 
     for (auto& [vh, ve] : m_verified_certs) {
         if (vh == block_hash || ve.header.hashPrevBlock == block_hash) {
@@ -5624,16 +5632,7 @@ void PosCertificateService::RequestBodyFromPeers(const uint256& block_hash,
             if (!still_valid_for_fetch()) return;
             prod->NoteProposalSource(block_hash, parent_hash, pid);
         }
-        {
-            LOCK(m_mutex);
-            if (!m_running || !m_startup_ready || m_startup_epoch != epoch ||
-                IsInvalidatedLocked(block_hash, parent_hash)) {
-                return;
-            }
-            if (!targets.empty()) {
-                RecordRequestedBlockLocked(block_hash, targets);
-            }
-        }
+        if (!still_valid_for_fetch()) return;
         if (force_rearm) {
             prod->RearmProposalFetch(block_hash);
         } else {

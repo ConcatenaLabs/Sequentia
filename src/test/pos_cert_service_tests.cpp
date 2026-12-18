@@ -5229,7 +5229,29 @@ BOOST_AUTO_TEST_CASE(off_tip_submit_assembled_quorum_check)
         std::make_shared<CBlock>(fm_quorum_blk), /*height=*/2, /*round_index=*/0,
         /*members_n=*/3, /*signer_units=*/3, /*carries_quorum=*/true));
     BOOST_CHECK(producer.GetCertificate(fm_quorum_blk.GetHash()).has_value());
+    BOOST_CHECK(producer.HasCertifiedForTesting(fm_quorum_blk.GetHash()));
     BOOST_CHECK(svc.HasVerifiedCertForTesting(fm_quorum_blk.GetHash()));
+
+    // Submitting a fuller 4-of-4 cert for the SAME hash via SubmitAssembled MUST upgrade m_certified too
+    // so evicting m_recent_certs never regresses GetCertificate back to the stale 3-of-4 header.
+    CBlock fm_quorum_blk_4 = fm_quorum_blk;
+    sign_full_member_block(fm_quorum_blk_4, 4);
+    BOOST_REQUIRE_EQUAL(fm_quorum_blk_4.GetHash(), fm_quorum_blk.GetHash());
+    BOOST_REQUIRE(producer.SubmitAssembledForTesting(
+        std::make_shared<CBlock>(fm_quorum_blk_4), /*height=*/2, /*round_index=*/0,
+        /*members_n=*/4, /*signer_units=*/4, /*carries_quorum=*/true));
+    for (size_t i = 0; i < PosProducer::POS_MAX_CACHED_CERTS; ++i) {
+        const int h = 3 + (int)(i / 15);
+        const PosCommitteeSeats ch_comm = PosPublicCommitteeSeats(reg, seed_b2, h);
+        const CBlockHeader filler = SignPublicBitfieldCert(
+            b1_idx->GetBlockHash(), seed_b2, h, b1_idx->GetBlockTime() + 500 + (uint32_t)i,
+            stakers[i % 4], stakers, ch_comm, 3);
+        producer.RememberRecentCertForTesting(filler, h, /*active_tip_height=*/10);
+    }
+    BOOST_REQUIRE(!producer.HasRecentCertForTesting(fm_quorum_blk.GetHash()));
+    const auto upgraded_served = producer.GetCertificate(fm_quorum_blk.GetHash());
+    BOOST_REQUIRE(upgraded_served.has_value());
+    BOOST_CHECK(upgraded_served->proof.solution == fm_quorum_blk_4.proof.solution);
 
     g_con_bitcoin_anchor = false;
     g_pos_public_committee = true;
@@ -5309,6 +5331,9 @@ BOOST_AUTO_TEST_CASE(request_body_unrelated_invalidation_and_producer_getcert_fa
         svc.FlushForTesting();
         svc.SetBodyFetchHookForTesting(nullptr);
         BOOST_CHECK_EQUAL(aborted_peers.size(), 1U);
+        // Neither the invalidated first peer nor the unasked second peer may remain solicited.
+        BOOST_CHECK(!svc.ConsumeRequestedBlock(bh2, 4303));
+        BOOST_CHECK(!svc.ConsumeRequestedBlock(bh2, 4304));
     }
 
     // Part 2: When m_recent_certs lacks B while m_certified holds B, PosProducer::GetCertificate(B)
