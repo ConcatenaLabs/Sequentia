@@ -3399,9 +3399,16 @@ void BtcPayEarlyReadBitcoin(ChainstateManager& chainman)
 }
 
 void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const uint256& top,
-                                 bool extension, std::optional<int> keep_up_to)
+                                 const uint256& old_tip, bool extension)
 {
     if (count < 0 || top.IsNull()) return;
+    if (g_btcpay_early_size.load() > 0) {
+        // Claims are waiting: leave the authoritative snapshot refresh to
+        // BtcPayEarlyReadBitcoin on btcpayattach so we never overwrite or mask
+        // a reorg that happened between anchor-watcher polls.
+        g_btcpay_attach_wake = true;
+        return;
+    }
     uint32_t tip_anchor;
     {
         LOCK(cs_main);
@@ -3410,13 +3417,19 @@ void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const u
         tip_anchor = tip->m_anchor_height;
     }
     LOCK(g_btcpay_early_mutex);
+    if (!g_btcpay_early.empty()) {
+        g_btcpay_attach_wake = true;
+        return;
+    }
     if (count == g_btcpay_btc_snapshot_count && top == g_btcpay_btc_snapshot_tip &&
         tip_anchor == g_btcpay_btc_snapshot_floor) return;
-    if (extension && g_btcpay_btc_snapshot_count >= 0 && count >= g_btcpay_btc_snapshot_count) {
-        // Plain extension: entries at or below the previous tip remain canonical.
-    } else if (keep_up_to && *keep_up_to >= 0) {
-        g_btcpay_btc_snapshot.erase(g_btcpay_btc_snapshot.upper_bound((uint32_t)*keep_up_to), g_btcpay_btc_snapshot.end());
-    } else {
+    // Prior snapshot entries are provably canonical under `top` only when
+    // `top` extends the exact tip those entries were recorded for.
+    const bool extends_snapshot = extension && !old_tip.IsNull() &&
+                                  old_tip == g_btcpay_btc_snapshot_tip &&
+                                  g_btcpay_btc_snapshot_count >= 0 &&
+                                  count >= g_btcpay_btc_snapshot_count;
+    if (!extends_snapshot) {
         g_btcpay_btc_snapshot.clear();
     }
     const int from = std::max<int>((int)tip_anchor + 1, count - BTCPAY_EARLY_BTC_DEPTH + 1);
@@ -3440,7 +3453,6 @@ void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const u
     g_btcpay_btc_snapshot_tip = top;
     g_btcpay_btc_snapshot_floor = tip_anchor;
     g_btcpay_btc_snapshot_complete = complete;
-    if (g_btcpay_early_size.load() > 0) g_btcpay_attach_wake = true;
 }
 
 //! What admitting `ptx` (a claim whose proofs end at `target`, `verified` when

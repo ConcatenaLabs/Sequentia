@@ -2306,7 +2306,7 @@ void AnchorWatchTask(ChainstateManager& chainman)
             observed_tip_height = g_last_btc_tip_height;
         }
         if (observed_tip_height >= 0) {
-            BtcPayEarlyNoteMainchainTip(chainman, observed_tip_height, best, extension, keep_up_to);
+            BtcPayEarlyNoteMainchainTip(chainman, observed_tip_height, best, old_tip, extension);
         }
     }
     // 1) Reconsider blocks we invalidated earlier whose anchors are canonical

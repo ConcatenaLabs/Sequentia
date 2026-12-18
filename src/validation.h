@@ -633,9 +633,9 @@ std::vector<BtcPayEarlyCandidate> BtcPayEarlyCandidates(uint32_t anchor_height, 
 void BtcPayEarlyReadBitcoin(ChainstateManager& chainman) LOCKS_EXCLUDED(cs_main);
 /** Record a parent-chain tip observed by the anchor watcher without making
  *  extra daemon RPCs, keeping the early-set Bitcoin view current while the
- *  early set is empty. */
+ *  early set is empty (and waking the attach thread when claims are waiting). */
 void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const uint256& top,
-                                 bool extension, std::optional<int> keep_up_to) LOCKS_EXCLUDED(cs_main);
+                                 const uint256& old_tip, bool extension) LOCKS_EXCLUDED(cs_main);
 struct BtcPayEarlyInfo {
     uint256 txid, wtxid, target_hash;
     uint32_t target_height{0};
