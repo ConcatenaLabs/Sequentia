@@ -335,6 +335,10 @@ public:
     /** True if `block_hash` holds a verified or live provisional certificate. */
     bool HasAdmittedCert(const uint256& block_hash) const;
 
+    /** Leaf-lock-only query: true if `block_hash` holds a non-invalidated
+     *  verified quorum certificate in memory. Safe to call while holding cs_main. */
+    bool HasVerifiedCertificate(const uint256& block_hash) const;
+
     /** True if `PosCertificateService` requested `block_hash` from `peer_id`
      *  via GETDATA; consumes `peer_id`'s request for force-processing. */
     bool ConsumeRequestedBlock(const uint256& block_hash, NodeId peer_id);
@@ -356,6 +360,7 @@ public:
     void GetAuthoritativeTipForTesting(int& height_out, uint256& hash_out) const;
     void InjectActiveSnapshotForTesting(std::shared_ptr<const PosElectionSnapshot> snap);
     void InjectRivalSnapshotForTesting(std::shared_ptr<const PosElectionSnapshot> snap);
+    void InjectVerifiedCertForTesting(const CBlockHeader& header, int height, int signer_count);
     void EvictActiveSnapshotForTesting(const uint256& block_hash);
     void SetMisbehavingHookForTesting(std::function<void(NodeId, int, const std::string&)> hook);
     void SetRelayHookForTesting(std::function<void(const CBlockHeader&, const std::set<NodeId>&)> hook);

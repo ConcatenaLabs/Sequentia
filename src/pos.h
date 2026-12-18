@@ -501,6 +501,22 @@ public:
         LOCK(m_mutex);
         return m_bls.count(pubkey) > 0 || m_bls_utxo.count(pubkey) > 0;
     }
+    //! Return another staker whose active registered BLS key (config layer
+    //! preferred, else newest unspent registering output) equals `bls_pubkey`,
+    //! ignoring `except`, or an invalid CPubKey if none holds it.
+    CPubKey FindBlsKeyOwner(const std::vector<unsigned char>& bls_pubkey, const CPubKey& except = CPubKey()) const
+    {
+        if (bls_pubkey.empty()) return CPubKey();
+        LOCK(m_mutex);
+        for (const auto& [pk, key] : m_bls) {
+            if (pk != except && key == bls_pubkey) return pk;
+        }
+        for (const auto& [pk, by_height] : m_bls_utxo) {
+            if (pk == except || m_bls.count(pk) > 0 || by_height.empty()) continue;
+            if (by_height.rbegin()->second.first == bls_pubkey) return pk;
+        }
+        return CPubKey();
+    }
     //! Replace the UTXO-derived layers wholesale (startup rebuild): weights and
     //! the UTXO BLS registrations, both pure functions of the UTXO set.
     void SetUtxoStake(std::map<CPubKey, uint64_t>&& utxo,

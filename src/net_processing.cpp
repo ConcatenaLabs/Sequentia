@@ -1300,6 +1300,7 @@ void PeerManagerImpl::InitializeNode(const CNode *pnode)
     {
         LOCK(cs_main);
         mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(pnode->IsInboundConn()));
+        m_chainman.PosNotePeerOutbound(nodeid, !pnode->IsInboundConn());
         assert(m_txrequest.Count(nodeid) == 0);
     }
     {

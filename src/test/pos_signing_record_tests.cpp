@@ -234,9 +234,16 @@ PosSigningEntry Anchored(PosSignKind kind, int height, unsigned char tag, unsign
     return e;
 }
 
+struct PosSigningRecordTestingSetup : public BasicTestingSetup {
+    ~PosSigningRecordTestingSetup()
+    {
+        PosSigningRecordResetForTesting();
+    }
+};
+
 } // namespace
 
-BOOST_FIXTURE_TEST_SUITE(pos_signing_record_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(pos_signing_record_tests, PosSigningRecordTestingSetup)
 
 BOOST_AUTO_TEST_CASE(load_holds_every_signed_block_per_height)
 {

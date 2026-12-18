@@ -16,6 +16,7 @@
 #include <netmessagemaker.h>
 #include <node/miner.h>
 #include <pos.h>
+#include <pos_cert_service.h>
 #include <pow.h>
 #include <protocol.h>
 #include <script/script.h>
@@ -1332,6 +1333,81 @@ BOOST_AUTO_TEST_CASE(cap_full_rejects_unsolicited_cmpctblock_tip_plus_two)
     UnregisterValidationInterface(&peerman);
     peerman.FinalizeNode(peer_req);
     peerman.FinalizeNode(peer);
+}
+
+BOOST_AUTO_TEST_CASE(outbound_and_certified_reserve_headroom)
+{
+    struct CertResetGuard {
+        ~CertResetGuard() { PosCertificateService::GetInstance().ResetForTesting(); }
+    } cert_guard;
+
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1); // height 1
+    (void)ConnectActiveChain(3);                     // height 4
+
+    // Reserve 2 of 6 global rival slots for outbound peers and certified blocks.
+    // Inbound peers may use at most 6 - 2 = 4 unique rival blocks.
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/4, /*max_total=*/6, /*outbound_reserved=*/2));
+    WITH_LOCK(::cs_main, chainman.PosNotePeerOutbound(/*peer_id=*/10, /*is_outbound=*/true));
+
+    // Inbound peers 1 and 2 fill the 4-block inbound quota (2 blocks each).
+    (void)BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    (void)BuildAndStoreBranch(/*peer_id=*/2, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 4U);
+
+    // A third inbound peer sending an uncertified rival block must be refused
+    // so it cannot encroach on the reserved outbound/certified headroom.
+    const auto inbound_overflow = MakeBlock(fork_hash, /*valid=*/true);
+    (void)StoreFromPeer(/*peer_id=*/3, inbound_overflow, /*expect_stored=*/false);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 4U);
+
+    // An outbound peer uses the reserved headroom even while inbound quota is full.
+    const auto out_blk = MakeBlock(fork_hash, /*valid=*/true);
+    (void)StoreFromPeer(/*peer_id=*/10, out_blk, /*expect_stored=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 5U);
+
+    // An inbound peer delivering a block with a verified quorum certificate also
+    // uses the reserved headroom up to max_total.
+    const auto cert_blk = MakeBlock(fork_hash, /*valid=*/true);
+    PosCertificateService::GetInstance().InjectVerifiedCertForTesting(
+        cert_blk->GetBlockHeader(), /*height=*/2, /*signer_count=*/1);
+    BOOST_REQUIRE(PosCertificateService::GetInstance().HasVerifiedCertificate(cert_blk->GetHash()));
+    (void)StoreFromPeer(/*peer_id=*/4, cert_blk, /*expect_stored=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+
+    // Once max_total is completely full, even an outbound peer is capped.
+    const auto out_overflow = MakeBlock(fork_hash, /*valid=*/true);
+    (void)StoreFromPeer(/*peer_id=*/10, out_overflow, /*expect_stored=*/false);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 6U);
+}
+
+BOOST_AUTO_TEST_CASE(outbound_branch_walked_before_inbound)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 deep_fork = ConnectActiveChain(1);    // height 1
+    const uint256 shallow_fork = ConnectActiveChain(1); // height 2
+    const uint256 final_hash = ConnectActiveChain(1);   // height 3 (finalized point)
+
+    // Inbound peer 1 announces a shallower invalid fork (fork height 2 -> height 4).
+    (void)BuildAndStoreBranch(/*peer_id=*/1, shallow_fork, /*len=*/2, /*valid_blocks=*/false);
+
+    // Outbound peer 2 announces a deeper valid fork (fork height 1 -> height 4).
+    WITH_LOCK(::cs_main, chainman.PosNotePeerOutbound(/*peer_id=*/2, /*is_outbound=*/true));
+    const std::vector<CBlockIndex*> outbound_branch =
+        BuildAndStoreBranch(/*peer_id=*/2, deep_fork, /*len=*/3, /*valid_blocks=*/true);
+
+    InvalidCheckCounter counter;
+    RegisterValidationInterface(&counter);
+    const PosRivalVerdict verdict =
+        PosVerifyRivalBranches(chainman, /*final_height=*/3, final_hash, /*required_height=*/4, /*budget_ms=*/1000);
+    SyncWithValidationInterfaceQueue();
+    UnregisterValidationInterface(&counter);
+
+    // Outbound peer 2's branch must be walked first and produce valid evidence
+    // without touching inbound peer 1's shallower invalid branch.
+    BOOST_REQUIRE(verdict.certified != nullptr);
+    BOOST_CHECK_EQUAL(verdict.certified->GetBlockHash(), outbound_branch.back()->GetBlockHash());
+    BOOST_CHECK_EQUAL(counter.invalid_count, 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

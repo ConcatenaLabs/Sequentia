@@ -1128,16 +1128,22 @@ BOOST_AUTO_TEST_CASE(round_schedule_arithmetic)
     BOOST_CHECK_EQUAL(s.StepUs(1), 2950000);
     BOOST_CHECK_EQUAL(s.StepUs(2), 3687500);
     BOOST_CHECK_EQUAL(s.StepUs(9), 17583370); // 2.36 s · 1.25^9, floored to the microsecond
-    BOOST_CHECK_EQUAL(s.StepUs(10), 20000000); // the cap: 20 s
-    BOOST_CHECK_EQUAL(PosRoundSchedule::STEP_CAP_US, 20000000);
-    BOOST_CHECK_EQUAL(s.StepUs(1000), 20000000);
+    BOOST_CHECK_EQUAL(s.StepUs(10), 21979212);
+    BOOST_CHECK_EQUAL(s.StepUs(11), 27474015);
+    BOOST_CHECK_EQUAL(s.StepUs(12), 30000000); // the cap: 30 s
+    BOOST_CHECK_EQUAL(PosRoundSchedule::STEP_CAP_US, 30000000);
+    BOOST_CHECK_EQUAL(s.StepUs(1000), 30000000);
     BOOST_CHECK_EQUAL(s.LengthUs(0), 6750000 + 2 * 2360000); // 11.47 s
     BOOST_CHECK_EQUAL(s.LengthUs(1), 4 * 2950000);
     BOOST_CHECK_EQUAL(s.LengthUs(9), 70333480);
-    BOOST_CHECK_EQUAL(s.LengthUs(10), 80000000); // capped rounds: 80 s
-    // Round 9 ends 315.937392 s after E; round 12 starts 475.937392 s after E.
+    BOOST_CHECK_EQUAL(s.LengthUs(10), 87916848);
+    BOOST_CHECK_EQUAL(s.LengthUs(11), 109896060);
+    BOOST_CHECK_EQUAL(s.LengthUs(12), 120000000); // capped rounds: 120 s
+    // Round 9 ends 315.937392 s after E; round 12 starts 513.750300 s after E;
+    // round 13 starts 633.750300 s after E.
     BOOST_CHECK_EQUAL(s.StartUs(10), 315937392);
-    BOOST_CHECK_EQUAL(s.StartUs(12), 475937392);
+    BOOST_CHECK_EQUAL(s.StartUs(12), 513750300);
+    BOOST_CHECK_EQUAL(s.StartUs(13), 633750300);
     // Past the cap the start is arithmetic, and agrees with walking round by round.
     int64_t walk = 0;
     for (uint32_t r = 0; r < 40; ++r) {
@@ -1915,11 +1921,11 @@ BOOST_AUTO_TEST_CASE(round_escape_stop_from_entry)
     // member joins rounds 10 and 11, though the condition was seen in round 9.
     BOOST_CHECK(s.At(1000000 + 301470).round == 9u);
     BOOST_CHECK(stop(1001470, 1001470 + 300000, 9u) == O(12u));
-    // A restart in the middle of capped round 11 (from 395.937 s; its edge,
-    // the propose midpoint, 20 s in), the daemon answering at once.
-    BOOST_CHECK_EQUAL(s.NominateAtMs(11), 1000000 + 395937 + 20000);
-    BOOST_CHECK(stop(1000000 + 395938 + 9000, 1000000 + 395938 + 10000, 11u) == O(13u));
-    BOOST_CHECK(stop(1000000 + 395938 + 29000, 1000000 + 395938 + 30000, 11u) == O(14u));
+    // A restart in the middle of capped round 12 (from 513.750 s; its edge,
+    // the propose midpoint, 30 s in), the daemon answering at once.
+    BOOST_CHECK_EQUAL(s.NominateAtMs(12), 1000000 + 513750 + 30000);
+    BOOST_CHECK(stop(1000000 + 513751 + 9000, 1000000 + 513751 + 10000, 12u) == O(14u));
+    BOOST_CHECK(stop(1000000 + 513751 + 39000, 1000000 + 513751 + 40000, 12u) == O(15u));
 }
 
 // G2: every sender of a vote that names a block is a source of its body: a

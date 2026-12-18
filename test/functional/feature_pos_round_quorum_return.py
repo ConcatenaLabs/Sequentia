@@ -9,7 +9,7 @@ each (four seats, quorum three) on an anchored chain with the round-certificate
 height N. With all four up the chain certifies past N. Then all four stop, the
 parent chain moves three blocks and 1,800 s of median time (the Bitcoin
 condition), and the outage lasts long enough for the next height's rounds to
-reach the cap (80 s rounds). The members come back one by one, 20 s apart, over
+reach the cap (120 s rounds). The members come back one by one, 20 s apart, over
 60 s. Each enters the height with the condition already holding, so it votes in
 the first two rounds it joins before it would escape-sign. A quorum is back
 inside that span, and the height certifies in rounds rather than as an escape
@@ -29,7 +29,7 @@ N = 3
 COMMITTEE = 4
 PARENT_BLOCK_SECONDS = 600
 PARENT_WARMUP_BLOCKS = 12
-OUTAGE_SECONDS = 330
+OUTAGE_SECONDS = 530
 RETURN_GAP_SECONDS = 20
 
 
@@ -103,8 +103,8 @@ class PosRoundQuorumReturnTest(BitcoinTestFramework):
             self.stop_node(i)
         tip = self.nodes[1]
         self.advance_parent(3)
-        # The next height's origin is the tip's stamp; past 316 s its rounds run
-        # at the cap, 80 s each, the setting of a long halt.
+        # The next height's origin is the tip's stamp; past 514 s its rounds run
+        # at the cap, 120 s each, the setting of a long halt.
         time.sleep(OUTAGE_SECONDS)
         self.log.info("The members return 20 s apart, over 60 s")
         back = []
@@ -117,7 +117,7 @@ class PosRoundQuorumReturnTest(BitcoinTestFramework):
             back.append(i)
         stalled = self.nodes[1].getblockcount()
         h = stalled + 1
-        self.wait_until(lambda: all(self.nodes[i].getblockcount() >= h for i in members), timeout=600)
+        self.wait_until(lambda: all(self.nodes[i].getblockcount() >= h for i in members), timeout=900)
         w = self.witness(self.nodes[1], h)
         assert w[1] != "86", w  # not the escape form
         header = self.nodes[1].getblockheader(self.nodes[1].getblockhash(h))

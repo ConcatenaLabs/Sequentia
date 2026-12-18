@@ -1708,6 +1708,14 @@ bool PosCertificateService::HasAdmittedCert(const uint256& block_hash) const
     return false;
 }
 
+bool PosCertificateService::HasVerifiedCertificate(const uint256& block_hash) const
+{
+    LOCK(m_mutex);
+    const auto vit = m_verified_certs.find(block_hash);
+    return vit != m_verified_certs.end() &&
+           !IsInvalidatedLocked(block_hash, vit->second.header.hashPrevBlock);
+}
+
 void PosCertificateService::RecordRequestedBlockLocked(const uint256& block_hash,
                                                        const uint256& parent_hash,
                                                        const std::vector<NodeId>& targets)
@@ -6326,6 +6334,13 @@ void PosCertificateService::InjectRivalSnapshotForTesting(std::shared_ptr<const 
 {
     if (!snap) return;
     StoreRivalSnapshot(std::move(snap));
+}
+
+void PosCertificateService::InjectVerifiedCertForTesting(const CBlockHeader& header, int height, int signer_count)
+{
+    const uint256 cid = PosGossipContentId(header);
+    LOCK(m_mutex);
+    RecordVerifiedCertLocked(header, cid, height, signer_count, signer_count, height, {});
 }
 
 void PosCertificateService::EvictActiveSnapshotForTesting(const uint256& block_hash)

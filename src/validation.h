@@ -166,6 +166,7 @@ struct PosRecordState {
     std::set<CPubKey> created_delegations;
     std::set<std::pair<CPubKey, int64_t>> created_payouts;
     std::map<CPubKey, std::vector<unsigned char>> bls_keys;
+    std::map<std::vector<unsigned char>, CPubKey> bls_owners;
     std::set<CScript> spent_record_scripts;
     //! Records created so far in the block: ConnectBlock refuses a block that
     //! spends one of them, since its creation then matches a spend.
@@ -1376,9 +1377,11 @@ public:
         static constexpr int64_t PRODUCER_GOSSIP_SOURCE = -3;
         static constexpr size_t MAX_BLOCKS_PER_PEER = 16384;
         static constexpr size_t MAX_BLOCKS_TOTAL = 131072;
+        static constexpr size_t DEFAULT_OUTBOUND_RESERVED = MAX_BLOCKS_TOTAL / 4;
 
         size_t m_max_blocks_per_peer{MAX_BLOCKS_PER_PEER};
         size_t m_max_blocks_total{MAX_BLOCKS_TOTAL};
+        size_t m_outbound_reserved{DEFAULT_OUTBOUND_RESERVED};
 
         struct PeerBlockQueue {
             std::vector<CBlockIndex*> order;
@@ -1387,6 +1390,7 @@ public:
         };
 
         std::map<int64_t, CBlockIndex*> m_peer_tip;
+        std::set<int64_t> m_outbound_peers;
         std::map<const CBlockIndex*, int64_t> m_body_supplier;
         std::map<const CBlockIndex*, std::set<int64_t>> m_block_peers;
         std::map<int64_t, PeerBlockQueue> m_peer_blocks;
@@ -1396,6 +1400,7 @@ public:
         void Clear()
         {
             m_peer_tip.clear();
+            m_outbound_peers.clear();
             m_body_supplier.clear();
             m_block_peers.clear();
             m_peer_blocks.clear();
@@ -1425,10 +1430,20 @@ public:
         const std::vector<int64_t>& culpable_sources,
         const std::set<int64_t>& failed_in_pass,
         const std::set<const CBlockIndex*>& validated_in_pass) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    void PosSetRivalTrackingCapsForTesting(size_t max_per_peer, size_t max_total) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    void PosNotePeerOutbound(int64_t peer_id, bool is_outbound) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        if (peer_id < 0) return;
+        if (is_outbound) {
+            m_pos_rival_peers.m_outbound_peers.insert(peer_id);
+        } else {
+            m_pos_rival_peers.m_outbound_peers.erase(peer_id);
+        }
+    }
+    void PosSetRivalTrackingCapsForTesting(size_t max_per_peer, size_t max_total, size_t outbound_reserved = 0) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
         m_pos_rival_peers.m_max_blocks_per_peer = max_per_peer;
         m_pos_rival_peers.m_max_blocks_total = max_total;
+        m_pos_rival_peers.m_outbound_reserved = std::min(outbound_reserved, max_total);
     }
     size_t PosTrackedRivalBlocksForTesting() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return m_pos_rival_peers.m_block_peers.size(); }
     size_t PosPeerTrackedBlockCountForTesting(int64_t peer_id) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)

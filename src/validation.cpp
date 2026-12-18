@@ -5453,12 +5453,24 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
                 reason = "bad-stake-bls-conflict";
                 return false;
             }
-            // The pairing last, after every cheap reason to refuse. Every
-            // registration is verified, even one restating a known key:
-            // ConnectBlock verifies each one.
+            // The pairing after cheap per-staker checks. Every registration is
+            // verified, even one restating a known key: ConnectBlock verifies
+            // each one in this order before checking cross-staker uniqueness.
             if (!BlsVerifyPossession(full->bls_pubkey, full->bls_pop)) {
                 reason = "bad-stake-bls-pop";
                 return false;
+            }
+            if (params.PosStakeAuthActiveAt(height)) {
+                if (registry.FindBlsKeyOwner(full->bls_pubkey, full->pubkey).IsValid()) {
+                    reason = "bad-stake-bls-duplicate";
+                    return false;
+                }
+                auto owner_it = next.bls_owners.find(full->bls_pubkey);
+                if (owner_it != next.bls_owners.end() && owner_it->second != full->pubkey) {
+                    reason = "bad-stake-bls-duplicate";
+                    return false;
+                }
+                next.bls_owners[full->bls_pubkey] = full->pubkey;
             }
             next.bls_keys[full->pubkey] = full->bls_pubkey;
         }
@@ -5579,6 +5591,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
         const Consensus::Params& consensus = Params().GetConsensus();
         const bool auth_rule = consensus.PosStakeAuthActiveAt(pindexPrev->nHeight + 1);
         std::map<CPubKey, std::vector<unsigned char>> block_keys;
+        std::map<std::vector<unsigned char>, CPubKey> block_bls_owners;
         for (const CTransactionRef& tx : block.vtx) {
             std::optional<PosAuthMap> auths;
             bool auths_read{false};
@@ -5612,6 +5625,16 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                 auto seen = block_keys.find(full->pubkey);
                 if (seen != block_keys.end() && seen->second != full->bls_pubkey) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-conflict", "two staking outputs register different BLS keys for one staker");
+                }
+                if (auth_rule) {
+                    if (registry.FindBlsKeyOwner(full->bls_pubkey, full->pubkey).IsValid()) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-duplicate", "staking output BLS key is already registered to another staker");
+                    }
+                    auto owner_it = block_bls_owners.find(full->bls_pubkey);
+                    if (owner_it != block_bls_owners.end() && owner_it->second != full->pubkey) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-duplicate", "two stakers register the same BLS key in one block");
+                    }
+                    block_bls_owners[full->bls_pubkey] = full->pubkey;
                 }
                 block_keys[full->pubkey] = full->bls_pubkey;
             }
@@ -7656,10 +7679,16 @@ bool AddPeerRivalAttribution(ChainstateManager::PosRivalPeerTracker& tracker, in
         return false;
     };
 
+    const bool is_outbound = tracker.m_outbound_peers.count(peer_id) > 0;
+    const bool is_certified = PosCertificateService::GetInstance().HasVerifiedCertificate(pindex->GetBlockHash());
+    const size_t reserved = std::min(tracker.m_outbound_reserved, max_total);
+    const size_t effective_total = (is_outbound || is_certified) ? max_total : (max_total - reserved);
+
     const bool is_new_unique = tracker.m_block_peers.find(pindex) == tracker.m_block_peers.end();
-    if (is_new_unique && tracker.m_block_peers.size() >= max_total) {
+    if (is_new_unique && effective_total == 0) return false;
+    if (is_new_unique && tracker.m_block_peers.size() >= effective_total) {
         if (existing_pq == tracker.m_peer_blocks.end()) return false;
-        while (tracker.m_block_peers.size() >= max_total) {
+        while (tracker.m_block_peers.size() >= effective_total) {
             if (!evict_one_from(peer_id, existing_pq->second, /*require_unique=*/true)) {
                 if (existing_pq->second.set.empty()) tracker.m_peer_blocks.erase(existing_pq);
                 return false;
@@ -7824,6 +7853,7 @@ void ChainstateManager::PosForgetPeer(int64_t peer_id, const std::function<void(
 {
     AssertLockHeld(::cs_main);
     m_pos_rival_peers.m_peer_tip.erase(peer_id);
+    m_pos_rival_peers.m_outbound_peers.erase(peer_id);
     auto it = m_pos_rival_peers.m_peer_blocks.find(peer_id);
     if (it != m_pos_rival_peers.m_peer_blocks.end()) {
         for (CBlockIndex* q : it->second.set) {
@@ -8123,7 +8153,19 @@ class PosRivalVerifier
             }
         }
 
-        std::sort(m_queue.begin(), m_queue.end(), [](const Branch& a, const Branch& b) {
+        auto has_priority_source = [&](const Branch& br) {
+            for (int64_t src : br.announcers) {
+                if (src == ChainstateManager::PosRivalPeerTracker::LOCAL_SOURCE ||
+                    chainman.m_pos_rival_peers.m_outbound_peers.count(src) > 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::sort(m_queue.begin(), m_queue.end(), [&](const Branch& a, const Branch& b) {
+            const bool a_prio = has_priority_source(a);
+            const bool b_prio = has_priority_source(b);
+            if (a_prio != b_prio) return a_prio;
             if (a.fork->nHeight != b.fork->nHeight) return a.fork->nHeight > b.fork->nHeight;
             return a.announcers.front() < b.announcers.front();
         });

@@ -3025,4 +3025,46 @@ BOOST_AUTO_TEST_CASE(stake_registry_reads_scale_to_max_stakers)
     BOOST_CHECK(SameSeats(PosPublicCommitteeSeats(reg, seed, 100), PosPublicCommitteeSeatsUncached(reg, seed, 100)));
 }
 
+BOOST_AUTO_TEST_CASE(stake_registry_bls_uniqueness)
+{
+    CKey ka, kb, kc;
+    ka.MakeNewKey(true);
+    kb.MakeNewKey(true);
+    kc.MakeNewKey(true);
+    const CPubKey a = ka.GetPubKey();
+    const CPubKey b = kb.GetPubKey();
+    const CPubKey c = kc.GetPubKey();
+    const std::vector<unsigned char> bls1 = FakeBls(1);
+    const std::vector<unsigned char> bls2 = FakeBls(2);
+
+    StakeRegistry reg;
+    // Empty registry: no owner.
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls1).IsValid());
+
+    // Config-layer ownership: found for other stakers, ignored for `except`.
+    reg.SetBls(a, bls1);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls1, b) == a);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls1, a).IsValid());
+
+    // UTXO-layer ownership, rotation, and spend cleanup.
+    reg.AddUtxoStake(b, 1000, bls2, 10);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, b).IsValid());
+
+    // Rotating staker b to a new key at a greater height frees bls2 for others.
+    const std::vector<unsigned char> bls3 = FakeBls(3);
+    reg.AddUtxoStake(b, 1000, bls3, 11);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, c).IsValid());
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls3, c) == b);
+
+    // Spending the height-11 output restores height-10 bls2 as b's active key.
+    reg.SubUtxoStake(b, 1000, 11, true);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls3, c).IsValid());
+
+    // Spending the last registering output frees bls2 completely.
+    reg.SubUtxoStake(b, 1000, 10, true);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, c).IsValid());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
