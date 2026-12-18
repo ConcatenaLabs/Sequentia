@@ -19,10 +19,13 @@ For this repository:
   `feature_any_asset_fee*`, `feature_bitcoin_anchoring*`, ...) before
   submitting consensus-adjacent changes.
 - Maintainers merge pull requests, their own included; there is no separate
-  review step. Outside pull requests are merged by a maintainer.
-- [CLAUDE.md](CLAUDE.md) collects the remaining conventions that are not
-  visible in the code: deployment, testnet operation, and the design rules that
-  are easy to break by accident.
+  review step. Outside pull requests are merged by a maintainer. Merging is
+  separate from deployment: even a consensus change merges directly, since
+  coordination happens at the node cutover rather than the merge.
+- Testnet cutover and operational procedures live in
+  [doc/sequentia/hard-fork-and-restart-runbook.md](doc/sequentia/hard-fork-and-restart-runbook.md);
+  release tagging policy lives in
+  [doc/sequentia/release-versioning.md](doc/sequentia/release-versioning.md).
 
 ### Every new consensus rule needs an activation height
 
@@ -91,6 +94,9 @@ older one forks off at the first block the change makes valid, and nothing in
 - bump `_CLIENT_VERSION_MINOR` in `configure.ac` in the same PR as any change to
   consensus validation, relaxations included, and say in the commit message which
   blocks become valid or invalid;
+- tag the release commit after it merges (see
+  [doc/sequentia/release-versioning.md](doc/sequentia/release-versioning.md)),
+  otherwise the download page keeps serving the previous build;
 - do not produce a transaction that exercises a new rule on a live chain until
   every node reports the bumped version;
 - confirm the cutover behaviourally, not by version alone: a peer that has not
@@ -120,6 +126,43 @@ is ever carried onto another chain, and is empty by default everywhere else.
 
 Do not add entries to it. A second accident is a reason to fix the process that
 caused the first, not to run this again.
+
+### Design invariants
+
+These rules are easy to break by accident when adapting Elements code or writing
+regtest tests:
+
+- **Transparent by default.** Unlike Elements, addresses in Sequentia are
+  unblinded bech32 and confidentiality is opt-in. An operation that works only
+  on the confidential path is a bug. Both public chains (`test` and `sequentia`)
+  set `m_default_blinded_addresses = false` in `src/chainparams.cpp`, whereas
+  custom chains keep the Elements default (`true`). A regtest node reproducing
+  production behaviour needs `-con_default_blinded_addresses=0`.
+- **No privileged asset outside staking.** Only SEQ can stake. For everything
+  else it is one asset among equals, and fees are payable in any accepted asset.
+  A silent fallback to the policy asset is a bug. Both public chains set
+  `m_seed_fee_whitelist = false`, so no asset is accepted before the node's fee
+  whitelist is configured — either statically (written by hand) or dynamically
+  (read from a connected price server). A price server never writes to a node,
+  and nothing moves from a price-feed API into the whitelist without a price
+  server. The public testnet (`test`) connects to the network's price server
+  (`-feepriceserver`, `src/feepriceserver.cpp`) and populates its whitelist at
+  startup. Mainnet (`sequentia`) has no default price server and starts empty
+  and static, accepting nothing and refusing to send until configured. Custom
+  chains default to seeding SEQ at 1:1; to reproduce mainnet on regtest pass
+  `-con_seed_fee_whitelist=0`, and to reproduce testnet add
+  `-con_default_fee_price_server=<url>`.
+- **Bitcoin anchoring is supreme.** Every block references a Bitcoin block
+  header; if that anchor is reorganized away, Sequentia reorganizes with it in
+  real time. Immediate finality is modulo Bitcoin: a certified block is final
+  against all internal competition, including a better-certified sibling, but
+  finality never blocks an anchor-driven reorganization. The immediate-finality
+  gate is enforced only on nodes watching Bitcoin (`-validateanchor`), because
+  that watcher is what lowers the finalized point on an anchor reorganization; a
+  node without `-validateanchor` falls back to plain most-work fork choice and
+  follows the reorganization transitively. See the comments around
+  `ContextualCheckBlockHeader` in `src/validation.cpp` and
+  [doc/sequentia/03-bitcoin-anchoring.md](doc/sequentia/03-bitcoin-anchoring.md).
 
 ### Copyright
 

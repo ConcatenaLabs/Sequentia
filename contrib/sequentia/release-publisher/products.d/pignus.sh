@@ -44,15 +44,14 @@ build() {
   local dir; dir="$(prepare_checkout pignus "$PRODUCT_REPO" "origin/$br")"
   cd "$dir" || return 1
 
-  # What a user downloads must not carry our development scaffolding: CLAUDE.md
-  # is instructions to an agent, .claude/ is agent state, and .git would
-  # multiply the size for nothing. tests/ stays in: the README tells a new
-  # user to run tests/cli_drill.sh to check the wiring.
+  # What a user downloads must not carry development scaffolding: VCS metadata
+  # and Python caches would multiply the size for nothing. tests/ stays in: the
+  # README tells a new user to run tests/cli_drill.sh to check the wiring.
   # The top-level directory is pignus-<version>/, which is what the page's
   # instructions unpack.
   local tarball="$out/pignus-cli-$version.tar.gz"
   nice -n "$NICE" tar czf "$tarball" \
-    --exclude-vcs --exclude='./CLAUDE.md' --exclude='./.claude' \
+    --exclude-vcs \
     --exclude='__pycache__' --exclude='*.pyc' \
     --transform "s,^\\.,pignus-$version," .
 
