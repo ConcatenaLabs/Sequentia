@@ -44,6 +44,13 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
     uint256 txid = tx->GetHash();
     uint256 wtxid = tx->GetWitnessHash();
     bool callback_set = false;
+    // SEQUENTIA: a claim held in the early set beside the mempool, or a spend of
+    // one (doc/sequentia/bitcoin-payment-proof.md 6.4), is relayed and answered
+    // with HELD_EARLY: it is not in the mempool, and the caller must not count
+    // it there. This node's Bitcoin view is read first, outside the chain lock,
+    // so a claim on the block just mined is checked at once.
+    bool held_early = false;
+    if (BtcPayCarriesProof(*tx)) BtcPayEarlyReadBitcoin(*node.chainman);
 
     {
         LOCK(cs_main);
@@ -58,7 +65,25 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
             if (!existingCoin.IsSpent()) return TransactionError::ALREADY_IN_CHAIN;
         }
 
-        if (auto mempool_tx = node.mempool->get(txid); mempool_tx) {
+        // SEQUENTIA: another witness for a pooled transaction that carries
+        // bitcoin-payment records is submitted (the mempool may replace the
+        // pooled one, section 6.2 of doc/sequentia/bitcoin-payment-proof.md).
+        auto has_records = [](const CTransaction& t) {
+            for (size_t i = 0; i < t.vin.size() && i < t.witness.vtxinwit.size(); ++i) {
+                if (!t.vin[i].m_is_pegin && !t.witness.vtxinwit[i].m_pegin_witness.stack.empty()) return true;
+            }
+            return false;
+        };
+        auto pooled = node.mempool->get(txid);
+        // Its fee is the pooled one's (same inputs and outputs), already within
+        // the limit, so the test run for the fee is skipped: the mempool may keep
+        // the newcomer as a variant even when it does not replace (section 6.3).
+        bool same_txid_variant = false;
+        if (pooled && pooled->GetWitnessHash() != tx->GetWitnessHash() && has_records(*pooled)) {
+            pooled = nullptr;
+            same_txid_variant = true;
+        }
+        if (auto mempool_tx = pooled; mempool_tx) {
             // There's already a transaction in the mempool with this txid. Don't
             // try to submit this transaction to the mempool (since it'll be
             // rejected as a TX_CONFLICT), but do attempt to reannounce the mempool
@@ -68,13 +93,33 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
             // wtxid) as this transaction. Use the mempool's wtxid for reannouncement.
             wtxid = mempool_tx->GetWitnessHash();
         } else {
+            // SEQUENTIA: a claim whose proof ends at a Bitcoin block above the
+            // tip's anchor, or a spend of one, may be held in the early set
+            // beside the mempool (doc/sequentia/bitcoin-payment-proof.md 6.4).
+            const auto early = [&](const TxValidationState& st) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> std::optional<TransactionError> {
+                CChainState& cs = node.chainman->ActiveChainstate();
+                BtcPayEarlyOutcome o = BtcPayEarlyOutcome::NOT_EARLY;
+                if (st.GetResult() == TxValidationResult::TX_MISSING_INPUTS) {
+                    o = BtcPayEarlyOfferChild(cs, tx, max_tx_fee);
+                } else if (st.GetRejectReason() == "btcpay-not-in-anchor-chain" || BtcPayEarlyNoHoldCheck()) {
+                    // (With -btcpayearlynoholdcheck, tests only, a transaction the
+                    // mempool refused for any reason is offered too.)
+                    o = BtcPayEarlyOffer(cs, tx, max_tx_fee);
+                }
+                if (o == BtcPayEarlyOutcome::FEE_TOO_HIGH) return TransactionError::MAX_FEE_EXCEEDED;
+                if (o == BtcPayEarlyOutcome::NOT_EARLY || o == BtcPayEarlyOutcome::NO_ROOM) return std::nullopt;
+                held_early = true;
+                return TransactionError::HELD_EARLY;
+            };
             // Transaction is not already in the mempool.
-            if (max_tx_fee > 0) {
+            if (max_tx_fee > 0 && !same_txid_variant) {
                 // First, call ATMP with test_accept and check the fee. If ATMP
                 // fails here, return error immediately.
                 const MempoolAcceptResult result = node.chainman->ProcessTransaction(tx, /*test_accept=*/ true);
                 if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
-                    return HandleATMPError(result.m_state, err_string);
+                    const std::optional<TransactionError> e = early(result.m_state);
+                    if (!e) return HandleATMPError(result.m_state, err_string);
+                    if (*e != TransactionError::HELD_EARLY) return *e;
                 } else if (g_con_any_asset_fees) {
                     CValue mBaseFeesValue = ExchangeRateMap::GetInstance().ConvertAmountToValue(result.m_base_fees.value(), tx->GetFeeAsset(::policyAsset));
                     if (mBaseFeesValue.GetValue() > max_tx_fee) {
@@ -85,20 +130,24 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
                 }
             }
             // Try to submit the transaction to the mempool.
-            const MempoolAcceptResult result = node.chainman->ProcessTransaction(tx, /*test_accept=*/ false);
-            if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
-                return HandleATMPError(result.m_state, err_string);
+            if (!held_early) {
+                const MempoolAcceptResult result = node.chainman->ProcessTransaction(tx, /*test_accept=*/ false);
+                if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
+                    const std::optional<TransactionError> e = early(result.m_state);
+                    if (!e) return HandleATMPError(result.m_state, err_string);
+                    if (*e != TransactionError::HELD_EARLY) return *e;
+                }
             }
 
-            // Transaction was accepted to the mempool.
+            // Transaction was accepted to the mempool (or held early).
 
-            if (relay) {
+            if (relay && !held_early) {
                 // the mempool tracks locally submitted transactions to make a
                 // best-effort of initial broadcast
                 node.mempool->AddUnbroadcastTx(txid);
             }
 
-            if (wait_callback) {
+            if (wait_callback && !held_early) {
                 // For transactions broadcast from outside the wallet, make sure
                 // that the wallet has been notified of the transaction before
                 // continuing.
@@ -127,7 +176,7 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
         node.peerman->RelayTransaction(txid, wtxid, /*reannounce=*/true);
     }
 
-    return TransactionError::OK;
+    return held_early ? TransactionError::HELD_EARLY : TransactionError::OK;
 }
 
 CTransactionRef GetTransaction(const CBlockIndex* const block_index, const CTxMemPool* const mempool, const uint256& hash, const Consensus::Params& consensusParams, uint256& hashBlock)

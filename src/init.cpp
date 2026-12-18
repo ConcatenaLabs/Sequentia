@@ -275,6 +275,7 @@ void Shutdown(NodeContext& node)
     // before chainman is torn down below. ShutdownRequested() is already set by the
     // time we reach Shutdown(), so the watcher's poll loop exits promptly.
     if (node.anchor_watch_thread.joinable()) node.anchor_watch_thread.join();
+    if (node.btcpay_attach_thread.joinable()) node.btcpay_attach_thread.join();
     if (node.anchor_retry_thread.joinable()) node.anchor_retry_thread.join();
     if (node.chainman && node.chainman->m_load_block.joinable()) node.chainman->m_load_block.join();
     // SEQUENTIA: the feeds' thread: a request in flight ends at once, since
@@ -287,6 +288,7 @@ void Shutdown(NodeContext& node)
 
     // After the threads that potentially access these pointers have been stopped,
     // destruct and reset all to nullptr.
+    SetBtcPayRelay(nullptr);
     node.peerman.reset();
     node.connman.reset();
     node.banman.reset();
@@ -472,6 +474,12 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-dbcache=<n>", strprintf("Maximum database cache size <n> MiB (%d to %d, default: %d). In addition, unused mempool memory is shared for this cache (see -maxmempool).", nMinDbCache, nMaxDbCache, nDefaultDbCache), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-includeconf=<file>", "Specify additional configuration file, relative to the -datadir path (only useable from configuration file, not command line)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-loadblock=<file>", "Imports blocks from external file on startup", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-btcpayearlymaxcount=<n>", "Hold at most <n> transactions in the early set of bitcoin-payment claims (default: twice the smallest claims a block can carry)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlymaxbytes=<n>", "Hold at most <n> accounted bytes of checked claims in the early set of bitcoin-payment claims (default: twice the block weight, plus 256 a transaction)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlyexpiry=<n>", "Drop a claim from the early set <n> seconds after it was held (default: ten block spacings)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlynoholdcheck", "Hold bitcoin-payment claims in the early set without the mempool's checks (tests that block assembly stands behind them)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlynocheck", "Block assembly takes early claims without checking them first (tests the template's own recovery)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpaymaxwaiting=<n>", "Hold at most <n> bitcoin-payment claims for re-attachment (default: what the blocks disconnected by a 10-block Bitcoin reorganization can carry)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-maxmempool=<n>", strprintf("Keep the transaction memory pool below <n> megabytes (default: %u)", DEFAULT_MAX_MEMPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-maxorphantx=<n>", strprintf("Keep at most <n> unconnectable transactions in memory (default: %u)", DEFAULT_MAX_ORPHAN_TRANSACTIONS), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-mempoolexpiry=<n>", strprintf("Do not keep transactions in the mempool longer than <n> hours (default: %u)", DEFAULT_MEMPOOL_EXPIRY), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -1124,6 +1132,9 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     if (nMaxConnections < nUserMaxConnections)
         InitWarning(strprintf(_("Reducing -maxconnections from %d to %d, because of system limitations."), nUserMaxConnections, nMaxConnections));
+    // SEQUENTIA: the early set's unchecked bound covers a share for every
+    // connection this node can have at once (doc/sequentia/bitcoin-payment-proof.md 6.4).
+    BtcPayEarlySetSources((int64_t)nMaxConnections + MAX_ADDNODE_CONNECTIONS + MAX_FEELER_CONNECTIONS);
 
     // ********************************************************* Step 3: parameter-to-internal-flags
     init::SetLoggingCategories(args);
@@ -1673,6 +1684,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     node.peerman = PeerManager::make(chainparams, *node.connman, *node.addrman, node.banman.get(),
                                      chainman, *node.mempool, ignores_incoming_txs);
     RegisterValidationInterface(node.peerman.get());
+    // SEQUENTIA: what the bitcoin-payment re-attach thread puts back in the
+    // mempool, and what the early set checks or moves into it, is announced to
+    // every peer (doc/sequentia/bitcoin-payment-proof.md 6.3, 6.4).
+    SetBtcPayRelay([peerman = node.peerman.get()](const std::vector<CTransactionRef>& txs) {
+        for (const CTransactionRef& tx : txs) peerman->RelayTransaction(tx->GetHash(), tx->GetWitnessHash(), /*reannounce=*/true);
+    });
 
     // sanitize comments per BIP-0014, format user agent and check total size
     std::vector<std::string> uacomments;
@@ -2572,6 +2589,24 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                     // than sleeping the full interval.
                     // A producer that refused a stale parent wakes it at once.
                     for (int64_t i = 0; i < anchor_poll * 10 && !ShutdownRequested() && !g_anchor_watch_wake.exchange(false); ++i) {
+                        UninterruptibleSleep(std::chrono::milliseconds{100});
+                    }
+                }
+            });
+            // Bitcoin-payment proof re-attachment, beside the watcher and never
+            // on its path: an anchor-driven reorganization never waits for it.
+            node.btcpay_attach_thread = std::thread(&util::TraceThread, "btcpayattach", [anchor_chainman, anchor_poll] {
+                while (!ShutdownRequested()) {
+                    try {
+                        BtcPaymentReattachTick(*anchor_chainman);
+                    } catch (const std::exception& e) {
+                        LogPrintf("WARNING: bitcoin-payment re-attachment tick failed, retrying next interval: %s\n", e.what());
+                    } catch (...) {
+                        LogPrintf("WARNING: bitcoin-payment re-attachment tick failed, retrying next interval\n");
+                    }
+                    // A new tip, or a claim held early whose Bitcoin block the
+                    // last read of the daemon did not reach, wakes it at once.
+                    for (int64_t i = 0; i < anchor_poll * 10 && !ShutdownRequested() && !g_btcpay_attach_wake.exchange(false); ++i) {
                         UninterruptibleSleep(std::chrono::milliseconds{100});
                     }
                 }

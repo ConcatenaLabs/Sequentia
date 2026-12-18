@@ -15,6 +15,7 @@
 #include <pos.h>
 #include <supervision.h>
 #include <primitives/transaction.h>
+#include <util/strencodings.h>
 #include <util/system.h>
 #include <crypto/sha256.h>
 
@@ -187,6 +188,9 @@ class CMainParams : public CChainParams {
 public:
     CMainParams() {
         strNetworkID = CBaseChainParams::MAIN;
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
         consensus.signet_blocks = false;
         consensus.signet_challenge.clear();
         consensus.nSubsidyHalvingInterval = 210000;
@@ -1322,6 +1326,12 @@ public:
         consensus.simplicity_budget4_height = 101810;
         consensus.simplicity_budget4_chain_genesis = expected_genesis;
 
+        // SEQUENTIA: the proof of a bitcoin payment is not active on this
+        // running chain until its operators choose a flag day. Bound to the
+        // genesis so a re-genesis gets it from block 0.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
+        consensus.btc_payment_chain_genesis = expected_genesis;
+
         // SEQUENTIA: flag day for the SPLIT payout mode (proportional pool
         // payouts through a claimable pot; doc/sequentia/split-payouts-design.md).
         // Same discipline as the budget flag above: the height is a promise to
@@ -1575,6 +1585,9 @@ public:
         }
 
         strNetworkID = CBaseChainParams::SIGNET;
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
         consensus.signet_blocks = true;
         consensus.signet_challenge.assign(bin.begin(), bin.end());
         consensus.nSubsidyHalvingInterval = 210000;
@@ -1934,6 +1947,29 @@ protected:
             consensus.utxo_recovery.chain_genesis = consensus.hashGenesisBlock;
         }
     }
+    //! SEQUENTIA: set by a chain built on this class that is not a custom chain
+    //! (liquidtestnet), before its own UpdateFromArgs: its activation gates are
+    //! fixed in code, and a custom-chain flag must not move them.
+    bool m_fixed_activation_gates{false};
+    //! SEQUENTIA: the activation height a custom-chain flag names, or `chain_value`
+    //! when the flag is not given. A height is an int, and 0 means "from
+    //! genesis", so anything that is not a plain number in [0, INT_MAX] is
+    //! refused rather than converted: cast to int, 4294967296 wraps to 0 and a
+    //! word reads as 0, both turning the rule on from genesis.
+    int ActivationHeightArg(const ArgsManager& args, const std::string& name, int chain_value) const
+    {
+        if (!args.IsArgSet(name)) return chain_value;
+        if (m_fixed_activation_gates) {
+            throw std::runtime_error(strprintf("%s is for custom chains only: %s fixes its activation heights", name, strNetworkID));
+        }
+        const std::string given = args.IsArgNegated(name) ? "(negated)" : args.GetArg(name, "");
+        int64_t height;
+        if (args.IsArgNegated(name) || !ParseInt64(given, &height) || height < 0 || height > std::numeric_limits<int>::max()) {
+            throw std::runtime_error(strprintf("%s=%s is not a block height: give a number from 0 (from genesis) to %d",
+                                               name, given, std::numeric_limits<int>::max()));
+        }
+        return static_cast<int>(height);
+    }
     void UpdateFromArgs(const ArgsManager& args)
     {
         UpdateActivationParametersFromArgs(args);
@@ -1943,6 +1979,12 @@ protected:
         // the functional suite can exercise the gate. 0 (default) = active from
         // genesis, the correct shape for any fresh chain.
         consensus.split_payout_height = args.GetIntArg("-con_splitpayoutheight", 0);
+        // SEQUENTIA: the bitcoin-payment-proof gate, overridable on custom chains
+        // so the functional suite can show the behaviour before activation.
+        // The default is the chain's own value: 0 for a custom chain. A running
+        // chain built on this class (liquidtestnet) fixes it itself and refuses
+        // the flag (ActivationHeightArg).
+        consensus.btc_payment_height = ActivationHeightArg(args, "-con_btc_payment_height", consensus.btc_payment_height);
         g_split_payout_height = consensus.split_payout_height;
         // SEQUENTIA: coinbase maturity, settable on custom chains so the
         // functional suite can run a chain with the real chains' 1,000 blocks
@@ -2451,6 +2493,12 @@ public:
     CLiquidTestNetParams(const std::string& chain, const ArgsManager& args) : CCustomParams(chain, args)
     {
         strNetworkID = chain;
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        // The custom-chain flag that sets it cannot reach this: UpdateFromArgs
+        // below refuses it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
+        m_fixed_activation_gates = true;
         // not a debug chain
         fDefaultConsistencyChecks = false;
 
@@ -2509,6 +2557,9 @@ public:
     {
 
         strNetworkID = "liquidv1";
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
         consensus.nSubsidyHalvingInterval = 150;
         consensus.BIP16Exception = uint256();
         consensus.BIP34Height = 0;
@@ -3070,7 +3121,8 @@ bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, st
     for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
                              "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
                              "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck",
-                             "-posgossipstaleonce", "-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
+                             "-posgossipstaleonce", "-posreconcilestepsperpoll", "-posreconcilereleasedelayms",
+                             "-btcpayearlynocheck", "-btcpayearlynoholdcheck"}) {
         if (args.IsArgSet(flag)) {
             error = strprintf("%s is a test-only fault injection and is refused on the %s", flag, net_label);
             return false;

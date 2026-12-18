@@ -67,6 +67,7 @@
 #include <univalue.h>
 
 #include <condition_variable>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -1858,7 +1859,7 @@ RPCHelpMan getblockchaininfo()
 namespace {
 const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
-    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
+    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status; absent for btc_payment on a chain that has not chosen a height)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
     {RPCResult::Type::OBJ, "bip9", /*optional=*/true, "status of bip9 softforks (only for \"bip9\" type)",
     {
@@ -1881,6 +1882,27 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     }},
 };
 
+// SEQUENTIA: the proof of a bitcoin payment (doc/sequentia/bitcoin-payment-proof.md,
+// section 7), reported as a buried deployment. "height" is the first block under
+// the rule (0 from genesis); a chain of this project that has not chosen one yet
+// (the running testnet) lists the rule as not active, with no height. Chains that
+// are not this project's (Bitcoin's, Liquid's) never have it and do not list it.
+static void BtcPaymentDescPushBack(const CBlockIndex* blockindex, UniValue& softforks, const Consensus::Params& params)
+{
+    const bool from_genesis = params.BtcPaymentActiveAt(0);
+    const bool never = !from_genesis && params.btc_payment_height == std::numeric_limits<int>::max();
+    if (never && !g_con_bitcoin_anchor) return;
+    UniValue rv(UniValue::VOBJ);
+    rv.pushKV("type", "buried");
+    rv.pushKV("active", params.BtcPaymentActiveAt(blockindex ? blockindex->nHeight + 1 : 0));
+    if (from_genesis) {
+        rv.pushKV("height", 0);
+    } else if (!never) {
+        rv.pushKV("height", params.btc_payment_height);
+    }
+    softforks.pushKV("btc_payment", rv);
+}
+
 UniValue DeploymentInfo(const CBlockIndex* blockindex, const Consensus::Params& consensusParams)
 {
     UniValue softforks(UniValue::VOBJ);
@@ -1892,6 +1914,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const Consensus::Params& 
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_DYNA_FED);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_TESTDUMMY);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_TAPROOT);
+    BtcPaymentDescPushBack(blockindex, softforks, consensusParams);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_SIMPLICITY);
     // SEQUENTIA: the stake statement rule binds from a fixed height
     // (Consensus::Params::pos_stake_auth_height), so it reads as a buried
@@ -2087,6 +2110,74 @@ UniValue MempoolInfoToJSON(const CTxMemPool& pool)
     ret.pushKV("minrelaytxfee", ValueFromAmount(::minRelayTxFee.GetFeePerK()));
     ret.pushKV("unbroadcastcount", uint64_t{pool.GetUnbroadcastTxs().size()});
     return ret;
+}
+
+// SEQUENTIA: the early set of bitcoin-payment claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+static RPCHelpMan getbtcpaymentearly()
+{
+    return RPCHelpMan{"getbtcpaymentearly",
+        "\nReturns the claims held beside the mempool for the block that records their Bitcoin block, with the transactions held to follow them.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::NUM, "count", "checked claims and dependents held"},
+            {RPCResult::Type::NUM, "bytes", "their serialized bytes and entry costs"},
+            {RPCResult::Type::NUM, "maxcount", "the limit on count"},
+            {RPCResult::Type::NUM, "maxbytes", "the limit on bytes"},
+            {RPCResult::Type::NUM, "unchecked_count", "claims and dependents held whose Bitcoin block is not checked yet"},
+            {RPCResult::Type::NUM, "unchecked_bytes", "their serialized bytes and entry costs"},
+            {RPCResult::Type::NUM, "maxunchecked_count", "the limit on unchecked_count"},
+            {RPCResult::Type::NUM, "maxunchecked_bytes", "the limit on unchecked_bytes"},
+            {RPCResult::Type::NUM, "bitcoin_view", "the Bitcoin height this node last read its daemon's best chain to, -1 before the first read"},
+            {RPCResult::Type::ARR, "claims", "", {{RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "txid", ""},
+                {RPCResult::Type::STR_HEX, "wtxid", ""},
+                {RPCResult::Type::NUM, "target_height", "the Bitcoin height its proofs end at"},
+                {RPCResult::Type::STR_HEX, "target_hash", "the Bitcoin block its proofs end at"},
+                {RPCResult::Type::BOOL, "verified", "whether that block was seen on this node's Bitcoin best chain"},
+                {RPCResult::Type::NUM, "source", "the connection it came from (its peer id), -1 for this node's own submissions"},
+                {RPCResult::Type::NUM_TIME, "held_at", ""},
+                {RPCResult::Type::NUM, "fee_value", "the fees of the claim and its dependents, in the reference unit"},
+                {RPCResult::Type::NUM, "vsize", "the virtual size of the claim and its dependents"},
+                {RPCResult::Type::NUM, "rank", "the best fee per virtual byte of the claim with its first dependents"},
+                {RPCResult::Type::ARR, "dependents", "", {{RPCResult::Type::STR_HEX, "", "txid"}}},
+            }}}},
+        }},
+        RPCExamples{HelpExampleCli("getbtcpaymentearly", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    const BtcPayEarlyUse u = BtcPayEarlyUsage();
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("count", (uint64_t)u.count);
+    ret.pushKV("bytes", u.bytes);
+    ret.pushKV("maxcount", (uint64_t)u.max_count);
+    ret.pushKV("maxbytes", u.max_bytes);
+    ret.pushKV("unchecked_count", (uint64_t)u.unchecked_count);
+    ret.pushKV("unchecked_bytes", u.unchecked_bytes);
+    ret.pushKV("maxunchecked_count", (uint64_t)u.max_unchecked_count);
+    ret.pushKV("maxunchecked_bytes", u.max_unchecked_bytes);
+    ret.pushKV("bitcoin_view", u.bitcoin_view);
+    UniValue claims(UniValue::VARR);
+    for (const BtcPayEarlyInfo& i : BtcPayEarlyEntries()) {
+        UniValue c(UniValue::VOBJ);
+        c.pushKV("txid", i.txid.GetHex());
+        c.pushKV("wtxid", i.wtxid.GetHex());
+        c.pushKV("target_height", (uint64_t)i.target_height);
+        c.pushKV("target_hash", i.target_hash.GetHex());
+        c.pushKV("verified", i.verified);
+        c.pushKV("source", i.source);
+        c.pushKV("held_at", i.held_at);
+        c.pushKV("fee_value", i.fee_value);
+        c.pushKV("vsize", i.vsize);
+        c.pushKV("rank", i.rank);
+        UniValue deps(UniValue::VARR);
+        for (const uint256& d : i.deps) deps.push_back(d.GetHex());
+        c.pushKV("dependents", deps);
+        claims.push_back(c);
+    }
+    ret.pushKV("claims", claims);
+    return ret;
+},
+    };
 }
 
 static RPCHelpMan getmempoolinfo()
@@ -4762,6 +4853,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         &getmempooldescendants,              },
     { "blockchain",         &getmempoolentry,                    },
     { "blockchain",         &getmempoolinfo,                     },
+    { "blockchain",         &getbtcpaymentearly,                 },
     { "blockchain",         &getmempoolcongestion,               },
     { "blockchain",         &getrawmempool,                      },
     { "blockchain",         &gettxout,                           },

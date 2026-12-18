@@ -22,6 +22,7 @@
 #include <pos_producer.h>
 #include <pos_signing_record.h>
 #include <node/blockstorage.h>
+#include <node/miner.h>
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
@@ -323,6 +324,8 @@ public:
     void NewPoWValidBlock(const CBlockIndex *pindex, const std::shared_ptr<const CBlock>& pblock) override;
     void PosCertificateToRelay(const CBlockHeader& header) override;
     void PosBlockDataDiscarded(const uint256& hash) override;
+    void TransactionAddedToMempool(const CTransactionRef& tx, uint64_t mempool_sequence) override;
+    void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) override;
 
     /** Implement NetEventsInterface */
     void InitializeNode(const CNode* pnode) override;
@@ -346,6 +349,30 @@ public:
 private:
     void _RelayTransaction(const uint256& txid, const uint256& wtxid, bool reannounce = false)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** SEQUENTIA: pooled transactions that carry a proof of a bitcoin payment,
+     *  and when each is offered to peers again (doc/sequentia/bitcoin-payment-proof.md
+     *  6.3). An entry is written when its transaction is pooled and removed when
+     *  it leaves the mempool, for whatever reason. */
+    struct BtcPayOffer {
+        uint256 wtxid;
+        uint64_t pooled_epoch{0}; //!< m_btcpay_tip_epoch when pooled
+        uint32_t left_out{0};     //!< connected tips since then that left it out
+        uint32_t offers{0};       //!< times offered again
+        bool due{false};          //!< to be offered at the next tip whose template holds it
+    };
+    Mutex m_btcpay_claims_mutex;
+    std::map<uint256, BtcPayOffer> m_btcpay_claims GUARDED_BY(m_btcpay_claims_mutex);
+    /** SEQUENTIA: counts every change of tip, a block disconnected as well as a
+     *  new tip: only moves forward, so a reorganization that lowers the tip never
+     *  makes a pooled claim look newer than the tips that left it out. */
+    uint64_t m_btcpay_tip_epoch GUARDED_BY(m_btcpay_claims_mutex){0};
+    /** SEQUENTIA: offer again to every peer the claims that stayed in the mempool
+     *  while tips were connected without them and are due (their first two
+     *  left-out tips, then tips every node shares), when this node's own block
+     *  template for the next block holds them: in template order, each with the
+     *  template's transactions it spends and that spend it (doc 6.3). */
+    void ReofferBtcPayClaims(int height) EXCLUSIVE_LOCKS_REQUIRED(!m_btcpay_claims_mutex);
 
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1265,6 +1292,8 @@ void UpdateLastBlockAnnounceTime(NodeId node, int64_t time_in_seconds)
 void PeerManagerImpl::InitializeNode(const CNode *pnode)
 {
     NodeId nodeid = pnode->GetId();
+    // SEQUENTIA: a connected source of the early set's unchecked entries.
+    BtcPayEarlyNoteSource(nodeid, /*connected=*/true);
     {
         LOCK(cs_main);
         mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(pnode->IsInboundConn()));
@@ -1309,6 +1338,8 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     // SEQUENTIA: a peer that leaves is no source of proposal bodies or pending certificates any more.
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->ForgetProposalPeer(nodeid);
     PosCertificateService::GetInstance().NotifyPeerDisconnected(nodeid);
+    // SEQUENTIA: its unchecked entries in the early set yield first from now on.
+    BtcPayEarlyNoteSource(nodeid, /*connected=*/false);
     int misbehavior{0};
     {
     LOCK(cs_main);
@@ -1614,6 +1645,13 @@ void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
 void PeerManagerImpl::BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex)
 {
     m_orphanage.EraseForBlock(*pblock);
+    {
+        // SEQUENTIA: a mined claim, whichever proof the block carries, leaves the
+        // mempool without a removal signal. A disconnection that returns it pools
+        // it again, which tracks it again.
+        LOCK(m_btcpay_claims_mutex);
+        for (const auto& ptx : pblock->vtx) m_btcpay_claims.erase(ptx->GetHash());
+    }
     m_last_tip_update = GetTime<std::chrono::seconds>();
 
     {
@@ -1644,8 +1682,13 @@ void PeerManagerImpl::BlockDisconnected(const std::shared_ptr<const CBlock> &blo
     // block's worth of transactions in it, but that should be fine, since
     // presumably the most common case of relaying a confirmed transaction
     // should be just after a new block containing it is found.
-    LOCK(m_recent_confirmed_transactions_mutex);
-    m_recent_confirmed_transactions.reset();
+    {
+        LOCK(m_recent_confirmed_transactions_mutex);
+        m_recent_confirmed_transactions.reset();
+    }
+    // SEQUENTIA: a disconnected block is a change of tip too (ReofferBtcPayClaims).
+    LOCK(m_btcpay_claims_mutex);
+    ++m_btcpay_tip_epoch;
 }
 
 // All of the following cache a recent block, and are protected by cs_most_recent_block
@@ -1750,6 +1793,7 @@ void PeerManagerImpl::NewPoWValidBlock(const CBlockIndex *pindex, const std::sha
  */
 void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload)
 {
+    WITH_LOCK(m_btcpay_claims_mutex, ++m_btcpay_tip_epoch);
     SetBestHeight(pindexNew->nHeight);
     SetServiceFlagsIBDCache(!fInitialDownload);
 
@@ -1781,6 +1825,107 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
     }
 
     m_connman.WakeMessageHandler();
+
+    // SEQUENTIA: a claim that is valid here and was not in this block may have
+    // missed the peers that produce the next ones.
+    ReofferBtcPayClaims(pindexNew->nHeight);
+}
+
+void PeerManagerImpl::TransactionAddedToMempool(const CTransactionRef& tx, uint64_t)
+{
+    if (!BtcPayCarriesProof(*tx)) return;
+    LOCK(m_btcpay_claims_mutex);
+    // Written, not kept: a claim pooled again starts its schedule afresh.
+    BtcPayOffer& o = m_btcpay_claims[tx->GetHash()];
+    o = BtcPayOffer{};
+    o.wtxid = tx->GetWitnessHash();
+    o.pooled_epoch = m_btcpay_tip_epoch;
+}
+
+void PeerManagerImpl::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason, uint64_t)
+{
+    LOCK(m_btcpay_claims_mutex);
+    const auto it = m_btcpay_claims.find(tx->GetHash());
+    if (it != m_btcpay_claims.end() && it->second.wtxid == tx->GetWitnessHash()) m_btcpay_claims.erase(it);
+}
+
+//! Every claim's offers after its first two left-out tips fall on the tips all
+//! nodes share: those whose height plus the claim's phase is a multiple of this.
+static constexpr int BTCPAY_REOFFER_PERIOD = 8;
+
+void PeerManagerImpl::ReofferBtcPayClaims(int height)
+{
+    const int64_t start = GetTimeMicros();
+    // Every claim pooled before this tip and still pooled was left out of it. It
+    // falls due at its 1st and 2nd left-out tips, then at the tips whose height
+    // plus its phase is a multiple of BTCPAY_REOFFER_PERIOD, the same on every
+    // node; it stays due until offered.
+    std::set<uint256> due;
+    size_t tracked;
+    {
+        LOCK(m_btcpay_claims_mutex);
+        tracked = m_btcpay_claims.size();
+        for (auto& [txid, o] : m_btcpay_claims) {
+            if (o.pooled_epoch >= m_btcpay_tip_epoch) continue;
+            ++o.left_out;
+            const int phase = txid.begin()[0] % BTCPAY_REOFFER_PERIOD;
+            if (!o.due && (o.left_out <= 2 || (height + phase) % BTCPAY_REOFFER_PERIOD == 0)) o.due = true;
+            if (o.due) due.insert(txid);
+        }
+    }
+    // Only then this node's own selection for the next block, as its block
+    // assembler makes it: whatever it holds can be mined now, in that order.
+    if (due.empty()) return;
+    const int64_t select_start = GetTimeMicros();
+    const std::vector<CTransactionRef> selected = node::BlockAssembler(m_chainman.ActiveChainstate(), m_mempool, m_chainparams).SelectForOffer();
+    const int64_t select_us = GetTimeMicros() - select_start;
+    std::map<uint256, size_t> position;
+    for (size_t i = 0; i < selected.size(); ++i) position.emplace(selected[i]->GetHash(), i);
+    // Each due claim the selection holds, with the selection's transactions it
+    // spends and that spend it, in the selection's order.
+    std::set<size_t> chosen;
+    std::set<uint256> offered;
+    {
+        LOCK(m_mempool.cs);
+        for (const uint256& txid : due) {
+            const auto at = position.find(txid);
+            if (at == position.end()) continue;
+            const std::optional<CTxMemPool::txiter> it = m_mempool.GetIter(txid);
+            if (!it) continue;
+            CTxMemPool::setEntries family;
+            std::string dummy;
+            const uint64_t no_limit = std::numeric_limits<uint64_t>::max();
+            m_mempool.CalculateMemPoolAncestors(**it, family, no_limit, no_limit, no_limit, no_limit, dummy, false);
+            m_mempool.CalculateDescendants(*it, family); // includes the claim itself
+            for (const CTxMemPool::txiter& e : family) {
+                const auto p = position.find(e->GetTx().GetHash());
+                if (p != position.end()) chosen.insert(p->second);
+            }
+            offered.insert(txid);
+        }
+    }
+    {
+        LOCK(m_btcpay_claims_mutex);
+        for (const uint256& t : offered) {
+            const auto it = m_btcpay_claims.find(t);
+            if (it == m_btcpay_claims.end()) continue;
+            ++it->second.offers;
+            it->second.due = false;
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: claim %s offered again (offer %u)\n", height, t.ToString(),
+                     it->second.offers);
+        }
+    }
+    if (!chosen.empty()) {
+        LOCK(cs_main);
+        for (const size_t i : chosen) {
+            _RelayTransaction(selected[i]->GetHash(), selected[i]->GetWitnessHash(), /*reannounce=*/true);
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %s announced\n", height, selected[i]->GetHash().ToString());
+        }
+    }
+    LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %u claim(s) offered again to peers (%u transaction(s)); %u due, %u tracked; the selection holds %u transaction(s), made in %d us; %d us in all\n",
+             height,
+             (unsigned)offered.size(), (unsigned)chosen.size(), (unsigned)due.size(), (unsigned)tracked,
+             (unsigned)selected.size(), select_us, GetTimeMicros() - start);
 }
 
 namespace {
@@ -1899,6 +2044,10 @@ bool PeerManagerImpl::AlreadyHaveTx(const GenTxid& gtxid)
         LOCK(m_recent_confirmed_transactions_mutex);
         if (m_recent_confirmed_transactions.contains(hash)) return true;
     }
+
+    // SEQUENTIA: a claim held in the early set, or a transaction held to follow
+    // one (doc/sequentia/bitcoin-payment-proof.md 6.4), is not fetched again.
+    if (BtcPayEarlyHave(hash)) return true;
 
     return m_recent_rejects.contains(hash) || m_mempool.exists(gtxid);
 }
@@ -2154,6 +2303,8 @@ CTransactionRef PeerManagerImpl::FindTxForGetData(const CNode& peer, const GenTx
             // ... or the relay pool.
             auto mi = mapRelay.find(gtxid.GetHash());
             if (mi != mapRelay.end()) return mi->second;
+            // ... or the early set (doc/sequentia/bitcoin-payment-proof.md 6.4).
+            if (CTransactionRef early = BtcPayEarlyGet(gtxid.GetHash())) return early;
         }
     }
 
@@ -2545,6 +2696,15 @@ void PeerManagerImpl::ProcessOrphanTx(std::set<uint256>& orphan_work_set)
             for (const CTransactionRef& removedTx : result.m_replaced_transactions.value()) {
                 AddToCompactExtraTransactions(removedTx);
             }
+            break;
+        } else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
+                   BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), porphanTx) != BtcPayEarlyOutcome::NOT_EARLY) {
+            // SEQUENTIA: its parent is a claim held in the early set (doc/sequentia/
+            // bitcoin-payment-proof.md 6.4): it is held to follow it.
+            LogPrint(BCLog::MEMPOOL, "   orphan tx %s held to follow an early claim\n", orphanHash.ToString());
+            if (BtcPayEarlyGet(orphanHash)) _RelayTransaction(orphanHash, porphanTx->GetWitnessHash());
+            m_orphanage.AddChildrenToWorkSet(*porphanTx, orphan_work_set);
+            m_orphanage.EraseTx(orphanHash);
             break;
         } else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS) {
             if (state.IsInvalid()) {
@@ -3600,8 +3760,21 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
+        // SEQUENTIA: this very transaction, from this peer, was refused only for
+        // room in the peer's share of the early set's unchecked entries, and
+        // nothing has changed for it since: dropped before anything is checked.
+        // The other announcers are not forgotten (only this peer's response is
+        // recorded, above): the refusal is of this peer's share, not of the
+        // transaction, so the tracker asks the next announcer.
+        if (BtcPayEarlyRefusedForRoom(pfrom.GetId(), wtxid)) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s from peer=%d dropped: refused for room in its share before, and nothing has changed\n",
+                     tx.GetHash().ToString(), pfrom.GetId());
+            return;
+        }
+
         const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
         const TxValidationState& state = result.m_state;
+        BtcPayEarlyOutcome early = BtcPayEarlyOutcome::NOT_EARLY;
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
             // As this version of the transaction was acceptable, we can forget about any
@@ -3623,6 +3796,41 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             }
 
             // Recursively process any orphan transactions that depended on this one
+            ProcessOrphanTx(peer->m_orphan_work_set);
+        }
+        else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
+                 (early = BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId())) !=
+                     BtcPayEarlyOutcome::NOT_EARLY)
+        {
+            // SEQUENTIA: it spends a claim held in the early set (doc/sequentia/
+            // bitcoin-payment-proof.md 6.4) and is held to follow it, or was
+            // refused only for room in its claim's source's share. Such a refusal
+            // is of that share, not of the transaction: the other announcers are
+            // kept, and the tracker asks the next one.
+            if (early != BtcPayEarlyOutcome::NO_ROOM) {
+                m_txrequest.ForgetTxHash(tx.GetHash());
+                m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            }
+            if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
+        }
+        else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS &&
+                 state.GetRejectReason() == "btcpay-not-in-anchor-chain" &&
+                 (early = BtcPayEarlyOffer(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId())) !=
+                     BtcPayEarlyOutcome::NOT_EARLY)
+        {
+            // SEQUENTIA: a claim for the block that records its Bitcoin block,
+            // held in the early set and never put in the recent-rejects filter;
+            // nor is one refused only for room in its source's share of the
+            // unchecked entries (NO_ROOM), so that it is taken when offered
+            // again. That refusal is of the sender's share, not of the claim: the
+            // other announcers are kept, and the tracker asks the next one.
+            if (early != BtcPayEarlyOutcome::NO_ROOM) {
+                m_txrequest.ForgetTxHash(tx.GetHash());
+                m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            }
+            if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
+            // Orphans waiting for it are offered to follow it.
+            m_orphanage.AddChildrenToWorkSet(tx, peer->m_orphan_work_set);
             ProcessOrphanTx(peer->m_orphan_work_set);
         }
         else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS)
@@ -3877,7 +4085,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 }
 
                 PartiallyDownloadedBlock& partialBlock = *(*queuedBlockIt)->partialBlock;
-                ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
+                // SEQUENTIA: and the early set's claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+                std::vector<std::pair<uint256, CTransactionRef>> extra_txn{vExtraTxnForCompact};
+                for (auto& t : BtcPayEarlyAll()) extra_txn.push_back(std::move(t));
+                ReadStatus status = partialBlock.InitData(cmpctblock, extra_txn);
                 if (status == READ_STATUS_INVALID) {
                     RemoveBlockRequest(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
@@ -3932,7 +4143,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // Optimistically try to reconstruct anyway since we might be
                 // able to without any round trips.
                 PartiallyDownloadedBlock tempBlock(&m_mempool);
-                ReadStatus status = tempBlock.InitData(cmpctblock, vExtraTxnForCompact);
+                // SEQUENTIA: and the early set's claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+                std::vector<std::pair<uint256, CTransactionRef>> extra_txn{vExtraTxnForCompact};
+                for (auto& t : BtcPayEarlyAll()) extra_txn.push_back(std::move(t));
+                ReadStatus status = tempBlock.InitData(cmpctblock, extra_txn);
                 if (status != READ_STATUS_OK) {
                     // TODO: don't ignore failures
                     return;
@@ -5417,7 +5631,15 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                         // Not in the mempool anymore? don't bother sending it.
                         auto txinfo = m_mempool.info(ToGenTxid(inv));
                         if (!txinfo.tx) {
-                            continue;
+                            // SEQUENTIA: unless the early set holds it (doc/sequentia/
+                            // bitcoin-payment-proof.md 6.4), announced at its entry's rate.
+                            CAmount early_fee_value{0};
+                            int64_t early_vsize{0};
+                            CTransactionRef early = BtcPayEarlyGet(hash, &early_fee_value, &early_vsize);
+                            if (!early) continue;
+                            txinfo.tx = std::move(early);
+                            txinfo.fee_value = early_fee_value;
+                            txinfo.vsize = txinfo.discountvsize = (size_t)early_vsize;
                         }
                         auto txid = txinfo.tx->GetHash();
                         auto wtxid = txinfo.tx->GetWitnessHash();

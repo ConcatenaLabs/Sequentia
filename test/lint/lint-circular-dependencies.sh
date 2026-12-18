@@ -68,12 +68,14 @@ EXPECTED_CIRCULAR_DEPENDENCIES=(
     # these already reaches through chain.
     "anchor -> chain -> node/context -> pos_producer -> anchor"
     "block_proof -> chain -> node/context -> pos_producer -> block_proof"
-    "chain -> node/context -> pos_producer -> node/miner -> chain"
-    "dynafed -> node/context -> pos_producer -> node/miner -> dynafed"
-    "anchor -> chain -> node/context -> pos_producer -> node/miner -> anchor"
-    "chain -> node/context -> pos_producer -> node/miner -> pegins -> chain"
-    "dynafed -> node/context -> pos_producer -> node/miner -> pegins -> dynafed"
-    "block_proof -> chain -> node/context -> pos_producer -> node/miner -> pegins -> block_proof"
+    # SEQUENTIA: the per-tip offer in net_processing makes block assembly's
+    # selection (node/miner), which NodeContext reaches the same way.
+    "chain -> node/context -> net_processing -> node/miner -> chain"
+    "dynafed -> node/context -> net_processing -> node/miner -> dynafed"
+    "anchor -> chain -> node/context -> net_processing -> node/miner -> anchor"
+    "chain -> node/context -> net_processing -> node/miner -> pegins -> chain"
+    "dynafed -> node/context -> net_processing -> node/miner -> pegins -> dynafed"
+    "block_proof -> chain -> node/context -> net_processing -> node/miner -> pegins -> block_proof"
 )
 
 EXIT_CODE=0

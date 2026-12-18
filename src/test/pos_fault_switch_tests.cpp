@@ -22,6 +22,7 @@ static const char* const FAULT_SWITCHES[] = {
     "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
     "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck", "-posgossipstaleonce",
     "-posreconcilestepsperpoll", "-posreconcilereleasedelayms",
+    "-btcpayearlynocheck", "-btcpayearlynoholdcheck",
 };
 
 BOOST_AUTO_TEST_CASE(fault_switches_are_refused_on_the_named_networks)
@@ -85,5 +86,4 @@ BOOST_AUTO_TEST_CASE(fault_switches_in_settings_json_are_refused_after_init_sett
     }
     SelectParams(orig_chain);
 }
-
 BOOST_AUTO_TEST_SUITE_END()

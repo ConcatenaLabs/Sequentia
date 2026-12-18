@@ -4,6 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <node/miner.h>
+#include <script/btcpayment.h>
 
 #include <anchor.h>
 #include <chain.h>
@@ -31,6 +32,8 @@
 #include <validation.h>
 
 #include <dynafed.h>
+#include <exchangerates.h>
+#include <confidential_validation.h>
 
 #include <algorithm>
 #include <utility>
@@ -147,6 +150,84 @@ void BlockAssembler::resetBlock()
     feeMap = CAmountMap();
     m_pos_records = std::make_shared<PosRecordState>();
     m_submission_spent.clear();
+    m_block_spent.clear();
+    m_early.clear();
+    m_early_added = 0;
+    m_early_view.reset();
+}
+
+//! The state package selection reads, and the weight reserved for what is not
+//! a mempool transaction: set alike for a block template (CreateNewBlock) and
+//! for the selection alone (SelectForOffer). Returns whether dynamic federation
+//! parameters were reserved; otherwise, on a signed-blocks chain, the proof is
+//! reset and its upper bound reserved, and the caller sets the challenge.
+bool BlockAssembler::PrepareSelection(const CBlockIndex* pindexPrev, CBlock& block, DynaFedParamEntry* proposed_entry)
+{
+    CBlock* const pblock = &block;
+    m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
+    // SEQUENTIA: read when transactions are chosen (TestPackageTransactions).
+    m_btcpay_active = chainparams.GetConsensus().BtcPaymentActiveAt(nHeight);
+    m_floor_anchor_height = nHeight >= BtcPayment::FLOOR_DEPTH
+        ? (int64_t)pindexPrev->GetAncestor(nHeight - BtcPayment::FLOOR_DEPTH)->m_anchor_height : -1;
+
+    // Decide whether to include witness transactions
+    // This is only needed in case the witness softfork activation is reverted
+    // (which would require a very deep reorganization).
+    // Note that the mempool would accept transactions with witness data before
+    // the deployment is active, but we would only ever mine blocks after activation
+    // unless there is a massive block reorganization with the witness softfork
+    // not activated.
+    // TODO: replace this with a call to main to assess validity of a mempool
+    // transaction (which in most cases can be a no-op).
+    fIncludeWitness = DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_SEGWIT);
+
+    if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_DYNA_FED)) {
+        const DynaFedParamEntry current_params = ComputeNextBlockCurrentParameters(m_chainstate.m_chain.Tip(), chainparams.GetConsensus());
+        const DynaFedParams block_params(current_params, proposed_entry ? *proposed_entry : DynaFedParamEntry());
+        pblock->m_dynafed_params = block_params;
+        nBlockWeight += ::GetSerializeSize(block_params, PROTOCOL_VERSION)*WITNESS_SCALE_FACTOR;
+        nBlockWeight += current_params.m_signblock_witness_limit; // Note witness discount
+        assert(pblock->proof.IsNull());
+        return true;
+    } else if (g_signed_blocks) {
+        // Old style signed blocks
+        // Pad block weight by block proof fields (including upper-bound of signature)
+        nBlockWeight += chainparams.GetConsensus().signblockscript.size() * WITNESS_SCALE_FACTOR;
+        // SEQUENTIA: under PoS the solution (block signature / committee
+        // certificate) is witness-discounted (CProof::Serialize), so reserve it at
+        // x1, not the x4 of base data — otherwise a large certificate's reservation
+        // would needlessly crowd out transactions. Other signed chains keep x4.
+        nBlockWeight += chainparams.GetConsensus().max_block_signature_size * (g_con_pos ? 1 : WITNESS_SCALE_FACTOR);
+        ResetProof(*pblock);
+    }
+    return false;
+}
+
+std::vector<CTransactionRef> BlockAssembler::SelectForOffer()
+{
+    resetBlock();
+    pblocktemplate.reset(new CBlockTemplate());
+    CBlock* const pblock = &pblocktemplate->block;
+    // The coinbase's place, as CreateNewBlock reserves it.
+    pblock->vtx.emplace_back();
+    pblocktemplate->vTxFees.push_back(-1);
+    pblocktemplate->vTxSigOpsCost.push_back(-1);
+    LOCK2(cs_main, m_mempool.cs);
+    CBlockIndex* pindexPrev = m_chainstate.m_chain.Tip();
+    assert(pindexPrev != nullptr);
+    nHeight = pindexPrev->nHeight + 1;
+    PrepareSelection(pindexPrev, *pblock, nullptr);
+    // The tip's own anchor: what the mempool holds is valid at it, and the next
+    // block's anchor is never lower. No Bitcoin daemon is asked.
+    m_anchor_height = pindexPrev->m_anchor_height;
+    m_anchor_hash = pindexPrev->m_anchor_hash;
+    int nPackagesSelected = 0;
+    int nDescendantsUpdated = 0;
+    if (SupervisionActive(nHeight)) {
+        addSupervisionSubmissions();
+    }
+    addPackageTxs(nPackagesSelected, nDescendantsUpdated);
+    return std::vector<CTransactionRef>(pblock->vtx.begin() + 1, pblock->vtx.end());
 }
 
 std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& scriptPubKeyIn, std::chrono::seconds min_tx_age, DynaFedParamEntry* proposed_entry, const std::vector<CScript>* commit_scripts, const CPubKey* pos_proposer, const std::vector<unsigned char>* pos_vrf_proof, const std::vector<CPubKey>* pos_vrf_committee)
@@ -188,37 +269,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // network by a second can stay inside the rule. See PosEarliestBlockTime.
     pblock->nTime = std::max(GetAdjustedTime(),
                              PosEarliestBlockTime(chainparams.GetConsensus(), pindexPrev));
-    m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
-
-    // Decide whether to include witness transactions
-    // This is only needed in case the witness softfork activation is reverted
-    // (which would require a very deep reorganization).
-    // Note that the mempool would accept transactions with witness data before
-    // the deployment is active, but we would only ever mine blocks after activation
-    // unless there is a massive block reorganization with the witness softfork
-    // not activated.
-    // TODO: replace this with a call to main to assess validity of a mempool
-    // transaction (which in most cases can be a no-op).
-    fIncludeWitness = DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_SEGWIT);
-
-    if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_DYNA_FED)) {
-        const DynaFedParamEntry current_params = ComputeNextBlockCurrentParameters(m_chainstate.m_chain.Tip(), chainparams.GetConsensus());
-        const DynaFedParams block_params(current_params, proposed_entry ? *proposed_entry : DynaFedParamEntry());
-        pblock->m_dynafed_params = block_params;
-        nBlockWeight += ::GetSerializeSize(block_params, PROTOCOL_VERSION)*WITNESS_SCALE_FACTOR;
-        nBlockWeight += current_params.m_signblock_witness_limit; // Note witness discount
-        assert(pblock->proof.IsNull());
-
-    } else if (g_signed_blocks) {
-        // Old style signed blocks
-        // Pad block weight by block proof fields (including upper-bound of signature)
-        nBlockWeight += chainparams.GetConsensus().signblockscript.size() * WITNESS_SCALE_FACTOR;
-        // SEQUENTIA: under PoS the solution (block signature / committee
-        // certificate) is witness-discounted (CProof::Serialize), so reserve it at
-        // x1, not the x4 of base data — otherwise a large certificate's reservation
-        // would needlessly crowd out transactions. Other signed chains keep x4.
-        nBlockWeight += chainparams.GetConsensus().max_block_signature_size * (g_con_pos ? 1 : WITNESS_SCALE_FACTOR);
-        ResetProof(*pblock);
+    const bool dynafed = PrepareSelection(pindexPrev, *pblock, proposed_entry);
+    if (!dynafed && g_signed_blocks) {
         if (g_con_pos && pos_proposer != nullptr) {
             // SEQUENTIA PoS: the challenge requires the elected leader's key
             // and, with committee certification enabled, a majority of the
@@ -262,6 +314,31 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         }
     }
 
+    // SEQUENTIA: choose the anchor before the transactions: a bitcoin-payment
+    // claim is taken only when this block's anchor meets it, and an anchor floor
+    // only when the anchor of the block FLOOR_DEPTH below this one meets it
+    // (doc/sequentia/bitcoin-payment-proof.md 4.4, 6.1). Nothing above reads it.
+    // (m_btcpay_active and m_floor_anchor_height are set by PrepareSelection.)
+    // SEQUENTIA: anchor the new block to the parent chain (Bitcoin) tip,
+    // respecting -anchorminconf and never decreasing the anchor height.
+    if (g_con_bitcoin_anchor) {
+        bool parent_anchor_replaced = false;
+        if (!GetAnchorForNewBlock(pindexPrev->m_anchor_height, pindexPrev->m_anchor_hash,
+                                  m_anchor_height, m_anchor_hash, &parent_anchor_replaced)) {
+            // SEQUENTIA: never build on a parent whose anchor the daemon shows
+            // replaced: the anchor watcher is about to disconnect it, and every
+            // node watching Bitcoin already refuses it. The watcher was woken.
+            if (parent_anchor_replaced) {
+                throw std::runtime_error(strprintf("%s: the parent block's anchor %s is no longer on the parent chain's best chain; waiting for the anchor watcher to disconnect it", __func__, pindexPrev->m_anchor_hash.ToString()));
+            }
+            // Two causes, and the second is not about connectivity at all: the
+            // daemon cannot be asked, or no parent-chain block can follow the
+            // parent's anchor (the block at that height was replaced; see
+            // debug.log for the anchor messages just before this).
+            throw std::runtime_error(strprintf("%s: unable to determine a parent chain anchor: either the mainchain daemon is unreachable (see -mainchainrpc* options) or no parent-chain block can follow the parent block's anchor (see debug.log)", __func__));
+        }
+    }
+
     // SEQUENTIA: privately submitted supervision records go in FIRST
     // (src/supervision_submit.h). Before the mempool, deliberately: a freeze
     // that loses its place to fee pressure is a freeze the target has another
@@ -269,11 +346,40 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // They are few, tiny, and only ever supervision records.
     int nPackagesSelected = 0;
     int nDescendantsUpdated = 0;
+    // SEQUENTIA: claims of the early set whose proofs end at exactly this
+    // block's anchor, when this block is the first to record it
+    // (doc/sequentia/bitcoin-payment-proof.md 6.4). They compete for the block's
+    // space by fee per vB, in value terms, like any mempool package.
+    // Only for a template built from this node's own mempool: generateblock
+    // builds one from an empty mempool and adds exactly the transactions given.
+    if (!m_coinbase_only && !m_no_early && m_btcpay_active && g_con_bitcoin_anchor &&
+        &m_mempool == m_chainstate.GetMempool() && m_anchor_hash != pindexPrev->m_anchor_hash) {
+        for (BtcPayEarlyCandidate& c : BtcPayEarlyCandidates(m_anchor_height, m_anchor_hash)) {
+            EarlyPackage e;
+            for (const CTransactionRef& tx : c.txs) {
+                e.sizes.push_back(GetVirtualTransactionSize(*tx));
+                CAmount value = 0;
+                const CAmountMap fees = GetFeeMap(*tx);
+                if (!g_con_any_asset_fees) {
+                    const auto it = fees.find(::policyAsset);
+                    if (it != fees.end()) value = std::max<CAmount>(0, it->second);
+                } else if (fees.size() == 1 && fees.begin()->second > 0) {
+                    value = std::clamp<CAmount>(ExchangeRateMap::GetInstance().ConvertAmountToValue(
+                        fees.begin()->second, fees.begin()->first).GetValue(), 0, MAX_MONEY);
+                }
+                e.fees.push_back(value);
+            }
+            e.txs = std::move(c.txs);
+            e.best = e.Best();
+            m_early.push_back(std::move(e));
+        }
+    }
     if (!m_coinbase_only) {
         if (SupervisionActive(nHeight)) {
             addSupervisionSubmissions();
         }
         addPackageTxs(nPackagesSelected, nDescendantsUpdated, min_tx_age);
+        addEarlyAbove(0, 0);
     }
 
     int64_t nTime1 = GetTimeMicros();
@@ -367,24 +473,10 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     if (g_con_blockheightinheader) {
         pblock->block_height = nHeight;
     }
-    // SEQUENTIA: anchor the new block to the parent chain (Bitcoin) tip,
-    // respecting -anchorminconf and never decreasing the anchor height.
+    // SEQUENTIA: the anchor was chosen before the transactions (see above).
     if (g_con_bitcoin_anchor) {
-        bool parent_anchor_replaced = false;
-        if (!GetAnchorForNewBlock(pindexPrev->m_anchor_height, pindexPrev->m_anchor_hash,
-                                  pblock->m_anchor_height, pblock->m_anchor_hash, &parent_anchor_replaced)) {
-            // SEQUENTIA: never build on a parent whose anchor the daemon shows
-            // replaced: the anchor watcher is about to disconnect it, and every
-            // node watching Bitcoin already refuses it. The watcher was woken.
-            if (parent_anchor_replaced) {
-                throw std::runtime_error(strprintf("%s: the parent block's anchor %s is no longer on the parent chain's best chain; waiting for the anchor watcher to disconnect it", __func__, pindexPrev->m_anchor_hash.ToString()));
-            }
-            // Two causes, and the second is not about connectivity at all: the
-            // daemon cannot be asked, or no parent-chain block can follow the
-            // parent's anchor (the block at that height was replaced; see
-            // debug.log for the anchor messages just before this).
-            throw std::runtime_error(strprintf("%s: unable to determine a parent chain anchor: either the mainchain daemon is unreachable (see -mainchainrpc* options) or no parent-chain block can follow the parent block's anchor (see debug.log)", __func__));
-        }
+        pblock->m_anchor_height = m_anchor_height;
+        pblock->m_anchor_hash = m_anchor_hash;
     }
     pblock->nNonce         = 0;
     pblocktemplate->vTxSigOpsCost[0] = WITNESS_SCALE_FACTOR * GetLegacySigOpCount(*pblock->vtx[0]);
@@ -398,6 +490,24 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         // On a PoS chain, produce a block without transactions instead, which
         // keeps the chain moving and the failure loud. (A PoW miner calling
         // this gets the error, as upstream, and decides for itself.)
+        // SEQUENTIA: first without the early claims it took, whatever the chain:
+        // a claim checked outside the mempool never costs the block the
+        // mempool's transactions.
+        if (m_early_added > 0 && !m_no_early) {
+            LogPrintf("CreateNewBlock: the template with %u early claim package(s) failed validation (%s); building it again without them\n",
+                      (unsigned)m_early_added, state.ToString());
+            m_no_early = true;
+            std::unique_ptr<CBlockTemplate> again;
+            try {
+                again = CreateNewBlock(scriptPubKeyIn, min_tx_age, proposed_entry, commit_scripts,
+                                       pos_proposer, pos_vrf_proof, pos_vrf_committee);
+            } catch (...) {
+                m_no_early = false;
+                throw;
+            }
+            m_no_early = false;
+            return again;
+        }
         if (g_con_pos && !m_coinbase_only && nBlockTx > 0) {
             LogPrintf("CreateNewBlock: the template with %u transactions failed validation (%s); producing a block without transactions instead\n", nBlockTx, state.ToString());
             m_coinbase_only = true;
@@ -458,6 +568,20 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         }
         if (!fIncludeWitness && it->GetTx().HasWitness()) {
             return false;
+        }
+        // SEQUENTIA: a bitcoin-payment proof above this block's anchor, or an
+        // anchor floor the block FLOOR_DEPTH below this one has not reached,
+        // waits for a later block.
+        if (m_btcpay_active) {
+            const CTransaction& tx = it->GetTx();
+            for (size_t i = 0; i < tx.vin.size() && i < tx.witness.vtxinwit.size(); ++i) {
+                if (tx.vin[i].m_is_pegin || tx.witness.vtxinwit[i].m_pegin_witness.stack.empty()) continue;
+                BtcPayment::Records records;
+                std::string reason;
+                if (!BtcPayment::ParseRecords(tx.witness.vtxinwit[i].m_pegin_witness.stack, records, reason)) return false;
+                if (records.proof && records.proof->height > m_anchor_height) return false;
+                if (records.floor && (m_floor_anchor_height < 0 || *records.floor > m_floor_anchor_height)) return false;
+            }
         }
         // SEQUENTIA: a privately submitted supervision record already spends
         // this input in the block.
@@ -549,6 +673,9 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     nBlockSigOpsCost += iter->GetSigOpCost();
     feeMap[iter->GetFeeAsset()] += iter->GetFee();
     inBlock.insert(iter);
+    for (const CTxIn& in : iter->GetTx().vin) {
+        if (!in.m_is_pegin) m_block_spent.insert(in.prevout);
+    }
 
     bool fPrintPriority = gArgs.GetBoolArg("-printpriority", DEFAULT_PRINTPRIORITY);
     if (fPrintPriority) {
@@ -772,6 +899,9 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
             discountSize = modit->discountSizeWithAncestors;
         }
 
+        // SEQUENTIA: early claims paying more per vB than this package go first.
+        addEarlyAbove(packageFees.GetValue(), packageSize);
+
         if (packageFees.GetValue() < blockMinFeeRate.GetFee(packageSize)) {
             if (Params().GetAcceptDiscountCT()) {
                 if (packageFees.GetValue() < blockMinFeeRate.GetFee(discountSize)) {
@@ -849,6 +979,163 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
         // Update transactions that depend on each of these
         nDescendantsUpdated += UpdatePackagesForAdded(ancestors, mapModifiedTx);
     }
+}
+
+std::tuple<size_t, CAmount, int64_t> BlockAssembler::EarlyPackage::Best() const
+{
+    std::tuple<size_t, CAmount, int64_t> best{0, 0, 1};
+    CAmount f = 0;
+    int64_t v = 0;
+    for (size_t i = start; i < txs.size(); ++i) {
+        f += fees[i];
+        v += sizes[i];
+        const auto& [len, bf, bv] = best;
+        if (len == 0 || (__int128)f * bv > (__int128)bf * v) best = {i - start + 1, f, v};
+    }
+    return best;
+}
+
+void BlockAssembler::addEarlyAbove(CAmount fees, uint64_t size)
+{
+    while (!m_early.empty()) {
+        // The early package whose best next transactions pay the most per vB.
+        size_t pick = 0;
+        for (size_t k = 1; k < m_early.size(); ++k) {
+            const auto& [la, fa, va] = m_early[k].best;
+            const auto& [lb, fb, vb] = m_early[pick].best;
+            if ((__int128)fa * vb > (__int128)fb * va) pick = k;
+        }
+        EarlyPackage& e = m_early[pick];
+        const auto [len, bf, bv] = e.best;
+        if (size > 0 && !((__int128)bf * (__int128)size > (__int128)fees * (__int128)bv)) return;
+        bool placed = false;
+        if (bf >= blockMinFeeRate.GetFee(bv)) {
+            // The best prefix, or a shorter one when it fails: the claim alone at
+            // the least, whatever its dependents do.
+            for (size_t l = len; l >= 1 && !placed; --l) {
+                CAmount f = 0;
+                int64_t v = 0;
+                for (size_t i = e.start; i < e.start + l; ++i) {
+                    f += e.fees[i];
+                    v += e.sizes[i];
+                }
+                if (f < blockMinFeeRate.GetFee(v)) continue;
+                if (TryEarlyPackage(e, l)) {
+                    e.start += l;
+                    e.best = e.Best();
+                    placed = true;
+                }
+            }
+        }
+        if (!placed || e.start >= e.txs.size()) m_early.erase(m_early.begin() + pick);
+    }
+}
+
+bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
+{
+    AssertLockHeld(cs_main);
+    const bool nocheck = gArgs.GetBoolArg("-btcpayearlynocheck", false);
+    const Consensus::Params& consensus = chainparams.GetConsensus();
+    CBlockIndex* tip = m_chainstate.m_chain.Tip();
+    const std::vector<CTransactionRef> txs(pkg.txs.begin() + pkg.start, pkg.txs.begin() + pkg.start + len);
+    const uint256 txid = pkg.txs.front()->GetHash();
+    const char* what = pkg.start == 0 ? (len == 1 ? "early claim" : "early claim with dependents") : "dependents of early claim";
+    const auto skip = [&](const std::string& why) {
+        LogPrint(BCLog::MEMPOOL, "CreateNewBlock: %s %s not taken: %s\n", what, txid.ToString(), why);
+        return false;
+    };
+    int64_t vsize = 0;
+    for (size_t i = pkg.start; i < pkg.start + len; ++i) vsize += pkg.sizes[i];
+    // Measured as TestPackage measures a mempool package.
+    if (nBlockWeight + WITNESS_SCALE_FACTOR * (uint64_t)vsize >= nBlockMaxWeight) return skip("no room left in the block");
+    if (!m_early_view) m_early_view = std::make_unique<CCoinsViewCache>(&m_chainstate.CoinsTip());
+    CCoinsViewCache view(m_early_view.get());
+    PosRecordState records = *m_pos_records;
+    const auto fedpegscripts = GetValidFedpegScripts(tip, consensus, true);
+    std::vector<CAmountMap> fee_maps;
+    std::vector<int64_t> sigops;
+    CAmountMap package_fees;
+    int64_t package_sigops = 0;
+    for (const CTransactionRef& tx : txs) {
+        for (const CTxIn& in : tx->vin) {
+            if (in.m_is_pegin) return skip("a peg-in input");
+            if (!view.HaveCoin(in.prevout)) return skip("a coin it spends is missing or spent");
+            if (!nocheck && (m_block_spent.count(in.prevout) || m_submission_spent.count(in.prevout))) {
+                return skip("the block already spends " + in.prevout.ToString());
+            }
+        }
+        CAmountMap fee_map = GetFeeMap(*tx);
+        if (!nocheck) {
+            TxValidationState state;
+            std::set<std::pair<uint256, COutPoint>> pegins_spent;
+            fee_map.clear();
+            // Checked like the mempool: once on entry; here only what can change. Amounts
+            // also hang on the height (supervision); TestBlockValidity checks them again.
+            if (!Consensus::CheckTxInputs(*tx, state, view, nHeight, fee_map, pegins_spent, nullptr, false,
+                                          /*fScriptChecks=*/false, fedpegscripts)) {
+                return skip(state.ToString());
+            }
+            if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return skip("non-final");
+            if (!CheckSequenceLocks(tip, view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return skip("non-BIP68-final");
+            // Found in the script cache, where the hold stored it; kept there.
+            if (!CheckTemplateTxScripts(*tx, view, tip, consensus, state, /*keep_cached=*/true)) return skip(state.ToString());
+            std::string reason;
+            if (!BtcPayTxValidForNewBlock(*tx, view, tip, m_anchor_height, m_anchor_hash, reason)) return skip(reason);
+            if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&
+                SupervisionInvalidates(*tx, view, SupervisionRegistry::GetInstance())) {
+                return skip("caught by supervision");
+            }
+            if (g_con_pos && consensus.PosUnbondingActiveAt(nHeight) &&
+                PosUnbondingFailsNextBlock(*tx, view, tip, consensus, reason)) {
+                return skip(reason);
+            }
+            if (g_con_pos) {
+                std::vector<Coin> spent;
+                for (const CTxIn& in : tx->vin) spent.push_back(view.AccessCoin(in.prevout));
+                std::string debug;
+                if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, records, reason, debug)) return skip(reason + " " + debug);
+            }
+        }
+        const int64_t cost = GetTransactionSigOpCost(*tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+        sigops.push_back(cost);
+        package_sigops += cost;
+        package_fees += fee_map;
+        fee_maps.push_back(fee_map);
+        for (const CTxIn& in : tx->vin) view.SpendCoin(in.prevout);
+        AddCoins(view, *tx, nHeight);
+    }
+    if (nBlockSigOpsCost + package_sigops >= MAX_BLOCK_SIGOPS_COST) return skip("too many signature operations");
+    // As ConnectBlock: the fees of each asset, and the coinbase's claim (fees
+    // plus subsidy), in range.
+    const CAmountMap fees_after = feeMap + package_fees;
+    CAmountMap reward = fees_after;
+    reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
+    if (!MoneyRange(fees_after) || !MoneyRange(reward)) return skip("the block's fees would leave the valid range");
+    view.Flush();
+    for (size_t i = 0; i < txs.size(); ++i) {
+        const CTransactionRef& tx = txs[i];
+        CAmount fee = 0;
+        for (const auto& [asset, amount] : fee_maps[i]) fee += amount;
+        pblocktemplate->block.vtx.emplace_back(tx);
+        pblocktemplate->vTxFees.push_back(fee);
+        pblocktemplate->vTxSigOpsCost.push_back(sigops[i]);
+        nBlockWeight += GetTransactionWeight(*tx);
+        ++nBlockTx;
+        nBlockSigOpsCost += sigops[i];
+        feeMap += fee_maps[i];
+        for (const CTxIn& in : tx->vin) {
+            m_submission_spent.insert(in.prevout);
+            m_block_spent.insert(in.prevout);
+        }
+    }
+    *m_pos_records = std::move(records);
+    ++m_early_added;
+    CAmount fee_value = 0;
+    for (size_t i = pkg.start; i < pkg.start + len; ++i) fee_value += pkg.fees[i];
+    LogPrintf("CreateNewBlock: %s %s taken: %u transaction(s) at %.3f per vB, for anchor %u %s\n", what, txid.ToString(),
+              (unsigned)len, (double)fee_value / (double)std::max<int64_t>(1, vsize), m_anchor_height,
+              m_anchor_hash.ToString());
+    return true;
 }
 
 void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned int& nExtraNonce)

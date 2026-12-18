@@ -201,7 +201,7 @@ bool PosRecordSpendFailsNextBlock(const CTransaction& tx, const CCoinsViewCache&
 /** The input scripts of `tx` under the flags the mempool applies at the tip, for
  *  transactions that reach a block template without passing the mempool. */
 bool CheckTemplateTxScripts(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* tip,
-                            const Consensus::Params& params, TxValidationState& state)
+                            const Consensus::Params& params, TxValidationState& state, bool keep_cached = false)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /** SEQUENTIA PoS: derive every block's certified answer
@@ -552,6 +552,104 @@ struct PackageMempoolAcceptResult
  *
  * @returns a MempoolAcceptResult indicating whether the transaction was accepted/rejected with reason.
  */
+/** SEQUENTIA: one tick of bitcoin-payment proof re-attachment
+ *  (doc/sequentia/bitcoin-payment-proof.md 6.3), on its own thread beside the
+ *  anchor watcher and never on its path. Bounded by a time budget per tick. */
+void BtcPaymentReattachTick(ChainstateManager& chainman);
+/** SEQUENTIA: how the node announces to every peer what the re-attach thread
+ *  puts back in the mempool, parents first (doc/sequentia/bitcoin-payment-proof.md 6.3). */
+void SetBtcPayRelay(std::function<void(const std::vector<CTransactionRef>&)> relay);
+/** SEQUENTIA: whether an input of `tx` carries a proof of a bitcoin payment. */
+bool BtcPayCarriesProof(const CTransaction& tx);
+
+/** SEQUENTIA: the early set (doc/sequentia/bitcoin-payment-proof.md 6.4):
+ *  claims whose proofs end at a Bitcoin block above the tip's anchor, held
+ *  beside the mempool (never in it) with the transactions spending them, for a
+ *  block that records that Bitcoin block. */
+enum class BtcPayEarlyOutcome {
+    NOT_EARLY,        //!< not held: the caller treats the refusal as it would
+    HELD,             //!< held, its Bitcoin block seen on this node's best chain: relay it
+    HELD_UNVERIFIED,  //!< held, to be checked against Bitcoin first; relayed once it is
+    FEE_TOO_HIGH,     //!< not held: its fee is above the caller's limit
+    NO_ROOM,          //!< not held: unchecked, and no room for its source; it may be held when offered again
+};
+/** -btcpayearlynoholdcheck (tests only, refused on the named networks): the early
+ *  set holds what it is offered without the mempool's checks. */
+bool BtcPayEarlyNoHoldCheck();
+/** The connections this node can have at once, as its settings allow
+ *  (-maxconnections with the manual and feeler slots) when the early set's
+ *  unchecked bound is fixed at start-up: four transactions and 25,000 bytes for
+ *  each, and for this node's own submissions. */
+static constexpr int64_t DEFAULT_BTCPAY_EARLY_SOURCES = 125 + 8 + 1 + 1;
+void BtcPayEarlySetSources(int64_t connections);
+/** A connection opened (connected) or closed: the unchecked entries of a closed
+ *  one yield first, and what it was refused for room is forgotten. */
+void BtcPayEarlyNoteSource(int64_t source, bool connected);
+/** Whether `source` offered exactly this transaction (`wtxid`) and was refused
+ *  only for room (in its own share, or a follower in its claim's source's share),
+ *  and no share has shrunk since: such an offer is dropped before anything is
+ *  checked. */
+bool BtcPayEarlyRefusedForRoom(int64_t source, const uint256& wtxid);
+/** Offer a transaction the mempool refused with btcpay-not-in-anchor-chain.
+ *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit;
+ *  `source` is the connection it came from (its node id), -1 for this node. */
+BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0, int64_t source = -1)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Offer a transaction the mempool refused for missing inputs, in case they are
+ *  outputs of a held claim or of a transaction held to follow it.
+ *  `max_fee_value` as for BtcPayEarlyOffer; `offered_by`, the connection it came
+ *  from, so that a refusal for room is remembered for it. */
+BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0,
+                                         std::optional<int64_t> offered_by = std::nullopt)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** A held transaction, by txid or wtxid, with the fee value it is announced at
+ *  (its entry's rank) and its vsize: only a checked one (for relay) unless
+ *  `unchecked_too` (for rebuilding a block). */
+CTransactionRef BtcPayEarlyGet(const uint256& hash, CAmount* fee_value = nullptr, int64_t* vsize = nullptr,
+                               bool unchecked_too = false);
+/** Every held transaction with its wtxid, for compact block reconstruction. */
+std::vector<std::pair<uint256, CTransactionRef>> BtcPayEarlyAll();
+/** Whether a claim or dependent with this txid or wtxid is held. */
+bool BtcPayEarlyHave(const uint256& hash);
+/** A claim whose proofs end at a block's anchor, followed by its dependents,
+ *  with the fee value and vsize of each. */
+struct BtcPayEarlyCandidate {
+    std::vector<CTransactionRef> txs;
+    std::vector<CAmount> fees;
+    std::vector<int64_t> sizes;
+};
+std::vector<BtcPayEarlyCandidate> BtcPayEarlyCandidates(uint32_t anchor_height, const uint256& anchor_hash);
+/** Read this node's Bitcoin best chain above the tip's anchor (daemon calls; never
+ *  under the chain lock), for the early set's checks. */
+void BtcPayEarlyReadBitcoin(ChainstateManager& chainman) LOCKS_EXCLUDED(cs_main);
+struct BtcPayEarlyInfo {
+    uint256 txid, wtxid, target_hash;
+    uint32_t target_height{0};
+    bool verified{false};
+    int64_t source{-1};   //!< the connection it came from (its node id), -1 for this node
+    int64_t held_at{0};
+    std::vector<uint256> deps;
+    CAmount fee_value{0};
+    int64_t vsize{0};
+    double rank{0};
+};
+std::vector<BtcPayEarlyInfo> BtcPayEarlyEntries();
+/** Held transactions (claims and dependents) and bytes, checked and unchecked,
+ *  and the limits on each. */
+struct BtcPayEarlyUse {
+    size_t count{0}, unchecked_count{0}, max_count{0}, max_unchecked_count{0};
+    int64_t bytes{0}, unchecked_bytes{0}, max_bytes{0}, max_unchecked_bytes{0};
+    int bitcoin_view{-1};   //!< the Bitcoin height this node last read its daemon's best chain to (-1: not read)
+};
+BtcPayEarlyUse BtcPayEarlyUsage();
+/** Set to wake the re-attach thread at once (a new tip, an unchecked claim). */
+extern std::atomic<bool> g_btcpay_attach_wake;
+/** The records of `tx` judged for a block on `prev` that records the anchor
+ *  (anchor_height, anchor_hash): checks 5 to 8 of the specification, coins
+ *  from `view`. For block assembly of early claims. */
+bool BtcPayTxValidForNewBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* prev,
+                              uint32_t anchor_height, const uint256& anchor_hash, std::string& reason);
+
 MempoolAcceptResult AcceptToMemoryPool(CChainState& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1111,10 +1209,16 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
      *
      * Passing fAddToMempool=false will skip trying to add the transactions back,
      * and instead just erase from the mempool as needed.
+     *
+     * SEQUENTIA: `final_tip` is where a reorganization that disconnects block by
+     * block will end. A claim whose payment proof links to an anchor above that
+     * tip's anchor can never be valid there, so it is held for re-attachment at
+     * once instead of being admitted while the tip still records that anchor and
+     * evicted again when the last block goes.
      */
     void MaybeUpdateMempoolForReorg(
         DisconnectedBlockTransactions& disconnectpool,
-        bool fAddToMempool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+        bool fAddToMempool, const CBlockIndex* final_tip = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
     /** Check warning conditions and do some notifications on new chain tip set. */
     void UpdateTip(const CBlockIndex* pindexNew)
