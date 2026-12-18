@@ -37,8 +37,8 @@ It needs a binary built with `--enable-any-asset-fees` **and** with Berkeley DB.
 Without BDB the framework falls back to descriptor wallets, the
 `anyonecanspendaremine` exception that makes the genesis coins spendable does not
 apply, and the suite fails in seconds with `Insufficient funds` — a wallet-format
-problem wearing the costume of a fee problem. See `CLAUDE.md` for the configure
-line.
+problem wearing the costume of a fee problem. See the Building section in
+[README.md](../../README.md#building) for the configure line.
 
 ### How the wall is built
 

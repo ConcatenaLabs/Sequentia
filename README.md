@@ -170,13 +170,36 @@ export CONFIG_SITE=$PWD/depends/x86_64-pc-linux-gnu/share/config.site
 make -j$(nproc)
 ```
 
-`--enable-any-asset-fees` is a Sequentia addition: it makes RPC documentation
-denominate fee rates in the reference fee unit (RFU/rfa) instead of BTC/sat.
-Fee-rate units in Sequentia are always the chosen fee asset's own units per
-vByte, never "sat/vB".
+`--enable-any-asset-fees` is required, not optional. It is a compile-time flag
+distinct from the runtime `-con_any_asset_fees` chain parameter, and it is what
+defines `ANY_ASSET_FEES` so `CURRENCY_UNIT` and `CURRENCY_ATOM` in
+`src/policy/feerate.h` are `RFU` and `rfa` instead of `BTC` and `sat`. Fee-rate
+units in Sequentia are always the chosen fee asset's own units per vByte, never
+`sat/vB`. Building without `--enable-any-asset-fees` causes `wallet_basic`,
+`wallet_send`, `rpc_psbt`, `rpc_fundrawtransaction`, and `interface_bitcoin_cli`
+to fail on fee-unit spelling alone.
+
+When building from a fresh git worktree, reuse an existing checkout's prebuilt
+`depends/` output by pointing `CONFIG_SITE` at it:
+
+```bash
+export CONFIG_SITE=<checkout>/depends/x86_64-pc-linux-gnu/share/config.site
+./autogen.sh
+./configure --enable-any-asset-fees --with-gui=no --disable-bench --disable-fuzz-binary
+make -j$(nproc)
+```
+
+Keep `CONFIG_SITE` exported in the shell rather than setting it inline on the
+`./configure` line alone. Whenever `configure.ac` is newer than the generated
+build system (for example after a version bump), `make` re-runs `configure`
+itself and inherits only exported environment variables; without an exported
+`CONFIG_SITE`, the build fails partway through with `Boost is not available!`
+(or `Qt5Core >= 5.9.5 not found` on a GUI build). Run `./autogen.sh` after any
+change to `configure.ac` so `configure` stays newer and `make` does not need to
+regenerate it.
 
 The recipe above builds the daemon and CLI only; to also build the
-`sequentia-qt` GUI, build `depends` without `NO_QT=1` and drop nothing else.
+`sequentia-qt` GUI, build `depends` without `NO_QT=1` and omit `--with-gui=no`.
 
 Full platform build docs are the inherited Elements/Bitcoin ones:
 [`doc/build-unix.md`](doc/build-unix.md), [`doc/build-osx.md`](doc/build-osx.md),
@@ -184,12 +207,15 @@ Full platform build docs are the inherited Elements/Bitcoin ones:
 
 ## Chains ("modes")
 
+`CreateChainParams` in `src/chainparams.cpp` selects chains by name:
+
 | `-chain=` | What it is |
 |---|---|
-| `test` (**default**) | The public Sequentia testnet: PoS with the autonomous BLS committee, anchored to Bitcoin testnet4, any-asset fees, Bitcoin-testnet address format, published throwaway founder key. |
+| `test` (**default**) | The public Sequentia testnet (`CBaseChainParams::DEFAULT`): PoS with the autonomous BLS committee, anchored to Bitcoin testnet4, any-asset fees, Bitcoin-testnet address format, published throwaway founder key. |
 | `sequentia` | The future Sequentia mainnet parameters: same consensus, Bitcoin-mainnet address format, distinct network magic. Its genesis founder key is a **placeholder**; the node refuses to start on it without `-allowplaceholdergenesis`. |
-| custom (any other name) | Regtest-like config-derived chains, e.g. `elementsregtest`: signed-block "anyone-signs" by default, opt into every Sequentia feature (`-con_pos`, `-con_bitcoin_anchor`, `-con_any_asset_fees`, `-posvrf`, `-pospubliccommittee`, `-con_genesis_stake`, `-con_default_blinded_addresses`, ...). This is what the functional tests use. |
-| `main`, `regtest`, `liquidv1`, ... | Inherited Bitcoin-Elements/Liquid chains, kept for the test harness and parent-chain interop. |
+| custom (any other name) | Config-derived custom chain (`CCustomParams`), e.g. `elementsregtest`: signed-block "anyone-signs" by default, opting into each Sequentia feature (`-con_pos`, `-con_bitcoin_anchor`, `-con_any_asset_fees`, `-posvrf`, `-pospubliccommittee`, `-con_genesis_stake`, `-con_default_blinded_addresses`, ...). `elementsregtest` is the default chain in `test/functional/test_framework/test_framework.py` and in the local network scripts under `contrib/sequentia/`. |
+| `main`, `signet`, `regtest` | Inherited Bitcoin-mode chains (`g_con_elementsmode = false`): single asset, no issuance, kept for the test harness and parent-chain interop. |
+| `liquidv1`, `liquidv1test`, `liquidtestnet` | Inherited Elements/Liquid chains (not actively developed against). |
 
 ## Sequentia RPCs and options
 
@@ -243,8 +269,10 @@ Added by this fork (each gated on the relevant chain feature):
 
 ## Tests
 
-Unit tests: `src/test/{pos,pos_compact,bls,vrf,musig,exchangerates,supervision,sequentia_chainparams}_tests.cpp`
-(run with `make check`).
+Unit tests: `src/test/{pos,pos_compact,bls,vrf,musig,exchangerates,supervision,sequentia_chainparams}_tests.cpp`.
+The unit test binary is `src/test/test_bitcoin` (there is no `test_elements`
+target); build it with `make -C src test/test_bitcoin` and run the suite with
+`make check`.
 
 Sequentia functional tests live in `test/functional/`. Run one with
 `test/functional/<name>.py`; run the suite with
