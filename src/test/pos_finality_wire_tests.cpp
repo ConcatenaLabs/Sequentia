@@ -84,6 +84,9 @@ BOOST_AUTO_TEST_CASE(commands_and_network_gates)
     ClearConfiguredPosCheckpoints();
     ArgsManager custom;
     custom.ForceSetArg("-con_pos_finality_height", "17");
+    BOOST_CHECK_THROW(CreateChainParams(custom, "elementsregtest"), std::runtime_error);
+    for (const auto& option : {"-con_pos", "-posvrf", "-pospubliccommittee", "-posbls"}) custom.ForceSetArg(option, "1");
+    custom.ForceSetArg("-poscommitteesize", "4");
     BOOST_CHECK_EQUAL(CreateChainParams(custom, "elementsregtest")->GetConsensus().pos_finality_height, 17);
     SelectParams(CBaseChainParams::REGTEST);
 }

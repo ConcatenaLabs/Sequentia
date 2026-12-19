@@ -478,4 +478,55 @@ BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
     BOOST_CHECK_EQUAL(journal.Finals(e.staker).size(),2U);
     BOOST_CHECK_EQUAL(calls,0);
 }
+BOOST_AUTO_TEST_CASE(activation_and_archive_rejections)
+{
+    BOOST_CHECK(PosFinalityActiveAt(uint32_t{0x80000000}));
+    BOOST_CHECK(PosFinalityActiveAt(UINT32_MAX));
+    CBlockUndo undo;
+    PosArchives archives;
+    block.proof.solution = EncodePosRoundCertSolution(Ordinary(hashes[0],block.GetHash()));
+    auto reject = [&](BlockValidationResult expected) {
+        BlockValidationState state;
+        BOOST_CHECK(!PosValidateArchives(block,undo,&index[0],genesis,archives,state));
+        BOOST_CHECK(state.GetResult() == expected);
+    };
+    const PosBytes escape{'S','E','Q','E','S','C'};
+    Coinbase(escape);
+    reject(BlockValidationResult::BLOCK_MUTATED);
+    Coinbase(escape,2);
+    reject(BlockValidationResult::BLOCK_CONSENSUS);
+    Coinbase(escape,1,1);
+    reject(BlockValidationResult::BLOCK_CONSENSUS);
+    for (const std::string tag : {"SEQCP", "SEQFIN", "SEQEV"}) {
+        Coinbase(PosBytes(tag.begin(),tag.end()));
+        reject(BlockValidationResult::BLOCK_CONSENSUS);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(activated_committee_cache_bound)
+{
+    PosRoundCommitteeRecord c;
+    c.height = 1;
+    c.parent = hashes[0];
+    PosRecordRoundCommittee(c);
+    c.height = 1442;
+    c.parent = hashes[1];
+    PosRecordRoundCommittee(c);
+    BOOST_REQUIRE(PosRoundCommitteesFlush(-1,nullptr));
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(),1U);
+}
+
+BOOST_AUTO_TEST_CASE(malformed_signing_output)
+{
+    CDBWrapper db(gArgs.GetDataDirNet() / "bad-output",1<<20);
+    PosFinalityJournal journal(db);
+    PosFinalityEntry e;
+    e.height = 1;
+    e.parent = e.scope = hashes[0];
+    e.block = hashes[1];
+    e.staker = signer.GetPubKey();
+    CChain chain;
+    chain.SetTip(&index[1]);
+    BOOST_CHECK(!journal.Record(e,chain,[&](const auto&){ return &index[1]; },{},[]{ return PosBytes{1}; }));
+}
 BOOST_AUTO_TEST_SUITE_END()
