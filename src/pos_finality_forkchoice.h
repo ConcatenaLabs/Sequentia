@@ -36,6 +36,7 @@ struct PosForkView {
     bool Unresolved(const CBlockIndex&) const;
     CBlockIndex* Select(CBlockIndex* checkpoint, const std::vector<CBlockIndex*>&, const PosDecide&);
 };
+uint64_t PosCheckpointRevision();
 void PosInvalidateFork(PosFinalityStores&) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 // Borrowed under cs_main until the next fork evaluation.
 PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches = {}, const CBlockIndex* query = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

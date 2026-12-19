@@ -201,7 +201,7 @@ CBlockIndex* PosForkView::Select(CBlockIndex* checkpoint, const std::vector<CBlo
 
 struct PosForkCache {
     using Ref = std::pair<uint32_t,uint256>;
-    using Key = std::tuple<uint256,uint64_t,uint64_t,int>;
+    using Key = std::tuple<uint256,uint64_t,uint64_t,uint64_t,int>;
     std::optional<Key> evaluated;
     std::optional<std::pair<int,uint256>> bitcoin;
     uint64_t generation{0};
@@ -235,7 +235,7 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
         cache.generation = generation;
     }
     const PosForkCache::Key key{active.Tip() ? active.Tip()->GetBlockHash() : uint256{},
-                                stores.final.revision,stores.ack_revision,g_pos_finality_height};
+                                stores.final.revision,stores.ack_revision,PosCheckpointRevision(),g_pos_finality_height};
     auto& view = cache.view;
     const bool reuse = cache.evaluated == key;
     std::vector<const CBlockIndex*> proofs;

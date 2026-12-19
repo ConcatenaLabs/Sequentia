@@ -134,6 +134,6 @@ struct PosFinalityStores {
         : db(dir, 4 << 20), final(db), evidence(db, genesis), certs(db, evidence) {}
 };
 
-void PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores);
+bool PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores);
 
 #endif

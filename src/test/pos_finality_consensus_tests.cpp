@@ -769,6 +769,10 @@ BOOST_AUTO_TEST_CASE(migrate_flat_committees)
     PosRoundCommitteesResetForTesting();
     BOOST_REQUIRE_EQUAL(PosRoundCommitteesCount(),1U);
     auto stores = std::make_shared<PosFinalityStores>(gArgs.GetDataDirNet() / "migration",genesis);
+    const auto row = std::make_pair(uint8_t{'K'},c.parent);
+    BOOST_REQUIRE(stores->db.Write(row,uint8_t{0}));
+    BOOST_CHECK_NO_THROW(PosUseCommitteeHistory(stores));
+    BOOST_REQUIRE(stores->db.Erase(row));
     PosUseCommitteeHistory(stores);
     BOOST_REQUIRE_EQUAL(PosRoundCommitteesCount(),1U);
     BOOST_REQUIRE(stores->Committee(c.parent));

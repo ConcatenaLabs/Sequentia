@@ -1065,29 +1065,35 @@ static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, con
     const bool summary = !block;
     if (!block) block = active.Tip();
     if (!block || !PosFinalityActiveAt(block->nHeight)) return result;
-    auto& stores = manager.FinalityStores();
-    auto& view = PosCurrentFork(manager,{},block);
-    const bool synced = stores.startup_synced && outbound >= required && !manager.ActiveChainstate().IsInitialBlockDownload();
-    const auto btc = MainchainValidatedTip();
-    const bool stalled = PosEscapeStall(stores,active,view,btc ? btc->first : -1,GetTimeSeconds(),std::chrono::steady_clock::now());
-    bool certified = false;
-    if (block->pprev && !IsEscapeBlock(block) && !view.Unresolved(*block) && !view.IsBlockPosFinal(*block,active)) {
-        try {
+    try {
+        auto& stores = manager.FinalityStores();
+        auto& view = PosCurrentFork(manager,{},block);
+        const bool synced = stores.startup_synced && outbound >= required && !manager.ActiveChainstate().IsInitialBlockDownload();
+        const auto btc = MainchainValidatedTip();
+        const bool stalled = PosEscapeStall(stores,active,view,btc ? btc->first : -1,GetTimeSeconds(),std::chrono::steady_clock::now());
+        bool certified = false;
+        if (block->pprev && !IsEscapeBlock(block) && !view.Unresolved(*block) && !view.IsBlockPosFinal(*block,active)) {
             PosFinalityEngine engine(stores,Params().GetConsensus().hashGenesisBlock,
-                [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return manager.m_blockman.LookupBlockIndex(hash); },active);
+                    [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return manager.m_blockman.LookupBlockIndex(hash); },active);
             certified = engine.Decision(engine.Scope(*block->pprev)).Certified(block->GetBlockHash());
-        } catch (const dbwrapper_error& e) {
-            LogPrintf("PoS: certification unavailable: %s\n",e.what());
         }
+        if (summary) {
+            const CBlockIndex* last = nullptr;
+            for (auto p : view.standing) if (active.Contains(p) && (!last || last->nHeight < p->nHeight)) last = p;
+            result.pushKV("poscertified",false);
+            result.pushKV("finalized_height",last ? last->nHeight : -1);
+            if (last) result.pushKV("finalized_hash",last->GetBlockHash().GetHex());
+        }
+        PosFinalityFields(result,*block,active,view,certified,stalled,synced,trusted);
+    } catch (const dbwrapper_error& e) {
+        LogPrintf("PoS: finality status unavailable: %s\n",e.what());
+        PosForkView unknown([](const auto&){return PosAnchorPath{};});
+        if (summary) {
+            result.pushKV("poscertified",false);
+            result.pushKV("finalized_height",-1);
+        }
+        PosFinalityFields(result,*block,active,unknown,false,true,false,false);
     }
-    if (summary) {
-        const CBlockIndex* last = nullptr;
-        for (auto p : view.standing) if (active.Contains(p) && (!last || last->nHeight < p->nHeight)) last = p;
-        result.pushKV("poscertified",false);
-        result.pushKV("finalized_height",last ? last->nHeight : -1);
-        if (last) result.pushKV("finalized_hash",last->GetBlockHash().GetHex());
-    }
-    PosFinalityFields(result,*block,active,view,certified,stalled,synced,trusted);
     return result;
 }
 

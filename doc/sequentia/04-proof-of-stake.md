@@ -1880,8 +1880,16 @@ anchors from highest to lowest and reuses standing and replaced verdicts
 only on the same Bitcoin tip and cache generation. A side branch is
 checked in a private coin view in steps of at most 32 blocks, yielding
 between blocks after 100 milliseconds. Scratch verification does not
-create disk undo data. A standing proof supplies the minimum branch
+create disk undo data. Selection resumes a paused walk after releasing the
+chain lock. A failed child leaves the verified prefix eligible. A checkpoint
+change invalidates cached proof selection. A standing proof supplies the minimum branch
 even when no eligible child exists.
+
+At capacity, precommit collections prioritize local votes, active scopes,
+quorum, live seats, generation, height and earlier rounds, in that order.
+A rejected polka cannot affect selection. For each accepted choice the
+durable record changes only when the live weight improves. Pruning drops
+polkas more than 16 heights behind finality.
 
 Above the boundary, `getposfinality` describes the active tip.
 `getblock` and `getblockheader` describe the requested block.

@@ -5303,9 +5303,10 @@ PosFinalityStores& ChainstateManager::FinalityStores()
     AssertLockHeld(cs_main);
     if (!m_pos_stores) {
         auto genesis = Params().GetConsensus().hashGenesisBlock;
-        m_pos_stores = std::make_shared<PosFinalityStores>(
+        auto stores = std::make_shared<PosFinalityStores>(
             gArgs.GetDataDirNet() / fs::PathFromString("posfinality-" + genesis.GetHex()), genesis);
-        PosUseCommitteeHistory(m_pos_stores);
+        if (!PosUseCommitteeHistory(stores)) throw dbwrapper_error("committee history unavailable");
+        m_pos_stores = std::move(stores);
     }
     return *m_pos_stores;
 }
@@ -5550,8 +5551,8 @@ bool PosEscapeDeferredMatured(int64_t now)
     return g_pos_escape_deferred.compare_exchange_strong(expected, 0);
 }
 
-void PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores)
-{
+bool PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores)
+try {
     LOCK(g_round_committees_mutex);
     if (stores && g_round_committees) {
         for (const auto& [parent,c] : *g_round_committees) {
@@ -5560,6 +5561,10 @@ void PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores)
         }
     }
     g_committee_history = stores;
+    return true;
+} catch (const dbwrapper_error& e) {
+    LogPrintf("PoS: committee migration deferred: %s\n",e.what());
+    return false;
 }
 
 void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
@@ -7275,7 +7280,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     int64_t nTime4 = GetTimeMicros(); nTimeVerify += nTime4 - nTime2;
     LogPrint(BCLog::BENCH, "    - Verify %u txins: %.2fms (%.3fms/txin) [%.2fs (%.2fms/blk)]\n", nInputs - 1, MILLI * (nTime4 - nTime2), nInputs <= 1 ? 0 : MILLI * (nTime4 - nTime2) / (nInputs-1), nTimeVerify * MICRO, nTimeVerify * MILLI / nBlocksTotal);
 
-    if (g_con_pos && check_pos_rules && PosFinalityActiveAt(pindex->nHeight)) {
+    if (g_con_pos && check_pos_rules && PosFinalityActiveAt(pindex->nHeight)) try {
         PosArchives archives;
         // A template can archive votes for its own height before any child
         // of the tip has supplied a certificate or populated the cache.
@@ -7293,11 +7298,17 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         if (fJustCheck) return true;
         // These fields depend only on committed data and the validated ancestry.
         // Rival descendants need them even when undo and UTXOs are temporary.
-        PosSetArchiveMetadata(*pindex, archives);
         auto& stores = m_chainman.FinalityStores();
+        const auto epoch = pindex->finality_epoch;
+        const bool escape = IsEscapeBlock(pindex);
+        PosSetArchiveMetadata(*pindex, archives);
+        if (epoch != pindex->finality_epoch || escape != archives.escape) PosInvalidateFork(stores);
+        auto failure = [&](const char* reason) {
+            return scratch_undo ? state.Error(reason) : AbortNode(state,reason);
+        };
         if (current.parent != block.hashPrevBlock || !stores.PutCommittee(current))
-            return AbortNode(state, "Failed to store historical committee");
-        if (archives.proof && !stores.final.Put(*archives.proof)) return AbortNode(state, "Failed to store final proof");
+            return failure("Failed to store historical committee");
+        if (archives.proof && !stores.final.Put(*archives.proof)) return failure("Failed to store final proof");
         PosFinalityEngine engine(stores,consensusParams.hashGenesisBlock,
             [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return m_blockman.LookupBlockIndex(hash); },m_chain);
         for (const auto& e : archives.records) {
@@ -7309,6 +7320,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             try {
                 engine.Recount(e.height);
             } catch (const dbwrapper_error& err) {
+                if (scratch_undo) throw;
                 LogPrintf("PoS: live evidence recount deferred: %s\n",err.what());
             }
         }
@@ -7316,15 +7328,19 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             auto cert = ParsePosRoundCertSolution(block.proof.solution,true);
             PosRoundCertMsg msg{block.block_height,block.hashPrevBlock,block_hash,*cert,block.proof.pos_witness};
             if (!stores.db.Write(std::make_pair(uint8_t{'O'},block_hash),PosEncode(msg),true))
-                return AbortNode(state,"Failed to store initial certificate");
+                return failure("Failed to store initial certificate");
             // Cold validity does not imply P3 or sufficient seats outside carry.
             try {
                 engine.Certificate(engine.Scope(*pindex->pprev),msg);
             } catch (const dbwrapper_error& err) {
+                if (scratch_undo) throw;
                 LogPrintf("PoS: live certification deferred: %s\n",err.what());
             }
         }
         m_blockman.m_dirty_blockindex.insert(pindex);
+    } catch (const dbwrapper_error& e) {
+        LogPrintf("PoS: finality storage unavailable: %s\n",e.what());
+        return state.Error("finality storage unavailable");
     }
     if (fJustCheck) return true;
     if (scratch_undo) {
@@ -9968,10 +9984,9 @@ bool CChainState::PosFinalityGateRefuses(const CBlockIndex* pindex) const
 {
     AssertLockHeld(::cs_main);
     if (!g_con_pos) return false;
-    // Finality is finality MODULO BITCOIN, so it may only be imposed by a node
-    // that actually watches Bitcoin. A -validateanchor=0 follower delegates
-    // anchor validation to the network and must use plain most-work fork
-    // choice, or a Bitcoin reorg pins it forever (see ContextualCheckBlockHeader).
+    // The legacy gate delegates to most work without anchor validation.
+    // Activated selection preserves the active tip until anchor validation
+    // is enabled and a validated Bitcoin tip is available.
     if (g_con_bitcoin_anchor && !g_validate_anchor) return false;
     if (g_pos_immediate_final_height < 0) return false;
     // Blocks already on the active chain are never gated.
@@ -10026,9 +10041,10 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
     if (!fork || fork->nHeight < g_pos_finality_height-1) return false;
     if (fork == m_chain.Tip()) return tip->pprev == fork;
     if (tip->IsValid(BLOCK_VALID_SCRIPTS)) return true;
-    if (!budget.Available()) return false;
     auto walk = std::move(m_finality_walk);
-    if (!walk || walk->tip != tip || walk->base != m_chain.Tip())
+    // A resumed walk gets one step even if preparation used the time slice.
+    bool resume = walk && walk->tip == tip && walk->base == m_chain.Tip();
+    if (!resume)
         walk = std::make_shared<FinalityWalk>(tip,m_chain.Tip(),fork,CoinsTip());
     struct Restore {
         StakeRegistry* previous{StakeRegistry::t_scratch};
@@ -10045,10 +10061,11 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
     const auto& consensus = m_params.GetConsensus();
     while (walk->at != tip) {
         if (coins.DynamicMemoryUsage() > m_coinstip_cache_size_bytes) return false;
-        if (!budget.Available()) {
+        if (budget.remaining <= 0 || (!resume && !budget.Available())) {
             m_finality_walk = std::move(walk);
             return false;
         }
+        resume = false;
         --budget.remaining;
         CBlock block;
         CBlockUndo undo;
@@ -10071,6 +10088,7 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
         const bool ok = ConnectBlock(block,state,p,coins,nullptr,false,true,&undo);
         UncacheBlockCoins(CoinsTip(),block);
         if (!ok) {
+            auto* verified = walk->at;
             if (state.GetResult() == BlockValidationResult::BLOCK_CONSENSUS) {
                 InvalidBlockFound(p,state);
                 for (auto child = tip; child != p; child = child->pprev) {
@@ -10080,7 +10098,12 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
                 }
             } else if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
                 DiscardBlockData(p);
+            } else {
+                return false;
             }
+            // Invalidation clears the cache. The successfully replayed prefix
+            // is still valid against this base and may now be a leaf.
+            for (; verified != fork; verified = verified->pprev) m_verified_branches.insert(verified);
             return false;
         }
         PosApplyBlockStake(block,undo,h);
@@ -10093,10 +10116,11 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
 }
 
 CBlockIndex* CChainState::FinalityCandidate()
-{
+try {
     AssertLockHeld(cs_main);
     auto* tip = m_chain.Tip();
     auto* checkpoint = m_chain[g_pos_finality_height-1];
+    auto pending = std::move(m_finality_walk);
     if (!checkpoint || !g_con_bitcoin_anchor || !g_validate_anchor || !MainchainValidatedTip()) return tip;
     auto& stores = m_chainman.FinalityStores();
     auto lookup = [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return m_blockman.LookupBlockIndex(hash); };
@@ -10118,10 +10142,12 @@ CBlockIndex* CChainState::FinalityCandidate()
         parents.insert(p->pprev);
     }
     frontier.erase(std::remove_if(frontier.begin(),frontier.end(),[&](auto p){return parents.count(p);}),frontier.end());
-    if (m_finality_walk) {
-        auto it = std::find(frontier.begin(),frontier.end(),m_finality_walk->tip);
+    if (pending && (pending->base != tip || m_chain.Contains(pending->tip) ||
+                    m_verified_branches.count(pending->tip) || pending->tip->IsValid(BLOCK_VALID_SCRIPTS))) pending.reset();
+    if (pending) {
+        auto it = std::find(frontier.begin(),frontier.end(),pending->tip);
         if (it != frontier.end()) std::iter_swap(it,frontier.begin());
-        else if (m_finality_walk->tip != floor) m_finality_walk.reset();
+        else if (pending->tip != floor) pending.reset();
     }
     FinalityBudget budget;
     // A proof may survive pruning. It cannot be reinserted on every
@@ -10135,6 +10161,7 @@ CBlockIndex* CChainState::FinalityCandidate()
         // ConnectTip checks each intervening body against the live base.
         return floor->GetAncestor(tip->nHeight+1);
     }
+    if (pending && pending->tip == floor) m_finality_walk = std::move(pending);
     if (!CheckFinalityBranch(floor,budget)) return tip;
     std::vector<CBlockIndex*> candidates{floor};
     std::set<CBlockIndex*> included{floor};
@@ -10158,7 +10185,16 @@ CBlockIndex* CChainState::FinalityCandidate()
             }
             leaf = child;
         }
-        if (CheckFinalityBranch(leaf,budget)) append(leaf);
+        if (pending && pending->tip == leaf) m_finality_walk = std::move(pending);
+        if (CheckFinalityBranch(leaf,budget)) {
+            append(leaf);
+        } else if (m_finality_walk) {
+            return tip;
+        } else if (!leaf->IsValid(BLOCK_VALID_TRANSACTIONS) || !leaf->HaveTxsDownloaded()) {
+            auto* parent = leaf->pprev;
+            while (parent != floor && !m_verified_branches.count(parent)) parent = parent->pprev;
+            append(parent);
+        }
     }
     candidates.insert(candidates.end(),extensions.begin(),extensions.end());
     // Replay can itself supply a proof. Never select against the old floor.
@@ -10176,7 +10212,7 @@ CBlockIndex* CChainState::FinalityCandidate()
     for (auto b : candidates) if (view.Path(*b).status == AnchorStanding::Unknown) return tip;
     std::map<const CBlockIndex*,bool> blocked{{floor,false}};
     std::map<const CBlockIndex*,PosDecision> decisions;
-    try {
+    {
         for (auto p : candidates) {
             if (p == floor || IsEscapeBlock(p) || extensions.count(p)) continue;
             PosBytes raw;
@@ -10233,10 +10269,11 @@ CBlockIndex* CChainState::FinalityCandidate()
             if (next) return next;
         }
         return selected;
-    } catch (const dbwrapper_error& e) {
-        LogPrintf("PoS: live fork decision unavailable: %s\n",e.what());
-        return tip;
     }
+} catch (const dbwrapper_error& e) {
+    m_finality_walk.reset();
+    LogPrintf("PoS: live fork decision unavailable: %s\n",e.what());
+    return m_chain.Tip();
 }
 
 /**
@@ -10601,7 +10638,12 @@ bool CChainState::ActivateBestChain(BlockValidationState& state, std::shared_ptr
                     break;
                 }
             } while (!m_chain.Tip() || (starting_tip && CBlockIndexWorkComparator()(m_chain.Tip(), starting_tip)));
-            if (!blocks_connected) return true;
+            if (!blocks_connected) {
+                if (!m_finality_walk || ShutdownRequested()) return true;
+                pindexMostWork = nullptr;
+                pindexNewTip = m_chain.Tip();
+                continue;
+            }
 
             const CBlockIndex* pindexFork = m_chain.FindFork(starting_tip);
             bool fInitialDownload = IsInitialBlockDownload();
@@ -10998,6 +11040,8 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
         pindexNew->nStatus |= BLOCK_OPT_WITNESS;
     }
     pindexNew->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+    if (g_con_pos && PosFinalityActiveAt(pindexNew->nHeight) && m_chainman.m_pos_stores)
+        PosInvalidateFork(*m_chainman.m_pos_stores);
     m_blockman.m_dirty_blockindex.insert(pindexNew);
 
     if (pindexNew->pprev == nullptr || pindexNew->pprev->HaveTxsDownloaded()) {

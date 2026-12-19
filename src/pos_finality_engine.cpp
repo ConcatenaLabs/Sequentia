@@ -27,6 +27,13 @@ void Each(CDBWrapper& db, const Prefix& prefix, Fn fn)
     }
 }
 
+uint256 Choice(const PosRevote& v)
+{
+    CHashWriter hash(SER_DISK,0);
+    hash << v.height << v.scope << v.gen << v.round << v.block << v.root;
+    return hash.GetHash();
+}
+
 int Total(const PosRoundCommitteeRecord& c)
 {
     int seats = 0;
@@ -426,6 +433,12 @@ void PosFinalityEngine::Recount(uint32_t height)
 
 void PosFinalityEngine::Prune(uint32_t final_height)
 {
+    CDBBatch batch(stores.db);
+    using PolkaKey = std::pair<PosCompetition,uint256>;
+    Each<PolkaKey,PosBytes>(stores.db,uint8_t{'p'},[&](const auto& key,const auto&) {
+        if (uint64_t(key.first.first)+16 < final_height) batch.Erase(Key('p',key));
+    });
+    if (batch.SizeEstimate() && !stores.db.WriteBatch(batch,true)) throw dbwrapper_error("cannot prune polkas");
     finalized = final_height;
     auto prune = [final_height](auto& pool, auto height) {
         for (auto it = pool.begin(); it != pool.end();) {
@@ -540,7 +553,11 @@ bool PosFinalityEngine::KeepPolka(const PosLiveScope& s, const PosRevotePolka& p
 {
     const auto bytes = PosEncode(p);
     const auto id = Hash(bytes);
-    if (polkas.count(id)) return false;
+    const auto choice = Choice(p);
+    const auto durable = Key('p',std::make_pair(s.key,choice));
+    PosBytes old;
+    if (stores.db.Read(durable,old) &&
+        s.Live(PosDecode<PosRevotePolka>(old).signers.bits) >= s.Live(p.signers.bits)) return false;
     auto parent = [&](const PosRevotePolka& q) {
         const auto* b = history(q.block);
         return b ? b->pprev : nullptr;
@@ -568,7 +585,7 @@ bool PosFinalityEngine::KeepPolka(const PosLiveScope& s, const PosRevotePolka& p
     Bucket same, remove;
     for (const auto& [hash,q] : polkas) {
         auto prev = parent(q);
-        if (!prev) {
+        if (!prev || Choice(q) == choice) {
             remove.push_back(hash);
             continue;
         }
@@ -595,14 +612,36 @@ bool PosFinalityEngine::KeepPolka(const PosLiveScope& s, const PosRevotePolka& p
         remove.insert(remove.end(),victim->begin(),victim->end());
         return true;
     };
-    // Durable votes outlive hot eviction, including the Tier-1b winner.
-    if (!stores.db.Write(Key('p',std::make_pair(s.key,id)),bytes,true)) return false;
     if (!admit(heights,p.height,16) || !admit(parents,actual->GetBlockHash(),4) || !admit(rounds,p.round,8)) return false;
     if (same.size() >= 4) {
         const auto worst = *std::min_element(same.begin(),same.end(),less_id);
         if (!lower(polkas.at(worst),p)) return false;
         remove.push_back(worst);
     }
+    // Keep the hot choices and one best live polka outside those choices
+    // per scope. Reconcile disk rows even after a cold cache restart.
+    std::set<PosCompetition> affected{s.key};
+    std::set<uint256> retained{choice};
+    for (const auto& [hash,q] : polkas) {
+        if (std::find(remove.begin(),remove.end(),hash) == remove.end()) retained.insert(Choice(q));
+        else affected.emplace(q.height,q.scope);
+    }
+    CDBBatch batch(stores.db);
+    for (const auto& key : affected) {
+        std::optional<PosRevotePolka> best;
+        Each<uint256,PosBytes>(stores.db,Key('p',key),[&](const auto& suffix,const auto& raw) {
+            auto q = PosDecode<PosRevotePolka>(raw);
+            if (retained.count(suffix)) return;
+            batch.Erase(Key('p',std::make_pair(key,suffix)));
+            auto* prev = parent(q);
+            if (!prev || Choice(q) == choice) return;
+            const auto& scope = key == s.key ? s : Scope(*prev);
+            if (scope.Live(q.signers.bits) >= scope.committee.quorum && (!best || lower(*best,q))) best = q;
+        });
+        if (best) batch.Write(Key('p',std::make_pair(key,Choice(*best))),PosEncode(*best));
+    }
+    batch.Write(durable,bytes);
+    if (!stores.db.WriteBatch(batch,true)) return false;
     for (const auto& hash : remove) polkas.erase(hash);
     polkas.emplace(id,p);
     return true;
@@ -799,14 +838,6 @@ const CBlockIndex* PosFinalityEngine::EscapeParent(const CPubKey& id, int64_t bt
     return p;
 }
 
-namespace {
-uint256 Choice(const PosRevote& v)
-{
-    CHashWriter hash(SER_DISK,0);
-    hash << v.height << v.scope << v.gen << v.round << v.block << v.root;
-    return hash.GetHash();
-}
-}
 
 bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v, int64_t now, bool own)
 {
@@ -818,7 +849,56 @@ bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v,
     if (!BlsVerifyIn(v.gen ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::PRECOMMIT,
         s.committee.bls[v.member],digest,v.sig)) return false;
     const auto choice = Choice(v);
-    if (!collections.count(choice) && collections.size() >= MAX_COLLECTIONS) return false;
+    if (stores.certs.Conflict(s.key) >= v.gen || Decision(s).Certified(v.block)) {
+        collections.erase(choice);
+        return false;
+    }
+    if (!collections.count(choice) && collections.size() >= MAX_COLLECTIONS) {
+        using Rank = std::tuple<bool,bool,bool,int,uint32_t,uint32_t,int64_t>;
+        std::map<PosCompetition,std::pair<PosLiveScope,PosDecision>> scopes;
+        auto rank = [&](const PosAssembly& a) -> std::optional<Rank> {
+            const auto& q = a.value;
+            const auto* block = history(q.block);
+            if (!block || !block->pprev) return {};
+            PosCompetition key{q.height,q.scope};
+            auto it = scopes.find(key);
+            if (it == scopes.end()) {
+                auto scope = key == s.key ? s : Scope(*block->pprev);
+                it = scopes.emplace(key,std::make_pair(scope,Decision(scope))).first;
+            }
+            const auto& [scope,d] = it->second;
+            if (d.conflict >= q.gen || d.Certified(q.block)) return {};
+            PosBytes bits;
+            for (const auto& share : a.shares) PosBitfieldSet(bits,share.first);
+            const int seats = scope.Live(bits);
+            auto* parent = active[int(q.height)-1];
+            return Rank{!a.own.empty(),parent && PosScopeParent(parent)->GetBlockHash() == q.scope,
+                        seats >= scope.committee.quorum,seats,q.gen,q.height,-int64_t(q.round)};
+        };
+        PosAssembly incoming;
+        incoming.value = v;
+        incoming.shares.emplace(v.member,v.sig);
+        if (own) incoming.own.insert(v.member);
+        auto priority = rank(incoming);
+        if (!priority) return false;
+        auto victim = collections.end();
+        for (auto it = collections.begin(); it != collections.end();) {
+            auto score = rank(it->second);
+            if (!score) {
+                it = collections.erase(it);
+                continue;
+            }
+            if (score < priority) {
+                priority = score;
+                victim = it;
+            }
+            ++it;
+        }
+        if (collections.size() >= MAX_COLLECTIONS) {
+            if (victim == collections.end()) return false;
+            collections.erase(victim);
+        }
+    }
     auto& a = collections[choice];
     a.value = v;
     a.shares.emplace(v.member,v.sig);
@@ -1066,9 +1146,9 @@ void PosFinalityEngine::ReleaseHolds(const PosCompetition& key, const uint256& b
         if (!stores.db.Erase(Key('v',k),true)) throw dbwrapper_error("cannot release voter hold");
         it = holds.erase(it);
     }
-    for (auto& item : collections) {
-        auto& a = item.second;
-        if (a.value.block == block) a.own.clear();
+    for (auto it = collections.begin(); it != collections.end();) {
+        if (it->second.value.block == block) it = collections.erase(it);
+        else ++it;
     }
 }
 

@@ -25,6 +25,7 @@
 #include <util/strencodings.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 
@@ -3130,14 +3131,21 @@ void SeedGenesisStake(const CBlock& genesis)
 // library — can configure and link them. Reject-only; enforced in
 // ContextualCheckBlockHeader. Guarded by their own mutex.
 namespace {
+std::atomic<uint64_t> g_checkpoint_revision{0};
 Mutex g_pos_config_cp_mutex;
 std::map<int, uint256> g_pos_config_checkpoints GUARDED_BY(g_pos_config_cp_mutex);
 } // namespace
+
+uint64_t PosCheckpointRevision()
+{
+    return g_checkpoint_revision.load();
+}
 
 void ClearConfiguredPosCheckpoints()
 {
     LOCK(g_pos_config_cp_mutex);
     g_pos_config_checkpoints.clear();
+    ++g_checkpoint_revision;
 }
 
 bool AddConfiguredPosCheckpoint(int height, const uint256& hash, std::string& error)
@@ -3150,6 +3158,7 @@ bool AddConfiguredPosCheckpoint(int height, const uint256& hash, std::string& er
         return false;
     }
     g_pos_config_checkpoints[height] = hash;
+    ++g_checkpoint_revision;
     return true;
 }
 
