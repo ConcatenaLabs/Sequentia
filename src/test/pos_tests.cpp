@@ -3213,4 +3213,170 @@ BOOST_AUTO_TEST_CASE(stake_bls_pop_staker_binding_and_reject_order)
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(find_bls_key_owner_config_overlay_and_mixed_invalid_reject_precedence, TestingSetup)
+{
+    struct Guard {
+        bool saved_pos{g_con_pos};
+        bool saved_vrf{g_pos_vrf};
+        bool saved_bls{g_pos_bls};
+        bool saved_pub{g_pos_public_committee};
+        int saved_comm{g_pos_committee_size};
+        uint64_t saved_min{g_pos_min_stake};
+        uint32_t saved_csv{g_pos_unbonding_period};
+        int saved_hardening{g_pos_hardening_height};
+        ~Guard()
+        {
+            StakeRegistry::GetInstance().Clear();
+            g_con_pos = saved_pos;
+            g_pos_vrf = saved_vrf;
+            g_pos_bls = saved_bls;
+            g_pos_public_committee = saved_pub;
+            g_pos_committee_size = saved_comm;
+            g_pos_min_stake = saved_min;
+            g_pos_unbonding_period = saved_csv;
+            g_pos_hardening_height = saved_hardening;
+        }
+    } guard;
+
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 5;
+    g_pos_min_stake = 0;
+    g_pos_unbonding_period = 10;
+    g_pos_hardening_height = 1;
+
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+
+    // 1. FindBlsKeyOwner MUST still report a staker's older unspent UTXO BLS key even when
+    // that staker ALSO has a different BLS key in the local config overlay (m_bls)!
+    CKey ka, kb;
+    ka.MakeNewKey(true);
+    kb.MakeNewKey(true);
+    const CPubKey pub_a = ka.GetPubKey();
+    const CPubKey pub_b = kb.GetPubKey();
+
+    const std::vector<unsigned char> seed_old = PosBlsSeedFromKey(ka);
+    const std::vector<unsigned char> seed_cfg = PosBlsSeedFromKey(kb);
+    const auto bls_old = BlsDerivePubKey(seed_old);
+    const auto bls_cfg = BlsDerivePubKey(seed_cfg);
+    BOOST_REQUIRE(bls_old.has_value() && bls_cfg.has_value() && *bls_old != *bls_cfg);
+
+    reg.AddUtxoStake(pub_a, 1000, *bls_old, /*height=*/4);
+    reg.SetBls(pub_a, *bls_cfg);
+    BOOST_CHECK(reg.FindBlsKeyOwner(*bls_old, pub_b) == pub_a);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(*bls_old, pub_a).IsValid());
+
+    Consensus::Params params = Params().GetConsensus();
+    params.pos_stake_auth_height = 5;
+    params.pos_hardening_height = 1;
+    const auto bound_old_for_b = BlsProvePossessionForStaker(seed_old, pub_b);
+    BOOST_REQUIRE(bound_old_for_b.has_value());
+    {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.emplace_back(COutPoint(uint256S("0xdd01"), 0));
+        const CScript spk = BuildStakeScript(pub_b, 10, *bls_old, *bound_old_for_b);
+        mtx.vout.emplace_back(params.pegged_asset, 1000, spk);
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(PosSignStakeAuth(kb, params.hashGenesisBlock, spk, mtx.vin[0].prevout, 50, sig));
+        mtx.vout.emplace_back(params.pegged_asset, 0, BuildStakeAuthScript(0, 50, sig));
+        PosRecordState st;
+        std::string reason, debug;
+        BOOST_CHECK(!PosCheckTxRecords(CTransaction(mtx), {Coin()}, /*height=*/6, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-duplicate");
+    }
+
+    // 2. Mixed-invalid output (uncompressed staking key + unauthorized/invalid BLS registration)
+    // MUST produce identical reject reason ("bad-stake-uncompressed-key") in mempool and block checks!
+    reg.Clear();
+    reg.SetStake(pub_a, 5000);
+    reg.SetBls(pub_a, *bls_old);
+
+    CChainState& cs = m_node.chainman->ActiveChainstate();
+    Consensus::Params& chain_cons = const_cast<Consensus::Params&>(cs.m_params.GetConsensus());
+    const int saved_auth_h = chain_cons.pos_stake_auth_height;
+    const int saved_hard_h = chain_cons.pos_hardening_height;
+    const bool saved_no_retarget = chain_cons.fPowNoRetargeting;
+    const CAsset saved_policy = ::policyAsset;
+    chain_cons.pos_stake_auth_height = 1;
+    chain_cons.pos_hardening_height = 1;
+    chain_cons.fPowNoRetargeting = true;
+    ::policyAsset = chain_cons.pegged_asset;
+
+    COutPoint fund_op(InsecureRand256(), 0);
+    {
+        LOCK(cs_main);
+        cs.CoinsTip().AddCoin(
+            fund_op, Coin(CTxOut(chain_cons.pegged_asset, 10000, CScript() << OP_TRUE), /*nHeightIn=*/0, /*fCoinBaseIn=*/false), false);
+    }
+    struct RestoreChainCons {
+        CChainState* chainstate;
+        Consensus::Params* cons;
+        int auth_h;
+        int hard_h;
+        bool no_retarget;
+        CAsset pol;
+        COutPoint op;
+        ~RestoreChainCons()
+        {
+            {
+                LOCK(cs_main);
+                Coin spent;
+                chainstate->CoinsTip().SpendCoin(op, &spent);
+            }
+            cons->pos_stake_auth_height = auth_h;
+            cons->pos_hardening_height = hard_h;
+            cons->fPowNoRetargeting = no_retarget;
+            ::policyAsset = pol;
+        }
+    } restore_chain_cons{&cs, &chain_cons, saved_auth_h, saved_hard_h, saved_no_retarget, saved_policy, fund_op};
+
+    CKey uncomp_key;
+    uncomp_key.MakeNewKey(/*fCompressed=*/false);
+    const CPubKey uncomp_pub = uncomp_key.GetPubKey();
+    BOOST_REQUIRE(!uncomp_pub.IsCompressed());
+
+    const std::vector<unsigned char> bogus_pop(BLS_SIG_SIZE, 0);
+    const CScript mixed_bad_spk = BuildStakeScript(uncomp_pub, 10, *bls_cfg, bogus_pop);
+
+    CMutableTransaction bad_mtx;
+    bad_mtx.nVersion = 2;
+    bad_mtx.vin.emplace_back(fund_op);
+    bad_mtx.vout.emplace_back(chain_cons.pegged_asset, 9000, mixed_bad_spk);
+    bad_mtx.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript());
+    const CTransactionRef bad_tx = MakeTransactionRef(std::move(bad_mtx));
+
+    PosRecordState rec_st;
+    std::string mempool_reason, mempool_debug;
+    BOOST_CHECK(!PosCheckTxRecords(*bad_tx, {Coin(CTxOut(chain_cons.pegged_asset, 10000, CScript() << OP_TRUE), 0, false)},
+                                   /*height=*/1, chain_cons, rec_st, mempool_reason, mempool_debug));
+    BOOST_CHECK_EQUAL(mempool_reason, "bad-stake-uncompressed-key");
+
+    CBlock blk;
+    {
+        LOCK(cs_main);
+        CBlockIndex* tip = cs.m_chain.Tip();
+        BOOST_REQUIRE(tip != nullptr);
+        blk.nVersion = 0x20000000;
+        blk.hashPrevBlock = tip->GetBlockHash();
+        blk.nTime = tip->GetBlockTime() + 60;
+        blk.nBits = tip->nBits;
+        blk.proof.challenge = BuildPosBlsChallenge(pub_a);
+
+        CMutableTransaction cb;
+        cb.nVersion = 2;
+        cb.vin.emplace_back(COutPoint(), CScript() << 1 << OP_0);
+        cb.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript() << OP_TRUE);
+        blk.vtx.push_back(MakeTransactionRef(std::move(cb)));
+        blk.vtx.push_back(bad_tx);
+
+        BlockValidationState bstate;
+        BOOST_CHECK(!TestBlockValidity(bstate, Params(), cs, blk, tip, /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false));
+        BOOST_CHECK_EQUAL(bstate.GetRejectReason(), mempool_reason);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

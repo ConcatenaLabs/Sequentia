@@ -212,10 +212,10 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.genesis = n0.getblockhash(0)
         first = next((tx["txid"], o["n"], int(o["value"] * COIN)) for tx in genesis["tx"] for o in tx["vout"]
                      if o["scriptPubKey"]["hex"] == "51" and o.get("value", 0) > 0)
-        fan, _ = self.build([(200 * COIN, OP_TRUE)] * 44, first)
+        fan, _ = self.build([(150 * COIN, OP_TRUE)] * 50, first)
         fan_id = n0.sendrawtransaction(fan.serialize().hex())
         self.produce()
-        self.coins = [(fan_id, i, 200 * COIN) for i in range(44)]
+        self.coins = [(fan_id, i, 150 * COIN) for i in range(50)]
 
         alt_key = Key()
         s_bls = self.reg(alt_key)
@@ -462,26 +462,62 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         assert_equal(self.bls_of(staker.pub), old_key[0])
 
     def reorg_across_the_height(self):
-        """A registration without an authorization, reorganized from below the height to above it."""
+        """Registrations and descendants with incompatible PoPs are evicted across activation and rollback."""
         n0 = self.nodes[0]
+        self.log.info("Rollback across the height evicts post-activation staker-bound PoP registrations and descendants")
+        post_staker = Key()
+        post_bls = self.reg(post_staker)
+        post_reg_tx = self.authorized(post_staker, post_bls)
+        post_reg_txid = n0.sendrawtransaction(post_reg_tx.serialize().hex())
+        post_child_tx, _ = self.build([(COIN, OP_TRUE)], (post_reg_txid, 2, post_reg_tx.vout[2].nValue.getAmount()))
+        post_child_txid = n0.sendrawtransaction(post_child_tx.serialize().hex())
+        assert post_reg_txid in n0.getrawmempool() and post_child_txid in n0.getrawmempool()
+
         self.log.info("Reorg: a registration from below the height cannot be mined again above it")
         n0.invalidateblock(n0.getblockhash(AUTH_HEIGHT - 1))
+        assert post_reg_txid not in n0.getrawmempool()
+        assert post_child_txid not in n0.getrawmempool()
         assert_equal(self.bls_of(self.edge.pub), "")
         self.log.info("Back below the height, a staker whose newer registration was disconnected has its remaining key, running or restarted")
         assert_equal({p: self.bls_of(p) for p in self.earlier_keys}, self.earlier_keys)
         self.restart_node(0, extra_args=self.node_args(0))
         n0 = self.nodes[0]
         assert_equal({p: self.bls_of(p) for p in self.earlier_keys}, self.earlier_keys)
+
+        self.log.info("Forward crossing of activation height evicts pre-activation legacy-PoP registrations, descendants, and wallet txs")
+        n0.loadwallet("w_cross")
+        w = n0.get_wallet_rpc("w_cross")
+        w_bkey = w.getaddressinfo(w.getnewaddress())["pubkey"]
+        w_pre = w.registerstake(w_bkey, Decimal(1))
+        assert w_pre["txid"] in n0.getrawmempool()
+
         if self.edge_txid not in n0.getrawmempool():
             n0.sendrawtransaction(self.edge_tx.serialize().hex())
+        edge_child_tx, _ = self.build([(COIN, OP_TRUE)], (self.edge_txid, 1, self.edge_tx.vout[1].nValue.getAmount()))
+        edge_child_txid = n0.sendrawtransaction(edge_child_tx.serialize().hex())
+        assert self.edge_txid in n0.getrawmempool() and edge_child_txid in n0.getrawmempool()
+
         n0.prioritisetransaction(txid=self.edge_txid, fee_delta=-10 * COIN)
+        n0.prioritisetransaction(txid=w_pre["txid"], fee_delta=-10 * COIN)
         self.produce()
         assert_equal(n0.getblockcount(), AUTH_HEIGHT - 1)
         assert self.edge_txid not in n0.getblock(n0.getbestblockhash())["tx"]
-        n0.prioritisetransaction(txid=self.edge_txid, fee_delta=20 * COIN)
+        assert self.edge_txid not in n0.getrawmempool()
+        assert edge_child_txid not in n0.getrawmempool()
+        assert w_pre["txid"] not in n0.getrawmempool()
+
+        # Wallet releases inputs on recheck and rebuilds staker-bound PoP + authorization cleanly.
+        n0.setmocktime(int(time.time()) + 25)
+        self.wait_until(lambda: w.gettransaction(w_pre["txid"]).get("refused", "").startswith("bad-stake-bls-pop"), timeout=15)
+        n0.setmocktime(0)
+        w_post = w.registerstake(w_bkey, Decimal(1))
+        assert w_post["txid"] in n0.getrawmempool()
+
         h = self.produce()
         assert_equal(n0.getblockcount(), AUTH_HEIGHT)
         assert self.edge_txid not in n0.getblock(h)["tx"]
+        assert w_post["txid"] in n0.getblock(h)["tx"]
+        assert_equal(self.bls_of(w_bkey), w_post["blspubkey"])
         assert_equal(self.bls_of(self.edge.pub), "")
         self.log.info("Its staker registers again, with an authorization")
         edge_bls = self.reg(self.edge)
@@ -525,12 +561,17 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
     def wallet_setup(self):
         n0 = self.nodes[0]
         n0.createwallet(wallet_name="w", descriptors=True)
+        n0.createwallet(wallet_name="w_cross", descriptors=True)
         w = n0.get_wallet_rpc("w")
+        w_cross = n0.get_wallet_rpc("w_cross")
         addr = w.getnewaddress()
+        addr_cross = w_cross.getnewaddress()
         spk = bytes.fromhex(w.getaddressinfo(addr)["scriptPubKey"])
-        txid = n0.sendrawtransaction(self.build([(100 * COIN, spk)])[0].serialize().hex())
+        spk_cross = bytes.fromhex(w_cross.getaddressinfo(addr_cross)["scriptPubKey"])
+        txid = n0.sendrawtransaction(self.build([(100 * COIN, spk), (40 * COIN, spk_cross)])[0].serialize().hex())
         self.produce()
         self.wait_until(lambda: any(u["txid"] == txid for u in w.listunspent()), timeout=15)
+        self.wait_until(lambda: any(u["txid"] == txid for u in w_cross.listunspent()), timeout=15)
         return w
 
     def wallet_checks(self, w_key, s_bls):

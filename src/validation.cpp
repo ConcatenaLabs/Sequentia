@@ -1296,6 +1296,9 @@ static bool BtcPayProofAbove(const CTransaction& tx, uint32_t anchor_height)
     return false;
 }
 
+static bool PosStakeRegistrationPopFailsNextBlock(const CTransaction& tx, int next_height,
+                                                  const Consensus::Params& params);
+
 void CChainState::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool, const CBlockIndex* final_tip)
@@ -1499,6 +1502,11 @@ void CChainState::MaybeUpdateMempoolForReorg(
             }
             if (PosRecordSpendFailsNextBlock(tx, view, m_chain.Tip(), m_params.GetConsensus())) {
                 LogPrintf("Evicting %s from the mempool after a reorg: a stake record spend signed for the other side of the records-v2 height, at height %d\n",
+                          tx.GetHash().ToString(), m_chain.Height() + 1);
+                return true;
+            }
+            if (PosStakeRegistrationPopFailsNextBlock(tx, m_chain.Height() + 1, m_params.GetConsensus())) {
+                LogPrintf("Evicting %s from the mempool after a reorg: a stake BLS proof of possession signed for the other side of the stake-auth height, at height %d\n",
                           tx.GetHash().ToString(), m_chain.Height() + 1);
                 return true;
             }
@@ -5774,6 +5782,25 @@ bool PosRecordSpendFailsNextBlock(const CTransaction& tx, const CCoinsViewCache&
     return !CheckTemplateTxScripts(tx, view, tip, params, state);
 }
 
+static bool PosStakeRegistrationPopFailsNextBlock(const CTransaction& tx, int next_height,
+                                                  const Consensus::Params& params)
+{
+    if (!g_con_pos || !g_pos_public_committee || params.pos_stake_auth_height <= 0 || tx.IsCoinBase()) {
+        return false;
+    }
+    const bool auth_rule = params.PosStakeAuthActiveAt(next_height);
+    for (const CTxOut& out : tx.vout) {
+        if (!StakeFromTxOut(out)) continue;
+        const auto full = ParseStakeScriptFull(out.scriptPubKey);
+        if (!full || full->bls_pubkey.empty()) continue;
+        const bool pop_ok = auth_rule
+                                ? BlsVerifyPossessionForStaker(full->bls_pubkey, full->pubkey, full->bls_pop)
+                                : BlsVerifyPossession(full->bls_pubkey, full->bls_pop);
+        if (!pop_ok) return true;
+    }
+    return false;
+}
+
 /** SEQUENTIA PoS: stake-registry-dependent block rules — leader election /
  *  sortition eligibility, slot time-gating, and committee membership. These
  *  belong at connect time, NOT in ContextualCheckBlock(Header): the stake
@@ -5807,6 +5834,18 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
     // staker replaces any key an older output carries, and how it rotates a key
     // with no moment without one. Only one key per staker within a block, so
     // "newest" has one answer.
+    const Consensus::Params& block_consensus = Params().GetConsensus();
+    if (block_consensus.PosHardeningActiveAt(pindexPrev->nHeight + 1)) {
+        for (const CTransactionRef& tx : block.vtx) {
+            for (const CTxOut& out : tx->vout) {
+                if (PosOutputWeightsUncompressedKey(out)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-uncompressed-key",
+                                         "stake weight bound to an uncompressed key, which can never prove a VRF output");
+                }
+            }
+        }
+    }
+
     if (g_pos_public_committee) {
         const Consensus::Params& consensus = Params().GetConsensus();
         const bool auth_rule = consensus.PosStakeAuthActiveAt(pindexPrev->nHeight + 1);
@@ -9532,6 +9571,22 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
                           tx.GetHash().ToString(), next_height);
                 return true;
             });
+        }
+        // Staker-bound BLS proof of possession, the same boundary: a registering
+        // output carrying a plain proof of possession was valid in this block and
+        // is refused in the next, where staker-bound proofs take effect.
+        if (g_con_pos && g_pos_public_committee && !reorg_pending &&
+            !consensus.PosStakeAuthActiveAt(pindexNew->nHeight) &&
+            consensus.PosStakeAuthActiveAt(next_height)) {
+            std::vector<uint256> clear_prio;
+            m_mempool->removeFailing([&](const CTransaction& tx) {
+                if (!PosStakeRegistrationPopFailsNextBlock(tx, next_height, consensus)) return false;
+                clear_prio.push_back(tx.GetHash());
+                LogPrintf("Evicting %s from the mempool: a stake BLS proof of possession signed for the pre-activation domain, refused from height %d\n",
+                          tx.GetHash().ToString(), next_height);
+                return true;
+            });
+            for (const uint256& txid : clear_prio) m_mempool->ClearPrioritisation(txid);
         }
     }
     // Update m_chain & related variables.

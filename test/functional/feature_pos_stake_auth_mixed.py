@@ -11,14 +11,12 @@ Nodes 1 and 2 run the binary without it. Relay policy is the default one.
   * below the height, registrations and delegation records with statements and
     without them are accepted, relayed and mined by both kinds of node, and every
     node stays on one chain;
-  * from the height, a node without the rule keeps following blocks that register
-    a first key for a staker, register a new key for a staker whose older
-    registering output was spent in an earlier block, and create records with
-    their statements;
-  * it stops at the first block that registers, for a staker, a BLS key other than
-    the one on an older registering output still unspent at the block's parent:
-    a key replaced in place, a staker registering its own key over an output that
-    carries another one, or the older output spent in the same block;
+  * from the height, a node without the rule keeps following blocks that create
+    delegation or payout records with their statements or spend a staker's older
+    registering output without creating a new BLS registration;
+  * it stops (`bad-stake-bls-pop`) at the first block from the height that
+    registers any staker-bound BLS key — whether a first registration, a key
+    registered after spending an older output, or a key replaced in place;
   * the node with the rule goes on producing past that block.
 """
 

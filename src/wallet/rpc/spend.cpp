@@ -2052,6 +2052,10 @@ RPCHelpMan bumpwithdrawstakefee()
     std::set<uint256> spender_ids;
     const CWalletTx* original = nullptr;
     bool statement_expired{false};
+    bool pop_domain_crossed{false};
+    const Consensus::Params& consensus = Params().GetConsensus();
+    const int next_height = pwallet->GetLastBlockHeight() + 1;
+    const bool auth_active = consensus.PosStakeAuthActiveAt(next_height);
     for (const StakeUtxo& s : spent) {
         for (const auto& [txid, wtx] : pwallet->mapWallet) {
             if (wtx.isAbandoned() || pwallet->GetTxDepthInMainChain(wtx) != 0) continue;
@@ -2059,9 +2063,18 @@ RPCHelpMan bumpwithdrawstakefee()
                                                [&](const CTxIn& in) { return in.prevout == s.outpoint; });
             if (!spends_it) continue;
             // Replaced but not yet conflicted (its replacement has not confirmed),
-            // or dropped from the mempool because its statement ran out.
+            // or dropped from the mempool because its statement ran out or crossed activation.
             if (!wtx.InMempool()) {
-                statement_expired |= PosTxAuthExpired(*wtx.tx, pwallet->GetLastBlockHeight() + 1, Params().GetConsensus());
+                statement_expired |= PosTxAuthExpired(*wtx.tx, next_height, consensus);
+                for (const CTxOut& out : wtx.tx->vout) {
+                    if (!StakeFromTxOut(out)) continue;
+                    const auto full = ParseStakeScriptFull(out.scriptPubKey);
+                    if (!full || full->bls_pubkey.empty()) continue;
+                    const bool pop_ok = auth_active
+                                            ? BlsVerifyPossessionForStaker(full->bls_pubkey, full->pubkey, full->bls_pop)
+                                            : BlsVerifyPossession(full->bls_pubkey, full->bls_pop);
+                    if (!pop_ok) pop_domain_crossed = true;
+                }
                 continue;
             }
             spender_ids.insert(txid);
@@ -2072,6 +2085,12 @@ RPCHelpMan bumpwithdrawstakefee()
         throw JSONRPCError(RPC_WALLET_ERROR,
             "this withdrawal's stake statement has expired, and a fee bump never signs a new one: the wallet "
             "makes its stake spendable again within a minute, then run withdrawstake again");
+    }
+    if (!original && pop_domain_crossed) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "this withdrawal's stake BLS proof of possession is for the other side of the stake-authorization height, "
+            "and a fee bump never signs a new one: the wallet makes its stake spendable again within a minute, then "
+            "run withdrawstake again");
     }
     if (!original) throw JSONRPCError(RPC_WALLET_ERROR, "could not find the pending withdrawal transaction");
     if (spender_ids.size() > 1) {

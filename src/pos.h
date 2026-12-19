@@ -514,7 +514,7 @@ public:
             if (pk != except && key == bls_pubkey) return pk;
         }
         for (const auto& [pk, by_height] : m_bls_utxo) {
-            if (pk == except || m_bls.count(pk) > 0) continue;
+            if (pk == except) continue;
             for (const auto& [h, entry] : by_height) {
                 (void)h;
                 if (entry.second > 0 && entry.first == bls_pubkey) return pk;

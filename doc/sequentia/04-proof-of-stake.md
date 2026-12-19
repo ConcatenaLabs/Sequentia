@@ -202,9 +202,12 @@ marker, the tag and the key differ.
 - *Below the activation height* a statement is not read at all: a transaction
   is judged as if it carried none, whatever it carries. So a wallet that cannot
   tell whether the rule is active may sign anyway; the node's wallet signs
-  whenever the chain has an activation height, even below it.
-  `getdeploymentinfo` reports the rule as `stakeauth`: its `height` when one is
-  set, and `active` when the next block is bound by it.
+  whenever the chain has an activation height, even below it. When the next
+  block crosses `pos_stake_auth_height` — either as the chain advances or across
+  a reorganization — the mempool evicts registering transactions and their
+  descendants whose BLS proof of possession belongs to the other side of the
+  boundary. `getdeploymentinfo` reports the rule as `stakeauth`: its `height`
+  when one is set, and `active` when the next block is bound by it.
 - *The wallet's expiry* is its tip height plus `-posauthexpiry` (144 by
   default), so the statement is valid in the next 144 blocks; the two RPCs that
   sign for another party's transaction use the node's tip plus 12.
@@ -248,7 +251,9 @@ What a statement does and does not promise:
 - If a staker spends its newest registering output while an older one with
   another key stays unspent, the older key is in force again; `withdrawstake`
   refuses to do that while the key would keep a seat, and a remainder re-registers
-  only a key the wallet derives from the staking key.
+  only a key the wallet derives from the staking key, deriving a staker-bound
+  proof of possession for the remainder from `pos_stake_auth_height` and a plain
+  proof below it.
 
 **Two-step unbonding** (`Consensus::Params::pos_unbond_height`; the mainnet and
 custom chains from their first block, the testnet from height 159,000;
