@@ -107,6 +107,8 @@ class PosFinalityEngine {
     bool CheckCitation(const PosLiveScope&, const PosCitation&) const;
     bool Justified(const PosLiveScope&, uint32_t gen, uint32_t round, const uint256& root) const;
     PosConflictProof Void(const PosLiveScope&, const PosRoundCertMsg&) const;
+    bool CompleteProof(const PosLiveScope&, const PosFinalSig&);
+    void ReleaseHolds(const PosCompetition&, const uint256&);
     bool KeepSignature(const PosLiveScope&, const PosFinalSig&);
     bool KeepPolka(const PosLiveScope&, const PosRevotePolka&);
 public:
@@ -130,6 +132,9 @@ public:
     std::optional<PosBytes> FinalSign(const CBlockIndex&, uint16_t member, const PosSigningView&,
                                       const PosFinalityJournal::Sign&);
     const CBlockIndex* EscapeParent(const CPubKey&, int64_t btc_height, int64_t mtp_gap, const PosSigningView&);
+    std::optional<PosRevotePolka> Prevotes(const PosLiveScope&, const std::vector<PosRevoteVote>&);
+    bool CatchUp(const PosLiveScope&, int64_t now, const PosRevote&, const std::optional<PosRevoteNomination>&,
+                 const std::vector<PosRevoteVote>&, bool precommits);
     bool Precommit(const PosLiveScope&, const PosRevoteVote&, int64_t now, bool own);
     std::optional<PosRoundCertMsg> Assemble(const PosRevote&, const CPubKey&, const PosBytes& witness,
         const PosSigningView&, const std::function<PosBytes(const uint256&)>&);

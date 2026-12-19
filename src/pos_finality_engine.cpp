@@ -393,7 +393,9 @@ bool PosFinalityEngine::Certificate(const PosLiveScope& s, const PosRoundCertMsg
         if (!PosVerifyFinalCertificate(header,b->pprev,msg.cert,
             Scope(*b->pprev).committee,genesis,false)) return false;
     }
-    return Admit(s,msg);
+    const bool admitted = Admit(s,msg);
+    if (admitted && s.Live(msg.cert.bitfield) >= s.committee.quorum) ReleaseHolds(s.key,msg.block);
+    return admitted;
 }
 
 bool PosFinalityEngine::Admit(const PosLiveScope& s, const PosRoundCertMsg& msg)
@@ -491,6 +493,12 @@ bool PosFinalityEngine::Signature(const PosFinalSig& f)
     if (!KeepSignature(s,f)) return false;
     const auto& c = s.committee;
     if (!stores.evidence.AddSignature(s.key.second,c.identities[f.member],f)) return false;
+    return CompleteProof(s,f);
+}
+
+bool PosFinalityEngine::CompleteProof(const PosLiveScope& s, const PosFinalSig& f)
+{
+    const auto& c = s.committee;
     PosFinalProof proof;
     static_cast<PosFinalTarget&>(proof) = f;
     proof.signers = {uint16_t(c.seats.size()),PosRoundBitfield(c.seats.size())};
@@ -710,11 +718,19 @@ std::optional<PosBytes> PosFinalityEngine::FinalSign(const CBlockIndex& b, uint1
     if (i >= s.committee.seats.size() || s.excluded.count(s.committee.identities[i]) ||
         !Waited(b,Decision(s),view)) return {};
     const auto& id = s.committee.identities[i];
-    return journal.Record(Entry(b,id),active,history,view.anchors,[&]() -> PosBytes {
+    for (const auto& prior : journal.Finals(id)) {
+        auto held = history(prior.block);
+        if (!held) return {};
+        if (held->GetAncestor(b.nHeight) == &b || b.GetAncestor(held->nHeight) == held) continue;
+        if (!view.anchors || view.anchors(*held,b).first == PosFinalityJournal::Standing::UNDECIDED) return {};
+    }
+    auto saved = journal.Record(Entry(b,id),active,history,view.anchors,[&]() -> PosBytes {
         auto bytes = sign();
         const auto f = PosDecode<PosFinalSig>(bytes);
         return CheckFinal(f,&id) ? bytes : PosBytes{};
     });
+    if (saved && !CompleteProof(s,PosDecode<PosFinalSig>(*saved))) throw dbwrapper_error("cannot retain local final proof");
+    return saved;
 }
 
 const CBlockIndex* PosFinalityEngine::EscapeParent(const CPubKey& id, int64_t btc_height, int64_t mtp_gap,
@@ -764,7 +780,10 @@ bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v,
     PosBytes bits;
     for (const auto& x : a.shares) PosBitfieldSet(bits,x.first);
     if (s.Live(bits) >= s.committee.quorum && !a.quorum) a.quorum = now;
-    if (a.quorum) {
+    if (a.quorum && !a.own.empty()) {
+        const auto d = Decision(s);
+        auto cert = d.candidates.find(v.block);
+        if (cert != d.candidates.end() && cert->second.cert) return true;
         for (const auto i : a.own) {
             const HoldKey k{{s.key,s.committee.identities[i]},{{v.gen,v.round},v.block}};
             if (!holds.count(k)) {
@@ -899,7 +918,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
 {
     const auto* b = history(e.block);
     const auto& c = s.committee;
-    if (!view.enabled || !e.gen || !Linked(b,s,e.parent) || !view.standing(*b) ||
+    if (!view.enabled || !e.gen || PosCompetition{e.height,e.scope} != s.key || !Linked(b,s,e.parent) || !view.standing(*b) ||
         !MayVote(s,e.staker,e.gen,e.round,view.now) || !Justified(s,e.gen,e.round,e.root) ||
         std::find(c.identities.begin(),c.identities.end(),e.staker) == c.identities.end()) return {};
     const auto& schedule = clocks.at(s.key).schedule;
@@ -920,14 +939,40 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
         row.nomination = nomination->block;
     }
     for (const auto& f : journal.Finals(e.staker)) {
-        if (f.height == e.height && f.scope == e.scope && f.block != e.block) {
-            auto held = history(f.block);
-            if (!held || !view.anchors) return {};
+        auto held = history(f.block);
+        if (!held) return {};
+        if (held->GetAncestor(b->nHeight) != b && b->GetAncestor(held->nHeight) != held) {
+            if (!view.anchors) return {};
             const auto verdict = view.anchors(*held,*b);
             if (verdict.first == PosFinalityJournal::Standing::UNDECIDED) return {};
             if (!PosEscapeReleases(*held,*b,&active) && verdict != PosFinalityJournal::AnchorVerdict{
                 PosFinalityJournal::Standing::REPLACED,PosAnchorRelation::INCOMPARABLE}) return {};
         } else if (f.block == e.block) row.binding = f.block;
+    }
+    // A durable precommit also recovers the lock after a restart. A higher
+    // generation takes precedence even if the numeric round is smaller.
+    Each<uint256,PosFinalityEntry>(stores.db,Key('Z',e.staker),[&](const auto&,const auto& prior) {
+        if ((prior.kind == PosSignKind::REVOTE_PRECOMMIT || prior.kind == PosSignKind::PRECOMMIT) &&
+            prior.height == e.height && prior.scope == e.scope) {
+            const PosCoordinate slot{prior.gen,prior.round};
+            if (!row.lock || row.lock->slot < slot) row.lock = PosLock{prior.block,slot};
+        }
+    });
+    if (row.lock) {
+        const auto* held = history(row.lock->block);
+        if (!held) return {};
+        row.released = PosEscapeReleases(*held,*b,&active);
+        if (held != b && view.anchors) {
+            auto verdict = view.anchors(*held,*b);
+            if (verdict.first == PosFinalityJournal::Standing::UNDECIDED) return {};
+            row.released |= verdict == PosFinalityJournal::AnchorVerdict{
+                PosFinalityJournal::Standing::REPLACED,PosAnchorRelation::INCOMPARABLE};
+        }
+        auto it = d.candidates.find(row.lock->block);
+        if (it != d.candidates.end()) {
+            auto best = std::max(it->second.cert,it->second.polka);
+            if (best && *best >= row.lock->slot) row.replacement = PosLock{row.lock->block,*best};
+        }
     }
     const bool precommit = e.kind == PosSignKind::REVOTE_PRECOMMIT;
     if (precommit) {
@@ -944,7 +989,95 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
     } else if ((!row.leader && (e.kind != PosSignKind::REVOTE_PREVOTE || !schedule.MayPrevote(e.round,view.now))) ||
                row.Choose() != e.block) return {};
     // The journal's precommit row is also the durable lock on (block,gen,round).
-    auto bytes = journal.Record(e,active,history,view.anchors,sign);
+    auto bytes = journal.Record(e,active,history,view.anchors,[&]() -> PosBytes {
+        const auto raw = sign();
+        if (row.leader) {
+            auto n = PosDecode<PosRevoteNomination>(raw);
+            if (!Nomination(s,n)) return {};
+        } else {
+            auto vote = PosDecode<PosRevoteVote>(raw);
+            auto digest = precommit ? PosRevotePrecommitDigest : PosRevotePrevoteDigest;
+            if (vote.member >= c.seats.size() || c.identities[vote.member] != e.staker ||
+                !BlsVerifyIn(precommit ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
+                    c.bls[vote.member],digest(genesis,e.height,e.scope,e.gen,e.round,e.block,e.root),vote.sig)) return {};
+        }
+        return raw;
+    });
     if (bytes && precommit && !Precommit(s,PosDecode<PosRevoteVote>(*bytes),view.now,true)) return {};
     return bytes;
+}
+
+void PosFinalityEngine::ReleaseHolds(const PosCompetition& key, const uint256& block)
+{
+    for (auto it = holds.begin(); it != holds.end();) {
+        const auto& k = it->first;
+        if (k.first.first != key || k.second.second != block) {
+            ++it;
+            continue;
+        }
+        if (!stores.db.Erase(Key('v',k),true)) throw dbwrapper_error("cannot release voter hold");
+        it = holds.erase(it);
+    }
+    for (auto& item : collections) {
+        auto& a = item.second;
+        if (a.value.block == block) a.own.clear();
+    }
+}
+
+namespace {
+std::map<uint16_t,PosBytes> Matching(const uint256& genesis, const PosLiveScope& s, const PosRevote& v,
+                                      const std::vector<PosRevoteVote>& votes, bool precommit, PosBytes& bits)
+{
+    std::map<uint16_t,PosBytes> valid;
+    bits = PosRoundBitfield(s.committee.seats.size());
+    const auto domain = precommit ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE;
+    const auto digest = (precommit ? PosRevotePrecommitDigest : PosRevotePrevoteDigest)(
+        genesis,v.height,v.scope,v.gen,v.round,v.block,v.root);
+    for (const auto& vote : votes) {
+        const auto i = vote.member;
+        if (i >= s.committee.seats.size() || valid.count(i) || s.excluded.count(s.committee.identities[i]) ||
+            Choice(vote) != Choice(v) || !BlsVerifyIn(domain,s.committee.bls[i],digest,vote.sig)) continue;
+        valid.emplace(i,vote.sig);
+        PosBitfieldSet(bits,i);
+    }
+    return valid;
+}
+}
+
+std::optional<PosRevotePolka> PosFinalityEngine::Prevotes(const PosLiveScope& s, const std::vector<PosRevoteVote>& votes)
+{
+    if (votes.empty()) return {};
+    const auto& v = votes.front();
+    if (!v.gen || PosCompetition{v.height,v.scope} != s.key || !Justified(s,v.gen,v.round,v.root)) return {};
+    PosRevotePolka p;
+    static_cast<PosRevote&>(p) = v;
+    p.signers.count = s.committee.seats.size();
+    const auto valid = Matching(genesis,s,v,votes,false,p.signers.bits);
+    if (s.Live(p.signers.bits) < s.committee.quorum) return {};
+    std::vector<PosBytes> shares;
+    for (const auto& item : valid) shares.push_back(item.second);
+    auto aggregate = BlsAggregate(shares);
+    if (!aggregate) return {};
+    p.sig = *aggregate;
+    if (!Polka(s,p)) return {};
+    return p;
+}
+
+bool PosFinalityEngine::CatchUp(const PosLiveScope& s, int64_t now, const PosRevote& v,
+    const std::optional<PosRevoteNomination>& nomination, const std::vector<PosRevoteVote>& votes, bool precommits)
+{
+    auto& clock = clocks[s.key];
+    const auto d = Decision(s);
+    if (!synced || !d.Unresolved() || d.conflict != clock.generation || v.gen != d.conflict+1 ||
+        !d.candidates.count(v.block) || PosCompetition{v.height,v.scope} != s.key ||
+        !Justified(s,v.gen,v.round,v.root)) return false;
+    const bool nominated = nomination && Choice(*nomination) == Choice(v) && Nomination(s,*nomination);
+    bool polka = false;
+    Each<uint256,PosBytes>(stores.db,Key('p',s.key),[&](const auto&,const auto& raw) {
+        auto p = PosDecode<PosRevotePolka>(raw);
+        if (Choice(p) == Choice(v) && s.Live(p.signers.bits) >= s.committee.quorum) polka = true;
+    });
+    PosBytes bits;
+    Matching(genesis,s,v,votes,precommits,bits);
+    return clock.Jump(now,v.round,nominated,polka,s.Live(bits),s.total-s.committee.quorum+1);
 }

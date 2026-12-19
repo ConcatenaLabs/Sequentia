@@ -10038,11 +10038,6 @@ CBlockIndex* CChainState::FinalityCandidate()
     for (auto p : setBlockIndexCandidates) {
         if (!PosFinalityActiveAt(p->nHeight) || p->GetAncestor(checkpoint->nHeight) != checkpoint ||
             !p->IsValid(BLOCK_VALID_TRANSACTIONS) || !CheckFinalityBranch(p)) continue;
-        if (IsEscapeBlock(p)) {
-            if (p->trimmed()) p->untrim();
-            const auto cert = ParsePosRoundCertSolution(p->get_proof().solution,true);
-            if (!cert || engine.Scope(*p->pprev).Live(cert->bitfield) < 1) continue;
-        }
         // Import the original solution from upgraded data directories, too.
         if (!IsEscapeBlock(p) && stores.db.Exists(std::make_pair(uint8_t{'O'},p->GetBlockHash()))) {
             PosBytes raw;
@@ -10060,6 +10055,20 @@ CBlockIndex* CChainState::FinalityCandidate()
     auto view = PosCurrentFork(m_chainman,candidates);
     // A daemon outage is never a reason to disconnect the active chain.
     if (view.Path(*m_chain.Tip()).status == AnchorStanding::Unknown) return m_chain.Tip();
+    // A valve needs a live signer on every unproved escape in the
+    // suffix. A standing proof remains independent of later exclusions.
+    std::set<const CBlockIndex*> blocked;
+    candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](auto p) {
+        if (view.best && view.best->GetAncestor(p->nHeight) == p) return false;
+        bool invalid = blocked.count(p->pprev);
+        if (!invalid && IsEscapeBlock(p)) {
+            if (p->trimmed()) p->untrim();
+            const auto cert = ParsePosRoundCertSolution(p->get_proof().solution,true);
+            invalid = !cert || engine.Scope(*p->pprev).Live(cert->bitfield) < 1;
+        }
+        if (invalid) blocked.insert(p);
+        return invalid;
+    }),candidates.end());
     std::map<const CBlockIndex*,PosDecision> decisions;
     return view.Select(checkpoint,candidates,[&](const CBlockIndex& parent) {
         auto it = decisions.find(&parent);
@@ -10088,6 +10097,9 @@ CBlockIndex* CChainState::FindMostWorkChain()
                 g_con_bitcoin_anchor && g_validate_anchor) {
                 pindexNew = FinalityCandidate();
                 if (!pindexNew) return m_chain.Tip();
+                // A conflict can roll back exactly to the activation checkpoint.
+                // Its work may have been pruned from the candidate set.
+                if (m_chain.Contains(pindexNew)) setBlockIndexCandidates.insert(pindexNew);
             }
         }
 

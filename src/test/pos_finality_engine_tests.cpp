@@ -681,4 +681,90 @@ BOOST_FIXTURE_TEST_CASE(activated_rpc_contract, TestChain100Setup)
     g_pos_finality_height = 0;
     BOOST_CHECK(call("getposfinality","")["window_ms"].isNum());
 }
+BOOST_AUTO_TEST_CASE(revote_signed_round)
+{
+    auto s = engine.Scope(*base);
+    BOOST_REQUIRE(engine.Certificate(s,Cert(x)));
+    BOOST_REQUIRE(engine.Certificate(s,Cert(y)));
+    auto d = engine.Decision(s);
+    BOOST_REQUIRE(d.Unresolved());
+    auto proof = engine.Preferred(s);
+    BOOST_REQUIRE(proof);
+    const auto root = proof->Key(genesis).second;
+    auto& clock = engine.Clock(s,0,{});
+    engine.Clock(s,15000,{});
+    BOOST_REQUIRE(clock.running);
+    const auto round = clock.schedule.At(15000).round;
+    PosRevoteNomination n;
+    static_cast<PosRevote&>(n) = {1,s.key.second,1,round,*d.Winner(),root};
+    n.member = s.Leader(genesis,1,round);
+    n.sig = Sign(n.member,PosRevoteNominateDigest(genesis,n.height,n.scope,n.gen,n.round,n.block,n.vr,n.root));
+    PosFinalityEntry entry;
+    entry.height = 1;
+    entry.gen = 1;
+    entry.round = round;
+    entry.parent = entry.scope = s.key.second;
+    entry.block = n.block;
+    entry.root = root;
+    entry.kind = PosSignKind::REVOTE_NOMINATE;
+    entry.staker = keys[n.member].GetPubKey();
+    auto nominate = [&]{return PosEncode(n);};
+    BOOST_CHECK(!engine.Act(s,entry,{},std::nullopt,view,nominate));
+    view.now = clock.schedule.NominateAtMs(round)+1;
+    BOOST_REQUIRE(engine.Act(s,entry,{},std::nullopt,view,nominate));
+    auto votes = [&](const PosRevote& value, bool pc) {
+        std::vector<PosRevoteVote> result;
+        for (int i = 0; i < 4; ++i) {
+            PosRevoteVote vote;
+            static_cast<PosRevote&>(vote) = value;
+            vote.member = i;
+            vote.sig = Share(i,pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
+                (pc ? PosRevotePrecommitDigest : PosRevotePrevoteDigest)(
+                    genesis,1,value.scope,1,value.round,value.block,value.root));
+            result.push_back(vote);
+        }
+        return result;
+    };
+    auto prevotes = votes(n,false), pcs = votes(n,true);
+    entry.staker = keys[0].GetPubKey();
+    entry.kind = PosSignKind::REVOTE_PREVOTE;
+    view.now = clock.schedule.PrevoteStartMs(round)+1;
+    BOOST_CHECK(!engine.Act(s,entry,{},std::nullopt,view,[&]{return PosEncode(prevotes[0]);}));
+    BOOST_REQUIRE(engine.Act(s,entry,{},n,view,[&]{return PosEncode(prevotes[0]);}));
+    entry.kind = PosSignKind::REVOTE_PRECOMMIT;
+    view.now = clock.schedule.PrecommitStartMs(round)+1;
+    BOOST_CHECK(!engine.Act(s,entry,{},n,view,[&]{return PosEncode(pcs[0]);}));
+    BOOST_CHECK(!engine.Prevotes(s,{prevotes[0],prevotes[0],prevotes[1]}));
+    BOOST_REQUIRE(engine.Prevotes(s,prevotes));
+    BOOST_REQUIRE(engine.Act(s,entry,{},n,view,[&]{return PosEncode(pcs[0]);}));
+    auto later = n;
+    later.round += 3;
+    auto jump = votes(later,false);
+    BOOST_CHECK(!engine.CatchUp(s,view.now,later,{}, {jump[0],jump[0]},false));
+    BOOST_CHECK(engine.CatchUp(s,view.now,later,{}, {jump[0],jump[1]},false));
+    BOOST_REQUIRE(engine.Prior(s,later));
+    for (int i=1; i<4; ++i) BOOST_CHECK(engine.Precommit(s,pcs[i],view.now,false));
+    auto msg = engine.Assemble(n,keys[n.member].GetPubKey(),{},view,[&](const auto& digest){return Sign(n.member,digest);});
+    BOOST_REQUIRE(msg);
+    BOOST_REQUIRE(engine.Certificate(s,*msg));
+    BOOST_CHECK(engine.Decision(s).Certified(n.block));
+}
+
+BOOST_AUTO_TEST_CASE(protected_signature_pool_and_last_local_share)
+{
+    std::vector<CBlockIndex*> ordered;
+    for (int i=0; i<5; ++i) ordered.push_back(Add(base));
+    std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->GetBlockHash()<b->GetBlockHash();});
+    for (int i=0; i<4; ++i) BOOST_REQUIRE(engine.Signature(Final(ordered[i],1)));
+    BOOST_CHECK(!engine.Signature(Final(ordered[4],1)));
+    chain.SetTip(ordered[4]);
+    BOOST_REQUIRE(engine.Signature(Final(ordered[4],1)));
+    auto s = engine.Scope(*base);
+    BOOST_REQUIRE(engine.Certificate(s,Cert(ordered[4])));
+    BOOST_REQUIRE(engine.Signature(Final(ordered[4],2)));
+    BOOST_CHECK(!engine.Waited(*ordered[4],engine.Decision(s),view));
+    view.now = 15000;
+    BOOST_REQUIRE(engine.FinalSign(*ordered[4],0,view,[&]{return PosEncode(Final(ordered[4],0));}));
+    BOOST_CHECK(stores.final.Get(ordered[4]->GetBlockHash()));
+}
 BOOST_AUTO_TEST_SUITE_END()
