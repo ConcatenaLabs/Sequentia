@@ -10,6 +10,7 @@
 #include <chain.h>
 #include <musig.h>
 #include <pos.h>
+#include <pos_finality_net.h>
 #include <vrf.h>
 #include <chainparams.h>
 #include <coins.h>
@@ -422,6 +423,9 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         coinbaseTx.vout.push_back(newTxOut);
         pblocktemplate->vTxFees[index] = -feeAmount;
         index++;
+    }
+    if (g_con_pos && PosFinalityActiveAt(nHeight)) {
+        PosAddArchives(m_chainstate.m_chainman, *pindexPrev, coinbaseTx);
     }
     // Non-consensus commitment output before finishing coinbase transaction
     if (commit_scripts && !commit_scripts->empty()) {
@@ -1156,3 +1160,36 @@ void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned
     pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
 }
 } // namespace node
+
+/** F6 can build on a final ancestor below the current tip. Use a
+ * coinbase-only template so no spend depends on a discarded suffix. */
+std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager& manager, const CBlockIndex& parent, const CKey& key)
+{
+    AssertLockHeld(cs_main);
+    auto b = std::make_shared<CBlock>();
+    const auto& consensus = Params().GetConsensus();
+    const auto h = parent.nHeight+1;
+    const auto seed = PosSeedForChild(&parent);
+    auto proof = VrfProve(key,seed);
+    if (!proof) return {};
+    b->nVersion = g_versionbitscache.ComputeBlockVersion(&parent,consensus);
+    b->hashPrevBlock = parent.GetBlockHash();
+    b->block_height = h;
+    b->nTime = std::max({GetAdjustedTime(),parent.GetMedianTimePast()+1,node::PosEarliestBlockTime(consensus,&parent)});
+    b->proof.challenge = BuildPosBlsChallenge(key.GetPubKey());
+    AnchorAtBestTipScope at_tip(true);
+    if (!GetAnchorForNewBlock(parent.m_anchor_height,parent.m_anchor_hash,b->m_anchor_height,b->m_anchor_hash) ||
+        !PosEscapingStallAllowed(parent.m_anchor_height,b->m_anchor_height) ||
+        CheckEscapingStallMtpGap(parent.m_anchor_hash,b->m_anchor_hash,h,false) != EscapeStallTimeVerdict::ALLOWED) return {};
+    CMutableTransaction tx;
+    tx.vin.resize(1);
+    tx.vin[0].prevout.SetNull();
+    tx.vin[0].scriptSig = CScript{} << h << OP_0;
+    tx.vout.emplace_back(policyAsset,0,BuildPosVrfCommitment(*proof));
+    tx.vout.emplace_back(policyAsset,0,CScript{} << OP_RETURN << PosBytes{'S','E','Q','E','S','C'});
+    PosAddArchives(manager,parent,tx);
+    b->vtx.push_back(MakeTransactionRef(std::move(tx)));
+    GenerateCoinbaseCommitment(*b,&parent,consensus);
+    b->hashMerkleRoot = BlockMerkleRoot(*b);
+    return b;
+}

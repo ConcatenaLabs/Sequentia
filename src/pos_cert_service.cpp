@@ -2387,7 +2387,7 @@ std::optional<CBlockHeader> PosCertificateService::GetCertificate(const uint256&
             }
         }
     }
-    if (verified_cand) {
+    if (verified_cand && !PosFinalityActiveAt(verified_cand->block_height)) {
         if (!IsBlockOrAncestryFailed(block_hash, verified_cand->hashPrevBlock)) {
             bool still_ok = false;
             {
@@ -2397,7 +2397,7 @@ std::optional<CBlockHeader> PosCertificateService::GetCertificate(const uint256&
             if (still_ok) return verified_cand;
         }
     }
-    if (provisional_cand) {
+    if (provisional_cand && !PosFinalityActiveAt(provisional_cand->block_height)) {
         if (!IsBlockOrAncestryFailed(block_hash, provisional_cand->hashPrevBlock)) {
             bool still_ok = false;
             {
@@ -2413,6 +2413,7 @@ std::optional<CBlockHeader> PosCertificateService::GetCertificate(const uint256&
 
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) {
         if (std::optional<CBlockHeader> cert = prod->GetCertificate(block_hash)) {
+            if (PosFinalityActiveAt(cert->block_height)) return std::nullopt;
             if (!IsBlockOrAncestryFailed(block_hash, cert->hashPrevBlock)) {
                 bool not_tombstoned = false;
                 {
@@ -2441,7 +2442,7 @@ std::optional<CBlockHeader> PosCertificateService::GetCertificate(const uint256&
     {
         LOCK(::cs_main);
         pindex = chainman->m_blockman.LookupBlockIndex(block_hash);
-        if (!pindex || !PosIndexCertifies(pindex) ||
+        if (!pindex || PosFinalityActiveAt(pindex->nHeight) || !PosIndexCertifies(pindex) ||
             HasFailedOffChainAncestry(chainman->ActiveChain(), pindex)) {
             return std::nullopt;
         }

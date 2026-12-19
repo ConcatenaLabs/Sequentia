@@ -1689,6 +1689,8 @@ void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
  */
 void PeerManagerImpl::BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex)
 {
+    if (g_con_pos && PosFinalityActiveAt(pindex->nHeight))
+        PosRelayConnectedCertificate(m_chainman,m_connman,*pblock);
     m_orphanage.EraseForBlock(*pblock);
     {
         // SEQUENTIA: a mined claim, whichever proof the block carries, leaves the

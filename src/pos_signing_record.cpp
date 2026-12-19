@@ -3527,6 +3527,8 @@ PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms,
     if (PosFinalityActiveAt(entry.height)) {
         PosSignCheck disabled;
         disabled.ok = false;
+        // Activated production enters through PosFinalityJournal. Legacy
+        // callers cannot bypass the live committee and peer checks.
         disabled.why = "finality signing requires synchronized proof state";
         return disabled;
     }
@@ -4260,4 +4262,41 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
         ++index.revision;
     }
     return e.bytes;
+}
+
+bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const Sign& sign)
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    if (!PosFinalityActiveAt(block.block_height)) return false;
+    const auto k = std::make_pair(uint8_t{'b'},std::make_pair(std::make_pair(id,block.hashPrevBlock),block.m_anchor_hash));
+    if (db.Exists(k)) {
+        CBlock saved;
+        if (!db.Read(k,saved) || saved.hashPrevBlock != block.hashPrevBlock ||
+            saved.m_anchor_hash != block.m_anchor_hash || saved.m_anchor_height != block.m_anchor_height ||
+            saved.block_height != block.block_height) return false;
+        CScript::const_iterator it = saved.proof.solution.begin();
+        opcodetype op;
+        PosBytes sig;
+        if (!saved.proof.solution.GetOp(it,op,sig) || it != saved.proof.solution.end() ||
+            !id.Verify(saved.GetHash(),sig)) return false;
+        block = std::move(saved);
+        return true;
+    }
+    auto sig = sign();
+    if (!id.Verify(block.GetHash(),sig)) return false;
+    block.proof.solution = CScript{} << sig;
+    return db.Write(k,block,true);
+}
+
+bool PosFinalityJournal::SaveEscape(const CPubKey& id, const CBlock& block)
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    PosArchives archives;
+    const auto cert = ParsePosRoundCertSolution(block.proof.solution,true);
+    if (!PosFinalityActiveAt(block.block_height) || !PosReadArchives(block,archives) || !archives.escape ||
+        !cert || cert->form != PosRoundCertForm::ESCAPE || !id.Verify(block.GetHash(),cert->leader_sig)) return false;
+    auto k = std::make_pair(uint8_t{'i'},std::make_pair(id,block.hashPrevBlock));
+    CBlock saved;
+    if (db.Exists(k)) return db.Read(k,saved) && saved.GetHash() == block.GetHash();
+    return db.Write(k,block,true);
 }

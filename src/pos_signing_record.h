@@ -763,6 +763,8 @@ public:
     using Incomparable = std::function<AnchorVerdict(const CBlockIndex&, const CBlockIndex&)>;
     using Sign = std::function<std::vector<unsigned char>()>;
     std::vector<PosFinalityEntry> Finals(const CPubKey& id) const;
+    bool Proposal(const CPubKey& id, CBlock& block, const Sign& sign);
+    bool SaveEscape(const CPubKey& id, const CBlock& block);
     /** Return persisted bytes only after sync. A crash after reservation
      * consumes that slot even if no signed bytes survive. */
     std::optional<std::vector<unsigned char>> Record(PosFinalityEntry entry, const CChain& active,

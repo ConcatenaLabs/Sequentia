@@ -1886,6 +1886,23 @@ networks fix `-posfinalitywait=15`, `-posrevotewait=15` and
 `-posexclusionheights=100`. A private network uses the same exclusion
 window on every node for both archival validation and live carry-over.
 
+An activated producer waits for initial block download to finish, checks
+the committee history and synchronizes with two outbound peers. A private
+chain configured with one peer requires that peer. Each connection walks
+evidence, conflict proofs and individual finality signatures through their
+terminal pages. Losing the required peers suspends signing. A restart
+restores the local signatures and starts the waits again after resync.
+The clock sample affects operational status independently of signing.
+
+At activated heights peers exchange round certificates with `posrndcert`.
+The leader reserves the signing slot before signing the aggregate. A revote
+certificate carries its cold conflict proof in the sixth solution push
+(`SEQCP`). The coinbase can archive one outstanding ancestor proof
+(`SEQFIN`) and eligible vote pairs (`SEQEV`). An escape commits `SEQESC`
+before the producer signs the block. An escape can replace an unfinalized
+suffix only after the producer observes a stall of at least 240 seconds,
+three Bitcoin blocks and the required Bitcoin median-time gap.
+
 At activation, selection requires a validated Bitcoin tip. Disabling
 anchor validation leaves the active tip in place. The node checks missing
 anchors from highest to lowest and reuses standing and replaced verdicts

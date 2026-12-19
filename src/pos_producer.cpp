@@ -19,6 +19,7 @@
 #include <node/miner.h>
 #include <pos.h>
 #include <pos_cert_service.h>
+#include <pos_finality_net.h>
 #include <pos_round_engine.h>
 #include <pos_round_nominate.h>
 #include <pos_round_voter.h>
@@ -822,7 +823,9 @@ public:
         w.parent.origin_ms = 1000 * GossipStampFloor(m_params.GetConsensus(), tip, w.parent.mtp, tip->nHeight + 1, 0);
         w.parent.window_ms = PosRoundWindowMs();
         const StakeRegistry& reg = StakeRegistry::GetInstance();
-        const PosCommitteeSeats seats = PosPublicCommitteeSeats(reg, PosSeedForChild(tip), tip->nHeight + 1);
+        const auto draw = PosFinalityActiveAt(tip->nHeight+1)
+            ? ComputePosSeed(PosScopeParent(tip)->m_anchor_hash,tip->nHeight+1) : PosSeedForChild(tip);
+        const PosCommitteeSeats seats = PosPublicCommitteeSeats(reg, draw, tip->nHeight + 1);
         PosRoundCommitteeView view;
         view.seats = seats.seats;
         view.members = seats.members;
@@ -830,7 +833,7 @@ public:
         w.committee = std::move(view);
         // Round proposers: every eligible stake at the parent's state, and the
         // slot seed of its child.
-        w.seed = PosSeedForChild(tip);
+        w.seed = draw;
         // W as the leader election counts it (PosTotalWeight), and each key's w
         // as eligible stake: one function, so the two elections never differ.
         for (const auto& [key, weight] : reg.Weights()) {
@@ -1059,7 +1062,13 @@ void PosProducer::BlockDisconnected(const std::shared_ptr<const CBlock>&, const 
 void PosProducer::ThreadLoop()
 {
     while (true) {
-        int64_t sleep_ms = Step();
+        int64_t sleep_ms = POS_PRODUCER_POLL_MS;
+        try {
+            sleep_ms = Step();
+        } catch (const std::runtime_error& e) {
+            if (!g_pos_finality_height) throw;
+            LogPrintf("PoS: suspending production: %s\n", e.what());
+        }
         // SEQUENTIA: the wait is cut into slices, so that a body request whose
         // answer is late moves on to the next announcer within a slice; Step
         // still runs only when its own wait is over or the producer is woken.
@@ -1095,6 +1104,9 @@ int64_t PosProducer::Step()
         tip = m_chainman.ActiveChain().Tip();
     }
     if (!tip) return POS_PRODUCER_POLL_MS;
+
+    if (PosFinalityActiveAt(tip->nHeight + 1) && !PosDriveFinality(m_chainman, m_connman, Keys()))
+        return POS_PRODUCER_POLL_MS;
 
     // The round engine follows the tip (also from UpdatedBlockTip; here it
     // retries a committee it could not compute) and does its periodic work.
@@ -1461,7 +1473,9 @@ int64_t PosProducer::Step()
                     }
                 }
             }
-            if (start) {
+            if (start && PosFinalityActiveAt(height)) {
+                start = PosCanPropose(m_chainman,*tip);
+            } else if (start) {
                 // The signing check, before the block is built: a proposal waits
                 // out the hold for an unreadable record entry, and is never made
                 // at a height a certified block holds (pos_signing_record.h).
@@ -1992,16 +2006,22 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
             return true;
         }
     }
-    const uint256 hash = block->GetHash();
-    std::vector<unsigned char> leader_sig;
-    if (!leader_key.Sign(hash, leader_sig)) {
-        LogPrint(BCLog::VALIDATION, "PoS gossip: failed to sign proposal\n");
-        return true;
+    const bool activated = PosFinalityActiveAt(height);
+    if (activated) {
+        if (!PosSaveProposal(m_chainman,*block,leader_key)) return false;
+    } else {
+        std::vector<unsigned char> leader_sig;
+        if (!leader_key.Sign(block->GetHash(), leader_sig)) {
+            LogPrint(BCLog::VALIDATION, "PoS gossip: failed to sign proposal\n");
+            return true;
+        }
+        block->proof.solution = CScript() << leader_sig;
     }
-    block->proof.solution = CScript() << leader_sig;
+    const uint256 hash = block->GetHash();
     // The signing record (pos_signing_record.h): the proposal is recorded
     // before it can leave, whether flooded or assembled into a certificate.
     const auto record = [&](const CBlock& b) {
+        if (activated) return false;
         // At a round height the entry is the stored proposal on its anchor (kind 12).
         PosSigningGate gate(round_height ? PosSigningRoundEntryFor(PosSignKind::STORED_PROPOSAL, height, b.hashPrevBlock, 0, b.GetHash(),
                                                                    b.m_anchor_height, b.m_anchor_hash, leader_key.GetPubKey())
@@ -2020,7 +2040,7 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
         }
         return false;
     };
-    if (!record(*block)) return false;
+    if (!activated && !record(*block)) return false;
     uint256 own_beta;
     {
         CBlockIndex* prev;
@@ -2504,7 +2524,8 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     }
 
     // The committee of the child, and this node's members in it.
-    const uint256 seed = PosSeedForChild(tip);
+    const bool activated = PosFinalityActiveAt(height);
+    const uint256 seed = activated ? ComputePosSeed(PosScopeParent(tip)->m_anchor_hash,height) : PosSeedForChild(tip);
     // The committee as the engine snapshotted it with its parent (under cs_main).
     const std::optional<PosRoundCommitteeView> view = e.CommitteeView();
     if (!view) return 100;
@@ -2555,6 +2576,23 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         const PosSignKind sk = kind == PosVoteKind::PREVOTE ? PosSignKind::PREVOTE
                              : kind == PosVoteKind::PRECOMMIT ? PosSignKind::PRECOMMIT
                                                               : PosSignKind::ESCAPE_SIG;
+        if (activated) {
+            if (kind == PosVoteKind::VALVE || !RoundBlockValid(block)) return false;
+            PosFinalityEntry entry;
+            entry.kind = sk;
+            entry.staker = m.key.GetPubKey();
+            entry.round = r;
+            auto saved = PosOrdinarySign(m_chainman,block,entry,[&]() -> PosBytes {
+                auto sig = BlsSignIn(v.Domain(),m.bls_seed,v.Digest(genesis));
+                if (!sig) return {};
+                v.sig = *sig;
+                return PosEncode(v);
+            });
+            if (!saved) return false;
+            auto vote = PosDecode<PosVote>(*saved);
+            vote.kind = kind;
+            return e.OnOwnVote(vote);
+        }
         PosSigningGate gate(PosSigningRoundEntryFor(sk, height, parent, r, v.block, block.m_anchor_height, block.m_anchor_hash,
                                                     m.key.GetPubKey()),
                             PosSigningSteadyMs());
@@ -2639,8 +2677,8 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     // §12, the second arm: a member that precommitted, escape-signed or shared
     // a rival of this parent at its height neither votes, nor escape-signs, nor
     // leads here until the parent is released (RoundArmHolds).
-    const bool arm = RoundArmHolds(tip, PosSigningSteadyMs());
-    const bool escaping = !arm && stop_from && r >= *stop_from;
+    const bool arm = activated ? !PosCanPropose(m_chainman,*tip) : RoundArmHolds(tip, PosSigningSteadyMs());
+    const bool escaping = !activated && !arm && stop_from && r >= *stop_from;
     const bool stopped = arm || escaping || (m_escape_resume.count(hp) && r < m_escape_resume.at(hp));
     // The step's decisions (§5 to §8) are PosRoundStepDecide's, whole; here
     // everything it reads is gathered, and what it decides is carried out.
@@ -2679,10 +2717,14 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     for (const Mine& m : mine) {
         const CPubKey pub = m.key.GetPubKey();
         PosRoundStepMember sm;
-        sm.lock = PosSigningRoundLockState(pub, height, parent);
-        sm.prevoted = PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, pub, height, parent, r);
-        sm.precommitted = PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, pub, height, parent, r);
-        sm.escape_signed = PosSigningRoundRecorded((uint8_t)PosSignKind::ESCAPE_SIG, pub, height, parent, 0);
+        if (activated) {
+            sm.lock = PosOrdinaryLocks(m_chainman,pub,*tip,r,sm.prevoted,sm.precommitted);
+        } else {
+            sm.lock = PosSigningRoundLockState(pub, height, parent);
+            sm.prevoted = PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, pub, height, parent, r);
+            sm.precommitted = PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, pub, height, parent, r);
+            sm.escape_signed = PosSigningRoundRecorded((uint8_t)PosSignKind::ESCAPE_SIG, pub, height, parent, 0);
+        }
         for (const PosRoundBlock& pc : sm.lock.precommits) {
             if (!sm.last_precommit || pc.round > *sm.last_precommit) sm.last_precommit = pc.round;
         }
@@ -2755,6 +2797,18 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         for (uint64_t any = 0; any <= r; ++any) {
             for (const PosVote& v : e.Votes(any, PosVoteKind::PRECOMMIT)) held.push_back(v);
         }
+        if (activated) {
+            if (!RoundBlockValid(*body)) return;
+            auto msg = PosOrdinaryAssemble(m_chainman,*body,cr,held,Keys());
+            if (!msg) return;
+            auto block = std::make_shared<CBlock>(*body);
+            block->proof.solution = EncodePosRoundCertSolution(msg->cert);
+            block->proof.pos_witness = msg->witness;
+            if (m_chainman.ProcessNewBlock(m_chainparams,block,true,nullptr)) {
+                m_round_assembled.insert(b);
+            }
+            return;
+        }
         const std::optional<PosRoundCert> assembled = PosRoundAssemble(*view, held, cr, b, leader_sig, quorum);
         if (!assembled) return;
         const size_t signers = PosBitfieldPopcount(assembled->bitfield);
@@ -2801,9 +2855,23 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             }
             n.staker = pub;
             n.vrf_proof = *proof;
-            if (!k.Sign(n.Digest(genesis), n.sig)) return;
+            if (activated) {
+                auto body = body_of(block);
+                if (!body || !RoundBlockValid(*body)) return;
+                PosFinalityEntry entry;
+                entry.kind = PosSignKind::GEN0_NOMINATE;
+                entry.staker = pub;
+                entry.round = r;
+                entry.vr = vr;
+                auto saved = PosOrdinarySign(m_chainman,*body,entry,[&]() -> PosBytes {
+                    if (!k.Sign(n.Digest(genesis),n.sig)) return {};
+                    return PosEncode(PosNominationStub{n.height,n.parent,r,block,vr,n.vrf_proof,n.sig});
+                });
+                if (!saved) return;
+                n.sig = PosDecode<PosNominationStub>(*saved).sig;
+            } else if (!k.Sign(n.Digest(genesis), n.sig)) return;
             m_round_nominated.insert({(uint32_t)height, parent, r});
-            if (m_test_split_nomination) {
+            if (!activated && m_test_split_nomination) {
                 // Test only: a second nomination on another valid block, and
                 // each half of the peers gets one of the two.
                 std::shared_ptr<const CBlock> other;
@@ -2859,7 +2927,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
                 LogPrint(BCLog::VALIDATION, "PoS rounds: escape signature on %s at height %d (round %u)\n", a.block.GetHex(), height, r);
             }
             break;
-        case K::ASSEMBLE_ESCAPE: assemble_escape(a.block); break;
+        case K::ASSEMBLE_ESCAPE: if (!activated) assemble_escape(a.block); break;
         case K::ASSEMBLE: assemble(a.round, a.block); break;
         case K::NOMINATE: nominate(a.block, a.vr); break;
         case K::PREVOTE:
@@ -2874,7 +2942,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     }
     // Test only (-posroundtestfutureflood): prevotes for the next rounds,
     // signed and sent unrecorded, once a round.
-    if (m_test_future_flood > 0 && !ranked.empty() && m_flooded.insert({height, parent, r}).second) {
+    if (!activated && m_test_future_flood > 0 && !ranked.empty() && m_flooded.insert({height, parent, r}).second) {
         for (const Mine& m : mine) {
             for (int k = 2; k <= 1 + m_test_future_flood; ++k) {
                 PosVote fv;
