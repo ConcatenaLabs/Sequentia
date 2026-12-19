@@ -5271,6 +5271,11 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
         committee_out->quorum = ctx.quorum;
         committee_out->bls = rc.bls;
         committee_out->seats = rc.seats;
+        committee_out->leader_weights.clear();
+        for (const auto& [pk, w] : registry.Weights()) {
+            if (w > 0) committee_out->leader_weights.emplace(pk, w);
+        }
+        committee_out->has_leader_weights = true;
     }
     return PosCheckRoundCertificate(*cert, rc, ctx, reason);
 }
@@ -5289,6 +5294,8 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
 // than POS_ROUND_COMMITTEE_KEEP below a newer entry's.
 namespace {
 constexpr int POS_ROUND_COMMITTEE_KEEP = 1440;
+constexpr uint32_t POS_ROUND_COMMITTEES_EXT_MAGIC = 0x32435250U; // "PRC2"
+constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION = 1;
 Mutex g_round_committees_mutex;
 std::optional<std::map<uint256, PosRoundCommitteeRecord>> g_round_committees GUARDED_BY(g_round_committees_mutex); //!< by parent hash
 bool g_round_committees_dirty GUARDED_BY(g_round_committees_mutex){false};
@@ -5304,6 +5311,25 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
     CAutoFile file(f, SER_DISK, CLIENT_VERSION);
     try {
         file >> *g_round_committees;
+        const int peek = std::fgetc(file.Get());
+        if (peek != EOF) {
+            std::ungetc(peek, file.Get());
+            uint32_t ext_magic = 0;
+            uint8_t ext_version = 0;
+            file >> ext_magic >> ext_version;
+            if (ext_magic != POS_ROUND_COMMITTEES_EXT_MAGIC || ext_version != POS_ROUND_COMMITTEES_EXT_VERSION) {
+                throw std::ios_base::failure("unknown round committee extension header");
+            }
+            std::map<uint256, std::map<CPubKey, uint64_t>> weights_by_parent;
+            file >> weights_by_parent;
+            for (auto& [parent, weights] : weights_by_parent) {
+                auto it = g_round_committees->find(parent);
+                if (it != g_round_committees->end()) {
+                    it->second.leader_weights = std::move(weights);
+                    it->second.has_leader_weights = true;
+                }
+            }
+        }
     } catch (const std::exception& e) {
         LogPrintf("PoS: %s is unreadable (%s); adoptions of quorum certificates for escape blocks connected before now are ignored\n",
                   fs::PathToString(RoundCommitteesPath()), e.what());
@@ -5325,6 +5351,13 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
     CAutoFile file(f, SER_DISK, CLIENT_VERSION);
     try {
         file << *g_round_committees;
+        std::map<uint256, std::map<CPubKey, uint64_t>> weights_by_parent;
+        for (const auto& [parent, rec] : *g_round_committees) {
+            if (rec.has_leader_weights) {
+                weights_by_parent.emplace(parent, rec.leader_weights);
+            }
+        }
+        file << POS_ROUND_COMMITTEES_EXT_MAGIC << POS_ROUND_COMMITTEES_EXT_VERSION << weights_by_parent;
     } catch (const std::exception& e) {
         LogPrintf("PoS: cannot write %s (%s)\n", fs::PathToString(tmp), e.what());
         return false;
@@ -5367,7 +5400,15 @@ void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
     LoadRoundCommittees();
     auto& m = *g_round_committees;
     // One entry per parent: siblings share the parent's state and committee.
-    if (m.count(record.parent)) return;
+    auto it = m.find(record.parent);
+    if (it != m.end()) {
+        if (!it->second.has_leader_weights && record.has_leader_weights) {
+            it->second.leader_weights = record.leader_weights;
+            it->second.has_leader_weights = true;
+            g_round_committees_dirty = true;
+        }
+        return;
+    }
     m.emplace(record.parent, record);
     g_round_committees_dirty = true;
 }
@@ -5424,6 +5465,13 @@ void PosRoundCommitteesResetForTesting()
 
 int PosVerifyAdoptedRoundCertificate(const CBlockHeader& header, const PosRoundCommitteeRecord& record, std::string& reason)
 {
+    if (record.has_leader_weights) {
+        const std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(header.proof.challenge);
+        if (!parts || !record.IsEligibleLeader(parts->leader)) {
+            reason = "bad-posvrf-leader-ineligible";
+            return -1;
+        }
+    }
     std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
     if (!cert) { reason = "bad-posround-malformed"; return -1; }
     if (cert->form != PosRoundCertForm::QUORUM) { reason = "bad-posround-not-quorum"; return -1; }
@@ -9357,10 +9405,13 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     // quorum. Every block route (a peer, submitblock, submitposblock,
     // generateposblock, the gossip assembly, a reindex) connects here.
     if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
-        if (std::optional<CBlockHeader> fuller_hdr =
-                PosCertificateService::GetInstance().GetFullerVerifiedHeader(
-                    pindexNew->GetBlockHash(), pindexNew->PosCarriesQuorum() ? pindexNew->m_pos_countersigs : 0)) {
-            (void)PosUpgradeCertificate(m_chainman, *fuller_hdr);
+        if (!pindexNew->PosCarriesQuorum()) {
+            const int min_signers =
+                (g_pos_public_committee && PosRoundCertsAt(pindexNew->nHeight)) ? 0 : pindexNew->m_pos_countersigs;
+            if (std::optional<CBlockHeader> fuller_hdr =
+                    PosCertificateService::GetInstance().GetFullerVerifiedHeader(pindexNew->GetBlockHash(), min_signers)) {
+                (void)PosUpgradeCertificate(m_chainman, *fuller_hdr);
+            }
         }
         if (PosIndexCertifies(pindexNew)) {
             PosNoteVerifiedCertificate(pindexNew, PosCertRoute::CONNECTED);
@@ -11240,10 +11291,14 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
         return AbortNode(state, std::string("System error: ") + e.what());
     }
     if (g_con_pos) {
-        const std::optional<CBlockHeader> fuller_hdr =
-            PosCertificateService::GetInstance().GetFullerVerifiedHeader(
-                pindex->GetBlockHash(), pindex->PosCarriesQuorum() ? pindex->m_pos_countersigs : 0);
-        const bool upgraded = fuller_hdr && PosUpgradeCertificate(m_chainman, *fuller_hdr);
+        bool upgraded = false;
+        if (!pindex->PosCarriesQuorum()) {
+            const int min_signers =
+                (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight)) ? 0 : pindex->m_pos_countersigs;
+            const std::optional<CBlockHeader> fuller_hdr =
+                PosCertificateService::GetInstance().GetFullerVerifiedHeader(pindex->GetBlockHash(), min_signers);
+            upgraded = fuller_hdr && PosUpgradeCertificate(m_chainman, *fuller_hdr);
+        }
         if (!upgraded) {
             PosAnnounceStallEscapeCertificate(*this, pindex, block.GetBlockHeader());
         }

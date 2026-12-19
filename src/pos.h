@@ -1480,6 +1480,17 @@ struct PosRoundCommitteeRecord {
     int quorum{0};
     std::vector<std::vector<unsigned char>> bls;
     std::vector<int> seats;
+    std::map<CPubKey, uint64_t> leader_weights;
+    bool has_leader_weights{false};
+
+    uint64_t GetLeaderWeight(const CPubKey& pk) const
+    {
+        const auto it = leader_weights.find(pk);
+        return it == leader_weights.end() ? 0 : it->second;
+    }
+
+    bool IsEligibleLeader(const CPubKey& pk) const;
+
     SERIALIZE_METHODS(PosRoundCommitteeRecord, obj) { READWRITE(obj.height, obj.parent, obj.quorum, obj.bls, obj.seats); }
 };
 
@@ -1561,6 +1572,12 @@ inline bool PosEscapeStallMtpHeightActive(int height)
 inline bool PosIsEligibleStake(uint64_t weight)
 {
     return weight >= std::max<uint64_t>(g_pos_min_stake, 1);
+}
+
+inline bool PosRoundCommitteeRecord::IsEligibleLeader(const CPubKey& pk) const
+{
+    const uint64_t w = GetLeaderWeight(pk);
+    return w > 0 && PosIsEligibleStake(w);
 }
 
 /** The canonical staking output script:

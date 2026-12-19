@@ -4280,12 +4280,16 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
     const CBlockIndex* parent;
     bool parent_is_tip = false;
     bool already_have = false;
+    bool self_connected_validated = false;
     {
         LOCK(cs_main);
         parent = chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock);
         parent_is_tip = parent && parent == chainman.ActiveChain().Tip();
         const CBlockIndex* self = chainman.m_blockman.LookupBlockIndex(hash);
         already_have = self && (self->nStatus & BLOCK_HAVE_DATA);
+        self_connected_validated =
+            already_have && !(self->nStatus & BLOCK_FAILED_MASK) && self->IsValid(BLOCK_VALID_SCRIPTS) &&
+            self->pprev && self->pprev == parent;
     }
     if (!parent) return PosGossipAction::Ignore;
     const int height = parent->nHeight + 1;
@@ -4308,7 +4312,12 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
         PosRoundCertForm form{PosRoundCertForm::QUORUM};
         int seats;
         std::optional<PosRoundCommitteeRecord> record;
-        if (!parent_is_tip) record = PosRoundCommitteeOf(header.hashPrevBlock);
+        if (!parent_is_tip) {
+            record = PosRoundCommitteeOf(header.hashPrevBlock);
+            if (record && !record->has_leader_weights && !self_connected_validated) {
+                record.reset();
+            }
+        }
         const PosCertJudge judge = PosCertificateJudge(parent_is_tip, already_have, record.has_value());
         if (judge == PosCertJudge::IGNORE) return PosGossipAction::Ignore;
         if (judge == PosCertJudge::RECORD) {

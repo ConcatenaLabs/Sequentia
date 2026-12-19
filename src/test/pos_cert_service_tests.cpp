@@ -5813,6 +5813,10 @@ BOOST_AUTO_TEST_CASE(persisted_round_committee_fallback_beyond_depth_64_and_deli
         for (const CPubKey& m : g_comm.members) {
             persisted.bls.push_back(reg.GetBls(m));
         }
+        for (const auto& [pk, w] : reg.Weights()) {
+            if (w > 0) persisted.leader_weights.emplace(pk, w);
+        }
+        persisted.has_leader_weights = true;
         PosRecordRoundCommittee(persisted);
         BOOST_REQUIRE(PosRoundCommitteeOf(genesis->GetBlockHash()).has_value());
 
@@ -5903,6 +5907,465 @@ BOOST_AUTO_TEST_CASE(terminal_only_verified_quorum_has_verified_certificate_and_
     BOOST_CHECK(!svc.HasVerifiedCertificate(term_bh2));
 
     svc.ResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(persisted_round_committee_leader_eligibility_differential_and_reload)
+{
+    PosCertificateService& svc = PosCertificateService::GetInstance();
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    svc.ResetForTesting();
+    PosRoundCommitteesResetForTesting();
+    fs::remove(gArgs.GetDataDirNet() / "posroundcommittees.dat");
+
+    const uint64_t saved_min_stake = g_pos_min_stake;
+    struct RestoreMinStake {
+        uint64_t saved;
+        ~RestoreMinStake()
+        {
+            g_pos_min_stake = saved;
+            SetMockTime(0);
+        }
+    } restore_min_stake{saved_min_stake};
+
+    g_pos_min_stake = 40 * COIN;
+    g_pos_round_certs_height = 1;
+    g_con_bitcoin_anchor = false;
+    g_validate_anchor = false;
+
+    std::vector<TestStaker> comm_stakers;
+    std::map<CPubKey, std::vector<unsigned char>> sk_by_pub;
+    for (int i = 0; i < 4; ++i) {
+        comm_stakers.push_back(MakeStaker());
+        reg.SetStake(comm_stakers.back().pub, 100 * COIN);
+        reg.SetBls(comm_stakers.back().pub, comm_stakers.back().bls_pk);
+        sk_by_pub[comm_stakers.back().pub] = comm_stakers.back().bls_sk;
+    }
+
+    // Zero-weight staker (not in registry), below-minimum staker (20 < 40),
+    // and an eligible leader without a registered BLS key (eligible to lead, not in committee).
+    const TestStaker zero_leader = MakeStaker();
+    const TestStaker submin_leader = MakeStaker();
+    reg.SetStake(submin_leader.pub, 20 * COIN);
+    reg.SetBls(submin_leader.pub, submin_leader.bls_pk);
+    sk_by_pub[submin_leader.pub] = submin_leader.bls_sk;
+
+    const TestStaker eligible_noncomm_leader = MakeStaker();
+    reg.SetStake(eligible_noncomm_leader.pub, 60 * COIN);
+
+    const uint256& genesis_hash = Params().GetConsensus().hashGenesisBlock;
+    const CBlockIndex* genesis = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Genesis());
+    BOOST_REQUIRE(genesis != nullptr);
+    const uint256 g_seed = PosSeedForChild(genesis);
+    const PosCommitteeSeats g_comm = PosPublicCommitteeSeats(reg, g_seed, 1);
+    BOOST_REQUIRE_EQUAL(g_comm.members.size(), 4U);
+
+    auto make_round_quorum_hdr = [&](uint32_t nTime, const TestStaker& leader) {
+        CBlockHeader hdr;
+        hdr.nVersion = 0x20000000;
+        hdr.hashPrevBlock = genesis->GetBlockHash();
+        hdr.nTime = nTime;
+        hdr.block_height = 1;
+        hdr.proof.challenge = BuildPosBlsChallenge(leader.pub);
+        const uint256 bh = hdr.GetHash();
+
+        std::vector<unsigned char> lsig;
+        BOOST_REQUIRE(leader.key.Sign(bh, lsig));
+
+        const uint256 digest = PosPrecommitDigest(genesis_hash, 1, genesis->GetBlockHash(), /*round=*/0, bh);
+        std::vector<std::vector<unsigned char>> sigs;
+        std::vector<unsigned char> bf((g_comm.members.size() + 7) / 8, 0);
+        int signed_seats = 0;
+        for (size_t i = 0; i < 3; ++i) {
+            auto sig = BlsSignIn(BlsDomain::PRECOMMIT, sk_by_pub.at(g_comm.members[i]), Span<const unsigned char>(digest.begin(), 32));
+            BOOST_REQUIRE(sig.has_value());
+            sigs.push_back(*sig);
+            PosBitfieldSet(bf, i);
+            signed_seats += g_comm.seats[i];
+        }
+        auto agg = BlsAggregate(sigs);
+        BOOST_REQUIRE(agg.has_value());
+
+        PosRoundCert rc;
+        rc.form = PosRoundCertForm::QUORUM;
+        rc.round = 0;
+        rc.leader_sig = std::move(lsig);
+        rc.agg_sig = std::move(*agg);
+        rc.bitfield = std::move(bf);
+        rc.seats = signed_seats;
+        hdr.proof.solution = BuildPosRoundCertSolution(rc, g_comm.members.size());
+        return hdr;
+    };
+
+    // 1. Authoritative snapshot baseline at depth 0:
+    svc.SeedStartupTip();
+    const CBlockHeader snap_zero = make_round_quorum_hdr(genesis->GetBlockTime() + 60, zero_leader);
+    const CBlockHeader snap_submin = make_round_quorum_hdr(genesis->GetBlockTime() + 61, submin_leader);
+    const CBlockHeader snap_noncomm = make_round_quorum_hdr(genesis->GetBlockTime() + 62, eligible_noncomm_leader);
+    const CBlockHeader snap_comm = make_round_quorum_hdr(genesis->GetBlockTime() + 63, comm_stakers[0]);
+
+    const PosCertOutcome snap_out_zero = svc.SubmitCertificate(snap_zero, 5301);
+    const PosCertOutcome snap_out_submin = svc.SubmitCertificate(snap_submin, 5302);
+    const PosCertOutcome snap_out_noncomm = svc.SubmitCertificate(snap_noncomm, 5303);
+    const PosCertOutcome snap_out_comm = svc.SubmitCertificate(snap_comm, 5304);
+    svc.FlushForTesting();
+
+    BOOST_CHECK(snap_out_zero == PosCertOutcome::ContextRejected);
+    BOOST_CHECK(snap_out_submin == PosCertOutcome::ContextRejected);
+    BOOST_CHECK(snap_out_noncomm == PosCertOutcome::QueuedForVerification);
+    BOOST_CHECK(snap_out_comm == PosCertOutcome::QueuedForVerification);
+    BOOST_CHECK(!svc.HasVerifiedCertificate(snap_zero.GetHash()));
+    BOOST_CHECK(!svc.HasVerifiedCertificate(snap_submin.GetHash()));
+    BOOST_CHECK(svc.HasVerifiedCertificate(snap_noncomm.GetHash()));
+    BOOST_CHECK(svc.HasVerifiedCertificate(snap_comm.GetHash()));
+    BOOST_CHECK_EQUAL(svc.GetStats().pre_pairing_leader_rejects, 2U);
+
+    // Flush the recorded committee for `genesis` to posroundcommittees.dat and force an actual persistence reload!
+    BOOST_REQUIRE(PosRoundCommitteeOf(genesis->GetBlockHash()).has_value());
+    BOOST_REQUIRE(PosRoundCommitteesFlush(-1, nullptr));
+    PosRoundCommitteesResetForTesting();
+    BOOST_REQUIRE(PosRoundCommitteeOf(genesis->GetBlockHash()).has_value());
+
+    // 2. Persisted-record fallback beyond depth 64 (depth 70, no undo data, reloaded from disk):
+    std::vector<std::unique_ptr<CBlockIndex>> synth_nodes;
+    std::vector<uint256> synth_hashes;
+    CBlockIndex* saved_tip = nullptr;
+    {
+        LOCK(cs_main);
+        saved_tip = m_node.chainman->ActiveChain().Tip();
+        CBlockIndex* prev = const_cast<CBlockIndex*>(genesis);
+        for (int h = 1; h <= 70; ++h) {
+            const uint256 bh = InsecureRand256();
+            synth_hashes.push_back(bh);
+            auto idx = std::make_unique<CBlockIndex>(CBlockHeader{});
+            idx->pprev = prev;
+            idx->nHeight = h;
+            idx->nTime = prev->nTime + 10;
+            idx->nChainWork = prev->nChainWork;
+            idx->nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA;
+            auto it = m_node.chainman->m_blockman.m_block_index.emplace(bh, idx.get()).first;
+            idx->phashBlock = &it->first;
+            idx->BuildSkip();
+            prev = idx.get();
+            synth_nodes.push_back(std::move(idx));
+        }
+        m_node.chainman->ActiveChain().SetTip(prev);
+    }
+    struct CleanupChain {
+        ChainstateManager* cm;
+        CBlockIndex* orig_tip;
+        std::vector<uint256>* hashes;
+        ~CleanupChain()
+        {
+            LOCK(cs_main);
+            cm->ActiveChain().SetTip(orig_tip);
+            for (const uint256& h : *hashes) {
+                cm->m_blockman.m_block_index.erase(h);
+            }
+        }
+    } cleanup_chain{m_node.chainman.get(), saved_tip, &synth_hashes};
+
+    svc.ResetForTesting();
+    svc.SeedStartupTip();
+
+    const CBlockHeader rec_zero = make_round_quorum_hdr(genesis->GetBlockTime() + 160, zero_leader);
+    const CBlockHeader rec_submin = make_round_quorum_hdr(genesis->GetBlockTime() + 161, submin_leader);
+    const CBlockHeader rec_noncomm = make_round_quorum_hdr(genesis->GetBlockTime() + 162, eligible_noncomm_leader);
+    const CBlockHeader rec_comm = make_round_quorum_hdr(genesis->GetBlockTime() + 163, comm_stakers[0]);
+
+    (void)svc.SubmitCertificate(rec_zero, 5311);
+    (void)svc.SubmitCertificate(rec_submin, 5312);
+    (void)svc.SubmitCertificate(rec_noncomm, 5313);
+    (void)svc.SubmitCertificate(rec_comm, 5314);
+    svc.FlushForTesting();
+
+    // Differential parity with snapshot admission: zero-weight and below-minimum leaders MUST be rejected,
+    // while both non-committee and committee eligible leaders MUST verify cleanly!
+    BOOST_CHECK_EQUAL(svc.HasVerifiedCertificate(rec_zero.GetHash()), svc.HasVerifiedCertificate(snap_zero.GetHash()));
+    BOOST_CHECK_EQUAL(svc.HasVerifiedCertificate(rec_submin.GetHash()), svc.HasVerifiedCertificate(snap_submin.GetHash()));
+    BOOST_CHECK(!svc.HasVerifiedCertificate(rec_zero.GetHash()));
+    BOOST_CHECK(!svc.HasVerifiedCertificate(rec_submin.GetHash()));
+    BOOST_CHECK(svc.HasVerifiedCertificate(rec_noncomm.GetHash()));
+    BOOST_CHECK(svc.HasVerifiedCertificate(rec_comm.GetHash()));
+    BOOST_CHECK_EQUAL(svc.GetStats().pre_pairing_leader_rejects, 2U);
+
+    // Ensure neither ineligible-leader certificate entered signing-record held blocks.
+    for (const PosSigningHeld& held : PosSigningHeldBlocks()) {
+        BOOST_CHECK(held.hash != rec_zero.GetHash());
+        BOOST_CHECK(held.hash != rec_submin.GetHash());
+    }
+
+    svc.ResetForTesting();
+    PosRoundCommitteesResetForTesting();
+    fs::remove(gArgs.GetDataDirNet() / "posroundcommittees.dat");
+}
+
+BOOST_AUTO_TEST_CASE(saturated_verified_certs_escape_to_quorum_upgrades_and_rules_id_invalidation)
+{
+    PosCertificateService& svc = PosCertificateService::GetInstance();
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    svc.ResetForTesting();
+    PosRoundCommitteesResetForTesting();
+
+    const uint64_t saved_min_stake = g_pos_min_stake;
+    struct RestoreState {
+        uint64_t min_stake;
+        ~RestoreState()
+        {
+            g_pos_min_stake = min_stake;
+            SetMockTime(0);
+        }
+    } restore_state{saved_min_stake};
+
+    g_pos_round_certs_height = 2;
+    g_con_bitcoin_anchor = false;
+    g_validate_anchor = false;
+
+    std::vector<TestStaker> stakers;
+    std::vector<CKey> all_comm_keys;
+    std::map<CPubKey, std::vector<unsigned char>> sk_by_pub;
+    for (int i = 0; i < 4; ++i) {
+        stakers.push_back(MakeStaker());
+        all_comm_keys.push_back(stakers.back().key);
+        reg.SetStake(stakers.back().pub, 100 * COIN);
+        reg.SetBls(stakers.back().pub, stakers.back().bls_pk);
+        sk_by_pub[stakers.back().pub] = stakers.back().bls_sk;
+    }
+
+    {
+        PosProduceResult base_res;
+        std::string err;
+        PosProduceError ek = PosProduceError::NONE;
+        BOOST_REQUIRE_MESSAGE(
+            ProducePosBlock(*m_node.chainman, *m_node.mempool, Params(), stakers[0].key, all_comm_keys, base_res, err, ek),
+            err);
+    }
+
+    const uint256& genesis_hash = Params().GetConsensus().hashGenesisBlock;
+
+    auto sign_round_solution = [&](CBlock& blk,
+                                   const CBlockIndex* parent,
+                                   const TestStaker& leader,
+                                   PosRoundCertForm form,
+                                   uint32_t round,
+                                   size_t signers_to_include) {
+        const int child_height = parent->nHeight + 1;
+        const PosCommitteeSeats comm = PosPublicCommitteeSeats(reg, PosSeedForChild(parent), child_height);
+        const uint256 bh = blk.GetHash();
+        std::vector<unsigned char> lsig;
+        BOOST_REQUIRE(leader.key.Sign(bh, lsig));
+
+        const uint256 digest = (form == PosRoundCertForm::QUORUM)
+            ? PosPrecommitDigest(genesis_hash, (uint32_t)child_height, parent->GetBlockHash(), round, bh)
+            : PosValveDigest(genesis_hash, bh);
+        const BlsDomain domain = (form == PosRoundCertForm::QUORUM) ? BlsDomain::PRECOMMIT : BlsDomain::VALVE;
+
+        std::vector<std::vector<unsigned char>> sigs;
+        std::vector<unsigned char> bf((comm.members.size() + 7) / 8, 0);
+        int signed_seats = 0;
+        const size_t count = std::min(signers_to_include, comm.members.size());
+        for (size_t i = 0; i < count; ++i) {
+            auto sig = BlsSignIn(domain, sk_by_pub.at(comm.members[i]), Span<const unsigned char>(digest.begin(), 32));
+            BOOST_REQUIRE(sig.has_value());
+            sigs.push_back(*sig);
+            PosBitfieldSet(bf, i);
+            signed_seats += comm.seats[i];
+        }
+        auto agg = BlsAggregate(sigs);
+        BOOST_REQUIRE(agg.has_value());
+
+        PosRoundCert rc;
+        rc.form = form;
+        rc.round = (form == PosRoundCertForm::QUORUM) ? round : 0;
+        rc.leader_sig = std::move(lsig);
+        rc.agg_sig = std::move(*agg);
+        rc.bitfield = std::move(bf);
+        rc.seats = signed_seats;
+        blk.proof.solution = BuildPosRoundCertSolution(rc, comm.members.size());
+    };
+
+    auto build_template_on_tip = [&](uint32_t time_offset, const TestStaker*& leader_out, const CBlockIndex*& parent_out) {
+        parent_out = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+        BOOST_REQUIRE(parent_out != nullptr);
+        const uint256 seed = PosSeedForChild(parent_out);
+        leader_out = nullptr;
+        uint256 best_beta;
+        std::vector<unsigned char> best_vrf_pf;
+        for (const TestStaker& s : stakers) {
+            auto pf = VrfProve(s.key, Span<const unsigned char>(seed.begin(), 32));
+            BOOST_REQUIRE(pf.has_value());
+            uint256 beta;
+            BOOST_REQUIRE(VrfVerify(s.pub, Span<const unsigned char>(seed.begin(), 32), *pf, beta));
+            if (!leader_out || beta < best_beta) {
+                leader_out = &s;
+                best_beta = beta;
+                best_vrf_pf = *pf;
+            }
+        }
+        BOOST_REQUIRE(leader_out != nullptr);
+
+        std::vector<CScript> vrf_comm{BuildPosVrfCommitment(best_vrf_pf)};
+        const bool saved_anchor_flag = g_con_bitcoin_anchor;
+        g_con_bitcoin_anchor = false;
+        auto tmpl = node::BlockAssembler(m_node.chainman->ActiveChainstate(), *m_node.mempool, Params())
+                        .CreateNewBlock(PosLeaderFeeScript(leader_out->pub), std::chrono::seconds(0), nullptr,
+                                        &vrf_comm, &leader_out->pub, &best_vrf_pf, nullptr);
+        g_con_bitcoin_anchor = saved_anchor_flag;
+        BOOST_REQUIRE(tmpl != nullptr);
+        CBlock blk = tmpl->block;
+        blk.nTime = std::max<uint32_t>(blk.nTime, parent_out->GetBlockTime() + time_offset);
+        SetMockTime((int64_t)blk.nTime + 5);
+        blk.m_anchor_height = parent_out->m_anchor_height + POS_ESCAPING_STALL_ANCHOR_GAP;
+        blk.m_anchor_hash = InsecureRand256();
+        blk.proof.challenge = BuildPosBlsChallenge(leader_out->pub);
+        {
+            LOCK(cs_main);
+            unsigned int extra_nonce = 0;
+            node::IncrementExtraNonce(&blk, parent_out, extra_nonce);
+        }
+        return blk;
+    };
+
+    auto saturate_verified_certs_at = [&](const CBlockIndex* parent, int count) {
+        const int h = parent->nHeight + 1;
+        for (int i = 0; i < count; ++i) {
+            CBlock dummy;
+            dummy.nVersion = 0x20000000;
+            dummy.hashPrevBlock = parent->GetBlockHash();
+            dummy.nTime = parent->GetBlockTime() + 1000 + (uint32_t)i;
+            dummy.block_height = h;
+            dummy.proof.challenge = BuildPosBlsChallenge(stakers[i % 4].pub);
+            sign_round_solution(dummy, parent, stakers[i % 4], PosRoundCertForm::QUORUM, 0, 3);
+            svc.NoteLocalCertificate(dummy.GetBlockHeader(), h, /*signer_count=*/3, parent->nHeight);
+        }
+    };
+
+    g_con_bitcoin_anchor = true;
+    g_validate_anchor = false;
+    svc.SeedStartupTip();
+
+    // 1. Cert-first arrival with m_verified_certs saturated (verified QUORUM cert evicted from m_verified_certs
+    // BEFORE the 4-seat ESCAPE block body arrives): body arrival MUST still upgrade ESCAPE -> QUORUM!
+    {
+        const TestStaker* leader = nullptr;
+        const CBlockIndex* parent = nullptr;
+        CBlock esc_blk = build_template_on_tip(120, leader, parent);
+        CBlock quorum_blk = esc_blk;
+        sign_round_solution(esc_blk, parent, *leader, PosRoundCertForm::ESCAPE, 0, /*signers_to_include=*/4);
+        sign_round_solution(quorum_blk, parent, *leader, PosRoundCertForm::QUORUM, 0, /*signers_to_include=*/3);
+
+        svc.SeedStartupTip();
+        BOOST_REQUIRE(svc.SubmitCertificate(quorum_blk.GetBlockHeader(), 5401) == PosCertOutcome::QueuedForVerification);
+        svc.FlushForTesting();
+        BOOST_REQUIRE(svc.HasVerifiedCertForTesting(quorum_blk.GetHash()));
+
+        saturate_verified_certs_at(parent, (int)PosCertificateService::MAX_VERIFIED_CERTS);
+        BOOST_REQUIRE(!svc.HasVerifiedCertForTesting(quorum_blk.GetHash()));
+        BOOST_CHECK(svc.HasVerifiedCertificate(quorum_blk.GetHash()));
+
+        bool new_blk = false;
+        BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), std::make_shared<const CBlock>(esc_blk), true, &new_blk));
+        const CBlockIndex* pindex = WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(esc_blk.GetHash()));
+        BOOST_REQUIRE(pindex != nullptr);
+        BOOST_CHECK_MESSAGE(WITH_LOCK(cs_main, return pindex->PosCarriesQuorum()),
+                            "saturated m_verified_certs dropped cert-first ESCAPE -> QUORUM upgrade");
+    }
+
+    // 2. Body-first / terminal-only DuplicateVerified resubmission when m_verified_certs is saturated at tip + 1
+    // and the target ESCAPE block sits on an off-tip / higher height (parent_h + 2 > active_tip + 1 -> terminal-only!):
+    // resubmitting the verified QUORUM header (returning DuplicateVerified) MUST re-enter ESCAPE -> QUORUM upgrade!
+    {
+        const TestStaker* leader = nullptr;
+        const CBlockIndex* parent = nullptr;
+        CBlock esc_blk = build_template_on_tip(120, leader, parent);
+        CBlock quorum_blk = esc_blk;
+        sign_round_solution(esc_blk, parent, *leader, PosRoundCertForm::ESCAPE, 0, /*signers_to_include=*/4);
+        sign_round_solution(quorum_blk, parent, *leader, PosRoundCertForm::QUORUM, 0, /*signers_to_include=*/3);
+
+        // First connect the 4-seat ESCAPE body so it sits indexed as ESCAPE (!PosCarriesQuorum).
+        bool new_blk = false;
+        BOOST_REQUIRE(m_node.chainman->ProcessNewBlock(Params(), std::make_shared<const CBlock>(esc_blk), true, &new_blk));
+        CBlockIndex* pindex = WITH_LOCK(cs_main, return m_node.chainman->m_blockman.LookupBlockIndex(esc_blk.GetHash()));
+        BOOST_REQUIRE(pindex != nullptr && !WITH_LOCK(cs_main, return pindex->PosCarriesQuorum()));
+
+        // Pin all 256 m_verified_certs slots at active_tip_height = parent->nHeight - 1 (protected heights
+        // parent->nHeight - 1 and parent->nHeight), then record quorum_blk at pindex->nHeight == parent->nHeight + 1
+        // with active_tip_height = parent->nHeight - 1 so RecordVerifiedCertLocked takes the terminal-only branch!
+        BOOST_REQUIRE_GE(parent->nHeight, 1);
+        const CBlockIndex* prev_parent = parent->pprev;
+        BOOST_REQUIRE(prev_parent != nullptr);
+        for (int i = 0; i < (int)PosCertificateService::MAX_VERIFIED_CERTS; ++i) {
+            CBlock dummy;
+            dummy.nVersion = 0x20000000;
+            dummy.hashPrevBlock = prev_parent->GetBlockHash();
+            dummy.nTime = prev_parent->GetBlockTime() + 3000 + (uint32_t)i;
+            dummy.block_height = parent->nHeight;
+            dummy.proof.challenge = BuildPosBlsChallenge(stakers[i % 4].pub);
+            sign_round_solution(dummy, prev_parent, stakers[i % 4], PosRoundCertForm::QUORUM, 0, 3);
+            svc.NoteLocalCertificate(dummy.GetBlockHeader(), parent->nHeight, /*signer_count=*/3, prev_parent->nHeight);
+        }
+        svc.NoteLocalCertificate(quorum_blk.GetBlockHeader(), pindex->nHeight, /*signer_count=*/3, prev_parent->nHeight);
+        BOOST_REQUIRE(!svc.HasVerifiedCertForTesting(quorum_blk.GetHash()));
+        BOOST_REQUIRE(svc.HasVerifiedCertificate(quorum_blk.GetHash()));
+        BOOST_REQUIRE(!WITH_LOCK(cs_main, return pindex->PosCarriesQuorum()));
+
+        const PosCertOutcome dup_out = svc.SubmitCertificate(quorum_blk.GetBlockHeader(), 5402);
+        svc.FlushForTesting();
+        BOOST_CHECK(dup_out == PosCertOutcome::DuplicateVerified);
+        BOOST_CHECK_MESSAGE(WITH_LOCK(cs_main, return pindex->PosCarriesQuorum()),
+                            "terminal-only DuplicateVerified resubmission failed to upgrade ESCAPE -> QUORUM");
+    }
+
+    // 3. Rules-ID change MUST invalidate positive verdicts in BOTH m_verified_certs AND terminal-only caches!
+    {
+        const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+        BOOST_REQUIRE(tip != nullptr && tip->pprev != nullptr);
+        const CBlockIndex* prev_tip = tip->pprev;
+
+        for (int i = 0; i < (int)PosCertificateService::MAX_VERIFIED_CERTS; ++i) {
+            CBlock dummy;
+            dummy.nVersion = 0x20000000;
+            dummy.hashPrevBlock = prev_tip->GetBlockHash();
+            dummy.nTime = prev_tip->GetBlockTime() + 5000 + (uint32_t)i;
+            dummy.block_height = tip->nHeight;
+            dummy.proof.challenge = BuildPosBlsChallenge(stakers[i % 4].pub);
+            sign_round_solution(dummy, prev_tip, stakers[i % 4], PosRoundCertForm::QUORUM, 0, 3);
+            svc.NoteLocalCertificate(dummy.GetBlockHeader(), tip->nHeight, /*signer_count=*/3, prev_tip->nHeight);
+        }
+
+        CBlock term_blk;
+        term_blk.nVersion = 0x20000000;
+        term_blk.hashPrevBlock = tip->GetBlockHash();
+        term_blk.nTime = tip->GetBlockTime() + 500;
+        term_blk.block_height = tip->nHeight + 1;
+        term_blk.proof.challenge = BuildPosBlsChallenge(stakers[0].pub);
+        sign_round_solution(term_blk, tip, stakers[0], PosRoundCertForm::QUORUM, 0, 3);
+        svc.NoteLocalCertificate(term_blk.GetBlockHeader(), tip->nHeight + 1, /*signer_count=*/3, prev_tip->nHeight);
+        BOOST_REQUIRE(!svc.HasVerifiedCertForTesting(term_blk.GetHash()));
+        BOOST_REQUIRE(svc.HasVerifiedCertificate(term_blk.GetHash()));
+
+        CBlock warm_blk;
+        warm_blk.nVersion = 0x20000000;
+        warm_blk.hashPrevBlock = tip->GetBlockHash();
+        warm_blk.nTime = tip->GetBlockTime() + 2500;
+        warm_blk.block_height = tip->nHeight + 1;
+        warm_blk.proof.challenge = BuildPosBlsChallenge(stakers[1].pub);
+        sign_round_solution(warm_blk, tip, stakers[1], PosRoundCertForm::QUORUM, 0, 3);
+        svc.NoteLocalCertificate(warm_blk.GetBlockHeader(), tip->nHeight + 1, /*signer_count=*/3, tip->nHeight);
+        BOOST_REQUIRE(svc.HasVerifiedCertForTesting(warm_blk.GetHash()));
+        BOOST_REQUIRE(svc.HasVerifiedCertificate(warm_blk.GetHash()));
+        BOOST_REQUIRE(svc.GetFullerVerifiedHeader(warm_blk.GetHash(), 0).has_value());
+
+        // Changing effective rules (g_pos_min_stake enters PosComputeCertRulesId) MUST invalidate both positive caches!
+        g_pos_min_stake += COIN;
+        BOOST_CHECK(!svc.HasVerifiedCertificate(term_blk.GetHash()));
+        BOOST_CHECK(!svc.HasVerifiedCertificate(warm_blk.GetHash()));
+        BOOST_CHECK(!svc.GetFullerVerifiedHeader(warm_blk.GetHash(), 0).has_value());
+    }
+
+    svc.ResetForTesting();
+    PosRoundCommitteesResetForTesting();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

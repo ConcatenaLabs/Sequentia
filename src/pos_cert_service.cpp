@@ -603,8 +603,12 @@ void PosCertificateService::SeedStartupTip()
                     if (it->second.verdict == TerminalVerdict::VerifiedQuorum && !it->second.block_hash.IsNull()) {
                         auto rcit = m_terminal_verified_block_refcount.find(it->second.block_hash);
                         if (rcit != m_terminal_verified_block_refcount.end()) {
-                            if (rcit->second.refcount <= 1) m_terminal_verified_block_refcount.erase(rcit);
-                            else --rcit->second.refcount;
+                            auto rit = rcit->second.by_rules.find(it->first.rules_id);
+                            if (rit != rcit->second.by_rules.end()) {
+                                if (rit->second <= 1) rcit->second.by_rules.erase(rit);
+                                else --rit->second;
+                            }
+                            if (rcit->second.by_rules.empty()) m_terminal_verified_block_refcount.erase(rcit);
                         }
                     }
                     m_terminal_lru.erase(it->second.lru_it);
@@ -1134,7 +1138,7 @@ void PosCertificateService::NotifyBlockIndexed(const uint256& block_hash)
     LOCK(m_mutex);
     if (!m_running) return;
     WakeParentHashLocked(block_hash);
-    if (m_verified_certs.count(block_hash) > 0 &&
+    if ((m_verified_certs.count(block_hash) > 0 || m_awaiting_upgrade_certs.count(block_hash) > 0) &&
         !IsInvalidatedLocked(block_hash, uint256()) &&
         m_upgrade_check_set.size() < MAX_VERIFIED_CERTS &&
         m_upgrade_check_set.insert(block_hash).second) {
@@ -1298,6 +1302,11 @@ void PosCertificateService::NotifyBlockInvalidated(const uint256& block_hash)
     for (auto& [vh, ve] : m_verified_certs) {
         if (vh == block_hash || ve.header.hashPrevBlock == block_hash) {
             ve.last_invalidated_gen = gen;
+        }
+    }
+    for (auto& [uh, ue] : m_awaiting_upgrade_certs) {
+        if (uh == block_hash || ue.header.hashPrevBlock == block_hash) {
+            ue.last_invalidated_gen = gen;
         }
     }
 
@@ -1664,6 +1673,7 @@ bool PosCertificateService::HasProvisionalPinAt(int height, int64_t now_ms) cons
 {
     const int64_t effective_now = now_ms >= 0 ? std::max<int64_t>(1, now_ms) : NowSteadyMs();
     LOCK(m_mutex);
+    const uint256 cur_rules = CurrentRulesIdLocked();
     const auto hit = m_provisional_height_pin_start_ms.find(height);
     if (hit == m_provisional_height_pin_start_ms.end() ||
         hit->second <= 0 ||
@@ -1672,8 +1682,8 @@ bool PosCertificateService::HasProvisionalPinAt(int height, int64_t now_ms) cons
     }
     for (const auto& [hash, entry] : m_provisional_certs) {
         (void)hash;
-        if (entry.height == height && !entry.invalidated && entry.first_seen_ms > 0 &&
-            effective_now - entry.first_seen_ms < POS_CERT_HOLD_MS) {
+        if (entry.height == height && !entry.invalidated && entry.rules_id == cur_rules &&
+            entry.first_seen_ms > 0 && effective_now - entry.first_seen_ms < POS_CERT_HOLD_MS) {
             return true;
         }
     }
@@ -1689,15 +1699,26 @@ bool PosCertificateService::HasAdmittedCert(const uint256& block_hash) const
     uint256 prov_parent;
     {
         LOCK(m_mutex);
+        const uint256 cur_rules = CurrentRulesIdLocked();
         const auto vit = m_verified_certs.find(block_hash);
         if (vit != m_verified_certs.end() &&
+            vit->second.rules_id == cur_rules &&
             !IsInvalidatedLocked(block_hash, vit->second.header.hashPrevBlock)) {
             has_verified = true;
             verified_parent = vit->second.header.hashPrevBlock;
+        } else {
+            const auto rcit = m_terminal_verified_block_refcount.find(block_hash);
+            if (rcit != m_terminal_verified_block_refcount.end() &&
+                rcit->second.CountForRules(cur_rules) > 0 &&
+                !IsInvalidatedLocked(block_hash, rcit->second.parent_hash)) {
+                has_verified = true;
+                verified_parent = rcit->second.parent_hash;
+            }
         }
         const auto pit = m_provisional_certs.find(block_hash);
         if (pit != m_provisional_certs.end() &&
             !pit->second.invalidated &&
+            pit->second.rules_id == cur_rules &&
             !IsInvalidatedLocked(block_hash, pit->second.parent_hash) &&
             now_ms - pit->second.first_seen_ms < POS_CERT_HOLD_MS) {
             has_prov = true;
@@ -1713,13 +1734,14 @@ bool PosCertificateService::HasVerifiedCertificate(const uint256& block_hash) co
 {
     if (block_hash.IsNull()) return false;
     LOCK(m_mutex);
+    const uint256 cur_rules = CurrentRulesIdLocked();
     const auto vit = m_verified_certs.find(block_hash);
-    if (vit != m_verified_certs.end()) {
+    if (vit != m_verified_certs.end() && vit->second.rules_id == cur_rules) {
         return !IsInvalidatedLocked(block_hash, vit->second.header.hashPrevBlock);
     }
     const auto rcit = m_terminal_verified_block_refcount.find(block_hash);
     return rcit != m_terminal_verified_block_refcount.end() &&
-           rcit->second.refcount > 0 &&
+           rcit->second.CountForRules(cur_rules) > 0 &&
            !IsInvalidatedLocked(block_hash, rcit->second.parent_hash);
 }
 
@@ -1779,6 +1801,12 @@ bool PosCertificateService::ConsumeRequestedBlock(const uint256& block_hash, Nod
     return true;
 }
 
+uint256 PosCertificateService::CurrentRulesIdLocked() const
+{
+    const Consensus::Params& consensus = m_chainparams ? m_chainparams->GetConsensus() : Params().GetConsensus();
+    return PosComputeCertRulesId(consensus);
+}
+
 std::optional<PosCertificateService::TerminalVerdict> PosCertificateService::LookupTerminalLocked(
     const TerminalKey& key)
 {
@@ -1793,26 +1821,30 @@ void PosCertificateService::InsertTerminalLocked(const TerminalKey& key,
                                                  const uint256& block_hash,
                                                  const uint256& parent_hash)
 {
-    auto dec_verified_block = [&](const TerminalEntry& te) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
+    auto dec_verified_block = [&](const TerminalKey& tk, const TerminalEntry& te) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
         if (te.verdict == TerminalVerdict::VerifiedQuorum && !te.block_hash.IsNull()) {
             auto rcit = m_terminal_verified_block_refcount.find(te.block_hash);
             if (rcit != m_terminal_verified_block_refcount.end()) {
-                if (rcit->second.refcount <= 1) m_terminal_verified_block_refcount.erase(rcit);
-                else --rcit->second.refcount;
+                auto rit = rcit->second.by_rules.find(tk.rules_id);
+                if (rit != rcit->second.by_rules.end()) {
+                    if (rit->second <= 1) rcit->second.by_rules.erase(rit);
+                    else --rit->second;
+                }
+                if (rcit->second.by_rules.empty()) m_terminal_verified_block_refcount.erase(rcit);
             }
         }
     };
-    auto inc_verified_block = [&](const TerminalEntry& te) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
+    auto inc_verified_block = [&](const TerminalKey& tk, const TerminalEntry& te) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
         if (te.verdict == TerminalVerdict::VerifiedQuorum && !te.block_hash.IsNull()) {
             TerminalVerifiedBlockState& st = m_terminal_verified_block_refcount[te.block_hash];
-            ++st.refcount;
+            ++st.by_rules[tk.rules_id];
             if (!te.parent_hash.IsNull()) st.parent_hash = te.parent_hash;
         }
     };
 
     auto it = m_terminal_cache.find(key);
     if (it != m_terminal_cache.end()) {
-        dec_verified_block(it->second);
+        dec_verified_block(it->first, it->second);
         it->second.verdict = verdict;
         if (verdict == TerminalVerdict::VerifiedQuorum) {
             if (!block_hash.IsNull()) it->second.block_hash = block_hash;
@@ -1821,7 +1853,7 @@ void PosCertificateService::InsertTerminalLocked(const TerminalKey& key,
             it->second.block_hash.SetNull();
             it->second.parent_hash.SetNull();
         }
-        inc_verified_block(it->second);
+        inc_verified_block(it->first, it->second);
         m_terminal_lru.splice(m_terminal_lru.end(), m_terminal_lru, it->second.lru_it);
         return;
     }
@@ -1830,13 +1862,13 @@ void PosCertificateService::InsertTerminalLocked(const TerminalKey& key,
     const uint256 stored_bh = (verdict == TerminalVerdict::VerifiedQuorum) ? block_hash : uint256();
     const uint256 stored_ph = (verdict == TerminalVerdict::VerifiedQuorum) ? parent_hash : uint256();
     auto emp = m_terminal_cache.emplace(key, TerminalEntry{verdict, stored_bh, stored_ph, lru_it});
-    inc_verified_block(emp.first->second);
+    inc_verified_block(emp.first->first, emp.first->second);
     while (m_terminal_cache.size() > MAX_TERMINAL_CACHE && !m_terminal_lru.empty()) {
         const TerminalKey oldest = m_terminal_lru.front();
         m_terminal_lru.pop_front();
         auto eit = m_terminal_cache.find(oldest);
         if (eit != m_terminal_cache.end()) {
-            dec_verified_block(eit->second);
+            dec_verified_block(eit->first, eit->second);
             m_terminal_cache.erase(eit);
         }
     }
@@ -1849,8 +1881,12 @@ void PosCertificateService::EraseTerminalLocked(const TerminalKey& key)
     if (it->second.verdict == TerminalVerdict::VerifiedQuorum && !it->second.block_hash.IsNull()) {
         auto rcit = m_terminal_verified_block_refcount.find(it->second.block_hash);
         if (rcit != m_terminal_verified_block_refcount.end()) {
-            if (rcit->second.refcount <= 1) m_terminal_verified_block_refcount.erase(rcit);
-            else --rcit->second.refcount;
+            auto rit = rcit->second.by_rules.find(it->first.rules_id);
+            if (rit != rcit->second.by_rules.end()) {
+                if (rit->second <= 1) rcit->second.by_rules.erase(rit);
+                else --rit->second;
+            }
+            if (rcit->second.by_rules.empty()) m_terminal_verified_block_refcount.erase(rcit);
         }
     }
     m_terminal_lru.erase(it->second.lru_it);
@@ -1858,14 +1894,17 @@ void PosCertificateService::EraseTerminalLocked(const TerminalKey& key)
 }
 
 bool PosCertificateService::HasVerifiedQuorumForBlockLocked(const uint256& block_hash,
+                                                            const uint256& rules_id,
                                                             const uint256& content_id) const
 {
     if (!block_hash.IsNull()) {
-        if (m_verified_certs.count(block_hash) > 0) return true;
-        if (m_terminal_verified_block_refcount.count(block_hash) > 0) return true;
+        const auto vit = m_verified_certs.find(block_hash);
+        if (vit != m_verified_certs.end() && vit->second.rules_id == rules_id) return true;
+        const auto rcit = m_terminal_verified_block_refcount.find(block_hash);
+        if (rcit != m_terminal_verified_block_refcount.end() && rcit->second.CountForRules(rules_id) > 0) return true;
     }
     if (!content_id.IsNull()) {
-        const auto tit = m_terminal_cache.find(TerminalKey{content_id, uint256(), uint256()});
+        const auto tit = m_terminal_cache.find(TerminalKey{content_id, uint256(), rules_id});
         if (tit != m_terminal_cache.end() && tit->second.verdict == TerminalVerdict::VerifiedQuorum) {
             return true;
         }
@@ -1879,6 +1918,7 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
                                                      int signer_count,
                                                      int parsed_header_signers,
                                                      int active_tip_height,
+                                                     const uint256& rules_id,
                                                      const std::vector<NodeId>& peers)
 {
     if (parsed_header_signers <= 0) {
@@ -1907,8 +1947,13 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
             ve.height = height;
             m_verified_by_height[height].insert(block_hash);
         }
-        // Never overwrite an already-stored fuller certificate with a weaker header!
-        if (parsed_header_signers >= ve.signer_count && effective_signers >= ve.signer_count) {
+        if (ve.rules_id != rules_id) {
+            ve.rules_id = rules_id;
+            ve.header = header;
+            ve.signer_count = effective_signers;
+            ve.verified_content_ids.clear();
+        } else if (parsed_header_signers >= ve.signer_count && effective_signers >= ve.signer_count) {
+            // Never overwrite an already-stored fuller certificate with a weaker header!
             ve.header = header;
             ve.signer_count = std::max(ve.signer_count, effective_signers);
         }
@@ -1918,7 +1963,7 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
             while (ve.verified_content_ids.size() > MAX_CONTENT_IDS_PER_HASH) {
                 const uint256 evicted_cid = ve.verified_content_ids.front();
                 ve.verified_content_ids.pop_front();
-                EraseTerminalLocked(TerminalKey{evicted_cid, uint256(), uint256()});
+                EraseTerminalLocked(TerminalKey{evicted_cid, uint256(), ve.rules_id});
             }
         }
         for (NodeId pid : peers) {
@@ -1928,9 +1973,11 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
                 ve.sources.push_back(pid);
             }
         }
-        InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
+        InsertTerminalLocked(TerminalKey{content_id, uint256(), rules_id}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
         return;
     }
+
+    const int ref_tip = active_tip_height >= 0 ? active_tip_height : m_latest_tip_height;
 
     auto evict_oldest_at_height = [&](std::map<int, std::set<uint256>>::iterator hit) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
         uint256 victim_hash;
@@ -1946,20 +1993,23 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
             }
         }
         if (!found) return;
+        const int victim_height = hit->first;
         hit->second.erase(victim_hash);
         if (hit->second.empty()) {
             m_verified_by_height.erase(hit);
         }
         auto vit = m_verified_certs.find(victim_hash);
         if (vit != m_verified_certs.end()) {
-            for (const uint256& cid : vit->second.verified_content_ids) {
-                EraseTerminalLocked(TerminalKey{cid, uint256(), uint256()});
+            // Coordinated eviction removes speculative future (> ref_tip + 1) content_ids from m_terminal_cache,
+            // while retaining VerifiedQuorum verdicts at or below ref_tip + 1 in m_terminal_cache.
+            if (victim_height > ref_tip + 1) {
+                for (const uint256& cid : vit->second.verified_content_ids) {
+                    EraseTerminalLocked(TerminalKey{cid, uint256(), vit->second.rules_id});
+                }
             }
             m_verified_certs.erase(vit);
         }
     };
-
-    const int ref_tip = active_tip_height >= 0 ? active_tip_height : m_latest_tip_height;
 
     // 1. Evict stale heights strictly below ref_tip (lowest height first).
     while (m_verified_certs.size() >= MAX_VERIFIED_CERTS && !m_verified_by_height.empty() &&
@@ -1967,7 +2017,7 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
         auto lowest = m_verified_by_height.begin();
         if (height < lowest->first) {
             // Still record VerifiedQuorum in terminal cache so duplicates do not re-run pairings.
-            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
+            InsertTerminalLocked(TerminalKey{content_id, uint256(), rules_id}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
             return;
         }
         evict_oldest_at_height(lowest);
@@ -1986,11 +2036,11 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
                 }
                 break;
             }
-            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
+            InsertTerminalLocked(TerminalKey{content_id, uint256(), rules_id}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
             return;
         }
         if (height >= highest->first) {
-            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
+            InsertTerminalLocked(TerminalKey{content_id, uint256(), rules_id}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
             return;
         }
         evict_oldest_at_height(highest);
@@ -2001,6 +2051,7 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
     ve.header = header;
     ve.height = height;
     ve.signer_count = effective_signers;
+    ve.rules_id = rules_id;
     ve.verified_content_ids.push_back(content_id);
     for (NodeId pid : peers) {
         if (pid < 0) continue;
@@ -2011,7 +2062,102 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
     }
     m_verified_certs.emplace(block_hash, std::move(ve));
     m_verified_by_height[height].insert(block_hash);
-    InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
+    InsertTerminalLocked(TerminalKey{content_id, uint256(), rules_id}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
+}
+
+void PosCertificateService::RecordAwaitingUpgradeLocked(const CBlockHeader& header,
+                                                        int height,
+                                                        int signer_count,
+                                                        const uint256& rules_id,
+                                                        uint64_t last_invalidated_gen,
+                                                        bool indexed_non_quorum)
+{
+    if (signer_count <= 0) return;
+    const uint256 block_hash = header.GetHash();
+    if (block_hash.IsNull()) return;
+
+    auto existing = m_awaiting_upgrade_certs.find(block_hash);
+    if (existing != m_awaiting_upgrade_certs.end()) {
+        AwaitingUpgradeCertEntry& ue = existing->second;
+        if (ue.rules_id != rules_id || signer_count >= ue.signer_count) {
+            ue.header = header;
+            ue.height = height;
+            ue.signer_count = (ue.rules_id != rules_id) ? signer_count : std::max(ue.signer_count, signer_count);
+            ue.rules_id = rules_id;
+            ue.last_invalidated_gen = last_invalidated_gen;
+        }
+        ue.indexed_non_quorum = ue.indexed_non_quorum || indexed_non_quorum;
+        return;
+    }
+
+    if (m_awaiting_upgrade_certs.size() >= MAX_AWAITING_UPGRADE_CERTS) {
+        const uint256 cur_rules = CurrentRulesIdLocked();
+        uint256 victim_hash;
+        bool found_victim = false;
+        int best_tier = 3;
+        uint64_t oldest_seq = UINT64_MAX;
+        for (const auto& [cand_hash, cand] : m_awaiting_upgrade_certs) {
+            // Tier 0: stale rules_id; Tier 1: unindexed; Tier 2: indexed non-quorum (ESCAPE).
+            const int tier = (cand.rules_id != cur_rules) ? 0 : (!cand.indexed_non_quorum ? 1 : 2);
+            if (!found_victim || tier < best_tier || (tier == best_tier && cand.seq < oldest_seq)) {
+                found_victim = true;
+                best_tier = tier;
+                oldest_seq = cand.seq;
+                victim_hash = cand_hash;
+            }
+        }
+        if (!found_victim) return;
+        if (best_tier == 2 && !indexed_non_quorum) {
+            // Never evict an indexed non-quorum (ESCAPE) entry in favor of an unindexed one.
+            return;
+        }
+        m_awaiting_upgrade_certs.erase(victim_hash);
+    }
+
+    AwaitingUpgradeCertEntry ue;
+    ue.seq = ++m_next_awaiting_upgrade_seq;
+    ue.header = header;
+    ue.height = height;
+    ue.signer_count = signer_count;
+    ue.rules_id = rules_id;
+    ue.last_invalidated_gen = last_invalidated_gen;
+    ue.indexed_non_quorum = indexed_non_quorum;
+    m_awaiting_upgrade_certs.emplace(block_hash, std::move(ue));
+}
+
+void PosCertificateService::MaybeRearmTerminalUpgrade(const CBlockHeader& header,
+                                                      const uint256& block_hash,
+                                                      const uint256& rules_id,
+                                                      const Consensus::Params& consensus,
+                                                      const ParentLookupInfo* pre_pinfo)
+{
+    int parsed_signers = 0;
+    if (!ParsePosCertHeader(header, consensus, parsed_signers) || parsed_signers <= 0) {
+        return;
+    }
+    const ParentLookupInfo cur = pre_pinfo ? *pre_pinfo : LookupParentInfo(block_hash, header.hashPrevBlock);
+    if (cur.self_failed || cur.parent_failed || cur.self_carries_quorum) {
+        return;
+    }
+    LOCK(m_mutex);
+    if (!m_startup_ready || CurrentRulesIdLocked() != rules_id ||
+        IsInvalidatedLocked(block_hash, header.hashPrevBlock)) {
+        return;
+    }
+    RecordAwaitingUpgradeLocked(
+        header,
+        cur.found ? cur.parent_height + 1 : 0,
+        parsed_signers,
+        rules_id,
+        /*last_invalidated_gen=*/0,
+        cur.self_have_data && !cur.self_carries_quorum);
+    if (cur.self_have_data &&
+        m_upgrade_check_set.size() < MAX_VERIFIED_CERTS &&
+        m_upgrade_check_set.insert(block_hash).second) {
+        m_upgrade_check_queue.push_back(block_hash);
+        m_worker_poke = true;
+        if (m_auto_worker_drain) m_cv.notify_one();
+    }
 }
 
 void PosCertificateService::AttachVerifiedSourceLocked(const uint256& block_hash,
@@ -2047,7 +2193,7 @@ void PosCertificateService::AttachProvisionalSourceLocked(const uint256& block_h
     should_fetch_out = false;
     if (block_hash.IsNull()) return;
     auto it = m_provisional_certs.find(block_hash);
-    if (it == m_provisional_certs.end() || it->second.invalidated) return;
+    if (it == m_provisional_certs.end() || it->second.invalidated || it->second.rules_id != CurrentRulesIdLocked()) return;
     ProvisionalCertEntry& pe = it->second;
     if (pe.first_seen_ms <= 0 || now_ms - pe.first_seen_ms >= POS_CERT_HOLD_MS) return;
 
@@ -2122,10 +2268,12 @@ void PosCertificateService::NoteLocalCertificate(const CBlockHeader& header,
     if (!ParsePosCertHeader(header, consensus, parsed_signers)) return;
     if (signer_count > 0 && parsed_signers < signer_count) return;
 
+    const uint256 rules_id = PosComputeCertRulesId(consensus);
     const uint256 block_hash = header.GetHash();
     const uint256 cid = PosGossipContentId(header);
     LOCK(m_mutex);
-    RecordVerifiedCertLocked(header, cid, height, signer_count, parsed_signers, active_tip_height, {});
+    RecordVerifiedCertLocked(header, cid, height, signer_count, parsed_signers, active_tip_height, rules_id, {});
+    m_awaiting_upgrade_certs.erase(block_hash);
     CancelQueuedProvisionalJobsForBlockLocked(block_hash);
 }
 
@@ -2135,15 +2283,26 @@ std::optional<CBlockHeader> PosCertificateService::GetFullerVerifiedHeader(
 {
     if (block_hash.IsNull()) return std::nullopt;
     LOCK(m_mutex);
+    const uint256 cur_rules = CurrentRulesIdLocked();
     const auto it = m_verified_certs.find(block_hash);
-    if (it == m_verified_certs.end()) return std::nullopt;
-    if (IsInvalidatedLocked(block_hash, it->second.header.hashPrevBlock)) {
-        return std::nullopt;
+    if (it != m_verified_certs.end() && it->second.rules_id == cur_rules) {
+        if (IsInvalidatedLocked(block_hash, it->second.header.hashPrevBlock)) {
+            return std::nullopt;
+        }
+        if (it->second.signer_count > current_signers) {
+            return it->second.header;
+        }
     }
-    if (it->second.signer_count <= current_signers) {
-        return std::nullopt;
+    const auto uit = m_awaiting_upgrade_certs.find(block_hash);
+    if (uit != m_awaiting_upgrade_certs.end() && uit->second.rules_id == cur_rules) {
+        if (IsInvalidatedLocked(block_hash, uit->second.header.hashPrevBlock)) {
+            return std::nullopt;
+        }
+        if (uit->second.signer_count > current_signers) {
+            return uit->second.header;
+        }
     }
-    return it->second.header;
+    return std::nullopt;
 }
 
 bool PosCertificateService::TrySpendGetCertDiskToken(NodeId peer_id, int64_t now_ms)
@@ -2204,8 +2363,10 @@ std::optional<CBlockHeader> PosCertificateService::GetCertificate(const uint256&
     std::optional<CBlockHeader> provisional_cand;
     {
         LOCK(m_mutex);
+        const uint256 cur_rules = CurrentRulesIdLocked();
         const auto it = m_verified_certs.find(block_hash);
         if (it != m_verified_certs.end() &&
+            it->second.rules_id == cur_rules &&
             !IsInvalidatedLocked(block_hash, it->second.header.hashPrevBlock)) {
             verified_cand = it->second.header;
         }
@@ -2213,6 +2374,7 @@ std::optional<CBlockHeader> PosCertificateService::GetCertificate(const uint256&
             const auto pit = m_provisional_certs.find(block_hash);
             if (pit != m_provisional_certs.end() &&
                 !pit->second.invalidated &&
+                pit->second.rules_id == cur_rules &&
                 !IsInvalidatedLocked(block_hash, pit->second.parent_hash) &&
                 pit->second.first_seen_ms > 0 &&
                 now_ms - pit->second.first_seen_ms < POS_CERT_HOLD_MS) {
@@ -2413,6 +2575,10 @@ PosCertificateService::ParentLookupInfo PosCertificateService::LookupParentInfo(
     if (const CBlockIndex* self = chainman->m_blockman.LookupBlockIndex(block_hash)) {
         info.self_failed = (self->nStatus & BLOCK_FAILED_MASK) != 0;
         info.self_have_data = (self->nStatus & BLOCK_HAVE_DATA) != 0;
+        info.self_connected_validated =
+            info.self_have_data && !info.self_failed && self->IsValid(BLOCK_VALID_SCRIPTS) &&
+            self->pprev && self->pprev->GetBlockHash() == parent_hash;
+        info.self_carries_quorum = self->PosCarriesQuorum();
     }
     const CBlockIndex* parent = chainman->m_blockman.LookupBlockIndex(parent_hash);
     if (!parent) return info;
@@ -3689,7 +3855,9 @@ PosCertificateService::PrePairingStatus PosCertificateService::EvaluatePrePairin
     {
         LOCK(m_mutex);
         const auto vit = m_verified_certs.find(parsed.block_hash);
-        if (vit != m_verified_certs.end() && candidate_signers <= vit->second.signer_count) {
+        if (vit != m_verified_certs.end() &&
+            vit->second.rules_id == snapshot.rules_id &&
+            candidate_signers <= vit->second.signer_count) {
             ++m_stats.pre_pairing_fuller_dups;
             candidate_signers_out = candidate_signers;
             return PrePairingStatus::FullerDuplicate;
@@ -3697,6 +3865,7 @@ PosCertificateService::PrePairingStatus PosCertificateService::EvaluatePrePairin
         if (provisional) {
             const auto pit = m_provisional_certs.find(parsed.block_hash);
             if (pit != m_provisional_certs.end() && !pit->second.invalidated &&
+                pit->second.rules_id == snapshot.rules_id &&
                 candidate_signers <= pit->second.signer_count) {
                 ++m_stats.pre_pairing_fuller_dups;
                 candidate_signers_out = candidate_signers;
@@ -3712,11 +3881,17 @@ PosCertificateService::PrePairingStatus PosCertificateService::EvaluatePrePairin
 PosCertificateService::PrePairingStatus PosCertificateService::EvaluatePrePairingWithRoundRecord(
     const PosCertCheapParsed& parsed,
     const PosRoundCommitteeRecord& record,
+    const uint256& rules_id,
     int& candidate_signers_out)
 {
     candidate_signers_out = 0;
     if (!parsed.is_public_mode || !parsed.round_cert) {
         return PrePairingStatus::RegistryMismatch;
+    }
+    if (record.has_leader_weights && !record.IsEligibleLeader(parsed.leader)) {
+        LOCK(m_mutex);
+        ++m_stats.pre_pairing_leader_rejects;
+        return PrePairingStatus::LeaderIneligible;
     }
     const PosRoundCert& cert = *parsed.round_cert;
     if (cert.form != PosRoundCertForm::QUORUM) {
@@ -3765,7 +3940,9 @@ PosCertificateService::PrePairingStatus PosCertificateService::EvaluatePrePairin
     {
         LOCK(m_mutex);
         const auto vit = m_verified_certs.find(parsed.block_hash);
-        if (vit != m_verified_certs.end() && signed_seats <= vit->second.signer_count) {
+        if (vit != m_verified_certs.end() &&
+            vit->second.rules_id == rules_id &&
+            signed_seats <= vit->second.signer_count) {
             ++m_stats.pre_pairing_fuller_dups;
             candidate_signers_out = signed_seats;
             return PrePairingStatus::FullerDuplicate;
@@ -4165,24 +4342,30 @@ PosCertOutcome PosCertificateService::SubmitCertificate(const CBlockHeader& head
     }
 
     const Consensus::Params& consensus = chainparams ? chainparams->GetConsensus() : Params().GetConsensus();
+    const uint256 rules_id = PosComputeCertRulesId(consensus);
     const uint256 content_id = PosGossipContentId(header);
     const int64_t now_ms = NowSteadyMs();
 
-    // Step 1: Terminal cache lookup FIRST by content_id (strictly BEFORE ECDSA!).
+    // Step 1: Terminal cache lookup FIRST by (content_id, rules_id) (strictly BEFORE ECDSA!).
     {
         bool should_fetch = false;
+        bool in_warm_verified = false;
+        bool invalidated_tomb = false;
         uint256 cached_block_hash;
         std::optional<TerminalVerdict> cached;
         {
             LOCK(m_mutex);
-            const TerminalKey gkey{content_id, uint256(), uint256()};
+            const TerminalKey gkey{content_id, uint256(), rules_id};
             cached = LookupTerminalLocked(gkey);
             if (cached) {
                 ++m_stats.terminal_hits_before_ecdsa;
                 if (*cached == TerminalVerdict::VerifiedQuorum) {
                     cached_block_hash = header.GetHash();
+                    const auto vit = m_verified_certs.find(cached_block_hash);
+                    in_warm_verified = (vit != m_verified_certs.end() && vit->second.rules_id == rules_id);
                     AttachVerifiedSourceLocked(cached_block_hash, peer_id, should_fetch, now_ms);
-                    if (IsInvalidatedLocked(cached_block_hash, header.hashPrevBlock)) {
+                    invalidated_tomb = IsInvalidatedLocked(cached_block_hash, header.hashPrevBlock);
+                    if (invalidated_tomb) {
                         should_fetch = false;
                     }
                 }
@@ -4194,10 +4377,13 @@ PosCertOutcome PosCertificateService::SubmitCertificate(const CBlockHeader& head
                 return PosCertOutcome::ObjectiveInvalid;
             }
             if (*cached == TerminalVerdict::VerifiedQuorum) {
-                if (should_fetch) {
+                if (should_fetch || (!in_warm_verified && !invalidated_tomb)) {
                     const ParentLookupInfo cur = LookupParentInfo(cached_block_hash, header.hashPrevBlock);
-                    if (!cur.self_failed && !cur.parent_failed && !cur.self_have_data && !HaveBlockBody(cached_block_hash)) {
+                    if (should_fetch && !cur.self_failed && !cur.parent_failed && !cur.self_have_data && !HaveBlockBody(cached_block_hash)) {
                         RequestBodyFromPeers(cached_block_hash, header.hashPrevBlock, {peer_id}, /*force_rearm=*/false);
+                    }
+                    if (!in_warm_verified && !invalidated_tomb) {
+                        MaybeRearmTerminalUpgrade(header, cached_block_hash, rules_id, consensus, &cur);
                     }
                 }
                 return PosCertOutcome::DuplicateVerified;
@@ -4212,7 +4398,7 @@ PosCertOutcome PosCertificateService::SubmitCertificate(const CBlockHeader& head
         LOCK(m_mutex);
         ++m_stats.ecdsa_checks;
         if (!cheap_ok) {
-            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::ObjectiveInvalid);
+            InsertTerminalLocked(TerminalKey{content_id, uint256(), rules_id}, TerminalVerdict::ObjectiveInvalid);
         }
     }
     if (!cheap_ok) {
@@ -4241,7 +4427,6 @@ PosCertOutcome PosCertificateService::SubmitCertificate(const CBlockHeader& head
         return PosCertOutcome::MissingParent;
     }
 
-    const uint256 rules_id = PosComputeCertRulesId(consensus);
     return EvaluateAndScheduleWithParent(header, parsed, peer_id, pinfo, rules_id, /*from_worker=*/false);
 }
 
@@ -4262,7 +4447,9 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
     // Re-check startup readiness, global/context-scoped terminal verdicts, and per-peer per-block_hash cap (0 pairings!).
     {
         bool should_fetch = false;
+        bool in_warm_verified = false;
         bool per_block_allowed = true;
+        const CChainParams* chainparams = nullptr;
         std::optional<TerminalVerdict> global_verdict;
         std::optional<TerminalVerdict> ctx_verdict;
         {
@@ -4270,9 +4457,12 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
             if (!m_startup_ready) {
                 return PosCertOutcome::Ignore;
             }
+            chainparams = m_chainparams;
             invalidated_tombstone = IsInvalidatedLocked(parsed.block_hash, parent_hash);
-            global_verdict = LookupTerminalLocked(TerminalKey{parsed.content_id, uint256(), uint256()});
+            global_verdict = LookupTerminalLocked(TerminalKey{parsed.content_id, uint256(), rules_id});
             if (global_verdict && *global_verdict == TerminalVerdict::VerifiedQuorum) {
+                const auto vit = m_verified_certs.find(parsed.block_hash);
+                in_warm_verified = (vit != m_verified_certs.end() && vit->second.rules_id == rules_id);
                 AttachVerifiedSourceLocked(parsed.block_hash, peer_id, should_fetch, now_ms);
                 if (invalidated_tombstone || index_failed) {
                     should_fetch = false;
@@ -4297,6 +4487,10 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
             if (*global_verdict == TerminalVerdict::VerifiedQuorum) {
                 if (should_fetch && !effective_pinfo.self_have_data && !HaveBlockBody(parsed.block_hash)) {
                     RequestBodyFromPeers(parsed.block_hash, parent_hash, {peer_id}, /*force_rearm=*/false);
+                }
+                if (!in_warm_verified && !invalidated_tombstone && !index_failed) {
+                    const Consensus::Params& cons = chainparams ? chainparams->GetConsensus() : Params().GetConsensus();
+                    MaybeRearmTerminalUpgrade(header, parsed.block_hash, rules_id, cons, &effective_pinfo);
                 }
                 return PosCertOutcome::DuplicateVerified;
             }
@@ -4368,7 +4562,8 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
         if (PosRoundCertsActiveAt(cons.hashGenesisBlock, child_height)) {
             if (std::optional<PosRoundCommitteeRecord> rec = PosRoundCommitteeOf(parent_hash)) {
                 if (rec->parent == parent_hash && rec->height == child_height &&
-                    rec->quorum > 0 && !rec->bls.empty() && rec->bls.size() == rec->seats.size()) {
+                    rec->quorum > 0 && !rec->bls.empty() && rec->bls.size() == rec->seats.size() &&
+                    (rec->has_leader_weights || effective_pinfo.self_connected_validated)) {
                     persisted_rc = std::move(*rec);
                 }
             }
@@ -4405,7 +4600,7 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
         const PrePairingStatus pre = auth_snap
             ? EvaluatePrePairing(
                   header, parsed, *auth_snap, child_height, effective_pinfo.child_seed, /*provisional=*/false, candidate_signers)
-            : EvaluatePrePairingWithRoundRecord(parsed, *persisted_rc, candidate_signers);
+            : EvaluatePrePairingWithRoundRecord(parsed, *persisted_rc, rules_id, candidate_signers);
 
         if (pre == PrePairingStatus::LeaderIneligible || pre == PrePairingStatus::RegistryMismatch) {
             const bool has_local_overrides = auth_snap
@@ -4927,6 +5122,7 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
             req_quorum = persisted.quorum;
             reg_ok = round_active &&
                      req_quorum > 0 &&
+                     (!persisted.has_leader_weights || persisted.IsEligibleLeader(job.parsed.leader)) &&
                      !persisted.bls.empty() &&
                      persisted.bls.size() == persisted.seats.size() &&
                      job.parsed.round_cert.has_value() &&
@@ -4986,6 +5182,11 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
                     rec.parent = job.key.parent_hash;
                     rec.quorum = ev.quorum;
                     rec.seats = ev.committee.seats;
+                    rec.leader_weights.clear();
+                    for (const auto& [pk, w] : snap.weights) {
+                        if (w > 0) rec.leader_weights.emplace(pk, w);
+                    }
+                    rec.has_leader_weights = true;
                     rec.bls.reserve(ev.committee.members.size());
                     std::map<std::vector<unsigned char>, size_t> holder;
                     for (size_t i = 0; i < ev.committee.members.size(); ++i) {
@@ -5138,7 +5339,7 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
             active_epoch = m_startup_ready && (m_startup_epoch == job.startup_epoch);
             if (active_epoch) {
                 InsertTerminalLocked(
-                    TerminalKey{job.key.content_id, uint256(), uint256()},
+                    TerminalKey{job.key.content_id, uint256(), job.key.rules_id},
                     TerminalVerdict::ObjectiveInvalid);
                 ErasePendingByCidLocked(job.key.content_id);
             } else if (job.key.provisional) {
@@ -5263,6 +5464,9 @@ void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
         chainparams = m_chainparams;
     }
     const Consensus::Params& consensus = chainparams ? chainparams->GetConsensus() : Params().GetConsensus();
+    if (PosComputeCertRulesId(consensus) != job.key.rules_id) {
+        return;
+    }
     int parsed_header_signers = 0;
     if (!ParsePosCertHeader(header, consensus, parsed_header_signers)) {
         return;
@@ -5273,7 +5477,8 @@ void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
     bool case_late = false;
     {
         LOCK(m_mutex);
-        if (!m_startup_ready || m_startup_epoch != startup_epoch) {
+        if (!m_startup_ready || m_startup_epoch != startup_epoch ||
+            CurrentRulesIdLocked() != job.key.rules_id) {
             return;
         }
         const bool parent_tombstoned = !parent_hash.IsNull() && m_invalidated_hashes.count(parent_hash) > 0;
@@ -5291,7 +5496,7 @@ void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
         case_late = fresh_pinfo.self_failed && !fresh_pinfo.parent_failed;
 
         RecordVerifiedCertLocked(
-            header, content_id, height, signer_count, parsed_header_signers, active_tip_height, peers);
+            header, content_id, height, signer_count, parsed_header_signers, active_tip_height, job.key.rules_id, peers);
         CancelQueuedProvisionalJobsForBlockLocked(block_hash);
 
         auto vit = m_verified_certs.find(block_hash);
@@ -5366,6 +5571,23 @@ void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
         }
     }
 
+    {
+        LOCK(m_mutex);
+        if (upgraded || post_pinfo.self_carries_quorum) {
+            m_awaiting_upgrade_certs.erase(block_hash);
+        } else if (m_startup_ready && m_startup_epoch == startup_epoch &&
+                   CurrentRulesIdLocked() == job.key.rules_id &&
+                   !IsInvalidatedLocked(block_hash, parent_hash)) {
+            RecordAwaitingUpgradeLocked(
+                header,
+                height,
+                signer_count > 0 ? std::min(signer_count, parsed_header_signers) : parsed_header_signers,
+                job.key.rules_id,
+                /*last_invalidated_gen=*/0,
+                post_pinfo.self_have_data && !post_pinfo.self_carries_quorum);
+        }
+    }
+
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) {
         prod->OnVerifiedCertificate(header, height, signer_count);
     }
@@ -5403,13 +5625,14 @@ void PosCertificateService::DeliverProvisionalQuorum(const PairingJob& job,
     {
         LOCK(m_mutex);
         if (!m_startup_ready || m_startup_epoch != startup_epoch ||
+            CurrentRulesIdLocked() != job.key.rules_id ||
             IsInvalidatedLocked(block_hash, parent_hash)) {
             ClearPendingProvisionalBaseLocked(content_id, job.provisional_base);
             return;
         }
         // Never insert a provisional entry or re-arm a height pin after quorum was already verified
         // (including terminal-only verified insertions when m_verified_certs was full)!
-        if (HasVerifiedQuorumForBlockLocked(block_hash, content_id)) {
+        if (HasVerifiedQuorumForBlockLocked(block_hash, job.key.rules_id, content_id)) {
             ClearPendingProvisionalBaseLocked(content_id, job.provisional_base);
             return;
         }
@@ -5424,15 +5647,17 @@ void PosCertificateService::DeliverProvisionalQuorum(const PairingJob& job,
             pe.height = height;
             pe.parent_hash = parent_hash;
             pe.signer_count = signer_count;
+            pe.rules_id = job.key.rules_id;
             pe.first_seen_ms = now_ms;
             pe.invalidated = false;
             pe.self_invalidated = false;
             pe.parent_invalidated = false;
             pe.self_revival_notified = false;
             pe.invalidated_gen = 0;
-        } else if (signer_count > pe.signer_count) {
+        } else if (pe.rules_id != job.key.rules_id || signer_count > pe.signer_count) {
             pe.header = header;
             pe.signer_count = signer_count;
+            pe.rules_id = job.key.rules_id;
         }
         RecordProvisionalHeightPinLocked(height, pe.first_seen_ms);
         for (NodeId pid : peers) {
@@ -5464,7 +5689,8 @@ void PosCertificateService::DeliverProvisionalQuorum(const PairingJob& job,
     {
         LOCK(m_mutex);
         if (!m_startup_ready || m_startup_epoch != startup_epoch ||
-            HasVerifiedQuorumForBlockLocked(block_hash, content_id)) {
+            CurrentRulesIdLocked() != job.key.rules_id ||
+            HasVerifiedQuorumForBlockLocked(block_hash, job.key.rules_id, content_id)) {
             EraseProvisionalCertLocked(block_hash);
             ClearPendingProvisionalBaseLocked(content_id, job.provisional_base);
             return;
@@ -5520,28 +5746,62 @@ void PosCertificateService::HandlePendingIndexUpgrades(const std::deque<uint256>
         {
             LOCK(m_mutex);
             if (!m_startup_ready || m_startup_epoch != epoch) return;
+            const uint256 cur_rules = CurrentRulesIdLocked();
+            bool found_hdr = false;
             const auto vit = m_verified_certs.find(bh);
-            if (vit == m_verified_certs.end()) continue;
-            if (IsInvalidatedLocked(bh, vit->second.header.hashPrevBlock)) continue;
-            ve_hdr = vit->second.header;
-            ve_signers = vit->second.signer_count;
+            if (vit != m_verified_certs.end() && vit->second.rules_id == cur_rules) {
+                if (!IsInvalidatedLocked(bh, vit->second.header.hashPrevBlock)) {
+                    ve_hdr = vit->second.header;
+                    ve_signers = vit->second.signer_count;
+                    found_hdr = true;
+                }
+            }
+            if (!found_hdr) {
+                const auto uit = m_awaiting_upgrade_certs.find(bh);
+                if (uit != m_awaiting_upgrade_certs.end() && uit->second.rules_id == cur_rules &&
+                    !IsInvalidatedLocked(bh, uit->second.header.hashPrevBlock)) {
+                    ve_hdr = uit->second.header;
+                    ve_signers = uit->second.signer_count;
+                    found_hdr = true;
+                }
+            }
+            if (!found_hdr) continue;
         }
 
+        const CChainParams* chainparams = nullptr;
+        {
+            LOCK(m_mutex);
+            chainparams = m_chainparams;
+        }
+        const uint256& genesis = (chainparams ? chainparams->GetConsensus() : Params().GetConsensus()).hashGenesisBlock;
+
         bool needs_upgrade = false;
+        bool already_carries_quorum = false;
         {
             LOCK(::cs_main);
             const CBlockIndex* pindex = chainman->m_blockman.LookupBlockIndex(bh);
-            if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA) &&
-                !HasFailedOffChainAncestry(chainman->ActiveChain(), pindex) &&
-                (!pindex->PosCarriesQuorum() || ve_signers > (int)pindex->m_pos_countersigs)) {
-                LOCK(m_mutex);
-                if (m_startup_ready && m_startup_epoch == epoch &&
-                    !IsInvalidatedLocked(bh, ve_hdr.hashPrevBlock)) {
-                    needs_upgrade = true;
+            if (pindex && pindex->PosCarriesQuorum()) {
+                already_carries_quorum = true;
+            } else if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA) &&
+                       !HasFailedOffChainAncestry(chainman->ActiveChain(), pindex)) {
+                const bool round_cert_height = g_pos_public_committee && PosRoundCertsActiveAt(genesis, pindex->nHeight);
+                if (round_cert_height || ve_signers > (int)pindex->m_pos_countersigs) {
+                    LOCK(m_mutex);
+                    if (m_startup_ready && m_startup_epoch == epoch &&
+                        !IsInvalidatedLocked(bh, ve_hdr.hashPrevBlock)) {
+                        needs_upgrade = true;
+                    }
                 }
             }
         }
-        if (needs_upgrade && PosUpgradeCertificate(*chainman, ve_hdr)) {
+        if (already_carries_quorum) {
+            LOCK(m_mutex);
+            m_awaiting_upgrade_certs.erase(bh);
+        } else if (needs_upgrade && PosUpgradeCertificate(*chainman, ve_hdr)) {
+            {
+                LOCK(m_mutex);
+                m_awaiting_upgrade_certs.erase(bh);
+            }
             BlockValidationState state;
             if (!chainman->ActiveChainstate().ActivateBestChain(state)) {
                 LogPrintf("PoS: fork choice after indexed certificate upgrade failed: %s\n", state.ToString());
@@ -5562,8 +5822,9 @@ void PosCertificateService::HandleBodyDiscardedEvent(const uint256& block_hash, 
         ++m_stats.body_discard_events;
         if (!m_startup_ready) return;
         epoch = m_startup_epoch;
+        const uint256 cur_rules = CurrentRulesIdLocked();
         auto vit = m_verified_certs.find(block_hash);
-        if (vit != m_verified_certs.end()) {
+        if (vit != m_verified_certs.end() && vit->second.rules_id == cur_rules) {
             parent_hash = vit->second.header.hashPrevBlock;
             if (vit->second.last_invalidated_gen <= max_inv_gen &&
                 !IsInvalidatedLocked(block_hash, parent_hash)) {
@@ -5574,6 +5835,7 @@ void PosCertificateService::HandleBodyDiscardedEvent(const uint256& block_hash, 
         } else {
             auto pit = m_provisional_certs.find(block_hash);
             if (pit != m_provisional_certs.end() && !pit->second.invalidated &&
+                pit->second.rules_id == cur_rules &&
                 pit->second.invalidated_gen <= max_inv_gen &&
                 !IsInvalidatedLocked(block_hash, pit->second.parent_hash)) {
                 known_cert = true;
@@ -5625,9 +5887,11 @@ void PosCertificateService::ReconcileDiscardedOverflow(
     {
         LOCK(m_mutex);
         if (!m_startup_ready) return;
+        const uint256 cur_rules = CurrentRulesIdLocked();
         candidates.reserve(m_verified_certs.size() + m_provisional_certs.size());
         for (const auto& [bh, ve] : m_verified_certs) {
             if (!already_handled.count(bh) &&
+                ve.rules_id == cur_rules &&
                 ve.last_invalidated_gen <= overflow_inv_gen &&
                 !IsInvalidatedLocked(bh, ve.header.hashPrevBlock)) {
                 candidates.emplace_back(bh, ve.header.hashPrevBlock);
@@ -5635,6 +5899,7 @@ void PosCertificateService::ReconcileDiscardedOverflow(
         }
         for (const auto& [bh, pe] : m_provisional_certs) {
             if (!pe.invalidated && !already_handled.count(bh) &&
+                pe.rules_id == cur_rules &&
                 pe.invalidated_gen <= overflow_inv_gen &&
                 !IsInvalidatedLocked(bh, pe.parent_hash)) {
                 candidates.emplace_back(bh, pe.parent_hash);
@@ -5723,7 +5988,9 @@ void PosCertificateService::HandleBlocksRevivedEvent(const RevivedEventBatch& ba
             WakeParentHashLocked(ph);
         }
 
+        const uint256 cur_rules = CurrentRulesIdLocked();
         for (const auto& [bh, ve] : m_verified_certs) {
+            if (ve.rules_id != cur_rules) continue;
             if (ve.last_invalidated_gen > batch.enqueued_inv_gen) continue;
             if (IsInvalidatedLocked(bh, ve.header.hashPrevBlock)) continue;
             const CBlockIndex* self_idx = chainman->m_blockman.LookupBlockIndex(bh);
@@ -5739,14 +6006,41 @@ void PosCertificateService::HandleBlocksRevivedEvent(const RevivedEventBatch& ba
                 verified_targets.push_back(bh);
             }
         }
+        for (const auto& [bh, ue] : m_awaiting_upgrade_certs) {
+            if (m_verified_certs.count(bh) > 0 || ue.rules_id != cur_rules) continue;
+            if (ue.last_invalidated_gen > batch.enqueued_inv_gen) continue;
+            if (IsInvalidatedLocked(bh, ue.header.hashPrevBlock)) continue;
+            const CBlockIndex* self_idx = chainman->m_blockman.LookupBlockIndex(bh);
+            const CBlockIndex* parent_idx = chainman->m_blockman.LookupBlockIndex(ue.header.hashPrevBlock);
+            if (self_idx && HasFailedOffChainAncestry(active, self_idx)) continue;
+            if (parent_idx && HasFailedOffChainAncestry(active, parent_idx)) continue;
+            const bool matched =
+                revived_set.count(bh) > 0 ||
+                revived_set.count(ue.header.hashPrevBlock) > 0 ||
+                (self_idx && OffChainAncestryIntersects(active, self_idx, revived_set)) ||
+                (parent_idx && OffChainAncestryIntersects(active, parent_idx, revived_set));
+            if (matched) {
+                verified_targets.push_back(bh);
+            }
+        }
     } else {
         LOCK(m_mutex);
         if (!m_startup_ready || m_startup_epoch != epoch) return;
+        const uint256 cur_rules = CurrentRulesIdLocked();
         for (const uint256& h : batch.hashes) {
             auto vit = m_verified_certs.find(h);
             if (vit != m_verified_certs.end() &&
+                vit->second.rules_id == cur_rules &&
                 vit->second.last_invalidated_gen <= batch.enqueued_inv_gen &&
                 !IsInvalidatedLocked(h, vit->second.header.hashPrevBlock)) {
+                verified_targets.push_back(h);
+                continue;
+            }
+            auto uit = m_awaiting_upgrade_certs.find(h);
+            if (uit != m_awaiting_upgrade_certs.end() &&
+                uit->second.rules_id == cur_rules &&
+                uit->second.last_invalidated_gen <= batch.enqueued_inv_gen &&
+                !IsInvalidatedLocked(h, uit->second.header.hashPrevBlock)) {
                 verified_targets.push_back(h);
             }
         }
@@ -5760,16 +6054,28 @@ void PosCertificateService::HandleBlocksRevivedEvent(const RevivedEventBatch& ba
         {
             LOCK(m_mutex);
             if (!m_startup_ready || m_startup_epoch != epoch) return;
+            const uint256 cur_rules = CurrentRulesIdLocked();
             auto vit = m_verified_certs.find(h);
-            if (vit == m_verified_certs.end()) continue;
-            if (vit->second.last_invalidated_gen > batch.enqueued_inv_gen ||
-                IsInvalidatedLocked(h, vit->second.header.hashPrevBlock)) {
-                continue;
+            if (vit != m_verified_certs.end() && vit->second.rules_id == cur_rules) {
+                if (vit->second.last_invalidated_gen > batch.enqueued_inv_gen ||
+                    IsInvalidatedLocked(h, vit->second.header.hashPrevBlock)) {
+                    continue;
+                }
+                header = vit->second.header;
+                height = vit->second.height;
+                signer_count = vit->second.signer_count;
+                sources.assign(vit->second.sources.begin(), vit->second.sources.end());
+            } else {
+                auto uit = m_awaiting_upgrade_certs.find(h);
+                if (uit == m_awaiting_upgrade_certs.end() || uit->second.rules_id != cur_rules ||
+                    uit->second.last_invalidated_gen > batch.enqueued_inv_gen ||
+                    IsInvalidatedLocked(h, uit->second.header.hashPrevBlock)) {
+                    continue;
+                }
+                header = uit->second.header;
+                height = uit->second.height;
+                signer_count = uit->second.signer_count;
             }
-            header = vit->second.header;
-            height = vit->second.height;
-            signer_count = vit->second.signer_count;
-            sources.assign(vit->second.sources.begin(), vit->second.sources.end());
         }
 
         const ParentLookupInfo cur = LookupParentInfo(h, header.hashPrevBlock);
@@ -5778,28 +6084,43 @@ void PosCertificateService::HandleBlocksRevivedEvent(const RevivedEventBatch& ba
         bool still_valid = false;
         {
             LOCK(m_mutex);
+            const uint256 cur_rules = CurrentRulesIdLocked();
             const auto vit = m_verified_certs.find(h);
+            const auto uit = m_awaiting_upgrade_certs.find(h);
+            const bool valid_ve = vit != m_verified_certs.end() &&
+                                  vit->second.rules_id == cur_rules &&
+                                  vit->second.last_invalidated_gen <= batch.enqueued_inv_gen;
+            const bool valid_ue = uit != m_awaiting_upgrade_certs.end() &&
+                                  uit->second.rules_id == cur_rules &&
+                                  uit->second.last_invalidated_gen <= batch.enqueued_inv_gen;
             still_valid = m_startup_ready && m_startup_epoch == epoch &&
-                          vit != m_verified_certs.end() &&
-                          vit->second.last_invalidated_gen <= batch.enqueued_inv_gen &&
+                          (valid_ve || valid_ue) &&
                           !IsInvalidatedLocked(h, header.hashPrevBlock);
         }
         if (!still_valid) continue;
 
         bool upgraded = false;
         if (chainman && cur.self_have_data) {
+            const CChainParams* chainparams = WITH_LOCK(m_mutex, return m_chainparams);
+            const uint256& genesis = (chainparams ? chainparams->GetConsensus() : Params().GetConsensus()).hashGenesisBlock;
             bool should_try_upgrade = false;
             {
                 LOCK(::cs_main);
                 const CBlockIndex* pindex = chainman->m_blockman.LookupBlockIndex(h);
                 if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA) &&
+                    !pindex->PosCarriesQuorum() &&
                     !HasFailedOffChainAncestry(chainman->ActiveChain(), pindex) &&
-                    (!pindex->PosCarriesQuorum() || signer_count > (int)pindex->m_pos_countersigs)) {
+                    ((g_pos_public_committee && PosRoundCertsActiveAt(genesis, pindex->nHeight)) ||
+                     signer_count > (int)pindex->m_pos_countersigs)) {
                     should_try_upgrade = true;
                 }
             }
             if (should_try_upgrade && PosUpgradeCertificate(*chainman, header)) {
                 upgraded = true;
+                {
+                    LOCK(m_mutex);
+                    m_awaiting_upgrade_certs.erase(h);
+                }
                 BlockValidationState state;
                 if (!chainman->ActiveChainstate().ActivateBestChain(state)) {
                     LogPrintf("PoS: fork choice after revived certificate upgrade failed: %s\n", state.ToString());
@@ -5888,8 +6209,10 @@ void PosCertificateService::ReconcileRevivedOverflow(uint64_t overflow_inv_gen)
 
         TriggerWakeOverflowLocked();
 
-        non_failed_verified.reserve(m_verified_certs.size());
+        const uint256 cur_rules = CurrentRulesIdLocked();
+        non_failed_verified.reserve(m_verified_certs.size() + m_awaiting_upgrade_certs.size());
         for (const auto& [bh, ve] : m_verified_certs) {
+            if (ve.rules_id != cur_rules) continue;
             if (ve.last_invalidated_gen > overflow_inv_gen) continue;
             if (IsInvalidatedLocked(bh, ve.header.hashPrevBlock)) continue;
             const CBlockIndex* self_idx = chainman->m_blockman.LookupBlockIndex(bh);
@@ -5898,13 +6221,33 @@ void PosCertificateService::ReconcileRevivedOverflow(uint64_t overflow_inv_gen)
             if (parent_idx && HasFailedOffChainAncestry(active, parent_idx)) continue;
             non_failed_verified.push_back(bh);
         }
+        for (const auto& [bh, ue] : m_awaiting_upgrade_certs) {
+            if (m_verified_certs.count(bh) > 0 || ue.rules_id != cur_rules) continue;
+            if (ue.last_invalidated_gen > overflow_inv_gen) continue;
+            if (IsInvalidatedLocked(bh, ue.header.hashPrevBlock)) continue;
+            const CBlockIndex* self_idx = chainman->m_blockman.LookupBlockIndex(bh);
+            const CBlockIndex* parent_idx = chainman->m_blockman.LookupBlockIndex(ue.header.hashPrevBlock);
+            if (self_idx && HasFailedOffChainAncestry(active, self_idx)) continue;
+            if (parent_idx && HasFailedOffChainAncestry(active, parent_idx)) continue;
+            non_failed_verified.push_back(bh);
+        }
     } else {
         LOCK(m_mutex);
         if (!m_startup_ready || m_startup_epoch != epoch) return;
+        const uint256 cur_rules = CurrentRulesIdLocked();
         TriggerWakeOverflowLocked();
         for (const auto& [bh, ve] : m_verified_certs) {
-            if (ve.last_invalidated_gen <= overflow_inv_gen &&
+            if (ve.rules_id == cur_rules &&
+                ve.last_invalidated_gen <= overflow_inv_gen &&
                 !IsInvalidatedLocked(bh, ve.header.hashPrevBlock)) {
+                non_failed_verified.push_back(bh);
+            }
+        }
+        for (const auto& [bh, ue] : m_awaiting_upgrade_certs) {
+            if (m_verified_certs.count(bh) == 0 &&
+                ue.rules_id == cur_rules &&
+                ue.last_invalidated_gen <= overflow_inv_gen &&
+                !IsInvalidatedLocked(bh, ue.header.hashPrevBlock)) {
                 non_failed_verified.push_back(bh);
             }
         }
@@ -6323,6 +6666,8 @@ void PosCertificateService::ResetForTesting()
         m_next_verified_seq = 0;
         m_verified_certs.clear();
         m_verified_by_height.clear();
+        m_next_awaiting_upgrade_seq = 0;
+        m_awaiting_upgrade_certs.clear();
         m_provisional_lru.clear();
         m_provisional_certs.clear();
         m_provisional_height_pin_start_ms.clear();
@@ -6456,7 +6801,8 @@ bool PosCertificateService::HasPendingContentForTesting(const uint256& content_i
 bool PosCertificateService::HasVerifiedCertForTesting(const uint256& block_hash) const
 {
     LOCK(m_mutex);
-    return m_verified_certs.count(block_hash) > 0;
+    const auto it = m_verified_certs.find(block_hash);
+    return it != m_verified_certs.end() && it->second.rules_id == CurrentRulesIdLocked();
 }
 
 size_t PosCertificateService::PeerPendingCountForTesting(NodeId peer_id) const
@@ -6502,7 +6848,8 @@ void PosCertificateService::InjectVerifiedCertForTesting(const CBlockHeader& hea
 {
     const uint256 cid = PosGossipContentId(header);
     LOCK(m_mutex);
-    RecordVerifiedCertLocked(header, cid, height, signer_count, signer_count, height, {});
+    const uint256 rules_id = CurrentRulesIdLocked();
+    RecordVerifiedCertLocked(header, cid, height, signer_count, signer_count, height, rules_id, {});
 }
 
 void PosCertificateService::EvictActiveSnapshotForTesting(const uint256& block_hash)

@@ -209,6 +209,7 @@ class PosCertificateService
 public:
     static constexpr size_t MAX_TERMINAL_CACHE = 20000;
     static constexpr size_t MAX_VERIFIED_CERTS = 256;
+    static constexpr size_t MAX_AWAITING_UPGRADE_CERTS = 256;
     static constexpr size_t MAX_CONTENT_IDS_PER_HASH = 8;
     static constexpr size_t MAX_SOURCES_PER_HASH = 8;
     static constexpr size_t MAX_ACTIVE_SNAPSHOTS = 65;
@@ -409,8 +410,14 @@ private:
     };
 
     struct TerminalVerifiedBlockState {
-        size_t refcount{0};
+        std::unordered_map<uint256, size_t, SaltedTxidHasher> by_rules;
         uint256 parent_hash;
+
+        size_t CountForRules(const uint256& rules_id) const
+        {
+            const auto it = by_rules.find(rules_id);
+            return it == by_rules.end() ? 0 : it->second;
+        }
     };
 
     struct ProvisionalBaseKey {
@@ -435,10 +442,21 @@ private:
         CBlockHeader header;
         int height{0};
         int signer_count{0};
+        uint256 rules_id;
         uint64_t last_invalidated_gen{0};
         std::deque<uint256> verified_content_ids;
         std::deque<NodeId> sources;
         std::map<NodeId, int64_t> last_fetch_ms;
+    };
+
+    struct AwaitingUpgradeCertEntry {
+        uint64_t seq{0};
+        CBlockHeader header;
+        int height{0};
+        int signer_count{0};
+        uint256 rules_id;
+        uint64_t last_invalidated_gen{0};
+        bool indexed_non_quorum{false};
     };
 
     struct ProvisionalCertEntry {
@@ -446,6 +464,7 @@ private:
         int height{0};
         uint256 parent_hash;
         int signer_count{0};
+        uint256 rules_id;
         int64_t first_seen_ms{0};
         bool invalidated{false};
         bool self_invalidated{false};
@@ -591,6 +610,8 @@ private:
         bool parent_failed{false};
         bool self_failed{false};
         bool self_have_data{false};
+        bool self_connected_validated{false};
+        bool self_carries_quorum{false};
         int parent_height{-1};
         uint256 parent_anchor_hash;
         uint256 child_seed;
@@ -639,6 +660,7 @@ private:
     bool TrySpendGetCertDiskToken(NodeId peer_id, int64_t now_ms) LOCKS_EXCLUDED(m_mutex);
 
     // Terminal cache, verified certs, provisional certs, requested blocks & invalidation (under m_mutex)
+    uint256 CurrentRulesIdLocked() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     std::optional<TerminalVerdict> LookupTerminalLocked(const TerminalKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void InsertTerminalLocked(const TerminalKey& key,
                               TerminalVerdict verdict,
@@ -646,7 +668,9 @@ private:
                               const uint256& parent_hash = uint256())
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void EraseTerminalLocked(const TerminalKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
-    bool HasVerifiedQuorumForBlockLocked(const uint256& block_hash, const uint256& content_id = uint256()) const
+    bool HasVerifiedQuorumForBlockLocked(const uint256& block_hash,
+                                         const uint256& rules_id,
+                                         const uint256& content_id = uint256()) const
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void RecordVerifiedCertLocked(const CBlockHeader& header,
                                   const uint256& content_id,
@@ -654,7 +678,19 @@ private:
                                   int signer_count,
                                   int parsed_header_signers,
                                   int active_tip_height,
+                                  const uint256& rules_id,
                                   const std::vector<NodeId>& peers) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void RecordAwaitingUpgradeLocked(const CBlockHeader& header,
+                                     int height,
+                                     int signer_count,
+                                     const uint256& rules_id,
+                                     uint64_t last_invalidated_gen,
+                                     bool indexed_non_quorum) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void MaybeRearmTerminalUpgrade(const CBlockHeader& header,
+                                   const uint256& block_hash,
+                                   const uint256& rules_id,
+                                   const Consensus::Params& consensus,
+                                   const ParentLookupInfo* pre_pinfo = nullptr);
     void CancelQueuedProvisionalJobsForBlockLocked(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void AttachVerifiedSourceLocked(const uint256& block_hash, NodeId peer_id, bool& should_fetch_out, int64_t now_ms)
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
@@ -741,6 +777,7 @@ private:
                                         int& candidate_signers_out);
     PrePairingStatus EvaluatePrePairingWithRoundRecord(const PosCertCheapParsed& parsed,
                                                        const PosRoundCommitteeRecord& record,
+                                                       const uint256& rules_id,
                                                        int& candidate_signers_out);
     PosCertOutcome EvaluateAndScheduleWithParent(const CBlockHeader& header,
                                                  const PosCertCheapParsed& parsed,
@@ -816,6 +853,8 @@ private:
     uint64_t m_next_verified_seq GUARDED_BY(m_mutex){0};
     std::unordered_map<uint256, VerifiedCertEntry, SaltedTxidHasher> m_verified_certs GUARDED_BY(m_mutex);
     std::map<int, std::set<uint256>> m_verified_by_height GUARDED_BY(m_mutex);
+    uint64_t m_next_awaiting_upgrade_seq GUARDED_BY(m_mutex){0};
+    std::unordered_map<uint256, AwaitingUpgradeCertEntry, SaltedTxidHasher> m_awaiting_upgrade_certs GUARDED_BY(m_mutex);
 
     // Provisional rival holds (memory-only, age-ordered LRU + per-height 30 s POS_CERT_HOLD_MS cap)
     std::list<uint256> m_provisional_lru GUARDED_BY(m_mutex);
