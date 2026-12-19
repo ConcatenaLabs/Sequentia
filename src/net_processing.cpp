@@ -2560,7 +2560,9 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         }
     }
 
-    const bool activated = g_con_pos && PosFinalityActiveAt(headers.back().block_height);
+    const bool activated = g_con_pos && std::any_of(headers.begin(), headers.end(), [](const auto& h) {
+        return PosFinalityActiveAt(h.block_height);
+    });
     const auto address = pfrom.addr.ToStringIP();
     const auto subnet = HexStr(pfrom.addr.GetGroup({}));
     auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6167,7 +6169,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS,
                     m_chainman.ActiveChain().GetLocator(child), uint256()));
                 state.pos_parent = nullptr;
-            } else if (state.pos_parent->IsValid(BLOCK_VALID_SCRIPTS) &&
+            } else if ((state.pos_parent->IsValid(BLOCK_VALID_SCRIPTS) ||
+                        m_chainman.ActiveChain().Contains(state.pos_parent)) &&
                        (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
                        state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
                        !IsBlockRequested(state.pos_body) &&

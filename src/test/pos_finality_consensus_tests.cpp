@@ -626,7 +626,7 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
         decltype(CaptureMessage) capture{CaptureMessage};
         bool pos{g_con_pos}, vrf{g_pos_vrf}, public_committee{g_pos_public_committee}, bls{g_pos_bls};
         bool heights{g_con_blockheightinheader}, signed_blocks{g_signed_blocks};
-        int activation{g_pos_finality_height};
+        int activation{g_pos_finality_height}, size{g_pos_committee_size};
         ~Restore()
         {
             CaptureMessage = capture;
@@ -641,6 +641,7 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
             g_con_blockheightinheader = heights;
             g_signed_blocks = signed_blocks;
             g_pos_finality_height = activation;
+            g_pos_committee_size = size;
         }
     } restore{manager,peers,peer,genesis_index};
     const CNetMsgMaker make(PROTOCOL_VERSION);
@@ -655,6 +656,7 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
     BOOST_REQUIRE(peer.fSuccessfullyConnected);
     g_con_pos = g_pos_vrf = g_pos_public_committee = g_pos_bls = g_con_blockheightinheader = g_signed_blocks = true;
     g_pos_finality_height = 1;
+    g_pos_committee_size = 4;
     CKey leader;
     leader.MakeNewKey(true);
     PosRoundCert cert;
@@ -693,6 +695,9 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
         LOCK(peer.cs_sendProcessing);
         peers.SendMessages(&peer);
     };
+    BlockValidationState missing;
+    BOOST_CHECK(!manager.ProcessNewBlockHeaders({headers.front()},missing,Params(),nullptr));
+    BOOST_REQUIRE_EQUAL(missing.GetRejectReason(),"pos-header-needs-body");
     deliver(make.Make(NetMsgType::HEADERS,std::vector<CBlock>(headers.begin(),headers.begin()+200)));
     send();
     CNodeStateStats stats;
