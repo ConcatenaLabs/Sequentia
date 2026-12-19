@@ -3527,25 +3527,21 @@ void BtcPayEarlyNoteUnclassifiedTipMove(const uint256& old_tip, bool extension)
     LOCK(g_btcpay_early_mutex);
     g_btcpay_last_watcher_count = -1;
     g_btcpay_last_watcher_tip.SetNull();
-    if (!g_btcpay_early.empty()) {
-        ++g_btcpay_btc_snapshot_gen;
-        g_btcpay_attach_wake = true;
-        return;
+    if (g_btcpay_btc_snapshot_count >= 0) {
+        if (extension && !old_tip.IsNull() && old_tip == g_btcpay_btc_snapshot_tip) {
+            g_btcpay_btc_snapshot_complete = false;
+        } else {
+            g_btcpay_btc_snapshot.clear();
+            g_btcpay_btc_snapshot_count = -1;
+            g_btcpay_btc_snapshot_tip.SetNull();
+            g_btcpay_btc_snapshot_complete = false;
+        }
+        g_btcpay_early_no_room.clear();
     }
-    if (g_btcpay_btc_snapshot_count < 0) {
-        ++g_btcpay_btc_snapshot_gen;
-        return;
-    }
-    if (extension && !old_tip.IsNull() && old_tip == g_btcpay_btc_snapshot_tip) {
-        g_btcpay_btc_snapshot_complete = false;
-    } else {
-        g_btcpay_btc_snapshot.clear();
-        g_btcpay_btc_snapshot_count = -1;
-        g_btcpay_btc_snapshot_tip.SetNull();
-        g_btcpay_btc_snapshot_complete = false;
-    }
-    g_btcpay_early_no_room.clear();
     ++g_btcpay_btc_snapshot_gen;
+    if (!g_btcpay_early.empty()) {
+        g_btcpay_attach_wake = true;
+    }
 }
 
 std::optional<uint256> BtcPayEarlySnapshotHashAtForTesting(uint32_t height)

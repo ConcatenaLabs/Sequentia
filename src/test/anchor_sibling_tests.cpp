@@ -928,16 +928,26 @@ BOOST_AUTO_TEST_CASE(btcpay_early_interleaved_single_height_read_and_offer_tip_m
     BtcPayEarlyNoteMainchainTip(chainman, 101, hash_101, uint256(), /*extension=*/false);
     BOOST_REQUIRE_EQUAL(BtcPayEarlyUsage().bitcoin_view, 101);
 
+    std::atomic<bool> mover_holds_mp{false};
     std::atomic<bool> offer_entering{false};
     const uint256 hash_102_unclassified = InsecureRand256();
+    CTxMemPool* mp = cs.GetMempool();
+    BOOST_REQUIRE(mp != nullptr);
     std::thread mover([&] {
+        WAIT_LOCK(mp->cs, mplock);
+        mover_holds_mp.store(true, std::memory_order_release);
         while (!offer_entering.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(250));
+        // Hold mp->cs briefly so BtcPayEarlyOffer finishes its pre-test snapshot check and pauses
+        // at BtcPayEarlyTest's mempool lock before re-acquiring g_btcpay_early_mutex.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         SetMainchainValidatedTipForTesting(hash_102_unclassified, 101, hash_101);
         BtcPayEarlyNoteUnclassifiedTipMove(hash_101, /*extension=*/false);
     });
+    while (!mover_holds_mp.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
 
     BtcPayEarlyOutcome offer_out = BtcPayEarlyOutcome::NOT_EARLY;
     {
