@@ -15,16 +15,17 @@ namespace {
 template<typename T>
 void RoundTrip(const T& value, size_t length, size_t cap)
 {
-    auto raw = PosEncode(value);
+    const uint256 genesis = Params().GetConsensus().hashGenesisBlock;
+    auto raw = PosEncode(value,genesis);
     BOOST_REQUIRE_EQUAL(raw.size(), length);
-    BOOST_CHECK(PosEncode(PosDecode<T>(raw)) == raw);
+    BOOST_CHECK(PosEncode(PosDecode<T>(raw,genesis),genesis) == raw);
     raw.pop_back();
-    BOOST_CHECK_THROW(PosDecode<T>(raw), std::ios_base::failure);
-    raw = PosEncode(value);
+    BOOST_CHECK_THROW(PosDecode<T>(raw,genesis), std::ios_base::failure);
+    raw = PosEncode(value,genesis);
     raw.push_back(0);
-    BOOST_CHECK_THROW(PosDecode<T>(raw), std::ios_base::failure);
+    BOOST_CHECK_THROW(PosDecode<T>(raw,genesis), std::ios_base::failure);
     raw.resize(cap + 1);
-    BOOST_CHECK_THROW(PosDecode<T>(raw), std::ios_base::failure);
+    BOOST_CHECK_THROW(PosDecode<T>(raw,genesis), std::ios_base::failure);
 }
 PosBytes Der()
 {
@@ -238,7 +239,8 @@ BOOST_AUTO_TEST_CASE(citations_and_conflict_limits)
         conflicts.rows.push_back(proof);
     }
     std::sort(conflicts.rows.begin(), conflicts.rows.end(), [](const auto& a,const auto& b){
-        return a.Key({}) < b.Key({});
+        const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+        return a.Key(genesis) < b.Key(genesis);
     });
     RoundTrip(conflicts,196030,204800);
     proof.citations[0].block.SetNull();

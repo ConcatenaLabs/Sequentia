@@ -150,8 +150,12 @@ struct PosArchiveFinal {
 
 /** One exact payload. Invalid fields throw ios_base::failure in either direction.
  * Conflict pages require the chain genesis to verify the ordering of roots. */
-template<typename T> PosBytes PosEncode(const T& value, const uint256& genesis = {});
-template<typename T> T PosDecode(Span<const unsigned char> bytes, const uint256& genesis = {});
+template<typename T> PosBytes PosEncode(const T& value, const uint256& genesis);
+template<typename T> T PosDecode(Span<const unsigned char> bytes, const uint256& genesis);
+template<typename T, std::enable_if_t<!std::is_same_v<T, PosConfSync>, int> = 0>
+PosBytes PosEncode(const T& value) { return PosEncode(value, {}); }
+template<typename T, std::enable_if_t<!std::is_same_v<T, PosConfSync>, int> = 0>
+T PosDecode(Span<const unsigned char> bytes) { return PosDecode<T>(bytes, {}); }
 bool PosCheckColdStructure(const PosRoundCert& cert, PosColdConflict* out = nullptr);
 
 #endif
