@@ -417,6 +417,115 @@ BOOST_AUTO_TEST_CASE(void_witness_and_frozen_walk)
     BOOST_CHECK(last.rows.front().member == 250 && !last.more_available);
 }
 
+BOOST_AUTO_TEST_CASE(frozen_replacements_and_crash_pins)
+{
+    const auto path = gArgs.GetDataDirNet() / "walk";
+    auto high = Evidence(1), low = Evidence(1,2);
+    if (high.Id() < low.Id()) std::swap(high,low);
+    {
+        PosFinalityStores stores(path,genesis);
+        auto& db = stores.evidence;
+        std::map<uint256,PosEvidenceRecord> improvements;
+        for (int i = 0; i < 65; ++i) {
+            CKey member;
+            member.MakeNewKey(true);
+            auto a = high, b = low;
+            a.staker = b.staker = member.GetPubKey();
+            if (a.Id() < b.Id()) std::swap(a,b);
+            BOOST_REQUIRE(db.Put(a));
+            improvements.emplace(a.Id(),b);
+        }
+        const auto walk = db.Snapshot(GetPosEvMsg{1,1,0,{},{}},[](const auto&){ return true; });
+        auto page = walk.Read({});
+        BOOST_REQUIRE(page.more_available && page.rows.size() == 64);
+        const auto& better = improvements.at(page.next.second);
+        BOOST_CHECK(!db.Put(better,false,"net",100,PosHeaderPair{}));
+        BOOST_REQUIRE(db.Put(better,false,"net",100));
+        const auto& other = improvements.begin()->second;
+        BOOST_CHECK(!db.Put(other,false,"net",109));
+        BOOST_CHECK(db.Put(other,false,"net",110));
+        auto last = walk.Read(page.next);
+        BOOST_REQUIRE_EQUAL(last.rows.size(),1U);
+        BOOST_CHECK(last.rows.front().Id() == page.next.second);
+        BOOST_CHECK(last.rows.front().Identity() == better.Identity());
+        BOOST_CHECK_THROW(walk.Read({},std::chrono::steady_clock::now()+std::chrono::hours{1}),std::runtime_error);
+        BOOST_REQUIRE(db.Put(low));
+        BOOST_REQUIRE(db.Put(high,true,{},0,{},hashes[1]));
+    }
+    CChain active;
+    active.SetTip(&index[0]);
+    PosFinalityStores stores(path,genesis);
+    auto& db = stores.evidence;
+    BOOST_REQUIRE(db.Get(high.Identity())->Id() == high.Id());
+    BOOST_REQUIRE(db.ReconcilePins(active));
+    BOOST_CHECK(db.Get(high.Identity())->Id() == low.Id());
+    index[1].pos_archived_pairs = {high.Identity()};
+    active.SetTip(&index[1]);
+    BOOST_REQUIRE(db.ReconcilePins(active));
+    BOOST_CHECK(db.Get(high.Identity())->Id() == high.Id());
+    BOOST_REQUIRE(db.Unpin(high.Identity()));
+    BOOST_CHECK(db.Get(high.Identity())->Id() == low.Id());
+}
+
+BOOST_AUTO_TEST_CASE(atomic_certificate_conflicts)
+{
+    const auto path = gArgs.GetDataDirNet() / "conflicts";
+    auto zero = [](const auto&){return 0;};
+    auto one = [](const auto&){return 1;};
+    auto active = [](const auto&){return true;};
+    PosRoundCommitteeRecord c;
+    c.height = c.quorum = 1;
+    c.seats = {1};
+    c.identities = {signer.GetPubKey()};
+    PosRoundCertMsg msg{1,hashes[0],hashes[1],Ordinary(hashes[0],hashes[1]),{}};
+    const auto evidence = Evidence(1);
+    {
+        PosFinalityStores stores(path,genesis);
+        auto& certs = stores.certs;
+        auto witness = [&](const PosRoundCertMsg& m) {
+            PosConflictProof p;
+            p.type = p.height = 1;
+            p.scope = hashes[0];
+            p.gen = m.cert.gen;
+            p.citations.push_back({m.parent,m.block,m.cert,{}});
+            p.refs = {PosEvidenceRefHash(evidence.staker,1)};
+            return p;
+        };
+        BOOST_REQUIRE(certs.Admit(hashes[0],msg,c,one,witness,{},active));
+        BOOST_CHECK(!certs.Admit(hashes[0],msg,c,zero,witness,{},active));
+        BOOST_CHECK(certs.Best(msg.block,0,0));
+        BOOST_CHECK_EQUAL(certs.Conflict({1,hashes[0]}),-1);
+        BOOST_REQUIRE(stores.evidence.Put(evidence));
+        BOOST_REQUIRE(stores.evidence.Admit(witness(msg),active,c,{}));
+        BOOST_CHECK(!certs.Admit(hashes[0],msg,c,zero,witness,{},active));
+        BOOST_CHECK(!certs.Best(msg.block,0,0));
+        msg.cert.form = PosRoundCertForm::REVOTE_QUORUM;
+        for (uint32_t gen = 1; gen <= 5; ++gen) {
+            msg.cert.gen = gen;
+            BOOST_REQUIRE(certs.Admit(hashes[0],msg,c,zero,witness,{},active));
+        }
+        BOOST_CHECK_EQUAL(stores.evidence.ProofCount(),4U);
+        msg.cert.gen = UINT32_MAX;
+        BOOST_CHECK(certs.Admit(hashes[0],msg,c,zero,{}, {},active));
+        BOOST_CHECK_EQUAL(certs.Conflict({1,hashes[0]}),int64_t{UINT32_MAX});
+        for (uint8_t i = 10; i < 42; ++i) {
+            const uint256 scope{i};
+            msg.parent = scope;
+            for (uint8_t j : {uint8_t(i*2),uint8_t(i*2+1)}) {
+                msg.block = uint256{j};
+                msg.cert = Ordinary(scope,msg.block);
+                const bool accepted = certs.Admit(scope,msg,c,one,{}, {},active);
+                if (j == i*2) BOOST_REQUIRE(accepted);
+                else BOOST_CHECK_EQUAL(bool(certs.Best(msg.block,0,0)),accepted);
+            }
+        }
+        BOOST_CHECK_EQUAL(stores.evidence.ProofCount(),32U);
+    }
+    PosFinalityStores reopened(path,genesis);
+    BOOST_CHECK_EQUAL(reopened.evidence.ProofCount(),32U);
+    BOOST_CHECK(reopened.evidence.ResidentRaw(evidence.Identity()));
+}
+
 BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
 {
     const auto path = gArgs.GetDataDirNet() / "journal";
