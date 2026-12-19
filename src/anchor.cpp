@@ -641,9 +641,10 @@ MainchainAnswer MainchainLastAnswer()
     return MainchainAnswer{g_last_mainchain_answer_ms, g_last_mainchain_arrived_ms};
 }
 
-std::optional<std::pair<int, uint256>> MainchainValidatedTip()
+std::optional<std::pair<int, uint256>> MainchainValidatedTip(uint64_t* generation)
 {
     LOCK(g_anchor_mutex);
+    if (generation) *generation = g_anchor_cache_generation;
     if (g_last_btc_tip_height < 0 || g_last_btc_tip_height_hash.IsNull() ||
         g_last_btc_tip_height_hash != g_last_mainchain_tip) {
         return std::nullopt;

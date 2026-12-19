@@ -84,7 +84,9 @@ bool PosFinalProofStore::Put(const PosFinalProof& proof)
     CDBBatch batch(db);
     if (!db.Exists(Key('t',proof.block))) batch.Write(Key('t',proof.block),GetTimeSeconds());
     batch.Write(Key('F',proof.block),PosEncode(proof));
-    return db.WriteBatch(batch,true);
+    if (!db.WriteBatch(batch,true)) return false;
+    ++revision;
+    return true;
 }
 std::optional<PosFinalProof> PosFinalProofStore::Get(const uint256& hash) const
 {
@@ -97,7 +99,9 @@ bool PosFinalProofStore::Prune(uint32_t tip, const std::function<bool(const PosF
         auto f = PosDecode<PosFinalProof>(raw);
         if (tip > uint64_t(f.height) + 1440 && !retain(f)) batch.Erase(Key('F', hash));
     });
-    return db.WriteBatch(batch, true);
+    if (!db.WriteBatch(batch, true)) return false;
+    ++revision;
+    return true;
 }
 
 std::optional<PosRoundCertMsg> PosRevoteCertSideIndex::Best(const uint256& block, uint32_t gen, uint32_t round) const

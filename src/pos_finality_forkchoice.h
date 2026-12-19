@@ -22,12 +22,12 @@ struct PosForkView {
     std::set<const CBlockIndex*> disqualified, conflicting;
     const CBlockIndex* best{nullptr};
     std::string conflict_id, acknowledged;
-    std::map<const CBlockIndex*,PosAnchorPath> paths;
+    std::unordered_map<const CBlockIndex*,PosAnchorPath> paths;
     PosJudge judge;
     explicit PosForkView(PosJudge check) : judge(std::move(check)) {}
     PosAnchorPath Path(const CBlockIndex&);
     bool ChainAnchorsStand(const CBlockIndex& b) { return Path(b).status == AnchorStanding::Standing; }
-    void Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints);
+    void Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints, const CChain* active = nullptr);
     PosProofResult Finality(const CBlockIndex&, const CChain&);
     bool IsBlockPosFinal(const CBlockIndex& b, const CChain& active) { return Finality(b,active).proof; }
     bool Acknowledged() const { return !conflict_id.empty() && acknowledged == conflict_id; }
@@ -35,7 +35,9 @@ struct PosForkView {
     bool Unresolved(const CBlockIndex&) const;
     CBlockIndex* Select(CBlockIndex* checkpoint, const std::vector<CBlockIndex*>&, const PosDecide&);
 };
-PosForkView PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches = {}, const CBlockIndex* query = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+// Borrowed under cs_main until the next fork evaluation.
+PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches = {}, const CBlockIndex* query = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+void PosNoteActivation(PosFinalityStores&, const CChain&, int64_t btc, std::chrono::steady_clock::time_point now);
 bool PosEscapeStall(PosFinalityStores&, const CChain&, const PosForkView&, int64_t btc, int64_t wall,
                     std::chrono::steady_clock::time_point now);
 #endif

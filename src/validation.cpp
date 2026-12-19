@@ -5303,7 +5303,6 @@ PosFinalityStores& ChainstateManager::FinalityStores()
         auto genesis = Params().GetConsensus().hashGenesisBlock;
         m_pos_stores = std::make_shared<PosFinalityStores>(
             gArgs.GetDataDirNet() / fs::PathFromString("posfinality-" + genesis.GetHex()), genesis);
-        if (const auto tip = MainchainValidatedTip()) m_pos_stores->startup_btc = tip->first;
         PosUseCommitteeHistory(m_pos_stores);
     }
     return *m_pos_stores;
@@ -9815,6 +9814,11 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     }
     // Update m_chain & related variables.
     m_chain.SetTip(pindexNew);
+    if (g_con_pos && pindexNew->nHeight == g_pos_finality_height && g_pos_finality_height > 0 &&
+        m_chainman.m_active_chainstate == this) {
+        const auto btc = MainchainValidatedTip();
+        PosNoteActivation(m_chainman.FinalityStores(),m_chain,btc ? btc->first : -1,std::chrono::steady_clock::now());
+    }
     if (m_chainman.m_active_chainstate == this) m_chainman.PosNoteBlockConnected(pindexNew);
     // SEQUENTIA: ConnectBlock has just verified this block's certificate, so
     // the signing check holds it as certified if it carries its parent's
@@ -10052,7 +10056,7 @@ CBlockIndex* CChainState::FinalityCandidate()
         }
         candidates.push_back(p);
     }
-    auto view = PosCurrentFork(m_chainman,candidates);
+    auto& view = PosCurrentFork(m_chainman,candidates);
     // A daemon outage is never a reason to disconnect the active chain.
     if (view.Path(*m_chain.Tip()).status == AnchorStanding::Unknown) return m_chain.Tip();
     // A valve needs a live signer on every unproved escape in the
@@ -11988,6 +11992,10 @@ bool CChainState::LoadChainTip()
         }
     }
     m_chain.SetTip(pindex);
+    if (g_con_pos && PosFinalityActiveAt(pindex->nHeight)) {
+        const auto btc = MainchainValidatedTip();
+        PosNoteActivation(m_chainman.FinalityStores(),m_chain,btc ? btc->first : -1,std::chrono::steady_clock::now());
+    }
     if (g_con_pos && g_pos_finality_height > 0 && !m_chainman.FinalityStores().evidence.ReconcilePins(m_chain))
         return error("Failed to reconcile finality archive pins with the loaded tip, reindex required");
     PruneBlockIndexCandidates();

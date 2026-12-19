@@ -1066,7 +1066,7 @@ static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, con
     if (!block) block = active.Tip();
     if (!block || !PosFinalityActiveAt(block->nHeight)) return result;
     auto& stores = manager.FinalityStores();
-    auto view = PosCurrentFork(manager,{},block);
+    auto& view = PosCurrentFork(manager,{},block);
     const bool synced = stores.startup_synced && outbound >= required && !manager.ActiveChainstate().IsInitialBlockDownload();
     const auto btc = MainchainValidatedTip();
     const bool stalled = PosEscapeStall(stores,active,view,btc ? btc->first : -1,GetTimeSeconds(),std::chrono::steady_clock::now());
@@ -1099,7 +1099,7 @@ static RPCHelpMan ackposfinalityconflict()
             LOCK(cs_main);
             if (!g_con_pos || !PosFinalityActiveAt(manager.ActiveChain().Height()))
                 throw JSONRPCError(RPC_MISC_ERROR,"PoS finality is inactive");
-            auto view = PosCurrentFork(manager);
+            auto& view = PosCurrentFork(manager);
             const auto id = request.params[0].get_str();
             if (id.empty() || id != view.conflict_id)
                 throw JSONRPCError(RPC_INVALID_PARAMETER,"Expected the current nonempty finality conflict ID");

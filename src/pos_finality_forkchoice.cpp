@@ -5,6 +5,7 @@
 #include <node/blockstorage.h>
 #include <util/strencodings.h>
 #include <validation.h>
+#include <unordered_set>
 
 namespace {
 bool Descends(const CBlockIndex* b, const CBlockIndex* a)
@@ -58,7 +59,7 @@ PosAnchorPath PosForkView::Path(const CBlockIndex& b)
     return path;
 }
 
-void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints)
+void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints, const CChain* active)
 {
     paths.clear();
     standing.clear();
@@ -66,11 +67,30 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     disqualified.clear();
     conflict_id.clear();
     best = nullptr;
-    std::sort(proofs.begin(),proofs.end(),[](auto a,auto b){return Stronger(b,a);});
+    // Epoch is monotone along the active chain. Merge its height order with
+    // the sorted side proofs so only incomparable branches need pair checks.
+    std::unordered_set<const CBlockIndex*> on_chain;
+    std::vector<const CBlockIndex*> side, ordered;
+    for (auto p : proofs) {
+        if (active && active->Contains(p)) on_chain.insert(p);
+        else side.push_back(p);
+    }
+    std::sort(side.begin(),side.end(),[](auto a,auto b){return Stronger(b,a);});
+    auto it = side.begin();
+    if (!on_chain.empty()) {
+        for (int h = g_pos_finality_height; h <= active->Height(); ++h) {
+            auto p = (*active)[h];
+            if (!on_chain.count(p)) continue;
+            while (it != side.end() && Stronger(p,*it)) ordered.push_back(*it++);
+            ordered.push_back(p);
+        }
+    }
+    ordered.insert(ordered.end(),it,side.end());
+    std::vector<const CBlockIndex*> off_chain;
     std::set<std::pair<int,std::string>> roots;
-    for (auto q : proofs) {
+    for (auto q : ordered) {
         if (!PosFinalityActiveAt(q->nHeight) || !ChainAnchorsStand(*q)) continue;
-        for (auto p : standing) {
+        for (auto p : on_chain.count(q) ? off_chain : standing) {
             if (!Rivals(p,q)) continue;
             const int div = LastCommonAncestor(p,q)->nHeight+1;
             for (auto branch : {p,q}) {
@@ -80,6 +100,7 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
             if (!disqualified.count(p) && p->finality_epoch < q->finality_epoch && Deep(*p,div,checkpoints))
                 disqualified.insert(q);
         }
+        if (!on_chain.count(q)) off_chain.push_back(q);
         standing.push_back(q);
         if (!disqualified.count(q) && (!best || Stronger(q,best))) best = q;
     }
@@ -110,6 +131,7 @@ PosProofResult PosForkView::Finality(const CBlockIndex& b, const CChain& active)
 bool PosForkView::Acknowledge(PosFinalityStores& stores, const std::string& id)
 {
     if (id.empty() || id != conflict_id || !stores.db.Write(ACK,id,true)) return false;
+    ++stores.ack_revision;
     acknowledged = id;
     return true;
 }
@@ -169,55 +191,105 @@ CBlockIndex* PosForkView::Select(CBlockIndex* checkpoint, const std::vector<CBlo
     return tip;
 }
 
-PosForkView PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches, const CBlockIndex* query)
+struct PosForkCache {
+    using Ref = std::pair<uint32_t,uint256>;
+    using Key = std::tuple<uint256,uint64_t,uint64_t,int>;
+    std::optional<Key> evaluated;
+    std::optional<std::pair<int,uint256>> bitcoin;
+    uint64_t generation{0};
+    std::map<Ref,PosAnchorPath> anchors;
+    PosForkView view{[this](const CBlockIndex& b) {
+        auto it = anchors.find({b.m_anchor_height,b.m_anchor_hash});
+        return it == anchors.end() ? PosAnchorPath{} : it->second;
+    }};
+};
+
+PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches, const CBlockIndex* query)
 {
     AssertLockHeld(cs_main);
     auto& stores = manager.FinalityStores();
-    const auto tip = MainchainValidatedTip();
+    auto& active = manager.ActiveChain();
+    if (!stores.fork_cache) stores.fork_cache = std::make_shared<PosForkCache>();
+    auto& cache = *stores.fork_cache;
+    uint64_t generation;
+    auto tip = MainchainValidatedTip(&generation);
+    if (!g_con_bitcoin_anchor || !g_validate_anchor) tip.reset();
+    if (cache.bitcoin != tip || cache.generation != generation) {
+        cache.anchors.clear();
+        cache.evaluated.reset();
+        cache.bitcoin = tip;
+        cache.generation = generation;
+    }
+    const PosForkCache::Key key{active.Tip() ? active.Tip()->GetBlockHash() : uint256{},
+                                stores.final.revision,stores.ack_revision,g_pos_finality_height};
+    auto& view = cache.view;
+    const bool reuse = cache.evaluated == key;
     std::vector<const CBlockIndex*> proofs;
-    stores.final.ForEach([&](const auto& proof) {
-        const auto* b = manager.m_blockman.LookupBlockIndex(proof.block);
-        if (b && b->nHeight == int(proof.height) && b->finality_epoch == proof.epoch &&
-            b->IsValid(BLOCK_VALID_TRANSACTIONS) && !IsEscapeBlock(b)) proofs.push_back(b);
-    });
-    // Freeze a single verdict per distinct anchor. A changing or unavailable
-    // daemon leaves the snapshot undecided, including cached ancestors.
-    using Ref = std::pair<uint32_t,uint256>;
-    std::map<Ref,PosAnchorPath> cache;
-    std::set<const CBlockIndex*> seen;
+    if (!reuse) {
+        cache.evaluated.reset();
+        stores.final.ForEach([&](const auto& proof) {
+            const auto* b = manager.m_blockman.LookupBlockIndex(proof.block);
+            if (b && b->nHeight == int(proof.height) && b->finality_epoch == proof.epoch &&
+                b->IsValid(BLOCK_VALID_TRANSACTIONS) && !IsEscapeBlock(b)) proofs.push_back(b);
+        });
+    }
+    using Ref = PosForkCache::Ref;
+    std::set<Ref,std::greater<Ref>> missing;
+    std::unordered_set<const CBlockIndex*> seen;
     auto collect = [&](const CBlockIndex* b) {
-        for (; b && PosFinalityActiveAt(b->nHeight) && seen.insert(b).second; b = b->pprev)
-            cache.try_emplace({b->m_anchor_height,b->m_anchor_hash});
+        while (tip && b && PosFinalityActiveAt(b->nHeight) && !(reuse && view.paths.count(b)) && seen.insert(b).second) {
+            const Ref ref{b->m_anchor_height,b->m_anchor_hash};
+            if (!cache.anchors.count(ref)) missing.insert(ref);
+            b = b->pprev;
+        }
     };
-    collect(manager.ActiveChain().Tip());
+    collect(active.Tip());
     collect(query);
     for (auto p : proofs) collect(p);
     for (auto p : branches) collect(p);
-    if (tip && g_con_bitcoin_anchor && g_validate_anchor) {
-        auto it = cache.begin();
-        const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds{2};
-        while (it != cache.end()) {
-            std::vector<Ref> refs;
-            while (it != cache.end() && refs.size() < 144) refs.push_back((it++)->first);
-            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
-            if (left <= 0) break;
-            const auto answers = CheckMainchainAnchorsStandingFresh(refs,left);
-            if (answers.size() != refs.size()) break;
-            for (size_t i = 0; i < refs.size(); ++i) {
-                const int64_t depth = int64_t{tip->first}+1-refs[i].first;
-                if (refs[i].second.IsNull() || (answers[i] == AnchorStanding::Standing && depth <= 0)) continue;
-                cache[refs[i]] = {answers[i],int(depth)};
-            }
+    const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds{2};
+    auto it = missing.begin();
+    size_t resolved = 0;
+    while (it != missing.end()) {
+        std::vector<Ref> refs;
+        while (it != missing.end() && refs.size() < 144) refs.push_back(*it++);
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        const auto answers = CheckMainchainAnchorsStandingFresh(refs,left);
+        if (answers.size() != refs.size()) break;
+        for (size_t i = 0; i < refs.size(); ++i) {
+            const int64_t depth = int64_t{tip->first}+1-refs[i].first;
+            if (answers[i] == AnchorStanding::Unknown || refs[i].second.IsNull() ||
+                (answers[i] == AnchorStanding::Standing && depth <= 0)) continue;
+            cache.anchors.emplace(refs[i],PosAnchorPath{answers[i],int(std::min<int64_t>(INT_MAX,depth))});
+            ++resolved;
         }
-        if (tip != MainchainValidatedTip()) cache.clear();
     }
-    PosForkView view([cache = std::move(cache)](const CBlockIndex& b) {
-        auto it = cache.find({b.m_anchor_height,b.m_anchor_hash});
-        return it == cache.end() ? PosAnchorPath{} : it->second;
-    });
-    view.Evaluate(std::move(proofs),GetConfiguredPosCheckpoints());
-    if (!stores.db.Read(ACK,view.acknowledged) && stores.db.Exists(ACK)) throw dbwrapper_error("damaged conflict acknowledgement");
+    uint64_t current;
+    const bool changed = tip && (MainchainValidatedTip(&current) != tip || current != generation);
+    if (changed) cache.anchors.clear();
+    if (!reuse || changed) {
+        view.Evaluate(std::move(proofs),GetConfiguredPosCheckpoints(),&active);
+        view.acknowledged.clear();
+        if (!stores.db.Read(ACK,view.acknowledged) && stores.db.Exists(ACK)) throw dbwrapper_error("damaged conflict acknowledgement");
+        if (active.Tip()) view.Path(*active.Tip());
+        cache.evaluated = key;
+    }
+    // Unknown is never a durable verdict. Retry missing dependencies on the next call.
+    if (changed || resolved != missing.size()) cache.evaluated.reset();
     return view;
+}
+
+void PosNoteActivation(PosFinalityStores& stores, const CChain& active, int64_t btc,
+                       std::chrono::steady_clock::time_point now)
+{
+    if (!active.Tip() || !PosFinalityActiveAt(active.Height())) return;
+    if (!stores.activation_seen) {
+        stores.activation_seen = true;
+        stores.started = now;
+        stores.startup_btc = btc;
+    }
+    if (stores.startup_btc < 0) stores.startup_btc = btc;
 }
 
 bool PosEscapeStall(PosFinalityStores& stores, const CChain& active, const PosForkView& view,
@@ -225,10 +297,10 @@ bool PosEscapeStall(PosFinalityStores& stores, const CChain& active, const PosFo
 {
     const auto* tip = active.Tip();
     if (!tip || !PosFinalityActiveAt(tip->nHeight)) return false;
+    PosNoteActivation(stores,active,btc,now);
     const CBlockIndex* proof = nullptr;
     for (auto p : view.standing) if (active.Contains(p) && (!proof || p->nHeight > proof->nHeight)) proof = p;
     if (IsEscapeBlock(tip) && !proof) return true;
-    if (stores.startup_btc < 0) stores.startup_btc = btc;
     auto start = stores.started;
     auto anchor = stores.startup_btc;
     if (proof) {
@@ -236,7 +308,7 @@ bool PosEscapeStall(PosFinalityStores& stores, const CChain& active, const PosFo
         if (!stores.observed.count(hash)) {
             int64_t timestamp;
             if (!stores.db.Read(std::make_pair(uint8_t{'t'},hash),timestamp)) timestamp = proof->GetBlockTime();
-            const auto age = timestamp > wall ? 600 : std::min<int64_t>(600,wall-std::max<int64_t>(0,timestamp));
+            const auto age = timestamp > wall ? 0 : std::min<int64_t>(600,wall-std::max<int64_t>(0,timestamp));
             stores.observed.clear();
             stores.observed.emplace(hash,now-std::chrono::seconds{age});
         }

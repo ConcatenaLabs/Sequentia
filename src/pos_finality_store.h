@@ -17,6 +17,7 @@ using PosCompetition = std::pair<uint32_t, uint256>;
 class PosFinalProofStore {
     CDBWrapper& db;
 public:
+    uint64_t revision{0};
     explicit PosFinalProofStore(CDBWrapper& d) : db(d) {}
     bool Put(const PosFinalProof& proof);
     void ForEach(const std::function<void(const PosFinalProof&)>& visit) const;
@@ -118,6 +119,9 @@ public:
 struct PosFinalityStores {
     CDBWrapper db;
     bool startup_synced{false};
+    std::shared_ptr<struct PosForkCache> fork_cache;
+    uint64_t ack_revision{0};
+    bool activation_seen{false};
     int64_t startup_btc{-1};
     std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
     std::map<uint256,std::chrono::steady_clock::time_point> observed;
