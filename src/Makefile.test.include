@@ -127,6 +127,7 @@ BITCOIN_TESTS =\
   test/pos_tests.cpp \
   test/pos_finality_wire_tests.cpp \
   test/pos_finality_consensus_tests.cpp \
+  test/pos_finality_engine_tests.cpp \
   test/pos_round_tests.cpp \
   test/pos_round_engine_tests.cpp \
   test/pos_round_nominate_tests.cpp \
