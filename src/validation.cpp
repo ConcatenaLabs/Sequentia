@@ -11593,7 +11593,8 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     // setBlockIndexCandidates); they must never change afterward.
     if (g_con_pos && PosFinalityActiveAt(pindex->nHeight) && !(pindex->nStatus & BLOCK_HAVE_DATA)) {
         // A staged header can have a different solution from the first stored body.
-        pindex->proof = block.proof;
+        if (pindex->trimmed()) pindex->untrim();
+        pindex->SetInitialProof(block.proof);
         pindex->nStatus |= BLOCK_POS_ARCHIVES;
     }
     SetPosForkChoiceKeys(m_chainman, pindex, block);

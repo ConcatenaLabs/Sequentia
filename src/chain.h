@@ -301,6 +301,11 @@ public:
     //! SEQUENTIA PoS (#282): replace the certificate (the proof solution,
     //! outside the block hash) with a fuller one for the same block. False
     //! when the proof is trimmed from memory.
+    void SetInitialProof(const CProof& initial) {
+        assert_untrimmed();
+        assert(!(nStatus & BLOCK_HAVE_DATA));
+        proof = initial;
+    }
     bool SetProofSolution(const CScript& solution) {
         if (m_trimmed || !proof) return false;
         proof->solution = solution;
