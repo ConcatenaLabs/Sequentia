@@ -1874,6 +1874,15 @@ networks fix `-posfinalitywait=15`, `-posrevotewait=15` and
 `-posexclusionheights=100`. A private network uses the same exclusion
 window on every node for both archival validation and live carry-over.
 
+At activation, selection requires a validated Bitcoin tip. Disabling
+anchor validation leaves the active tip in place. The node checks missing
+anchors from highest to lowest and reuses standing and replaced verdicts
+only on the same Bitcoin tip and cache generation. A side branch is
+checked in a private coin view in steps of at most 32 blocks, yielding
+between blocks after 100 milliseconds. Scratch verification does not
+create disk undo data. A standing proof supplies the minimum branch
+even when no eligible child exists.
+
 Above the boundary, `getposfinality` describes the active tip.
 `getblock` and `getblockheader` describe the requested block.
 `poscertified` stays false. Use `posstatus` for display. Value release

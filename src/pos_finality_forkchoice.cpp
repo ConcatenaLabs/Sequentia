@@ -151,26 +151,26 @@ CBlockIndex* PosForkView::Select(CBlockIndex* checkpoint, const std::vector<CBlo
     auto floor = best ? best : checkpoint;
     std::set<const CBlockIndex*> selected;
     std::vector<CBlockIndex*> eligible;
-    CBlockIndex* tip = nullptr;
-    if (!best) tip = checkpoint;
+    CBlockIndex* tip = const_cast<CBlockIndex*>(floor);
+    std::unordered_map<const CBlockIndex*,bool> allowed{{floor,true}};
     for (auto b : candidates) {
         if (!Descends(b,floor) || !ChainAnchorsStand(*b)) continue;
-        bool valid = true;
-        for (auto p = b; p != floor; p = p->pprev) {
-            if (IsEscapeBlock(p)) continue;
-            const auto d = decide(*p->pprev);
-            if (d.Unresolved() || !d.Certified(p->GetBlockHash()) || d.Winner() != p->GetBlockHash()) {
-                valid = false;
-                break;
+        std::vector<CBlockIndex*> suffix;
+        auto p = b;
+        for (; !allowed.count(p); p = p->pprev) suffix.push_back(p);
+        bool valid = allowed.at(p);
+        for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
+            auto child = *it;
+            if (valid && !IsEscapeBlock(child)) {
+                const auto d = decide(*child->pprev);
+                valid = !d.Unresolved() && d.Certified(child->GetBlockHash()) && d.Winner() == child->GetBlockHash();
+                if (valid) {
+                    for (auto e = child->pprev; e != floor && IsEscapeBlock(e); e = e->pprev) selected.insert(e);
+                }
             }
+            allowed.emplace(child,valid);
         }
-        if (!valid) continue;
-        eligible.push_back(b);
-        for (auto p = b; p != floor; p = p->pprev) {
-            if (!IsEscapeBlock(p)) {
-                for (auto e = p->pprev; e != floor && IsEscapeBlock(e); e = e->pprev) selected.insert(e);
-            }
-        }
+        if (valid) eligible.push_back(b);
     }
     for (auto b : eligible) {
         if (!tip || b->finality_epoch > tip->finality_epoch) {
@@ -182,8 +182,14 @@ CBlockIndex* PosForkView::Select(CBlockIndex* checkpoint, const std::vector<CBlo
             const int div = LastCommonAncestor(b,tip)->nHeight+1;
             auto x = b->GetAncestor(div), y = tip->GetAncestor(div);
             if (IsEscapeBlock(x) && IsEscapeBlock(y)) {
-                if (selected.count(x) != selected.count(y) ? selected.count(x) : x->GetBlockHash() < y->GetBlockHash()) tip = b;
-                continue;
+                if (selected.count(x) != selected.count(y)) {
+                    if (selected.count(x)) tip = b;
+                    continue;
+                }
+                if (!selected.count(x) && b->nHeight == tip->nHeight) {
+                    if (x->GetBlockHash() < y->GetBlockHash()) tip = b;
+                    continue;
+                }
             }
         }
         if (Stronger(b,tip)) tip = b;

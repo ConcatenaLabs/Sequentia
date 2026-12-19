@@ -30,6 +30,7 @@
 #include <util/translation.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1190,7 +1191,18 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     void DiscardBlockData(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void DiscardBlocksData(const std::vector<CBlockIndex*>& blocks) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     friend class PosRivalVerifier;
-    bool CheckFinalityBranch(CBlockIndex* tip) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    friend struct PosFinalityTestAccess;
+    struct FinalityWalk;
+    struct FinalityBudget {
+        int remaining{32};
+        std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::now()+std::chrono::milliseconds{100}};
+        bool Available() const { return remaining > 0 && std::chrono::steady_clock::now() < deadline; }
+    };
+    std::shared_ptr<FinalityWalk> m_finality_walk;
+    std::set<const CBlockIndex*> m_verified_branches;
+    const CBlockIndex* m_pruned_floor{nullptr};
+    void ResetFinalityBranches() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FinalityCandidate() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 

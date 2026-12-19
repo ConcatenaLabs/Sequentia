@@ -1071,10 +1071,14 @@ static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, con
     const auto btc = MainchainValidatedTip();
     const bool stalled = PosEscapeStall(stores,active,view,btc ? btc->first : -1,GetTimeSeconds(),std::chrono::steady_clock::now());
     bool certified = false;
-    if (block->pprev && !IsEscapeBlock(block) && PosRoundCommitteeOf(block->pprev->GetBlockHash())) {
-        PosFinalityEngine engine(stores,Params().GetConsensus().hashGenesisBlock,
-            [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return manager.m_blockman.LookupBlockIndex(hash); },active);
-        certified = engine.Decision(engine.Scope(*block->pprev)).Certified(block->GetBlockHash());
+    if (block->pprev && !IsEscapeBlock(block) && !view.Unresolved(*block) && !view.IsBlockPosFinal(*block,active)) {
+        try {
+            PosFinalityEngine engine(stores,Params().GetConsensus().hashGenesisBlock,
+                [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return manager.m_blockman.LookupBlockIndex(hash); },active);
+            certified = engine.Decision(engine.Scope(*block->pprev)).Certified(block->GetBlockHash());
+        } catch (const dbwrapper_error& e) {
+            LogPrintf("PoS: certification unavailable: %s\n",e.what());
+        }
     }
     if (summary) {
         const CBlockIndex* last = nullptr;
