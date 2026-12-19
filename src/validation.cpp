@@ -11430,14 +11430,8 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
         }
 
         if (g_con_pos && !have_body && PosFinalityActiveAt(pindexPrev->nHeight + 1)) {
-            const auto committee = PosRoundCommitteeOf(block.hashPrevBlock);
-            const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
-            if (!committee || !cert || !pindexPrev->IsValid(BLOCK_VALID_SCRIPTS) ||
-                !PosVerifyFinalCertificate(block, pindexPrev, *cert, *committee,
-                                           chainparams.GetConsensus().hashGenesisBlock,
-                                           g_con_bitcoin_anchor && PosEscapingStallAllowed(pindexPrev->m_anchor_height, block.m_anchor_height))) {
-                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-header-needs-body");
-            }
+            if (!PosCheckFinalHeader(block, *pindexPrev, PosRoundCommitteeOf(block.hashPrevBlock),
+                                     chainparams.GetConsensus().hashGenesisBlock, state)) return false;
         }
 
         /* Determine if this block descends from any block which has been found

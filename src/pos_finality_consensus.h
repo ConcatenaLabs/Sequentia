@@ -3,9 +3,38 @@
 #define BITCOIN_POS_FINALITY_CONSENSUS_H
 
 #include <pos_finality_types.h>
+#include <deque>
+
+/** Count the CompactSize prefix and the empty transaction vector of each header. */
+class PosHeaderBudget {
+    size_t count{0}, bytes{0};
+    bool activated{false};
+public:
+    bool Append(bool active, size_t size)
+    {
+        activated |= active;
+        if (activated && (count >= 144 || bytes + size + 1 > 100 * 1024)) return false;
+        ++count;
+        bytes += size;
+        return true;
+    }
+};
+
+/** Serialized by the message processor. Never evict a live failure window. */
+class PosHeaderFailures {
+    using Window = std::deque<int64_t>;
+    std::map<std::string, Window> windows;
+public:
+    bool Allow(const std::string& address, const std::string& subnet, int64_t now);
+    void Failed(const std::string& address, const std::string& subnet, int64_t now);
+};
+
+class BlockValidationState;
+bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
+                         const std::optional<PosRoundCommitteeRecord>& committee, const uint256& genesis,
+                         BlockValidationState& state);
 
 class CBlockUndo;
-class BlockValidationState;
 struct PosArchives {
     bool escape{false};
     std::optional<PosFinalProof> proof;

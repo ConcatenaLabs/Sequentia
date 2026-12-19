@@ -486,6 +486,56 @@ BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
     BOOST_CHECK_EQUAL(journal.Finals(e.staker).size(),2U);
     BOOST_CHECK_EQUAL(calls,0);
 }
+BOOST_AUTO_TEST_CASE(header_walk_and_failure_windows)
+{
+    for (const int activation_height : {1, 145, 201, 512}) {
+        for (const size_t size : {400U, 1500U}) {
+            int next = 1;
+            while (next <= 1100) {
+                PosHeaderBudget outbound, inbound;
+                const int first = next;
+                while (next <= 1100 && next-first < 512 && outbound.Append(next >= activation_height,size)) {
+                    BOOST_REQUIRE(inbound.Append(next >= activation_height,size));
+                    ++next;
+                }
+                BOOST_REQUIRE_GT(next,first);
+                if (next > activation_height) {
+                    BOOST_CHECK_LE(next-first,144);
+                    BOOST_CHECK_LE((next-first)*size+1,100U*1024);
+                }
+            }
+        }
+    }
+    PosHeaderBudget receive;
+    for (unsigned i = 0; i < 512; ++i) BOOST_CHECK_EQUAL(receive.Append(true,400),i < 144);
+    PosHeaderFailures failures;
+    for (int i = 0; i < 10; ++i) {
+        BOOST_REQUIRE(failures.Allow("a","group",i));
+        failures.Failed("a","group",i);
+    }
+    BOOST_CHECK(!failures.Allow("a","other",9999));
+    BOOST_CHECK(!failures.Allow("b","group",9999));
+    BOOST_CHECK(failures.Allow("b","other",9999));
+    BOOST_CHECK(failures.Allow("a","group",10000));
+    auto cert = Ordinary(hashes[0],block.GetHash());
+    block.proof.solution = EncodePosRoundCertSolution(cert);
+    PosRoundCommitteeRecord c;
+    BOOST_REQUIRE_EQUAL(Verify(&c),1);
+    BlockValidationState missing, valid, invalid, no_committee;
+    BOOST_CHECK(!PosCheckFinalHeader(block,index[0],c,genesis,missing));
+    BOOST_CHECK_EQUAL(missing.GetRejectReason(),"pos-header-needs-body");
+    index[0].RaiseValidity(BLOCK_VALID_SCRIPTS);
+    BOOST_CHECK(!PosCheckFinalHeader(block,index[0],{},genesis,no_committee));
+    BOOST_CHECK_EQUAL(no_committee.GetRejectReason(),"pos-header-needs-body");
+    BOOST_CHECK(PosCheckFinalHeader(block,index[0],c,genesis,valid));
+    cert.agg_sig[0] ^= 1;
+    cert.leader_sig = Sign(PosQuorumCertHdrDigest(genesis,1,hashes[0],0,block.GetHash(),cert.bitfield,cert.agg_sig));
+    block.proof.solution = EncodePosRoundCertSolution(cert);
+    BOOST_CHECK(!PosCheckFinalHeader(block,index[0],c,genesis,invalid));
+    BOOST_CHECK(invalid.GetResult() == BlockValidationResult::BLOCK_MUTATED);
+    BOOST_CHECK_EQUAL(invalid.GetRejectReason(),"bad-pos-finality-cert");
+}
+
 BOOST_AUTO_TEST_CASE(template_and_rival_archive_context)
 {
     CBlockUndo undo;

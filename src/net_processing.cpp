@@ -19,6 +19,7 @@
 #include <netbase.h>
 #include <netmessagemaker.h>
 #include <pos_cert_service.h>
+#include <pos_finality_consensus.h>
 #include <pos_producer.h>
 #include <pos_round_engine.h>
 #include <pos_signing_record.h>
@@ -182,8 +183,9 @@ static constexpr size_t MAX_ADDR_PROCESSING_TOKEN_BUCKET{MAX_ADDR_TO_SEND};
 namespace {
 /** Blocks that are in flight, and that are in the queue to be downloaded. */
 struct QueuedBlock {
-    /** BlockIndex. We must have this since we only request blocks when we've already validated the header. */
-    const CBlockIndex* pindex;
+    // Staged PoS bodies do not have a block index until verification.
+    uint256 hash;
+    int height;
     /** Optional, used for CMPCTBLOCK downloads */
     std::unique_ptr<PartiallyDownloadedBlock> partialBlock;
 };
@@ -420,9 +422,10 @@ private:
 
     void ProcessOrphanTx(std::set<uint256>& orphan_work_set) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_cs_orphans);
     /** Process a single headers message from a peer. */
+    PosHeaderFailures m_pos_header_failures;
     void ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                                const std::vector<CBlockHeader>& headers,
-                               bool via_compact_block);
+                               bool via_compact_block, bool truncated = false);
 
     void SendBlockTransactions(CNode& pfrom, const CBlock& block, const BlockTransactionsRequest& req);
 
@@ -596,6 +599,7 @@ private:
      * Returns false, still setting pit, if the block was already in flight from the same peer
      * pit will only be valid as long as the same cs_main lock is being held
      */
+    bool BlockRequested(NodeId nodeid, const uint256& hash, int height, std::list<QueuedBlock>::iterator** pit = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     bool TipMayBeStale() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -753,6 +757,9 @@ struct CNodeState {
     const CBlockIndex* pindexBestHeaderSent{nullptr};
     //! Length of current-streak of unconnecting headers announcements
     int nUnconnectingHeaders{0};
+    // One deferred walk per peer. Never retain an unverified header.
+    uint256 pos_body;
+    const CBlockIndex* pos_parent{nullptr};
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted{false};
     //! When to potentially disconnect peer for stalling headers download
@@ -972,8 +979,11 @@ void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<Node
 
 bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit)
 {
-    const uint256& hash{block.GetBlockHash()};
+    return BlockRequested(nodeid, block.GetBlockHash(), block.nHeight, pit);
+}
 
+bool PeerManagerImpl::BlockRequested(NodeId nodeid, const uint256& hash, int height, std::list<QueuedBlock>::iterator** pit)
+{
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
 
@@ -993,7 +1003,7 @@ bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, st
     RemoveBlockRequest(hash, nodeid);
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {&block, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr)});
+            {hash, height, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr)});
     if (state->vBlocksInFlight.size() == 1) {
         // We're starting a block download (batch) from this peer.
         state->m_downloading_since = GetTime<std::chrono::microseconds>();
@@ -1373,7 +1383,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         nSyncStarted--;
 
     for (const QueuedBlock& entry : state->vBlocksInFlight) {
-        auto range = mapBlocksInFlight.equal_range(entry.pindex->GetBlockHash());
+        auto range = mapBlocksInFlight.equal_range(entry.hash);
         while (range.first != range.second) {
             auto [node_id, list_it] = range.first->second;
             if (node_id != nodeid) {
@@ -1455,8 +1465,7 @@ bool PeerManagerImpl::GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) c
         stats.nSyncHeight = state->pindexBestKnownBlock ? state->pindexBestKnownBlock->nHeight : -1;
         stats.nCommonHeight = state->pindexLastCommonBlock ? state->pindexLastCommonBlock->nHeight : -1;
         for (const QueuedBlock& queue : state->vBlocksInFlight) {
-            if (queue.pindex)
-                stats.vHeightInFlight.push_back(queue.pindex->nHeight);
+            stats.vHeightInFlight.push_back(queue.height);
         }
     }
 
@@ -2461,7 +2470,7 @@ void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, const CBlock& block, c
 
 void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                                             const std::vector<CBlockHeader>& headers,
-                                            bool via_compact_block)
+                                            bool via_compact_block, bool truncated)
 {
     const CNetMsgMaker msgMaker(pfrom.GetCommonVersion());
     size_t nCount = headers.size();
@@ -2551,16 +2560,29 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         }
     }
 
+    const bool activated = g_con_pos && PosFinalityActiveAt(headers.back().block_height);
+    const auto address = pfrom.addr.ToStringIP();
+    const auto subnet = HexStr(pfrom.addr.GetGroup({}));
+    auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    if (activated && !m_pos_header_failures.Allow(address, subnet, now())) return;
     BlockValidationState state;
     bool all_duplicate = false;
     if (!m_chainman.ProcessNewBlockHeaders(headers, state, m_chainparams, &pindexLast, &all_duplicate)) {
+        if (state.GetRejectReason() == "bad-pos-finality-cert") m_pos_header_failures.Failed(address, subnet, now());
         if (state.GetRejectReason() == "pos-header-needs-body") {
             LOCK(cs_main);
+            auto& node = *State(pfrom.GetId());
+            node.nUnconnectingHeaders = 0;
+            if (pindexLast) UpdateBlockAvailability(pfrom.GetId(), pindexLast->GetBlockHash());
             for (const auto& header : headers) {
-                if (m_chainman.m_blockman.LookupBlockIndex(header.GetHash())) continue;
-                if (!m_chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock)) break;
-                const std::vector<CInv> request{CInv(MSG_WITNESS_BLOCK, header.GetHash())};
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, request));
+                if (pindexLast && header.hashPrevBlock != pindexLast->GetBlockHash()) continue;
+                const auto* parent = m_chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock);
+                if (!parent) break;
+                node.pos_parent = parent;
+                node.pos_body = header.GetHash();
+                UpdateBlockAvailability(pfrom.GetId(), parent->GetBlockHash());
+                // SendMessages fills the tracked download queue as slots open.
                 break;
             }
             return;
@@ -2595,8 +2617,11 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         //   headers at this point. Our logic is slightly more complex, to work around an apparent
         //   bug in the Bitcoin Core state machine, where we can end up downloading headers from
         ///  lots of peers at the same time by accident.
-        if (nCount == MAX_HEADERS_RESULTS) {
-            if (all_duplicate && !nodestate->fSyncStarted) {
+        // A byte-limited response can be short, including a legacy prefix
+        // ending immediately before activation. Probe once more until empty.
+        const bool pos_more = truncated || (g_con_pos && PosFinalityActiveAt(int64_t{pindexLast->nHeight} + 1));
+        if (nCount == MAX_HEADERS_RESULTS || pos_more) {
+            if (all_duplicate && !nodestate->fSyncStarted && !pos_more) {
                 // In this case two things are true:
                 // 1) This node's most recent batch of headers only included ones we already had.
                 // 2) We don't have this node marked as a peer to header-sync from.
@@ -2671,7 +2696,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         }
         // If we're in IBD, we want outbound peers that will serve us a useful
         // chain. Disconnect peers that are on chains with insufficient work.
-        if (m_chainman.ActiveChainstate().IsInitialBlockDownload() && nCount != MAX_HEADERS_RESULTS) {
+        if (m_chainman.ActiveChainstate().IsInitialBlockDownload() && nCount != MAX_HEADERS_RESULTS && !pos_more) {
             // When nCount < MAX_HEADERS_RESULTS, we know we have no more
             // headers to fetch from this peer.
             if (nodestate->pindexBestKnownBlock && nodestate->pindexBestKnownBlock->nChainWork < nMinimumChainWork) {
@@ -3825,6 +3850,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         // we must use CBlocks, as CBlockHeaders won't include the 0x00 nTx count at the end
         std::vector<CBlock> vHeaders;
+        PosHeaderBudget budget;
+        const CBlockIndex* last_sent = nullptr;
         int nLimit = MAX_HEADERS_RESULTS;
         LogPrint(BCLog::NET, "getheaders %d to %s from peer=%d\n", (pindex ? pindex->nHeight : -1), hashStop.IsNull() ? "end" : hashStop.ToString(), pfrom.GetId());
         for (; pindex; pindex = m_chainman.ActiveChain().Next(pindex))
@@ -3837,6 +3864,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             } else {
                 vHeaders.push_back(pindex->GetBlockHeader());
             }
+            if (!budget.Append(g_con_pos && PosFinalityActiveAt(pindex->nHeight),
+                               GetSerializeSize(vHeaders.back(), pfrom.GetCommonVersion()))) {
+                vHeaders.pop_back();
+                break;
+            }
+            last_sent = pindex;
             if (--nLimit <= 0 || pindex->GetBlockHash() == hashStop)
                 break;
         }
@@ -3853,7 +3886,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         // without the new block. By resetting the BestHeaderSent, we ensure we
         // will re-announce the new block via headers (or compact blocks again)
         // in the SendMessages logic.
-        nodestate->pindexBestHeaderSent = pindex ? pindex : m_chainman.ActiveChain().Tip();
+        nodestate->pindexBestHeaderSent = last_sent ? last_sent : m_chainman.ActiveChain().Tip();
         m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::HEADERS, vHeaders));
         return;
     }
@@ -4150,6 +4183,9 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         const CBlockIndex *pindex = nullptr;
         BlockValidationState state;
+        if (g_con_pos && PosFinalityActiveAt(cmpctblock.header.block_height)) {
+            return ProcessHeadersMessage(pfrom, *peer, {cmpctblock.header}, /*via_compact_block=*/true);
+        }
         if (!m_chainman.ProcessNewBlockHeaders({cmpctblock.header}, state, m_chainparams, &pindex)) {
             if (state.IsInvalid()) {
                 MaybePunishNodeForBlock(pfrom.GetId(), state, /*via_compact_block*/ true, "invalid header via cmpctblock");
@@ -4509,20 +4545,22 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
         // Stage one walk at a time. Unverified suffixes are refetched once
         // their parent contexts are available, never retained across messages.
-        size_t staged = 0;
+        PosHeaderBudget budget;
+        bool activated = false;
         for (unsigned int n = 0; n < nCount; n++) {
             const auto before = vRecv.size();
-            auto& header = headers.emplace_back();
+            CBlockHeader header;
             vRecv >> header;
             const auto tx_count = ReadCompactSize(vRecv);
-            if (g_con_pos && PosFinalityActiveAt(header.block_height)) {
-                staged += before - vRecv.size();
-                if (staged > 100 * 1024 || nCount > 144 || tx_count != 0) return;
-            }
+            activated |= g_con_pos && PosFinalityActiveAt(header.block_height);
+            if (activated && tx_count != 0) return;
+            if (!budget.Append(activated, before - vRecv.size())) break;
+            headers.push_back(std::move(header));
         }
-        if (staged && !vRecv.empty()) return;
+        const bool truncated = headers.size() < nCount;
+        if (activated && !truncated && !vRecv.empty()) return;
 
-        return ProcessHeadersMessage(pfrom, *peer, headers, /*via_compact_block=*/false);
+        return ProcessHeadersMessage(pfrom, *peer, headers, /*via_compact_block=*/false, truncated);
     }
 
     if (msg_type == NetMsgType::BLOCK)
@@ -6015,7 +6053,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
             QueuedBlock &queuedBlock = state.vBlocksInFlight.front();
             int nOtherPeersWithValidatedDownloads = m_peers_downloading_from - 1;
             if (current_time > state.m_downloading_since + std::chrono::seconds{consensusParams.nPowTargetSpacing} * (BLOCK_DOWNLOAD_TIMEOUT_BASE + BLOCK_DOWNLOAD_TIMEOUT_PER_PEER * nOtherPeersWithValidatedDownloads)) {
-                LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.pindex->GetBlockHash().ToString(), pto->GetId());
+                LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->GetId());
                 pto->fDisconnect = true;
                 return true;
             }
@@ -6120,6 +6158,23 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         // Message: getdata (blocks)
         //
         std::vector<CInv> vGetData;
+        if (state.pos_parent) {
+            const auto* child = m_chainman.m_blockman.LookupBlockIndex(state.pos_body);
+            if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK))) {
+                state.pos_parent = nullptr;
+            } else if (child && child->IsValid(BLOCK_VALID_SCRIPTS)) {
+                UpdateBlockAvailability(pto->GetId(), state.pos_body);
+                m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS,
+                    m_chainman.ActiveChain().GetLocator(child), uint256()));
+                state.pos_parent = nullptr;
+            } else if (state.pos_parent->IsValid(BLOCK_VALID_SCRIPTS) &&
+                       (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
+                       state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                       !IsBlockRequested(state.pos_body) &&
+                       BlockRequested(pto->GetId(), state.pos_body, state.pos_parent->nHeight + 1)) {
+                vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), state.pos_body);
+            }
+        }
         if (!pto->fClient && ((fFetch && !pto->m_limited_node) || !m_chainman.ActiveChainstate().IsInitialBlockDownload()) && state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;

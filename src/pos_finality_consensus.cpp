@@ -1,6 +1,7 @@
 // Distributed under the MIT software license, see COPYING.
 #include <pos_finality_consensus.h>
 
+#include <anchor.h>
 #include <chain.h>
 #include <consensus/validation.h>
 #include <pos_round_nominate.h>
@@ -8,6 +9,56 @@
 #include <vrf.h>
 
 #include <cstring>
+
+bool PosHeaderFailures::Allow(const std::string& address, const std::string& subnet, int64_t now)
+{
+    auto expired = [&](Window& w) {
+        while (!w.empty() && w.front() <= now - 10000) w.pop_front();
+        return w.empty();
+    };
+    if (windows.size() >= 4095) {
+        for (auto it = windows.begin(); it != windows.end();) {
+            if (expired(it->second)) it = windows.erase(it);
+            else ++it;
+        }
+    }
+    size_t needed = 0;
+    for (const auto& key : {"ip/" + address, "net/" + subnet}) {
+        auto it = windows.find(key);
+        if (it == windows.end()) ++needed;
+        else if (!expired(it->second) && it->second.size() >= 10) return false;
+    }
+    return windows.size() + needed <= 4096;
+}
+
+void PosHeaderFailures::Failed(const std::string& address, const std::string& subnet, int64_t now)
+{
+    if (!Allow(address, subnet, now)) return;
+    windows["ip/" + address].push_back(now);
+    windows["net/" + subnet].push_back(now);
+}
+
+bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
+                         const std::optional<PosRoundCommitteeRecord>& committee, const uint256& genesis,
+                         BlockValidationState& state)
+{
+    if (!parent.IsValid(BLOCK_VALID_SCRIPTS) || !committee)
+        return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-header-needs-body");
+    const auto cert = ParsePosRoundCertSolution(header.proof.solution, true);
+    const bool valve = g_con_bitcoin_anchor && PosEscapingStallAllowed(parent.m_anchor_height, header.m_anchor_height);
+    if (!cert || !PosVerifyFinalCertificate(header, &parent, *cert, *committee, genesis, valve))
+        return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-finality-cert");
+    if (cert->form == PosRoundCertForm::ESCAPE) {
+        switch (CheckEscapingStallMtpGap(parent.m_anchor_hash, header.m_anchor_hash, parent.nHeight + 1)) {
+        case EscapeStallTimeVerdict::ALLOWED: break;
+        case EscapeStallTimeVerdict::UNKNOWN:
+            return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-escape-stall-unverifiable");
+        case EscapeStallTimeVerdict::TOO_SOON:
+            return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-escape-stall-too-soon");
+        }
+    }
+    return true;
+}
 
 bool IsEscapeBlock(const CBlockIndex* p)
 {
