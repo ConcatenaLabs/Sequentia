@@ -2450,14 +2450,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         }
         const StakeRegistry& reg = StakeRegistry::GetInstance();
         const int activation = chainparams.GetConsensus().pos_finality_height;
-        if (!PosFinalityPreflight(activation, reg, stake_chainstate.m_chain.Height())) {
-            return InitError(_("Cannot enable PoS finality because the loaded stake registry has duplicate BLS owners"));
-        }
         if (activation && !PosRestoreFinality(chainman)) {
             return InitError(_("Cannot restore the local finality signing records"));
-        }
-        if (activation && !reg.UniqueBlsOwners()) {
-            LogPrintf("Warning: clear duplicate BLS owners before PoS finality activation at height %d\n", activation);
         }
         LogPrintf("PoS: stake registry loaded: %u staker(s), total weight %llu\n",
                   (unsigned)reg.Size(), (unsigned long long)PosTotalWeight(reg));

@@ -534,7 +534,7 @@ void PosCertificateService::SeedStartupTip()
             anchor_hash = tip->m_anchor_hash;
             child_seed = PosSeedForChild(tip);
             rules_id = PosComputeCertRulesId(chainparams->GetConsensus());
-            StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw);
+            StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw, PosFinalityActiveAt(tip_height + 1));
         }
 
         auto snap = PosElectionSnapshot::Build(
@@ -557,7 +557,7 @@ void PosCertificateService::SeedStartupTip()
             const uint256 auth_child_seed = tip_still_matches ? uint256() : PosSeedForChild(cur_tip);
             RawElectionInputs fallback_raw;
             if (!tip_still_matches) {
-                StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(fallback_raw);
+                StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(fallback_raw, PosFinalityActiveAt(auth_tip_height + 1));
             }
 
             LOCK(m_mutex);
@@ -3635,7 +3635,7 @@ std::shared_ptr<const PosElectionSnapshot> PosCertificateService::MaybeCaptureDe
                 tip_height = tip->nHeight;
                 anchor_hash = tip->m_anchor_hash;
                 child_seed = PosSeedForChild(tip);
-                StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw);
+                StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw, PosFinalityActiveAt(tip_height + 1));
                 captured = true;
             }
         }
@@ -3751,7 +3751,7 @@ std::shared_ptr<const PosElectionSnapshot> PosCertificateService::MaybeRecoverAc
     }
 
     RawElectionInputs raw;
-    scratch_stake.CaptureRawElectionInputs(raw);
+    scratch_stake.CaptureRawElectionInputs(raw, PosFinalityActiveAt(target_height + 1));
     auto snap = PosElectionSnapshot::Build(
         target_hash, target_height, target_anchor_hash, target_child_seed, rules_id, std::move(raw));
     {

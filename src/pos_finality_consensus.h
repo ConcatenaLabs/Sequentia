@@ -62,11 +62,6 @@ struct PosArchives {
     std::vector<PosEvidenceRecord> records;
 };
 
-inline bool PosFinalityPreflight(int activation, const StakeRegistry& registry, int tip = INT_MAX)
-{
-    return activation <= 0 || int64_t{tip} + 1 < activation || registry.UniqueBlsOwners();
-}
-
 bool IsEscapeBlock(const CBlockIndex* p);
 const CBlockIndex* PosAnchorParent(const CBlockIndex* p);
 inline const CBlockIndex* PosScopeParent(const CBlockIndex* p) { return PosAnchorParent(p); }

@@ -123,7 +123,42 @@ uint256 StakeRegistry::ConfigFingerprint() const
     return hw.GetHash();
 }
 
-void StakeRegistry::CaptureRawElectionInputs(RawElectionInputs& out) const
+const StakeRegistry::BlsClaims& StakeRegistry::BlsOwnersLocked() const
+{
+    if (!m_bls_owners) {
+        BlsClaims owners;
+        // The maps visit stakers in public key order, so equal heights keep
+        // the smallest identity. Rotated but unspent outputs still reserve keys.
+        for (const auto& [pk, key] : m_bls) owners.try_emplace(key, -1, pk);
+        for (const auto& [pk, history] : m_bls_utxo) {
+            for (const auto& [height, entry] : history) {
+                if (!entry.second) continue;
+                auto it = owners.try_emplace(entry.first, height, pk).first;
+                if (height < it->second.first) it->second = {height, pk};
+            }
+        }
+        m_bls_owners = std::move(owners);
+    }
+    return *m_bls_owners;
+}
+
+const StakeRegistry::BlsKey* StakeRegistry::BlsLocked(const CPubKey& pk, bool canonical) const
+{
+    const BlsKey* key = nullptr;
+    if (auto cfg = m_bls.find(pk); cfg != m_bls.end()) {
+        key = &cfg->second;
+    } else if (auto it = m_bls_utxo.find(pk); it != m_bls_utxo.end()) {
+        for (auto h = it->second.rbegin(); h != it->second.rend(); ++h) {
+            if (!h->second.second) continue;
+            key = &h->second.first;
+            break;
+        }
+    }
+    if (!key || key->empty()) return nullptr;
+    return !canonical || BlsOwnersLocked().at(*key).second == pk ? key : nullptr;
+}
+
+void StakeRegistry::CaptureRawElectionInputs(RawElectionInputs& out, bool canonical) const
 {
     LOCK(m_mutex);
     out.election_version = m_election_version;
@@ -132,15 +167,7 @@ void StakeRegistry::CaptureRawElectionInputs(RawElectionInputs& out) const
     out.bls_keys.clear();
     for (const auto& [pk, w] : out.weights) {
         (void)w;
-        const auto it = m_bls.find(pk);
-        if (it != m_bls.end()) {
-            out.bls_keys.emplace(pk, it->second);
-            continue;
-        }
-        const auto it2 = m_bls_utxo.find(pk);
-        if (it2 != m_bls_utxo.end() && !it2->second.empty()) {
-            out.bls_keys.emplace(pk, it2->second.rbegin()->second.first);
-        }
+        if (const auto* key = BlsLocked(pk, canonical)) out.bls_keys.emplace(pk, *key);
     }
     out.has_local_overrides = !m_config.empty() || !m_bls.empty();
 }
@@ -222,7 +249,7 @@ int PosQuorum(size_t committee_size)
     return (int)(committee_size / 2) + 1;
 }
 
-std::vector<CPubKey> PosPublicCommittee(const StakeRegistry& registry, const uint256& seed)
+std::vector<CPubKey> PosPublicCommittee(const StakeRegistry& registry, const uint256& seed, bool canonical)
 {
     // The public committee is the schedule prefix, but under the bitfield
     // certificate a member must have a registered BLS key (validators name
@@ -233,7 +260,7 @@ std::vector<CPubKey> PosPublicCommittee(const StakeRegistry& registry, const uin
     std::vector<CPubKey> committee;
     const size_t cap = (size_t)std::max(g_pos_committee_size, 0);
     for (const CPubKey& s : schedule) {
-        if (!registry.HasBls(s)) continue;
+        if (!registry.HasBls(s, canonical)) continue;
         committee.push_back(s);
         if (committee.size() >= cap) break;
     }
@@ -256,11 +283,12 @@ struct CommitteeCacheKey {
     uint64_t version;
     uint256 seed;
     bool seats_active;
+    bool canonical;
     int committee_size;
     uint64_t min_stake;
     bool operator==(const CommitteeCacheKey& o) const
     {
-        return version == o.version && seed == o.seed && seats_active == o.seats_active &&
+        return version == o.version && seed == o.seed && seats_active == o.seats_active && canonical == o.canonical &&
                committee_size == o.committee_size && min_stake == o.min_stake;
     }
 };
@@ -271,6 +299,7 @@ std::vector<std::pair<CommitteeCacheKey, PosCommitteeSeats>> g_committee_cache G
 constexpr size_t COMMITTEE_CACHE_ENTRIES = 8;
 struct SizeCacheKey {
     uint64_t version;
+    bool canonical;
     int committee_size;
     uint64_t min_stake;
 };
@@ -282,7 +311,7 @@ PosCommitteeSeats PosPublicCommitteeSeats(const StakeRegistry& registry, const u
     // The version is read before computing and again after: a result is kept
     // only when the registry did not change in between, so it never stands for
     // a mix of two states.
-    const CommitteeCacheKey key{registry.ElectionVersion(), seed, PosSeatsActiveAt(height),
+    const CommitteeCacheKey key{registry.ElectionVersion(), seed, PosSeatsActiveAt(height), PosFinalityActiveAt(height),
                                 g_pos_committee_size, g_pos_min_stake};
     {
         LOCK(g_committee_cache_mutex);
@@ -402,7 +431,7 @@ PosCommitteeSeats PosPublicCommitteeSeatsUncached(const StakeRegistry& registry,
 {
     PosCommitteeSeats out;
     if (!PosSeatsActiveAt(height)) {
-        out.members = PosPublicCommittee(registry, seed);
+        out.members = PosPublicCommittee(registry, seed, PosFinalityActiveAt(height));
         out.seats.assign(out.members.size(), 1);
         out.total = (int)out.members.size();
         return out;
@@ -412,7 +441,7 @@ PosCommitteeSeats PosPublicCommitteeSeatsUncached(const StakeRegistry& registry,
     std::vector<std::pair<uint256, std::pair<CPubKey, uint64_t>>> pool;
     uint64_t W = 0;
     for (const auto& [pk, w] : registry.Weights()) {
-        if (!PosIsEligibleStake(w) || !registry.HasBls(pk)) continue;
+        if (!PosIsEligibleStake(w) || !registry.HasBls(pk, PosFinalityActiveAt(height))) continue;
         CHashWriter ss(SER_GETHASH, 0);
         ss << std::string("SEQSEAT") << seed << pk;
         pool.push_back({ss.GetHash(), {pk, w}});
@@ -474,13 +503,12 @@ int PosPublicSeatTotal(const StakeRegistry& registry, int height)
 {
     // min(cap, eligible registered stakers) either way; from the hardening
     // height they are seats apportioned by stake rather than one per member.
-    (void)height;
-    return PosPublicCommitteeSize(registry);
+    return PosPublicCommitteeSize(registry, PosFinalityActiveAt(height));
 }
 
 std::vector<CPubKey> PosPublicCommitteeAt(const StakeRegistry& registry, const uint256& seed, int height)
 {
-    if (!PosSeatsActiveAt(height)) return PosPublicCommittee(registry, seed);
+    if (!PosSeatsActiveAt(height)) return PosPublicCommittee(registry, seed, PosFinalityActiveAt(height));
     return PosPublicCommitteeSeats(registry, seed, height).members;
 }
 
@@ -492,35 +520,36 @@ std::set<CPubKey> PosPublicCommitteeSetAt(const StakeRegistry& registry, const u
 
 int PosSlotQuorumAt(const StakeRegistry& registry, int height)
 {
-    if (g_pos_public_committee && PosSeatsActiveAt(height)) return PosPublicQuorum(PosPublicSeatTotal(registry, height));
+    if (g_pos_public_committee) return PosPublicQuorum(PosPublicSeatTotal(registry, height));
     return PosSlotQuorum(registry);
 }
 
-int PosPublicCommitteeSize(const StakeRegistry& registry)
+int PosPublicCommitteeSize(const StakeRegistry& registry, bool canonical)
 {
-    const SizeCacheKey key{registry.ElectionVersion(), g_pos_committee_size, g_pos_min_stake};
+    const SizeCacheKey key{registry.ElectionVersion(), canonical, g_pos_committee_size, g_pos_min_stake};
     {
         LOCK(g_committee_cache_mutex);
         if (g_committee_size_cache && g_committee_size_cache->first.version == key.version &&
+            g_committee_size_cache->first.canonical == canonical &&
             g_committee_size_cache->first.committee_size == key.committee_size &&
             g_committee_size_cache->first.min_stake == key.min_stake) {
             return g_committee_size_cache->second;
         }
     }
-    const int size = PosPublicCommitteeSizeUncached(registry);
+    const int size = PosPublicCommitteeSizeUncached(registry, canonical);
     if (registry.ElectionVersion() != key.version) return size;
     LOCK(g_committee_cache_mutex);
     g_committee_size_cache = std::make_pair(key, size);
     return size;
 }
 
-int PosPublicCommitteeSizeUncached(const StakeRegistry& registry)
+int PosPublicCommitteeSizeUncached(const StakeRegistry& registry, bool canonical)
 {
     // Seat count is min(#eligible registered stakers, cap) and does not depend
     // on the seed (the seed only orders/selects WHICH stakers fill the seats).
     size_t pool = 0;
     for (const auto& entry : registry.Weights()) {
-        if (PosIsEligibleStake(entry.second) && registry.HasBls(entry.first)) pool++;
+        if (PosIsEligibleStake(entry.second) && registry.HasBls(entry.first, canonical)) pool++;
     }
     return (int)std::min<size_t>(pool, (size_t)std::max(g_pos_committee_size, 0));
 }

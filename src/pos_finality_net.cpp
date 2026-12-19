@@ -245,10 +245,10 @@ struct PosFinalityNetwork {
         return b && b->IsValid(BLOCK_VALID_TRANSACTIONS) ? b : nullptr;
     }
 
-    PosLiveScope Scope(uint32_t height, const uint256& actual = {}) const
+    PosLiveScope Scope(uint32_t height, const uint256& actual = {}, bool retained = false) const
     {
         if (!PosFinalityActiveAt(height) || height > INT_MAX) throw std::runtime_error("inactive height");
-        auto* p = actual.IsNull() ? chain[int(height)-1] : Block(actual);
+        auto* p = actual.IsNull() ? chain[int(height)-1] : (retained ? Retained(actual) : Block(actual));
         if (!p || p->nHeight+1 != int(height)) throw std::runtime_error("unknown parent");
         if (!PosRoundCommitteeOf(p->GetBlockHash()))
             throw std::runtime_error("parent committee unavailable");
@@ -271,7 +271,7 @@ struct PosFinalityNetwork {
     bool Missing(Connection& peer,const uint256& block,const std::string& cmd,
                  Span<const unsigned char> data,int64_t now,Output& out)
     {
-        if (Block(block)) return false;
+        if (Retained(block)) return false;
         if (block.IsNull() || data.size() > 1495) return true;
         auto it = peer.headers.find(block);
         if (it == peer.headers.end()) {
@@ -379,7 +379,7 @@ struct PosFinalityNetwork {
     void Changed(const PosLiveScope& s, int64_t before, int64_t now, Output& out)
     {
         out.reconcile = true;
-        if (stores.certs.Conflict(s.key) <= before) return;
+        if (stores.certs.Conflict(s.key) <= before || !Block(s.committee.parent)) return;
         engine.Clock(s,now,OrdinarySchedule(s,now));
         if (auto proof = engine.Preferred(s)) out.flood.emplace_back(POSCONFPRF,PosEncode(*proof));
     }
@@ -432,7 +432,7 @@ struct PosFinalityNetwork {
             if (!sync) peer.pairs.erase(it);
         }
         if (actual_parent.IsNull() || e.type == 4) actual_parent = EvidenceParent(e,pair);
-        auto s = Scope(e.height,actual_parent);
+        auto s = Scope(e.height,actual_parent,e.type == 4);
         auto before = stores.certs.Conflict(s.key);
         const bool verify_only = sync && saved && !(e.Id() < saved->Id());
         auto result = engine.Evidence(s,e,relate,pair,ip,now/1000,verify_only,{true});
@@ -448,7 +448,7 @@ struct PosFinalityNetwork {
         peer.pairs.erase(e.Id());
         if (pair) out.flood.emplace_back(POSHDRPAIR,PosEncode(*pair));
         out.flood.emplace_back(POSEVIDENCE,PosEncode(e));
-        Changed(Scope(e.height,actual_parent),before,now,out);
+        Changed(Scope(e.height,actual_parent,e.type == 4),before,now,out);
         return result;
     }
 
@@ -457,7 +457,7 @@ struct PosFinalityNetwork {
     {
         if (valid) *valid = false;
         if (p.citations.empty() || p.gen == UINT32_MAX) return false;
-        auto outer = Scope(p.height,p.citations.front().parent);
+        auto outer = Scope(p.height,p.citations.front().parent,true);
         if (!engine.VerifyCitations(outer,p,{true})) return false;
         for (const auto& e : p.records) {
             const auto result = Evidence(peer,e,ip,now,out,true,p.citations.front().parent);
@@ -466,7 +466,7 @@ struct PosFinalityNetwork {
                 return false;
             }
         }
-        auto s = Scope(p.height,p.citations.front().parent);
+        auto s = Scope(p.height,p.citations.front().parent,true);
         auto before = stores.certs.Conflict(s.key);
         if (!engine.Conflict(s,p)) {
             const bool stored = stores.db.Exists(Key('D',p.Key(genesis).second));
@@ -499,8 +499,8 @@ struct PosFinalityNetwork {
         }
         for (const auto& [scope,other] : *signed_blocks) {
             if (other == f.block) continue;
-            auto* a = Block(other);
-            auto* b = Block(f.block);
+            auto* a = Retained(other);
+            auto* b = Retained(f.block);
             if (!a || !b || a->GetAncestor(b->nHeight) == b || b->GetAncestor(a->nHeight) == a) continue;
             PosBytes raw;
             if (!stores.db.Read(Key('S',std::make_pair(scope,std::make_pair(other,id))),raw)) continue;
@@ -602,8 +602,11 @@ struct PosFinalityNetwork {
 
     Result Certificate(Connection& peer,const PosRoundCertMsg& m,const std::string& ip,int64_t now,Output& out)
     {
-        if (auto best = stores.certs.Best(m.block,m.cert.gen,m.cert.round); best && PosEncode(*best) == PosEncode(m))
+        if (!Block(m.block)) return Result::DROP;
+        if (auto best = stores.certs.Best(m.block,m.cert.gen,m.cert.round); best && PosEncode(*best) == PosEncode(m)) {
+            DetectHeader(peer,Scope(m.height,m.parent),m,ip,now,out);
             return Result::VERIFIED;
+        }
         auto s = Scope(m.height,m.parent);
         if (!engine.VerifyLeader(s,m,{true})) return Result::DROP;
         DetectHeader(peer,s,m,ip,now,out);
@@ -780,8 +783,7 @@ struct PosFinalityNetwork {
     bool Ready()
     {
         if (!healthy || !stores.startup_synced || !Enough() || manager.ActiveChainstate().IsInitialBlockDownload() ||
-            !PosFinalityActiveAt(chain.Height()+1) || !PosSigningRecordDamage().empty() ||
-            !PosFinalityPreflight(g_pos_finality_height,StakeRegistry::GetInstance(),chain.Height())) return false;
+            !PosFinalityActiveAt(chain.Height()+1) || !PosSigningRecordDamage().empty()) return false;
         Prepare();
         auto s = Scope(chain.Height()+1);
         return s.committee.has_leader_weights && s.committee.has_election_config_fingerprint;
@@ -914,14 +916,27 @@ struct PosFinalityNetwork {
         while (!w.shares.empty()) {
             const auto& [scope,f] = w.shares.front();
             if (Missing(peer,f.block,{}, {},now,out)) return false;
-            const auto* b = Block(f.block);
+            const auto* b = Retained(f.block);
             if (!b->pprev || b->pprev->GetBlockHash() != f.parent || b->nHeight != int(f.height) ||
                 b->finality_epoch != f.epoch || IsEscapeBlock(b)) throw std::ios_base::failure("invalid signature");
             if (!PosRoundCommitteeOf(f.parent)) return false;
             if (!engine.CheckFinal(f,nullptr,{true})) throw std::ios_base::failure("invalid signature");
-            if (Scope(f.height,f.parent).key.second != scope) throw std::ios_base::failure("invalid signature scope");
+            if (PosScopeParent(b->pprev)->GetBlockHash() != scope) throw std::ios_base::failure("invalid signature scope");
             bool pending = false;
-            Signature(f,out,ip,now,&pending,true);
+            if (Block(f.block)) {
+                Signature(f,out,ip,now,&pending,true);
+            } else {
+                // A retained share can prove equivocation but cannot contribute
+                // to a live aggregate for a failed block.
+                const auto s = engine.Scope(*b->pprev);
+                const auto& id = s.committee.identities[f.member];
+                const auto key = Key('S',std::make_pair(s.key,std::make_pair(f.block,id)));
+                if (!stores.db.Exists(key)) {
+                    pending = !DetectFinal(f,id,s.key,ip,now,out);
+                    if (!pending && !stores.evidence.AddSignature(s.key.second,id,f))
+                        throw dbwrapper_error("cannot retain historical signature");
+                }
+            }
             if (pending) return false;
             // A verified share can itself establish a pending evidence dependency.
             // Wait for adjudication of evidence involving this share before
@@ -1061,7 +1076,7 @@ struct PosFinalityNetwork {
         peer.sig.Expire(now);
         for (auto it = peer.headers.begin(); it != peer.headers.end();) {
             if (now >= it->second.deadline) { it = peer.headers.erase(it); continue; }
-            if (!Block(it->first)) { ++it; continue; }
+            if (!Retained(it->first)) { ++it; continue; }
             auto batch = peer.headers.extract(it++);
             for (const auto& [cmd,bytes] : batch.mapped().items) {
                 if (!budget.Allow(ip,subnet,now)) break;

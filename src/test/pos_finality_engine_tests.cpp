@@ -1122,40 +1122,50 @@ BOOST_FIXTURE_TEST_CASE(anchor_cache_capacity, TestChain100Setup)
     } restore;
     g_con_bitcoin_anchor = g_validate_anchor = true;
     g_pos_finality_height = 1;
-    for (int h = 1; h <= manager.ActiveHeight(); ++h) {
-        manager.ActiveChain()[h]->m_anchor_height = 1;
-        manager.ActiveChain()[h]->m_anchor_hash = uint256{1};
+    auto& active = manager.ActiveChain();
+    auto* original = active.Tip();
+    constexpr int count = 4250;
+    std::vector<CBlockIndex> chain(count);
+    std::vector<uint256> hashes(count);
+    auto* tip = original;
+    for (int i = 0; i < count; ++i) {
+        auto& b = chain[i];
+        b.pprev = tip;
+        b.nHeight = tip->nHeight+1;
+        b.m_anchor_height = i+1;
+        b.m_anchor_hash = hashes[i] = ArithToUint256(arith_uint256(i+1));
+        b.phashBlock = &hashes[i];
+        tip = &b;
     }
-    SetMainchainValidatedTipForTesting(uint256{42},5000,uint256{42});
+    g_pos_finality_height = original->nHeight+1;
+    active.SetTip(tip);
+    SetMainchainValidatedTipForTesting(uint256{42},10000,uint256{42});
     SetAnchorStandingJudgeForTesting([](const auto& refs) {
         return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Standing);
     });
-    for (uint32_t height = 1; height <= 4096; ++height)
-        BOOST_CHECK(PosCachedAnchor(manager,{height,uint256{1}}) == AnchorStanding::Unknown);
+    BOOST_CHECK(PosCurrentFork(manager).ChainAnchorsStand(*tip));
+    for (uint32_t h = 1; h <= 4096; ++h)
+        PosCachedAnchor(manager,{h,ArithToUint256(arith_uint256(5000))});
     {
         REVERSE_LOCK(lock);
         for (int i = 0; i < 29; ++i) PosRefreshAnchors(manager);
     }
-    BOOST_CHECK(PosCachedAnchor(manager,{1,uint256{1}}) == AnchorStanding::Standing);
-    BOOST_CHECK(PosCachedAnchor(manager,{4097,uint256{1}}) == AnchorStanding::Unknown);
-    {
-        REVERSE_LOCK(lock);
-        PosRefreshAnchors(manager);
-    }
-    BOOST_CHECK(PosCachedAnchor(manager,{1,uint256{1}}) == AnchorStanding::Standing);
-    BOOST_CHECK(PosCachedAnchor(manager,{2,uint256{1}}) == AnchorStanding::Unknown);
-    BOOST_CHECK(PosCachedAnchor(manager,{4097,uint256{1}}) == AnchorStanding::Standing);
     CBlockIndex query;
-    const uint256 hash{2};
+    const uint256 hash = ArithToUint256(arith_uint256(5000));
     query.phashBlock = &hash;
-    query.pprev = manager.ActiveChain().Tip();
-    query.nHeight = query.pprev->nHeight+1;
-    query.m_anchor_height = 4098;
-    query.m_anchor_hash = uint256{1};
-    PosCurrentFork(manager,{},&query);
-    BOOST_CHECK(PosCachedAnchor(manager,{1,uint256{1}}) == AnchorStanding::Standing);
-    BOOST_CHECK(PosCachedAnchor(manager,{3,uint256{1}}) == AnchorStanding::Unknown);
-    BOOST_CHECK(PosCachedAnchor(manager,{4098,uint256{1}}) == AnchorStanding::Standing);
+    query.pprev = tip;
+    query.nHeight = tip->nHeight+1;
+    query.m_anchor_height = 4097;
+    query.m_anchor_hash = hash;
+    BOOST_CHECK(PosCurrentFork(manager,{},&query).ChainAnchorsStand(*tip));
+    int sides = 0, standing = 0;
+    for (uint32_t h = 1; h <= 4097; ++h)
+        sides += PosCachedAnchor(manager,{h,hash}) == AnchorStanding::Standing;
+    for (const auto& b : chain)
+        standing += PosCachedAnchor(manager,{b.m_anchor_height,b.m_anchor_hash}) == AnchorStanding::Standing;
+    BOOST_CHECK_EQUAL(sides,4096);
+    BOOST_CHECK_EQUAL(standing,count);
+    active.SetTip(original);
 }
 
 BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
@@ -1433,6 +1443,8 @@ BOOST_FIXTURE_TEST_CASE(chainstate_floor_restore_and_live_valves, TestChain100Se
     rival->nStatus |= BLOCK_HAVE_DATA;
     rival->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
     pool.insert(rival);
+    // A partial reactivation can stop at a previously pruned ancestor.
+    pool.erase(tip);
     state.PruneBlockIndexCandidates();
     BOOST_CHECK(pool.count(tip) && pool.count(floor));
     BOOST_CHECK(!pool.count(escape) && !pool.count(active[97]) && !pool.count(rival));

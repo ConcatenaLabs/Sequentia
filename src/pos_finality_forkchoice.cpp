@@ -210,13 +210,15 @@ struct PosForkCache {
     {
         constexpr size_t limit = 4096;
         if (anchors.size() <= limit) return;
-        // Protect the most recent distinct active anchors. A side branch
-        // can use only the remaining capacity, even on a synchronous query.
+        // A standing path needs every activated ancestor. Only cached
+        // entries outside that path consume the side branch allowance.
         std::set<Ref> keep;
-        for (auto* b = active.Tip(); b && PosFinalityActiveAt(b->nHeight) && keep.size() < limit; b = b->pprev) {
-            keep.emplace(b->m_anchor_height,b->m_anchor_hash);
+        size_t kept_in_cache = 0;
+        for (auto* b = active.Tip(); b && PosFinalityActiveAt(b->nHeight); b = b->pprev) {
+            auto [it, inserted] = keep.emplace(b->m_anchor_height,b->m_anchor_hash);
+            if (inserted) kept_in_cache += anchors.count(*it);
         }
-        for (auto it = anchors.begin(); anchors.size() > limit;) {
+        for (auto it = anchors.begin(); anchors.size() - kept_in_cache > limit;) {
             if (keep.count(it->first)) ++it;
             else it = anchors.erase(it);
         }

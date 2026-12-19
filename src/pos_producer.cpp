@@ -829,7 +829,7 @@ public:
         PosRoundCommitteeView view;
         view.seats = seats.seats;
         view.members = seats.members;
-        for (const CPubKey& m : seats.members) view.bls.push_back(reg.GetBls(m));
+        for (const CPubKey& m : seats.members) view.bls.push_back(reg.GetBls(m, PosFinalityActiveAt(tip->nHeight + 1)));
         w.committee = std::move(view);
         // Round proposers: every eligible stake at the parent's state, and the
         // slot seed of its child.
@@ -4075,7 +4075,7 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
     // The registered key's proof of possession was verified when it connected.
     bool pop_known = false;
     if (g_pos_public_committee) {
-        const std::vector<unsigned char> registered = StakeRegistry::GetInstance().GetBls(share.pubkey);
+        const std::vector<unsigned char> registered = StakeRegistry::GetInstance().GetBls(share.pubkey, /*canonical=*/false);
         if (registered.empty() || registered != share.bls_pubkey) return PosGossipAction::Ignore;
         pop_known = true;
     }
@@ -4085,7 +4085,7 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
         const CBlockIndex* tip = WITH_LOCK(cs_main, return m_chainman.ActiveChain().Tip());
         for (const CKey& k : Keys()) {
             const CPubKey pub = k.GetPubKey();
-            if (pub == share.pubkey || StakeRegistry::GetInstance().GetBls(pub) != share.bls_pubkey || !tip) continue;
+            if (pub == share.pubkey || StakeRegistry::GetInstance().GetBls(pub, /*canonical=*/false) != share.bls_pubkey || !tip) continue;
             PosShare copy = share;
             copy.pubkey = pub;
             const uint256 seed = PosSeedForChild(tip);
@@ -4158,7 +4158,7 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
         // aggregate is verified against registry keys — a share under any other
         // key would only assemble into a certificate that fails validation.
         if (!PosPublicCommitteeSetAt(reg, seed, tip->nHeight + 1).count(share.pubkey)) return PosGossipAction::Invalid;
-        if (reg.GetBls(share.pubkey) != share.bls_pubkey) return PosGossipAction::Invalid;
+        if (reg.GetBls(share.pubkey, PosFinalityActiveAt(tip->nHeight + 1)) != share.bls_pubkey) return PosGossipAction::Invalid;
     } else {
     uint256 beta;
     if (!VrfVerify(share.pubkey, Span<const unsigned char>(seed.begin(), 32), share.vrf_proof, beta)) return PosGossipAction::Invalid;

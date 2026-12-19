@@ -220,17 +220,18 @@ registration.
 **The newest registration decides, and live outputs reserve their keys.** A staker's BLS
 key is the one on its registering output with the greatest creation height, and
 one block may hold only one key per staker (`bad-stake-bls-conflict`). From
-`pos_stake_auth_height`, no two stakers may register the same BLS key
-(`bad-stake-bls-duplicate`), and every BLS key carried by any unspent registering
-output of a staker remains reserved to that staker until the output is spent, so
-spending a rotated registration output never restores a key another staker holds.
-A staker therefore replaces its key in one transaction, with no moment without a
-key. Registrations made before the activation height stay in force until their
-staker replaces them. The same resolution holds at every height: below the
-activation height a block may not give a staker a second key at all
-(`bad-stake-bls-conflict` against its registered key), so there the newest key
-is the only one, and a node without this rule names the same one, through any
-reorganization and after any restart.
+`pos_stake_auth_height` or `pos_finality_height`, whichever binds first, new
+registrations may not claim a key reserved by another staker
+(`bad-stake-bls-duplicate`). Every live registering output reserves its key
+until spent, including older registrations. A staker can replace its key in one
+transaction. At explicit finality activation, each previously shared key has
+one canonical owner: a configured registration takes precedence, then the
+oldest unspent registering output, with equal heights resolved by the smallest
+staking public key. Only that owner may use the key on the finality committee.
+Certificates below activation use the historical registrations. Spending a
+registering output or reorganizing the chain recomputes ownership from the
+resulting registry. Admission and block validation apply the same uniqueness
+rule, and queued duplicate claims are removed as the rule or registry changes.
 
 What a statement does and does not promise:
 
@@ -984,9 +985,13 @@ walk waits three seconds for the block announcement.
 Public networks require two completed
 outbound peers with distinct network addresses. A private network with one
 configured peer requires one. A walk completes after its pending dependencies
-resolve, including evidence derived from its finality shares. Live evidence
+resolve, including evidence derived from its finality shares. A locally retained
+block remains available to verify historical citations and shares after an
+anchor failure. Live evidence
 continues to be adjudicated independently. Normal Bitcoin extensions retain
-known anchor verdicts and increase their standing depths. A discontinuity
+known anchor verdicts and increase their standing depths. The cache retains
+every activated active-chain anchor; its 4,096-entry limit applies to other
+anchors. A discontinuity
 requires fresh verdicts on a dedicated scheduler. A failed Bitcoin tip
 poll withdraws the validated tip even when the next poll returns the same
 hash. Until validation resumes, activated anchors are undecided and

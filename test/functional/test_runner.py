@@ -320,6 +320,7 @@ BASE_SCRIPTS = [
     'feature_pos_finality_happy_path.py',
     'feature_pos_finality_candidates.py',
     'feature_pos_finality_outage.py',
+    'feature_pos_finality_ownership.py',
     'feature_pos_finality_replacement.py',
     'feature_pos_finality_reindex.py',
     'feature_pos_round_cert_forms.py',

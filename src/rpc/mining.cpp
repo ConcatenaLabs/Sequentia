@@ -2039,7 +2039,7 @@ static RPCHelpMan getposcommittee()
                 UniValue m(UniValue::VOBJ);
                 m.pushKV("pubkey", HexStr(committee.members[i]));
                 m.pushKV("seats", i < committee.seats.size() ? committee.seats[i] : 0);
-                m.pushKV("bls", HexStr(reg.GetBls(committee.members[i])));
+                m.pushKV("bls", HexStr(reg.GetBls(committee.members[i], PosFinalityActiveAt(tip->nHeight + 1))));
                 members.push_back(m);
             }
             UniValue out(UniValue::VOBJ);

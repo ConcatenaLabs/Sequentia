@@ -226,7 +226,7 @@ PosDecision PosFinalityEngine::Decision(const PosLiveScope& s) const
 
 bool PosFinalityEngine::CheckFinal(const PosFinalSig& f, const CPubKey* id, PosSignatureCheck check) const
 {
-    auto b = history(f.block);
+    auto b = retained(f.block);
     if (!b || !b->pprev || b->pprev->GetBlockHash() != f.parent || !PosFinalityActiveAt(f.height) ||
         b->nHeight != int(f.height) || b->finality_epoch != f.epoch || IsEscapeBlock(b)) return false;
     const auto c = lookup(f.parent);
@@ -270,7 +270,7 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
             auto a = PosDecode<PosFinalSig>(e.first);
             auto b = PosDecode<PosFinalSig>(e.second);
             if (!CheckFinal(a,&e.staker,check) || !CheckFinal(b,&e.staker,check)) return PosEvidenceResult::Rejected;
-            auto x = history(a.block), y = history(b.block);
+            auto x = retained(a.block), y = retained(b.block);
             if (x->GetAncestor(y->nHeight) == y || y->GetAncestor(x->nHeight) == x ||
                 PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return PosEvidenceResult::Rejected;
             if (!relate) return PosEvidenceResult::Deferred;
@@ -590,8 +590,9 @@ bool PosFinalityEngine::KeepSignature(const PosLiveScope& s, const PosFinalSig& 
 
 bool PosFinalityEngine::Signature(const PosFinalSig& f, bool prechecked)
 {
-    if (!prechecked && !CheckFinal(f)) return false;
-    auto s = Scope(*history(f.parent));
+    const auto* b = history(f.block);
+    if (!b || !b->pprev || (!prechecked && !CheckFinal(f))) return false;
+    auto s = Scope(*b->pprev);
     if (!KeepSignature(s,f)) return false;
     const auto& c = s.committee;
     if (!stores.evidence.AddSignature(s.key.second,c.identities[f.member],f)) return false;

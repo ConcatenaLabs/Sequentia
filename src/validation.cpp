@@ -1303,6 +1303,8 @@ static bool BtcPayProofAbove(const CTransaction& tx, uint32_t anchor_height)
 
 static bool PosStakeRegistrationPopFailsNextBlock(const CTransaction& tx, int next_height,
                                                   const Consensus::Params& params);
+static bool PosStakeRegistrationDuplicates(const CTransaction& tx, int height,
+                                           const Consensus::Params& params);
 
 void CChainState::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
@@ -1508,6 +1510,10 @@ void CChainState::MaybeUpdateMempoolForReorg(
             if (PosRecordSpendFailsNextBlock(tx, view, m_chain.Tip(), m_params.GetConsensus())) {
                 LogPrintf("Evicting %s from the mempool after a reorg: a stake record spend signed for the other side of the records-v2 height, at height %d\n",
                           tx.GetHash().ToString(), m_chain.Height() + 1);
+                return true;
+            }
+            if (PosStakeRegistrationDuplicates(tx, m_chain.Height() + 1, m_params.GetConsensus())) {
+                LogPrint(BCLog::MEMPOOL, "Evicting %s from the mempool after a reorg: bad-stake-bls-duplicate\n", tx.GetHash().ToString());
                 return true;
             }
             if (PosStakeRegistrationPopFailsNextBlock(tx, m_chain.Height() + 1, m_params.GetConsensus())) {
@@ -5214,7 +5220,7 @@ int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* 
     int signed_seats = 0;
     for (size_t i = 0; i < committee.members.size(); ++i) {
         if (!PosBitfieldTest(cert->bitfield, i)) continue;
-        std::vector<unsigned char> bls = registry.GetBls(committee.members[i]);
+        std::vector<unsigned char> bls = registry.GetBls(committee.members[i], PosFinalityActiveAt(height));
         if (bls.size() != BLS_PK_SIZE) { reason = "bad-posbls-member-unregistered"; return -1; }
         bls_pubkeys.push_back(std::move(bls));
         signed_seats += committee.seats[i];
@@ -5328,7 +5334,7 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
     PosRoundCommittee rc;
     rc.seats = committee.seats;
     rc.bls.reserve(committee.members.size());
-    for (const CPubKey& member : committee.members) rc.bls.push_back(registry.GetBls(member));
+    for (const CPubKey& member : committee.members) rc.bls.push_back(registry.GetBls(member, active));
     PosRoundCertContext ctx;
     ctx.genesis = Params().GetConsensus().hashGenesisBlock;
     ctx.height = (uint32_t)height;
@@ -5844,7 +5850,7 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
             }
             const std::vector<unsigned char> existing = auth_rule
                                                             ? registry.GetConfigBls(full->pubkey)
-                                                            : registry.GetBls(full->pubkey);
+                                                            : registry.GetBls(full->pubkey, /*canonical=*/false);
             if (!existing.empty() && existing != full->bls_pubkey) {
                 reason = "bad-stake-bls-conflict";
                 return false;
@@ -5854,7 +5860,7 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
                 reason = "bad-stake-bls-conflict";
                 return false;
             }
-            if (auth_rule) {
+            if (auth_rule || PosFinalityActiveAt(height)) {
                 if (registry.FindBlsKeyOwner(full->bls_pubkey, full->pubkey).IsValid()) {
                     reason = "bad-stake-bls-duplicate";
                     return false;
@@ -5967,6 +5973,25 @@ static bool PosStakeRegistrationPopFailsNextBlock(const CTransaction& tx, int ne
     return false;
 }
 
+// Recheck queued registrations against the updated registry and the rules of
+// the next block. A transaction may also contain two claims to the same key.
+static bool PosStakeRegistrationDuplicates(const CTransaction& tx, int height,
+                                           const Consensus::Params& params)
+{
+    if (!g_con_pos || !g_pos_public_committee || tx.IsCoinBase() ||
+        !(params.PosStakeAuthActiveAt(height) || PosFinalityActiveAt(height))) return false;
+    const auto& registry = StakeRegistry::GetInstance();
+    std::map<std::vector<unsigned char>, CPubKey> owners;
+    for (const auto& out : tx.vout) {
+        if (!StakeFromTxOut(out)) continue;
+        const auto full = ParseStakeScriptFull(out.scriptPubKey);
+        if (!full || full->bls_pubkey.empty()) continue;
+        if (registry.FindBlsKeyOwner(full->bls_pubkey, full->pubkey).IsValid()) return true;
+        if (owners.emplace(full->bls_pubkey, full->pubkey).first->second != full->pubkey) return true;
+    }
+    return false;
+}
+
 /** SEQUENTIA PoS: stake-registry-dependent block rules — leader election /
  *  sortition eligibility, slot time-gating, and committee membership. These
  *  belong at connect time, NOT in ContextualCheckBlock(Header): the stake
@@ -6004,7 +6029,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
     const Consensus::Params& consensus = Params().GetConsensus();
     const bool hardening = consensus.PosHardeningActiveAt(pindexPrev->nHeight + 1);
     const bool finality = PosFinalityActiveAt(pindexPrev->nHeight + 1);
-    if (finality && (!parts->is_bls || !registry.UniqueBlsOwners())) {
+    if (finality && !parts->is_bls) {
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pos-finality-registry");
     }
     if (hardening || g_pos_public_committee) {
@@ -6044,7 +6069,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-pop", "staking output BLS proof-of-possession does not verify");
                 }
                 const std::vector<unsigned char> existing = auth_rule ? registry.GetConfigBls(full->pubkey)
-                                                                      : registry.GetBls(full->pubkey);
+                                                                      : registry.GetBls(full->pubkey, /*canonical=*/false);
                 if (!existing.empty() && existing != full->bls_pubkey) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-conflict", "staking output BLS key conflicts with the staker's registered key");
                 }
@@ -8858,7 +8883,7 @@ class PosRivalVerifier
                 PosApplyBlockStake(block, undo, p->nHeight);
                 if (SupervisionActive(p->nHeight)) SupervisionApplyBlock(block, undo);
                 RawElectionInputs raw;
-                m_stake->CaptureRawElectionInputs(raw);
+                m_stake->CaptureRawElectionInputs(raw, PosFinalityActiveAt(p->nHeight + 1));
                 PosCertificateService::GetInstance().NotifyRivalSnapshot(
                     p->GetBlockHash(), p->nHeight, p->m_anchor_hash, PosSeedForChild(p), std::move(raw));
             }
@@ -9344,7 +9369,7 @@ void CChainState::UpdateTip(const CBlockIndex* pindexNew)
         // verify and the chain stops. Neither showed anywhere; say so loudly.
         if (g_pos_public_committee && g_pos_committee_size > 1) {
             static int warned_size = -1;
-            const int size = PosPublicCommitteeSize(StakeRegistry::GetInstance());
+            const int size = PosPublicCommitteeSize(StakeRegistry::GetInstance(), PosFinalityActiveAt(pindexNew->nHeight + 1));
             if (size <= 1 && size != warned_size) {
                 const std::string msg = size == 0
                     ? "No staker has a registered committee BLS key: no block can be certified and the chain cannot advance until one registers."
@@ -9518,7 +9543,7 @@ bool CChainState::DisconnectTip(BlockValidationState& state, DisconnectedBlockTr
         (!IsInitialBlockDownload() || (pindexDelete->pprev->nHeight == 0 && !fImporting && !fReindex))) {
         const CBlockIndex* new_tip = pindexDelete->pprev;
         RawElectionInputs raw;
-        StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw);
+        StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw, PosFinalityActiveAt(new_tip->nHeight + 1));
         PosCertificateService::GetInstance().NotifyActiveTipSnapshot(
             new_tip->GetBlockHash(), new_tip->nHeight, new_tip->m_anchor_hash, PosSeedForChild(new_tip), std::move(raw));
     }
@@ -9905,6 +9930,35 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         if (UndoReadFromDisk(block_undo, pindexNew)) {
             PosApplyBlockStake(blockConnecting, block_undo, pindexNew->nHeight);
             pindexNew->m_pos_child_quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), pindexNew->nHeight + 1);
+            // Registrations in this block can invalidate waiting claims even
+            // when their inputs remain unspent. At activation, pre-activation
+            // claims must also be judged against the newly binding rule.
+            const int next_height = pindexNew->nHeight + 1;
+            const auto& consensus = m_params.GetConsensus();
+            const bool unique = consensus.PosStakeAuthActiveAt(next_height) || PosFinalityActiveAt(next_height);
+            const bool boundary = !consensus.PosStakeAuthActiveAt(pindexNew->nHeight) &&
+                                  !PosFinalityActiveAt(pindexNew->nHeight);
+            if (m_mempool && g_pos_public_committee && !reorg_pending && unique) {
+                bool registered = false;
+                for (const auto& tx : blockConnecting.vtx) {
+                    for (const auto& out : tx->vout) {
+                        if (!StakeFromTxOut(out)) continue;
+                        const auto full = ParseStakeScriptFull(out.scriptPubKey);
+                        if (full && !full->bls_pubkey.empty()) { registered = true; break; }
+                    }
+                    if (registered) break;
+                }
+                if (boundary || registered) {
+                    LOCK(m_mempool->cs);
+                    m_mempool->removeFailing([&](const CTransaction& tx) {
+                        if (!PosStakeRegistrationDuplicates(tx, next_height, consensus)) return false;
+                        LogPrint(BCLog::MEMPOOL, "Evicting %s from the mempool: bad-stake-bls-duplicate at height %d\n",
+                                 tx.GetHash().ToString(), next_height);
+                        return true;
+                    });
+                }
+            }
+
         } else {
             return AbortNode(state, "Failed to read undo data for stake tracking; the stake registry would desync from consensus");
         }
@@ -9958,7 +10012,7 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     }
     if (g_con_pos && this == &m_chainman.ActiveChainstate() && !IsInitialBlockDownload()) {
         RawElectionInputs raw;
-        StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw);
+        StakeRegistry::GetCanonicalInstance().CaptureRawElectionInputs(raw, PosFinalityActiveAt(pindexNew->nHeight + 1));
         PosCertificateService::GetInstance().NotifyActiveTipSnapshot(
             pindexNew->GetBlockHash(), pindexNew->nHeight, pindexNew->m_anchor_hash, PosSeedForChild(pindexNew), std::move(raw));
     }
@@ -10400,6 +10454,9 @@ static bool RequiredFinalityCandidate(const CBlockIndex* block, const CChain& ch
 
 /** Retain candidates required by the applicable fork choice. */
 void CChainState::PruneBlockIndexCandidates() {
+    if (auto* tip = m_chain.Tip(); tip && tip->IsValid(BLOCK_VALID_TRANSACTIONS)) {
+        setBlockIndexCandidates.insert(tip);
+    }
     // Note that we can't delete the current block itself, as we may need to return to it later in case a
     // reorganization to a better block fails.
     const CBlockIndex* floor = nullptr;

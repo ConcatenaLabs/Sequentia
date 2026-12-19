@@ -334,6 +334,12 @@ private:
     //! reads the claim's own inputs).
     std::map<CPubKey, std::map<COutPoint, PosPotRef>> m_pot_utxo GUARDED_BY(m_mutex);
 
+    using BlsKey = std::vector<unsigned char>;
+    using BlsClaims = std::map<BlsKey, std::pair<int, CPubKey>>;
+    mutable std::optional<BlsClaims> m_bls_owners GUARDED_BY(m_mutex);
+    const BlsClaims& BlsOwnersLocked() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    const BlsKey* BlsLocked(const CPubKey& pk, bool canonical) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+
     //! Effective weight per SIGNER (WeightsLocked), kept until the next change
     //! to a layer it is derived from. The registry changes once per connected or
     //! disconnected block and is read many times in between (leader election,
@@ -362,6 +368,7 @@ private:
     void TouchElectionLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
     {
         m_weights_cache.reset();
+        m_bls_owners.reset();
         m_election_version = NextElectionVersion();
     }
     void TouchConfigLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
@@ -463,18 +470,14 @@ public:
         TouchConfigLocked();
         m_bls[pubkey] = bls_pubkey;
     }
-    //! A staker's registered BLS public key (config layer preferred, else its
-    //! newest registering output), or an empty vector if none. This holds at
-    //! every height: below pos_stake_auth_height a block may not give a staker
-    //! a second key (bad-stake-bls-conflict), so there the newest key is the
-    //! only one, exactly as a node without the rule resolves it.
-    std::vector<unsigned char> GetBls(const CPubKey& pubkey) const
+    //! Config takes precedence over the newest live output. Only the canonical
+    //! owner can use that key for finality. Historical certificate validation
+    //! and same-staker registration checks need the unfiltered registration.
+    std::vector<unsigned char> GetBls(const CPubKey& pubkey, bool canonical = true) const
     {
         LOCK(m_mutex);
-        auto it = m_bls.find(pubkey);
-        if (it != m_bls.end()) return it->second;
-        auto it2 = m_bls_utxo.find(pubkey);
-        return it2 == m_bls_utxo.end() ? std::vector<unsigned char>() : it2->second.rbegin()->second.first;
+        const auto* key = BlsLocked(pubkey, canonical);
+        return key ? *key : BlsKey{};
     }
     //! The staker's configured BLS key, or an empty vector. A configured key is
     //! the operator's and no output replaces it.
@@ -497,10 +500,10 @@ public:
         }
         return {};
     }
-    bool HasBls(const CPubKey& pubkey) const
+    bool HasBls(const CPubKey& pubkey, bool canonical = true) const
     {
         LOCK(m_mutex);
-        return m_bls.count(pubkey) > 0 || m_bls_utxo.count(pubkey) > 0;
+        return BlsLocked(pubkey, canonical) != nullptr;
     }
     //! Return another staker holding `bls_pubkey` in its config layer or in any
     //! live unspent registering output, ignoring `except`, or an invalid CPubKey
@@ -522,22 +525,6 @@ public:
             }
         }
         return CPubKey();
-    }
-    bool UniqueBlsOwners() const
-    {
-        LOCK(m_mutex);
-        std::map<std::vector<unsigned char>, CPubKey> seen;
-        auto unique = [&](const auto& key, const auto& pk) {
-            return key.empty() || seen.emplace(key, pk).first->second == pk;
-        };
-        for (const auto& [pk, key] : m_bls) if (!unique(key, pk)) return false;
-        for (const auto& [pk, history] : m_bls_utxo) {
-            for (const auto& item : history) {
-                const auto& entry = item.second;
-                if (entry.second && !unique(entry.first, pk)) return false;
-            }
-        }
-        return true;
     }
     //! Replace the UTXO-derived layers wholesale (startup rebuild): weights and
     //! the UTXO BLS registrations, both pure functions of the UTXO set.
@@ -886,7 +873,7 @@ public:
     /** Capture raw election inputs (effective signer weights, registered BLS
      *  public keys, and local-override flag) under a single m_mutex hold with
      *  zero nested locks and zero committee-cache or cryptographic work. */
-    void CaptureRawElectionInputs(RawElectionInputs& out) const;
+    void CaptureRawElectionInputs(RawElectionInputs& out, bool canonical = true) const;
 };
 
 /** Derive the per-block election seed (whitepaper §3.5) from the parent's
@@ -921,9 +908,9 @@ int PosQuorum(size_t committee_size);
  *  (the seed decides WHO is in the committee, not how many). Counted in
  *  members; from g_pos_hardening_height the committee is counted in SEATS
  *  instead (PosPublicCommitteeSeats). */
-int PosPublicCommitteeSize(const StakeRegistry& registry);
+int PosPublicCommitteeSize(const StakeRegistry& registry, bool canonical = true);
 /** PosPublicCommitteeSize without its cache (tests compare the two). */
-int PosPublicCommitteeSizeUncached(const StakeRegistry& registry);
+int PosPublicCommitteeSizeUncached(const StakeRegistry& registry, bool canonical = true);
 
 /** SEQUENTIA: from g_pos_hardening_height (the audit hardening fork) the public
  *  committee holds g_pos_committee_size SEATS, apportioned to stakers in
@@ -989,7 +976,7 @@ int PosSlotQuorumAt(const StakeRegistry& registry, int height);
  *  schedule prefix (PosSchedule order) restricted to BLS-registered stakers and
  *  capped at g_pos_committee_size. The ORDER is the bitfield index order of the
  *  certificate, so producer and validator must derive it identically. */
-std::vector<CPubKey> PosPublicCommittee(const StakeRegistry& registry, const uint256& seed);
+std::vector<CPubKey> PosPublicCommittee(const StakeRegistry& registry, const uint256& seed, bool canonical = true);
 /** PosPublicCommittee for a block at `height`: the seat-holding members, in
  *  bitfield order, from g_pos_hardening_height (PosPublicCommitteeSeats). */
 std::vector<CPubKey> PosPublicCommitteeAt(const StakeRegistry& registry, const uint256& seed, int height);
