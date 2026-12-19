@@ -1410,4 +1410,103 @@ BOOST_AUTO_TEST_CASE(outbound_branch_walked_before_inbound)
     BOOST_CHECK_EQUAL(counter.invalid_count, 0);
 }
 
+BOOST_AUTO_TEST_CASE(deeper_outbound_no_evidence_falls_through_to_shallower_inbound_across_budgets)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 deep_fork = ConnectActiveChain(1);    // height 1
+    const uint256 mid_fork = ConnectActiveChain(1);     // height 2
+    const uint256 shallow_fork = ConnectActiveChain(1); // height 3
+    const uint256 final_hash = ConnectActiveChain(1);   // height 4 (finalized point)
+
+    // Deeper outbound peer 10 connects cleanly to height 5 without quorum evidence (sub-quorum / escape).
+    WITH_LOCK(::cs_main, chainman.PosNotePeerOutbound(/*peer_id=*/10, /*is_outbound=*/true));
+    const std::vector<CBlockIndex*> outbound_no_quorum =
+        BuildAndStoreBranch(/*peer_id=*/10, deep_fork, /*len=*/4, /*valid_blocks=*/true);
+    {
+        LOCK(::cs_main);
+        outbound_no_quorum.back()->m_pos_countersigs = 0;
+    }
+
+    // Second outbound peer 11 at height 2 -> 5 fails ConnectBlock midway.
+    WITH_LOCK(::cs_main, chainman.PosNotePeerOutbound(/*peer_id=*/11, /*is_outbound=*/true));
+    (void)BuildAndStoreBranch(/*peer_id=*/11, mid_fork, /*len=*/3, /*valid_blocks=*/false);
+
+    // Shallower inbound peer 1 at height 3 -> 5 carries valid quorum evidence.
+    const std::vector<CBlockIndex*> inbound_valid =
+        BuildAndStoreBranch(/*peer_id=*/1, shallow_fork, /*len=*/2, /*valid_blocks=*/true);
+
+    // Drive reconciliation across multiple bounded polling budgets (2 steps per poll).
+    g_pos_reconcile_steps_per_poll = 2;
+    InvalidCheckCounter counter;
+    RegisterValidationInterface(&counter);
+    PosRivalVerdict verdict;
+    int polls = 0;
+    for (; polls < 20 && verdict.certified == nullptr; ++polls) {
+        verdict = PosVerifyRivalBranches(chainman, /*final_height=*/4, final_hash, /*required_height=*/5, /*budget_ms=*/1000);
+    }
+    SyncWithValidationInterfaceQueue();
+    UnregisterValidationInterface(&counter);
+
+    BOOST_CHECK_GT(polls, 1);
+    BOOST_REQUIRE(verdict.certified != nullptr);
+    BOOST_CHECK_EQUAL(verdict.certified->GetBlockHash(), inbound_valid.back()->GetBlockHash());
+    BOOST_CHECK_EQUAL(counter.invalid_count, 1);
+}
+
+BOOST_AUTO_TEST_CASE(failed_inbound_admission_under_occupied_reserve_rolls_back_cleanly)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    const uint256 fork_hash = ConnectActiveChain(1); // height 1
+    (void)ConnectActiveChain(3);                     // height 4
+
+    // Effective inbound cap = 6 - 2 = 4 unique blocks; per-peer cap = 4.
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/4, /*max_total=*/6, /*outbound_reserved=*/2));
+    WITH_LOCK(::cs_main, chainman.PosNotePeerOutbound(/*peer_id=*/10, /*is_outbound=*/true));
+
+    // Inbound peer 1 stores a 3-block branch; peer 2 shares its first 2 blocks, leaving only b1[2] unique to peer 1.
+    const std::vector<CBlockIndex*> b1 =
+        BuildAndStoreBranch(/*peer_id=*/1, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/2, b1[1], /*from_requested_block=*/false));
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 3U);
+
+    // Outbound peer 10 stores 2 blocks, occupying reserved headroom (total tracked = 5 >= inbound cap 4).
+    (void)BuildAndStoreBranch(/*peer_id=*/10, fork_hash, /*len=*/2, /*valid_blocks=*/true);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 5U);
+
+    // Peer 1 announces a new rival branch header (moving peer 1's tip off b1[2]) and tries to store its body.
+    // Bringing total 5 strictly below effective_total 4 requires 2 unique victims, while peer 1 has only 1 (b1[2]).
+    const auto new_blk = MakeBlock(fork_hash, /*valid=*/true);
+    CBlockIndex* const new_idx = WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(new_blk->GetHash()));
+    BOOST_REQUIRE(new_idx != nullptr);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/1, new_idx, /*from_requested_block=*/false));
+
+    (void)StoreFromPeer(/*peer_id=*/1, new_blk, /*expect_stored=*/false);
+
+    // Failed admission MUST leave all prior attributions and stored bodies 100% intact.
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 5U);
+    {
+        LOCK(::cs_main);
+        for (const CBlockIndex* blk_idx : b1) {
+            BOOST_CHECK((blk_idx->nStatus & BLOCK_HAVE_DATA) != 0);
+        }
+        BOOST_CHECK_EQUAL(chainman.PosGetBlockBodySupplier(b1[2]), 1);
+    }
+
+    // Also check per-peer cap rollback: raise max_total to 8 (effective inbound = 6, so unique quota passes),
+    // tighten max_per_peer to 2 while peer 1 holds 3 blocks and moves tip back to b1[2] (0 off-branch victims!).
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/2, /*max_total=*/8, /*outbound_reserved=*/2));
+    const auto child_of_b1 = MakeBlock(b1[2]->GetBlockHash(), /*valid=*/true);
+    CBlockIndex* const child_idx = WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(child_of_b1->GetHash()));
+    BOOST_REQUIRE(child_idx != nullptr);
+    WITH_LOCK(::cs_main, chainman.PosNotePeerAnnouncement(/*peer_id=*/1, child_idx, /*from_requested_block=*/false));
+    (void)StoreFromPeer(/*peer_id=*/1, child_of_b1, /*expect_stored=*/false);
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainman.PosTrackedRivalBlocksForTesting()), 5U);
+    {
+        LOCK(::cs_main);
+        for (const CBlockIndex* blk_idx : b1) {
+            BOOST_CHECK((blk_idx->nStatus & BLOCK_HAVE_DATA) != 0);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

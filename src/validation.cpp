@@ -7658,24 +7658,65 @@ bool AddPeerRivalAttribution(ChainstateManager::PosRivalPeerTracker& tracker, in
         return false;
     };
 
-    auto evict_one_from = [&](int64_t evict_peer, ChainstateManager::PosRivalPeerTracker::PeerBlockQueue& q,
-                              bool require_unique) -> bool {
-        compact_queue(q);
-        for (size_t i = q.head; i < q.order.size(); ++i) {
-            CBlockIndex* old_q = q.order[i];
-            if (!q.set.count(old_q)) continue;
-            if (IsOnBranch(peer_tip, old_q)) continue;
-            auto bp = tracker.m_block_peers.find(old_q);
-            if (require_unique && (bp == tracker.m_block_peers.end() || bp->second.size() != 1)) continue;
+    const bool is_outbound = tracker.m_outbound_peers.count(peer_id) > 0;
+    const bool is_certified = PosCertificateService::GetInstance().HasVerifiedCertificate(pindex->GetBlockHash());
+    const size_t reserved = std::min(tracker.m_outbound_reserved, max_total);
+    const size_t effective_total = (is_outbound || is_certified) ? max_total : (max_total - reserved);
 
+    const bool is_new_unique = tracker.m_block_peers.find(pindex) == tracker.m_block_peers.end();
+    if (is_new_unique && effective_total == 0) return false;
+
+    const size_t need_unique =
+        (is_new_unique && tracker.m_block_peers.size() >= effective_total)
+            ? (tracker.m_block_peers.size() - effective_total + 1)
+            : 0;
+    if (need_unique > 0 && existing_pq == tracker.m_peer_blocks.end()) return false;
+
+    // Phase 1: plan all required evictions without mutating tracker state or evicted_to_discard.
+    std::vector<CBlockIndex*> planned_evictions;
+    if (existing_pq != tracker.m_peer_blocks.end()) {
+        const auto& q = existing_pq->second;
+        std::set<CBlockIndex*> planned_set;
+        if (need_unique > 0) {
+            for (size_t i = q.head; i < q.order.size() && planned_evictions.size() < need_unique; ++i) {
+                CBlockIndex* old_q = q.order[i];
+                if (!q.set.count(old_q) || planned_set.count(old_q)) continue;
+                if (IsOnBranch(peer_tip, old_q)) continue;
+                auto bp = tracker.m_block_peers.find(old_q);
+                if (bp == tracker.m_block_peers.end() || bp->second.size() != 1) continue;
+                planned_set.insert(old_q);
+                planned_evictions.push_back(old_q);
+            }
+            if (planned_evictions.size() < need_unique) return false;
+        }
+        const size_t remaining_peer_blocks = q.set.size() - planned_evictions.size();
+        if (remaining_peer_blocks >= max_per_peer) {
+            const size_t need_more = remaining_peer_blocks - max_per_peer + 1;
+            size_t found_more = 0;
+            for (size_t i = q.head; i < q.order.size() && found_more < need_more; ++i) {
+                CBlockIndex* old_q = q.order[i];
+                if (!q.set.count(old_q) || planned_set.count(old_q)) continue;
+                if (IsOnBranch(peer_tip, old_q)) continue;
+                planned_set.insert(old_q);
+                planned_evictions.push_back(old_q);
+                ++found_more;
+            }
+            if (found_more < need_more) return false;
+        }
+    }
+
+    // Phase 2: commit planned evictions and record the new attribution.
+    if (!planned_evictions.empty()) {
+        auto& q = existing_pq->second;
+        for (CBlockIndex* old_q : planned_evictions) {
             q.set.erase(old_q);
-            if (i == q.head) ++q.head;
+            auto bp = tracker.m_block_peers.find(old_q);
             if (bp != tracker.m_block_peers.end()) {
-                bp->second.erase(evict_peer);
+                bp->second.erase(peer_id);
                 if (bp->second.empty()) {
                     tracker.m_block_peers.erase(bp);
                     auto sup = tracker.m_body_supplier.find(old_q);
-                    if (sup != tracker.m_body_supplier.end() && sup->second == evict_peer) {
+                    if (sup != tracker.m_body_supplier.end() && sup->second == peer_id) {
                         tracker.m_body_supplier.erase(sup);
                     }
                     if (active_cs && !active_cs->m_chain.Contains(old_q) &&
@@ -7685,35 +7726,8 @@ bool AddPeerRivalAttribution(ChainstateManager::PosRivalPeerTracker& tracker, in
                     }
                 }
             }
-            compact_queue(q);
-            return true;
         }
-        return false;
-    };
-
-    const bool is_outbound = tracker.m_outbound_peers.count(peer_id) > 0;
-    const bool is_certified = PosCertificateService::GetInstance().HasVerifiedCertificate(pindex->GetBlockHash());
-    const size_t reserved = std::min(tracker.m_outbound_reserved, max_total);
-    const size_t effective_total = (is_outbound || is_certified) ? max_total : (max_total - reserved);
-
-    const bool is_new_unique = tracker.m_block_peers.find(pindex) == tracker.m_block_peers.end();
-    if (is_new_unique && effective_total == 0) return false;
-    if (is_new_unique && tracker.m_block_peers.size() >= effective_total) {
-        if (existing_pq == tracker.m_peer_blocks.end()) return false;
-        while (tracker.m_block_peers.size() >= effective_total) {
-            if (!evict_one_from(peer_id, existing_pq->second, /*require_unique=*/true)) {
-                if (existing_pq->second.set.empty()) tracker.m_peer_blocks.erase(existing_pq);
-                return false;
-            }
-        }
-    }
-
-    if (existing_pq != tracker.m_peer_blocks.end()) {
-        while (existing_pq->second.set.size() >= max_per_peer) {
-            if (!evict_one_from(peer_id, existing_pq->second, /*require_unique=*/false)) {
-                return false;
-            }
-        }
+        compact_queue(q);
     }
 
     tracker.m_block_peers[pindex].insert(peer_id);
@@ -8008,8 +8022,10 @@ std::vector<CBlockIndex*> ChainstateManager::PosDropFailedSourcesBlocks(
 //! forged branch comes from the peer that forged it. Each pass therefore walks
 //! by peer rather than by stored branch: at most one branch per connected peer
 //! (the branch of the tip that peer currently announces as its own, plus at most
-//! one locally submitted branch), highest fork first so active blocks are undone
-//! at most once per pass. If a peer's branch fails, every stored non-active
+//! one locally submitted branch), outbound and local branches ahead of inbound
+//! branches and highest fork first within each priority group (re-seeding the
+//! scratch base from the active tip when transitioning upward from a deeper
+//! priority fork to a shallower inbound fork). If a peer's branch fails, every stored non-active
 //! branch attributed solely to that peer is dropped without dropping shared
 //! honest prefixes, the peer is punished as at connect and skipped for the rest
 //! of the pass, and the walk moves on to the next peer; the next pass starts
@@ -8182,16 +8198,27 @@ class PosRivalVerifier
             return a.announcers.front() < b.announcers.front();
         });
         if (!m_queue.empty()) {
-            m_base = std::make_unique<CCoinsViewCache>(&chainstate.CoinsTip());
-            m_base_at = chainstate.m_chain.Tip();
-            m_base_stake.CopyStateFrom(StakeRegistry::GetInstance());
-            m_base_supervision.CopyStateFrom(SupervisionRegistry::GetInstance());
+            InitBaseFromTip(chainstate);
         }
+    }
+
+    void InitBaseFromTip(CChainState& chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        m_base = std::make_unique<CCoinsViewCache>(&chainstate.CoinsTip());
+        m_base_at = chainstate.m_chain.Tip();
+        m_base_stake.CopyStateFrom(StakeRegistry::GetInstance());
+        m_base_supervision.CopyStateFrom(SupervisionRegistry::GetInstance());
     }
 
     //! One active block off the base. False if the pass cannot go on.
     bool LowerBase(CChainState& chainstate, const Consensus::Params& consensus) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
+        const CBlockIndex* const target_fork = m_queue.empty() ? nullptr : m_queue.front().fork;
+        if (!m_base || !m_base_at || !m_base_at->pprev || m_base_at->nHeight <= 0 ||
+            !target_fork || m_base_at->nHeight <= target_fork->nHeight) {
+            m_why = "rival walk base cannot be lowered below target fork or genesis";
+            return false;
+        }
         CBlock block;
         CBlockUndo undo;
         if (!ReadBlockFromDisk(block, m_base_at, consensus) || !UndoReadFromDisk(undo, m_base_at)) {
@@ -8388,14 +8415,23 @@ class PosRivalVerifier
             Scan(chainman, chainstate, final_height, final_hash, required_height);
             return !m_queue.empty();
         }
-        if (m_base->DynamicMemoryUsage() + (m_view ? m_view->DynamicMemoryUsage() : 0) > chainstate.m_coinstip_cache_size_bytes) {
+        if ((m_base ? m_base->DynamicMemoryUsage() : 0) + (m_view ? m_view->DynamicMemoryUsage() : 0) > chainstate.m_coinstip_cache_size_bytes) {
             m_why = "the walk needs more memory than the coins cache (-dbcache) allows";
             m_next_scan = SteadySeconds() + OVER_MEMORY_BACKOFF_SECONDS;
             DropPass();
             return false;
         }
         if (!m_view) {
-            if (m_base_at != m_queue.front().fork) {
+            const CBlockIndex* const target_fork = m_queue.front().fork;
+            if (!target_fork || !chainstate.m_chain.Contains(target_fork)) {
+                DropPass();
+                return false;
+            }
+            if (!m_base || !m_base_at || m_base_at->nHeight < target_fork->nHeight ||
+                m_base_at->GetAncestor(target_fork->nHeight) != target_fork) {
+                InitBaseFromTip(chainstate);
+            }
+            if (m_base_at != target_fork) {
                 if (LowerBase(chainstate, consensus)) return true;
                 DropPass();
                 return false;
@@ -8405,7 +8441,7 @@ class PosRivalVerifier
             m_stake->CopyStateFrom(m_base_stake);
             m_supervision = std::make_unique<SupervisionRegistry>();
             m_supervision->CopyStateFrom(m_base_supervision);
-            m_next_height = m_queue.front().fork->nHeight + 1;
+            m_next_height = target_fork->nHeight + 1;
             return true;
         }
         if (CBlockIndex* const evidence = ConnectNext(chainstate, consensus, required_height)) {
