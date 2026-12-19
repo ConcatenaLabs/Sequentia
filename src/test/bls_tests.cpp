@@ -4,6 +4,7 @@
 
 #include <bls.h>
 
+#include <key.h>
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
@@ -102,6 +103,38 @@ BOOST_AUTO_TEST_CASE(bls_proof_of_possession)
     BOOST_CHECK(!BlsVerifyPossession(pk, *plain));
 }
 
+BOOST_AUTO_TEST_CASE(bls_staker_bound_proof_of_possession)
+{
+    const auto sk1 = Seed(11);
+    const auto sk2 = Seed(12);
+    const auto pk1 = *BlsDerivePubKey(sk1);
+    const auto pk2 = *BlsDerivePubKey(sk2);
+
+    CKey staker_a, staker_b;
+    staker_a.MakeNewKey(true);
+    staker_b.MakeNewKey(true);
+    const CPubKey pub_a = staker_a.GetPubKey();
+    const CPubKey pub_b = staker_b.GetPubKey();
+
+    const auto bound_pop = BlsProvePossessionForStaker(sk1, pub_a);
+    BOOST_REQUIRE(bound_pop.has_value());
+    BOOST_CHECK_EQUAL(bound_pop->size(), BLS_SIG_SIZE);
+    BOOST_CHECK(BlsVerifyPossessionForStaker(pk1, pub_a, *bound_pop));
+
+    // Cannot be replayed under another staker's ECDSA public key or another BLS public key.
+    BOOST_CHECK(!BlsVerifyPossessionForStaker(pk1, pub_b, *bound_pop));
+    BOOST_CHECK(!BlsVerifyPossessionForStaker(pk2, pub_a, *bound_pop));
+
+    // Domain-separated in both directions from unbound BlsProvePossession.
+    const auto unbound_pop = *BlsProvePossession(sk1);
+    BOOST_CHECK(!BlsVerifyPossessionForStaker(pk1, pub_a, unbound_pop));
+    BOOST_CHECK(!BlsVerifyPossession(pk1, *bound_pop));
+
+    // Invalid staker public key is rejected cleanly.
+    BOOST_CHECK(!BlsProvePossessionForStaker(sk1, CPubKey()).has_value());
+    BOOST_CHECK(!BlsVerifyPossessionForStaker(pk1, CPubKey(), *bound_pop));
+}
+
 BOOST_AUTO_TEST_CASE(bls_bad_encodings)
 {
     const auto sk = Seed(3);
@@ -167,6 +200,12 @@ BOOST_AUTO_TEST_CASE(bls_uncompressed_flag_never_reads_past_buffer)
         BOOST_CHECK(!BlsVerify(pk, msg, gsig.span()));
         BOOST_CHECK(!BlsVerifyPossession(gpk.span(), pop));
         BOOST_CHECK(!BlsVerifyPossession(pk, gsig.span()));
+        CKey staker_k;
+        staker_k.MakeNewKey(true);
+        const CPubKey staker_pub = staker_k.GetPubKey();
+        const auto bound_pop = *BlsProvePossessionForStaker(sk, staker_pub);
+        BOOST_CHECK(!BlsVerifyPossessionForStaker(gpk.span(), staker_pub, bound_pop));
+        BOOST_CHECK(!BlsVerifyPossessionForStaker(pk, staker_pub, gsig.span()));
         BOOST_CHECK(!BlsFastAggregateVerify({pk}, msg, gsig.span()));
 
         // The aggregators take owned vectors; heap slack usually hides an

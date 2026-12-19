@@ -3046,25 +3046,171 @@ BOOST_AUTO_TEST_CASE(stake_registry_bls_uniqueness)
     BOOST_CHECK(reg.FindBlsKeyOwner(bls1, b) == a);
     BOOST_CHECK(!reg.FindBlsKeyOwner(bls1, a).IsValid());
 
-    // UTXO-layer ownership, rotation, and spend cleanup.
+    // UTXO-layer ownership, rotation keeping older UTXO unspent, and spend cleanup.
     reg.AddUtxoStake(b, 1000, bls2, 10);
     BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
     BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, b).IsValid());
 
-    // Rotating staker b to a new key at a greater height frees bls2 for others.
+    // Rotating staker b to a new key at a greater height while height-10 UTXO remains
+    // unspent MUST keep bls2 reserved to b so c cannot register bls2 and cause a
+    // dual-owner restoration when b later spends its height-11 output.
     const std::vector<unsigned char> bls3 = FakeBls(3);
     reg.AddUtxoStake(b, 1000, bls3, 11);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, b).IsValid());
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls3, c) == b);
+
+    // Startup reconstruction (SetUtxoStake) with both height-10 and height-11 unspent
+    // preserves reservation of both bls2 and bls3 for b.
+    {
+        StakeRegistry rebuilt_reg;
+        PosBlsByHeight b_hist;
+        b_hist[10] = {bls2, 1};
+        b_hist[11] = {bls3, 1};
+        std::map<CPubKey, PosBlsByHeight> by_h{{b, b_hist}};
+        std::map<CPubKey, uint64_t> w{{b, 2000}};
+        rebuilt_reg.SetUtxoStake(std::move(w), {}, {}, {}, {}, {}, {}, std::move(by_h));
+        BOOST_CHECK(rebuilt_reg.GetBls(b) == bls3);
+        BOOST_CHECK(rebuilt_reg.FindBlsKeyOwner(bls2, c) == b);
+        BOOST_CHECK(rebuilt_reg.FindBlsKeyOwner(bls3, c) == b);
+    }
+
+    // Spending the older height-10 output while keeping height-11 unspent frees bls2 for c.
+    reg.SubUtxoStake(b, 1000, 10, true);
     BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, c).IsValid());
     BOOST_CHECK(reg.FindBlsKeyOwner(bls3, c) == b);
 
-    // Spending the height-11 output restores height-10 bls2 as b's active key.
+    // Re-adding height-10 (as on block disconnect/revert) reserves bls2 again; spending
+    // height-11 restores bls2 as b's active key; spending height-10 frees bls2 completely.
+    reg.AddUtxoStake(b, 1000, bls2, 10);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
     reg.SubUtxoStake(b, 1000, 11, true);
     BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
     BOOST_CHECK(!reg.FindBlsKeyOwner(bls3, c).IsValid());
-
-    // Spending the last registering output frees bls2 completely.
     reg.SubUtxoStake(b, 1000, 10, true);
     BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, c).IsValid());
+}
+
+BOOST_AUTO_TEST_CASE(stake_bls_pop_staker_binding_and_reject_order)
+{
+    struct Guard {
+        bool saved_pos{g_con_pos};
+        bool saved_pub{g_pos_public_committee};
+        uint32_t saved_csv{g_pos_unbonding_period};
+        ~Guard()
+        {
+            StakeRegistry::GetInstance().Clear();
+            g_con_pos = saved_pos;
+            g_pos_public_committee = saved_pub;
+            g_pos_unbonding_period = saved_csv;
+        }
+    } guard;
+
+    g_con_pos = true;
+    g_pos_public_committee = true;
+    g_pos_unbonding_period = 10;
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+
+    Consensus::Params params = Params().GetConsensus();
+    params.pos_stake_auth_height = 10;
+    const CAsset asset = params.pegged_asset;
+
+    CKey ka, kb;
+    ka.MakeNewKey(true);
+    kb.MakeNewKey(true);
+    const CPubKey pub_a = ka.GetPubKey();
+    const CPubKey pub_b = kb.GetPubKey();
+
+    const std::vector<unsigned char> seed_a = PosBlsSeedFromKey(ka);
+    const auto bls_a = BlsDerivePubKey(seed_a);
+    const auto unbound_pop_a = BlsProvePossession(seed_a);
+    BOOST_REQUIRE(bls_a.has_value() && unbound_pop_a.has_value());
+
+    const auto make_reg_tx = [&](const CKey& signer, const CPubKey& staker_pk,
+                                 const std::vector<unsigned char>& bls_pk,
+                                 const std::vector<unsigned char>& pop,
+                                 uint32_t vout_idx_seed, bool include_auth) {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.emplace_back(COutPoint(uint256S("0xabc1"), vout_idx_seed));
+        const CScript spk = BuildStakeScript(staker_pk, 10, bls_pk, pop);
+        mtx.vout.emplace_back(asset, 1000, spk);
+        if (include_auth) {
+            std::vector<unsigned char> sig;
+            BOOST_REQUIRE(PosSignStakeAuth(signer, params.hashGenesisBlock, spk, mtx.vin[0].prevout, 100, sig));
+            mtx.vout.emplace_back(asset, 0, BuildStakeAuthScript(0, 100, sig));
+        }
+        return CTransaction(mtx);
+    };
+
+    // 1. Pre-activation (height 9 < 10): unbound PoP is accepted.
+    {
+        PosRecordState st;
+        std::string reason, debug;
+        const CTransaction tx_pre = make_reg_tx(ka, pub_a, *bls_a, *unbound_pop_a, 0, /*include_auth=*/false);
+        BOOST_CHECK(PosCheckTxRecords(tx_pre, {Coin()}, /*height=*/9, params, st, reason, debug));
+    }
+
+    // 2. Post-activation (height 10 >= 10):
+    // - Staker-bound PoP for pub_a succeeds for pub_a.
+    // - Front-runner pub_b copying EITHER (bls_a, unbound_pop_a) OR (bls_a, bound_pop_for_a)
+    //   under pub_b's own valid Schnorr SEQBLS statement MUST fail with "bad-stake-bls-pop"!
+    const auto bound_pop_a = BlsProvePossessionForStaker(seed_a, pub_a);
+    BOOST_REQUIRE(bound_pop_a.has_value());
+    {
+        PosRecordState st;
+        std::string reason, debug;
+        const CTransaction tx_valid = make_reg_tx(ka, pub_a, *bls_a, *bound_pop_a, 10, /*include_auth=*/true);
+        BOOST_CHECK(PosCheckTxRecords(tx_valid, {Coin()}, /*height=*/10, params, st, reason, debug));
+    }
+    {
+        PosRecordState st;
+        std::string reason, debug;
+        const CTransaction tx_frontrun_unbound = make_reg_tx(kb, pub_b, *bls_a, *unbound_pop_a, 1, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_frontrun_unbound, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-pop");
+
+        const CTransaction tx_frontrun_stolen = make_reg_tx(kb, pub_b, *bls_a, *bound_pop_a, 11, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_frontrun_stolen, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-pop");
+    }
+
+    // 3. Reject-reason order parity: bad PoP -> "bad-stake-bls-conflict" -> "bad-stake-bls-duplicate".
+    {
+        const std::vector<unsigned char> seed_b = PosBlsSeedFromKey(kb);
+        const std::vector<unsigned char> other_bls = *BlsDerivePubKey(seed_b);
+        reg.SetBls(pub_a, other_bls); // triggers conflict on pub_a once PoP passes
+        reg.SetBls(pub_b, *bls_a);    // triggers duplicate on bls_a once conflict passes
+        PosRecordState st;
+        std::string reason, debug;
+        const std::vector<unsigned char> zero_pop(BLS_SIG_SIZE, 0);
+        const CTransaction tx_bad_pop = make_reg_tx(ka, pub_a, *bls_a, zero_pop, 2, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_bad_pop, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-pop");
+
+        // Valid staker-bound PoP hits "bad-stake-bls-conflict" next (before duplicate).
+        const CTransaction tx_conflict = make_reg_tx(ka, pub_a, *bls_a, *bound_pop_a, 3, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_conflict, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-conflict");
+
+        // Clear pub_a's config conflict while pub_a holds an unspent UTXO for bls_a rotated to other_bls;
+        // pub_b (holding bls_a's secret key) trying to register bls_a hits "bad-stake-bls-duplicate"
+        // until pub_a's older bls_a UTXO is actually spent.
+        reg.Clear();
+        reg.AddUtxoStake(pub_a, 1000, *bls_a, /*height=*/10);
+        reg.AddUtxoStake(pub_a, 1000, other_bls, /*height=*/11);
+        const auto bound_pop_a_for_b = BlsProvePossessionForStaker(seed_a, pub_b);
+        BOOST_REQUIRE(bound_pop_a_for_b.has_value());
+        const CTransaction tx_dup = make_reg_tx(kb, pub_b, *bls_a, *bound_pop_a_for_b, 4, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_dup, {Coin()}, /*height=*/12, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-duplicate");
+
+        // Once pub_a spends its older height-10 UTXO, pub_b may register bls_a.
+        reg.SubUtxoStake(pub_a, 1000, /*height=*/10, /*carried_bls=*/true);
+        BOOST_CHECK(PosCheckTxRecords(tx_dup, {Coin()}, /*height=*/13, params, st, reason, debug));
+        reg.Clear();
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

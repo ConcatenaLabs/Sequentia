@@ -651,9 +651,12 @@ RPCHelpMan registerstake()
     }
     if (!has_bls && g_pos_public_committee) {
         if (held) {
+            const int next_height = WITH_LOCK(pwallet->cs_wallet, return pwallet->GetLastBlockHeight() + 1);
+            const bool stake_auth_active = Params().GetConsensus().PosStakeAuthActiveAt(next_height);
             const std::vector<unsigned char> seed = PosBlsSeedFromKey(staker_key);
             auto pub = BlsDerivePubKey(seed);
-            auto pop = BlsProvePossession(seed);
+            auto pop = stake_auth_active ? BlsProvePossessionForStaker(seed, pubkey)
+                                         : BlsProvePossession(seed);
             if (!pub || !pop) throw JSONRPCError(RPC_MISC_ERROR, "BLS registration derivation failed");
             bls_pubkey = *pub;
             bls_pop = *pop;
@@ -1550,8 +1553,24 @@ RPCHelpMan withdrawstake()
                              "remainder does not register it; registerstake names the wallet's own key";
         }
         const uint32_t restake_csv = remainder_csv.value_or(src.parsed.csv);
+        std::vector<unsigned char> restake_pop;
+        if (carrier) {
+            if (rule_active) {
+                CKey carrier_key;
+                if (!GetStakerKey(*pwallet, src.parsed.pubkey, carrier_key)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "could not derive the remainder's BLS registration proof with the staker key");
+                }
+                auto derived_pop = BlsProvePossessionForStaker(PosBlsSeedFromKey(carrier_key), src.parsed.pubkey);
+                if (!derived_pop) {
+                    throw JSONRPCError(RPC_MISC_ERROR, "BLS registration derivation failed");
+                }
+                restake_pop = std::move(*derived_pop);
+            } else {
+                restake_pop = carrier->parsed.bls_pop;
+            }
+        }
         mtx.vout.push_back(CTxOut(asset, restake_amt,
-            carrier ? BuildStakeScript(src.parsed.pubkey, restake_csv, carrier->parsed.bls_pubkey, carrier->parsed.bls_pop, 0)
+            carrier ? BuildStakeScript(src.parsed.pubkey, restake_csv, carrier->parsed.bls_pubkey, restake_pop, 0)
                     : BuildStakeScript(src.parsed.pubkey, restake_csv, {}, {}, 0)));
         if (carrier && auth_scheduled) {
             CKey staker_key;

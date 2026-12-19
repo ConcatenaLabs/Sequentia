@@ -98,13 +98,18 @@ never needs renewing. Holding ordinary (non-staking-output) SEQ confers no
 weight; staking is opt-in. The `OP_CHECKSEQUENCEVERIFY` lock - the
 whitepaper's stake locktime - is enforced by the script itself.
 
-**A BLS registration carries its staking key's statement**
+**A BLS registration carries its staking key's statement and a staker-bound proof**
 (`Consensus::Params::pos_stake_auth_height`; the mainnet and custom chains from
 their first block, the testnet from the height set for it;
-`-posstakeauthheight` moves it on a custom chain, and 0 turns it off). The
-proof-of-possession shows that the sender holds the BLS key. A registering
-output also needs, in the same transaction, the staking key's **authorization
-output** naming its index:
+`-posstakeauthheight` moves it on a custom chain, and 0 turns it off). From this
+height the 96-byte proof-of-possession inside a registering output signs
+`(blspubkey || pubkey)` under the staker-bound domain tag
+`SEQ_STAKER_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_` (`registerstake` and
+`getblsregistration <privkey> [staker_pubkey]` derive it; pre-activation outputs
+and committee gossip keep the unbound `BLS_POP` proof), so another staker cannot
+copy `(blspubkey, pop)` into an output under its own staking key
+(`bad-stake-bls-pop`). A registering output also needs, in the same transaction,
+the staking key's **authorization output** naming its index:
 
 ```
 OP_RETURN <"SEQBLS"> <stake_vout> <expiry_height> <signature(64)>
@@ -209,11 +214,15 @@ minimum stake: `registerstake` accepts any amount that relays when the wallet
 holds the key, the key already commands eligible weight, and the output carries a
 registration.
 
-**The newest registration decides, at every height.** A staker's BLS
+**The newest registration decides, and live outputs reserve their keys.** A staker's BLS
 key is the one on its registering output with the greatest creation height, and
-one block may hold only one key per staker (`bad-stake-bls-conflict`). A staker
-therefore replaces its key in one transaction, with no moment without a key.
-Registrations made before the activation height stay in force until their
+one block may hold only one key per staker (`bad-stake-bls-conflict`). From
+`pos_stake_auth_height`, no two stakers may register the same BLS key
+(`bad-stake-bls-duplicate`), and every BLS key carried by any unspent registering
+output of a staker remains reserved to that staker until the output is spent, so
+spending a rotated registration output never restores a key another staker holds.
+A staker therefore replaces its key in one transaction, with no moment without a
+key. Registrations made before the activation height stay in force until their
 staker replaces them. The same resolution holds at every height: below the
 activation height a block may not give a staker a second key at all
 (`bad-stake-bls-conflict` against its registered key), so there the newest key

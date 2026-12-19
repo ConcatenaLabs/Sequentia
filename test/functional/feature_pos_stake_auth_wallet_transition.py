@@ -143,8 +143,8 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
             return bytes.fromhex(node.getstakescript(pub, UNBONDING)["script"])
         return bytes.fromhex(node.getstakescript(pub, UNBONDING, None, bls[0], bls[1])["script"])
 
-    def reg(self, key):
-        r = self.nodes[0].getblsregistration(key.wif)
+    def reg(self, key, staker_pub=None):
+        r = self.nodes[0].getblsregistration(key.wif, staker_pub if staker_pub else key.pub)
         return r["blspubkey"], r["pop"]
 
     def bls_of(self, pub):
@@ -546,7 +546,7 @@ class PosStakeAuthWalletTest(BitcoinTestFramework):
         controller = w.getaddressinfo(w.getnewaddress())["pubkey"]
         w.registerstake(controller, Decimal(MIN_STAKE) / COIN)
         self.produce()
-        other = self.reg(Key())
+        other = self.reg(Key(), controller)
         newest = w.registerstake(controller, Decimal(MIN_STAKE) / COIN, None, None, other[0], other[1])
         self.produce()
         assert_equal(self.bls_of(controller), other[0])

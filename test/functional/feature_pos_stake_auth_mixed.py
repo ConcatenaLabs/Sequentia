@@ -209,21 +209,16 @@ class PosStakeAuthMixedTest(BitcoinTestFramework):
         info = n0.getdeploymentinfo()["deployments"]["stakeauth"]
         assert_equal(info, {"type": "buried", "active": True, "height": AUTH_HEIGHT})
 
-        self.log.info("From the height: a first key, and a record with its statement; every node follows")
-        first = self.staker_key(new)
-        txids = [new.registerstake(first, STAKE, UNBONDING)["txid"], new.delegatestake(pool, STAKE)["txid"]]
-        self.wait_until(lambda: all(t in n.getrawmempool() for t in txids for n in self.nodes), timeout=30)
+        self.log.info("From the height: a record with its statement; every node follows")
+        deleg = new.delegatestake(pool, STAKE)["txid"]
+        self.wait_until(lambda: all(deleg in n.getrawmempool() for n in self.nodes), timeout=30)
         h = self.produce_synced(n0)
         assert n0.getblockheader(h)["height"] >= AUTH_HEIGHT
-        assert all(t in n0.getblock(h)["tx"] for t in txids)
+        assert deleg in n0.getblock(h)["tx"]
 
-        self.log.info("From the height: a staker's older output spent, then a new key in a later block; every node follows")
+        self.log.info("From the height: a staker's older output spent; every node follows")
         w = new.withdrawstake(spent_before)
         self.relay_and_mine(w["txid"], 0, 0)
-        third = n0.getblsregistration(Key().wif)
-        r = new.registerstake(spent_before, STAKE, UNBONDING, None, third["blspubkey"], third["pop"])
-        self.relay_and_mine(r["txid"], 0, 0)
-        assert_equal(self.keys(n1)[spent_before], third["blspubkey"])
         fork = n0.getbestblockhash()
         assert self.keys(n0) == self.keys(n1) == self.keys(n2)
 
@@ -231,13 +226,33 @@ class PosStakeAuthMixedTest(BitcoinTestFramework):
         self.disconnect_nodes(0, 1)
         self.disconnect_nodes(0, 2)
 
+        self.log.info("From the height: a staker-bound BLS registration stops nodes without the rule at bad-stake-bls-pop")
+        first = self.staker_key(new)
+        first_tx = new.registerstake(first, STAKE, UNBONDING)["txid"]
+        h_first = self.produce_on(n0)
+        assert first_tx in n0.getblock(h_first)["tx"]
+        assert_equal(n1.submitblock(n0.getblock(h_first, 0)), "bad-stake-bls-pop")
+        assert_equal(n1.getbestblockhash(), fork)
+        n0.invalidateblock(h_first)
+        n0.prioritisetransaction(txid=first_tx, fee_delta=-10 * COIN)
+
+        third = n0.getblsregistration(Key().wif, spent_before)
+        r = new.registerstake(spent_before, STAKE, UNBONDING, None, third["blspubkey"], third["pop"])
+        h_third = self.produce_on(n0)
+        assert r["txid"] in n0.getblock(h_third)["tx"]
+        assert_equal(self.keys(n0)[spent_before], third["blspubkey"])
+        assert_equal(n1.submitblock(n0.getblock(h_third, 0)), "bad-stake-bls-pop")
+        assert_equal(n1.getbestblockhash(), fork)
+        n0.invalidateblock(h_third)
+        n0.prioritisetransaction(txid=r["txid"], fee_delta=-10 * COIN)
+
         self.log.info("A key replaced in place: a node without the rule stops at that block")
-        fresh = n0.getblsregistration(Key().wif)
+        fresh = n0.getblsregistration(Key().wif, rotate)
         replace = new.registerstake(rotate, STAKE, UNBONDING, None, fresh["blspubkey"], fresh["pop"])["txid"]
         h_replace = self.produce_on(n0)
         assert replace in n0.getblock(h_replace)["tx"]
         assert_equal(self.keys(n0)[rotate], fresh["blspubkey"])
-        assert_equal(n1.submitblock(n0.getblock(h_replace, 0)), "bad-stake-bls-conflict")
+        assert_equal(n1.submitblock(n0.getblock(h_replace, 0)), "bad-stake-bls-pop")
         assert_equal(n1.getbestblockhash(), fork)
 
         self.log.info("A staker's own key over an output carrying another key: the same stop")
@@ -246,21 +261,21 @@ class PosStakeAuthMixedTest(BitcoinTestFramework):
         own = new.registerstake(other_owner, STAKE, UNBONDING)["txid"]
         h_own = self.produce_on(n0)
         assert own in n0.getblock(h_own)["tx"] and replace not in n0.getblock(h_own)["tx"]
-        assert_equal(n2.submitblock(n0.getblock(h_own, 0)), "bad-stake-bls-conflict")
+        assert_equal(n2.submitblock(n0.getblock(h_own, 0)), "bad-stake-bls-pop")
         assert_equal(n2.getbestblockhash(), fork)
 
         self.log.info("The older output spent in the same block as the new key: the same stop")
         n0.invalidateblock(h_own)
         n0.prioritisetransaction(txid=own, fee_delta=-10 * COIN)
         spend = new.withdrawstake(spent_with)["txid"]
-        fourth = n0.getblsregistration(Key().wif)
+        fourth = n0.getblsregistration(Key().wif, spent_with)
         again = new.registerstake(spent_with, STAKE, UNBONDING, None, fourth["blspubkey"], fourth["pop"])["txid"]
         h_same = self.produce_on(n0)
         block = n0.getblock(h_same)["tx"]
         assert spend in block and again in block
         assert_equal(n0.getbestblockhash(), h_same)
         for node in (n1, n2):
-            assert_equal(node.submitblock(n0.getblock(h_same, 0)), "bad-stake-bls-conflict")
+            assert_equal(node.submitblock(n0.getblock(h_same, 0)), "bad-stake-bls-pop")
             assert_equal(node.getbestblockhash(), fork)
 
         self.log.info("The node with the rule goes on; the nodes without it stay where they stopped")

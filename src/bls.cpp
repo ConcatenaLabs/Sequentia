@@ -5,8 +5,10 @@
 #include <bls.h>
 
 #include <blst.hpp>
+#include <pubkey.h>
 
 #include <cassert>
+#include <cstring>
 #include <string>
 
 using blst::BLST_ERROR;
@@ -16,6 +18,7 @@ namespace {
 //! IETF BLS "proof-of-possession" ciphersuite, min-pk (signatures in G2).
 const std::string SIG_DST = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 const std::string POP_DST = "BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+const std::string STAKER_POP_DST = "SEQ_STAKER_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 //! SEQUENTIA: the committee vote domains (bls.h BlsDomain), named after the
 //! IETF suite they otherwise follow.
@@ -189,6 +192,46 @@ bool BlsVerifyPossession(Span<const unsigned char> pk, Span<const unsigned char>
         blst::P1_Affine pkaff(pk.data(), pk.size());
         blst::P2_Affine popaff(pop.data(), pop.size());
         return popaff.core_verify(pkaff, true, pk.data(), pk.size(), POP_DST) == BLST_SUCCESS;
+    } catch (const BLST_ERROR&) {
+        return false;
+    }
+}
+
+std::optional<std::vector<unsigned char>> BlsProvePossessionForStaker(Span<const unsigned char> sk,
+                                                                      const CPubKey& staker_pk)
+{
+    if (!staker_pk.IsValid() || staker_pk.size() == 0 || staker_pk.size() > CPubKey::SIZE) {
+        return std::nullopt;
+    }
+    blst::SecretKey s;
+    if (!LoadSecret(sk, s)) return std::nullopt;
+    unsigned char msg[BLS_PK_SIZE + CPubKey::SIZE];
+    blst::P1(s).compress(msg);
+    std::memcpy(msg + BLS_PK_SIZE, staker_pk.data(), staker_pk.size());
+    const size_t msg_len = BLS_PK_SIZE + staker_pk.size();
+    blst::P2 pop;
+    pop.hash_to(msg, msg_len, STAKER_POP_DST)->sign_with(s);
+    std::vector<unsigned char> out(BLS_SIG_SIZE);
+    pop.compress(out.data());
+    return out;
+}
+
+bool BlsVerifyPossessionForStaker(Span<const unsigned char> pk,
+                                  const CPubKey& staker_pk,
+                                  Span<const unsigned char> pop)
+{
+    if (pk.size() != BLS_PK_SIZE || pop.size() != BLS_SIG_SIZE ||
+        !staker_pk.IsValid() || staker_pk.size() == 0 || staker_pk.size() > CPubKey::SIZE) {
+        return false;
+    }
+    try {
+        blst::P1_Affine pkaff(pk.data(), pk.size());
+        blst::P2_Affine popaff(pop.data(), pop.size());
+        unsigned char msg[BLS_PK_SIZE + CPubKey::SIZE];
+        std::memcpy(msg, pk.data(), BLS_PK_SIZE);
+        std::memcpy(msg + BLS_PK_SIZE, staker_pk.data(), staker_pk.size());
+        const size_t msg_len = BLS_PK_SIZE + staker_pk.size();
+        return popaff.core_verify(pkaff, true, msg, msg_len, STAKER_POP_DST) == BLST_SUCCESS;
     } catch (const BLST_ERROR&) {
         return false;
     }

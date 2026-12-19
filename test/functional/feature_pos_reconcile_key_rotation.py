@@ -118,7 +118,7 @@ class PosReconcileKeyRotationTest(BitcoinTestFramework):
 
     def registration(self, node, bls_wif, coin):
         """S's staking output carrying the BLS key derived from `bls_wif`, with S's own statement."""
-        r = node.getblsregistration(bls_wif)
+        r = node.getblsregistration(bls_wif, self.s.pub)
         script = bytes.fromhex(node.getstakescript(self.s.pub, UNBONDING, None, r["blspubkey"], r["pop"])["script"])
         auth = node.getblsauthorization(self.s.wif, script.hex(), coin[0], coin[1], 0)
         return self.build([(WEIGHT, script), (0, bytes.fromhex(auth["script"]))], coin), r["blspubkey"]

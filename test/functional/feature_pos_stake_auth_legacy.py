@@ -159,7 +159,7 @@ class PosStakeAuthLegacyTest(BitcoinTestFramework):
         newest = dict(below)
         for i, s in enumerate(self.registered):
             if i % 2 == 0:
-                reg = node.getblsregistration(Key().wif)
+                reg = node.getblsregistration(Key().wif, s.pub)
                 self.send(self.register(s, reg, signed_by=s))
                 newest[s.pub] = reg["blspubkey"]
         assert node.getblockcount() >= AUTH_HEIGHT

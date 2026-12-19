@@ -30,6 +30,7 @@
 #include <vector>
 
 struct BlsDecodedPubKey;
+class CPubKey;
 
 /** Canonical compressed encodings. */
 static const size_t BLS_SK_SIZE = 32;   //!< secret key material (IKM)
@@ -80,6 +81,18 @@ std::optional<std::vector<unsigned char>> BlsProvePossession(Span<const unsigned
 
 /** Verify a 96-byte proof-of-possession `pop` for the 48-byte public key `pk`. */
 bool BlsVerifyPossession(Span<const unsigned char> pk, Span<const unsigned char> pop);
+
+/** Produce a 96-byte staker-bound proof-of-possession for `sk` bound to
+ *  `staker_pk`: signs `(pk || staker_pk)` under the staker-bound PoP domain tag
+ *  so another staker cannot copy `(pk, pop)` into an output under its own
+ *  staking key. nullopt on failure. */
+std::optional<std::vector<unsigned char>> BlsProvePossessionForStaker(Span<const unsigned char> sk,
+                                                                      const CPubKey& staker_pk);
+
+/** Verify a 96-byte staker-bound proof-of-possession `pop` for `(pk, staker_pk)`. */
+bool BlsVerifyPossessionForStaker(Span<const unsigned char> pk,
+                                  const CPubKey& staker_pk,
+                                  Span<const unsigned char> pop);
 
 /** Pre-decode a 48-byte compressed G1 public key for repeated fast aggregate
  *  verifications within an immutable election snapshot; nullptr if malformed. */

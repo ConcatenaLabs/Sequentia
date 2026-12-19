@@ -5441,7 +5441,8 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
         if (g_pos_public_committee && StakeFromTxOut(out)) {
             auto full = ParseStakeScriptFull(out.scriptPubKey);
             if (!full || full->bls_pubkey.empty()) continue;
-            if (params.PosStakeAuthActiveAt(height)) {
+            const bool auth_rule = params.PosStakeAuthActiveAt(height);
+            if (auth_rule) {
                 if (!stake_auths_read) {
                     stake_auths = PosStakeAuths(tx);
                     stake_auths_read = true;
@@ -5453,7 +5454,16 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
                     return false;
                 }
             }
-            const std::vector<unsigned char> existing = params.PosStakeAuthActiveAt(height)
+            // Verify proof-of-possession (staker-bound once pos_stake_auth_height is active),
+            // then per-staker conflict, then cross-staker uniqueness — matching CheckPosStakeRules.
+            const bool pop_ok = auth_rule
+                                    ? BlsVerifyPossessionForStaker(full->bls_pubkey, full->pubkey, full->bls_pop)
+                                    : BlsVerifyPossession(full->bls_pubkey, full->bls_pop);
+            if (!pop_ok) {
+                reason = "bad-stake-bls-pop";
+                return false;
+            }
+            const std::vector<unsigned char> existing = auth_rule
                                                             ? registry.GetConfigBls(full->pubkey)
                                                             : registry.GetBls(full->pubkey);
             if (!existing.empty() && existing != full->bls_pubkey) {
@@ -5465,14 +5475,7 @@ bool PosCheckTxRecords(const CTransaction& tx, const std::vector<Coin>& spent, i
                 reason = "bad-stake-bls-conflict";
                 return false;
             }
-            // The pairing after cheap per-staker checks. Every registration is
-            // verified, even one restating a known key: ConnectBlock verifies
-            // each one in this order before checking cross-staker uniqueness.
-            if (!BlsVerifyPossession(full->bls_pubkey, full->bls_pop)) {
-                reason = "bad-stake-bls-pop";
-                return false;
-            }
-            if (params.PosStakeAuthActiveAt(height)) {
+            if (auth_rule) {
                 if (registry.FindBlsKeyOwner(full->bls_pubkey, full->pubkey).IsValid()) {
                     reason = "bad-stake-bls-duplicate";
                     return false;
@@ -5626,7 +5629,10 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-auth", "staking output BLS registration is not authorized by its staking key");
                     }
                 }
-                if (!BlsVerifyPossession(full->bls_pubkey, full->bls_pop)) {
+                const bool pop_ok = auth_rule
+                                        ? BlsVerifyPossessionForStaker(full->bls_pubkey, full->pubkey, full->bls_pop)
+                                        : BlsVerifyPossession(full->bls_pubkey, full->bls_pop);
+                if (!pop_ok) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-pop", "staking output BLS proof-of-possession does not verify");
                 }
                 const std::vector<unsigned char> existing = auth_rule ? registry.GetConfigBls(full->pubkey)

@@ -1630,11 +1630,13 @@ static RPCHelpMan getblsregistration()
                 "\nSEQUENTIA: derive a staking key's committee BLS registration (impl spec Option A). "
                 "Under the public fixed-size committee (-pospubliccommittee) a staker registers the "
                 "BLS public key it signs committee certificates with, plus a proof-of-possession. "
-                "The BLS key is derived deterministically from the staking key, so this is reproducible. "
+                "From the stake-authorization activation height, the on-chain `pop` is bound to the "
+                "staking public key (`staker_pubkey`, defaulting to `privkey`'s own public key). "
                 "The `spec` field is ready to append to a -staker config entry: "
                 "-staker=<pubkey>:<weight>:<blspubkey>:<pop>.\n",
                 {
-                    {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "WIF staking private key."},
+                    {"privkey", RPCArg::Type::STR, RPCArg::Optional::NO, "WIF private key from which the BLS secret key is derived."},
+                    {"staker_pubkey", RPCArg::Type::STR_HEX, RPCArg::DefaultHint{"privkey's own pubkey"}, "Optional staking public key to bind the on-chain proof-of-possession to when stake authorization is active."},
                 },
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -1651,17 +1653,31 @@ static RPCHelpMan getblsregistration()
     if (!key.IsValid()) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid private key");
     }
+    CPubKey staker_pubkey = key.GetPubKey();
+    if (!request.params[1].isNull()) {
+        const std::vector<unsigned char> pk_bytes = ParseHexV(request.params[1], "staker_pubkey");
+        staker_pubkey = CPubKey(pk_bytes);
+        if (!staker_pubkey.IsFullyValid()) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid staking public key");
+        }
+    }
+    int next_height = 1;
+    if (const NodeContext* node = util::AnyPtr<NodeContext>(request.context); node && node->chainman) {
+        next_height = WITH_LOCK(cs_main, return node->chainman->ActiveChain().Height() + 1);
+    }
+    const bool stake_auth_active = Params().GetConsensus().PosStakeAuthActiveAt(next_height);
     const std::vector<unsigned char> bls_seed = PosBlsSeedFromKey(key);
     auto bls_pub = BlsDerivePubKey(bls_seed);
-    auto bls_pop = BlsProvePossession(bls_seed);
-    if (!bls_pub || !bls_pop) {
+    auto spec_pop = BlsProvePossession(bls_seed);
+    auto onchain_pop = stake_auth_active ? BlsProvePossessionForStaker(bls_seed, staker_pubkey) : spec_pop;
+    if (!bls_pub || !spec_pop || !onchain_pop) {
         throw JSONRPCError(RPC_MISC_ERROR, "BLS registration derivation failed");
     }
     UniValue result(UniValue::VOBJ);
-    result.pushKV("pubkey", HexStr(key.GetPubKey()));
+    result.pushKV("pubkey", HexStr(staker_pubkey));
     result.pushKV("blspubkey", HexStr(*bls_pub));
-    result.pushKV("pop", HexStr(*bls_pop));
-    result.pushKV("spec", ":" + HexStr(*bls_pub) + ":" + HexStr(*bls_pop));
+    result.pushKV("pop", HexStr(*onchain_pop));
+    result.pushKV("spec", ":" + HexStr(*bls_pub) + ":" + HexStr(*spec_pop));
     return result;
 },
     };

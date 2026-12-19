@@ -169,8 +169,8 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         tx.vout = [CTxOut(v, s) for v, s in outputs] + [CTxOut(rest, OP_TRUE), CTxOut(FEE)]
         return tx, (txid, n)
 
-    def reg(self, key):
-        r = self.nodes[0].getblsregistration(key.wif)
+    def reg(self, key, staker=None):
+        r = self.nodes[0].getblsregistration(key.wif, staker.pub if staker else key.pub)
         return r["blspubkey"], r["pop"]
 
     def script(self, staker_pub, bls=None, lock=None):
@@ -212,10 +212,10 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.genesis = n0.getblockhash(0)
         first = next((tx["txid"], o["n"], int(o["value"] * COIN)) for tx in genesis["tx"] for o in tx["vout"]
                      if o["scriptPubKey"]["hex"] == "51" and o.get("value", 0) > 0)
-        fan, _ = self.build([(200 * COIN, OP_TRUE)] * 44, first)
+        fan, _ = self.build([(150 * COIN, OP_TRUE)] * 60, first)
         fan_id = n0.sendrawtransaction(fan.serialize().hex())
         self.produce()
-        self.coins = [(fan_id, i, 200 * COIN) for i in range(44)]
+        self.coins = [(fan_id, i, 150 * COIN) for i in range(60)]
 
         alt_key = Key()
         s_bls = self.reg(alt_key)
@@ -271,12 +271,14 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         assert_equal(self.bls_of(own_key.pub), r_bls[0])
         self.produce()
 
-        self.log.info("The hash is the one specified: a signature made outside the node is accepted")
+        self.log.info("The hash is the one specified: a signature made outside the node is accepted (and a node without the rule rejects the staker-bound PoP)")
+        self.follows = False
         l_bls = self.reg(late)
         coin = self.next_coin()
         expiry = n0.getblockcount() + 10
         self.send(self.build([(COIN, self.script(late.pub, l_bls)), (0, self.statement(late, self.script(late.pub, l_bls), coin, expiry=expiry))], coin)[0])
         assert_equal(self.bls_of(late.pub), l_bls[0])
+        assert_equal(self.nodes[1].submitblock(n0.getblock(n0.getbestblockhash(), 0)), "bad-stake-bls-pop")
 
         self.log.info("Copies: another outpoint, another chain, a misplaced or doubled authorization")
         coin = self.next_coin()
@@ -303,9 +305,6 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
 
         self.expiry_checks(controller, c_bls, c_script)
 
-        # Replacing a key is what the old rules refuse: the other node stops following here.
-        self.follows = False
-
         self.log.info("A staker's registration with its statement replaces its earlier key, on a vesting-locked output too")
         v_bls = self.reg(owner)
         first = self.authorized(owner, v_bls, value=1000)
@@ -315,9 +314,10 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.send(self.authorized(locked_owner, lv_bls, value=1000))
         assert_equal(self.bls_of(locked_owner.pub), lv_bls[0])
         self.log.info("Two keys for one staker in one transaction: refused in the mempool and in a block")
-        self.refused(self.two_keys_in_one(own_key, r_bls), "bad-stake-bls-conflict")
+        own_bound_bls = self.reg(own_key)
+        self.refused(self.two_keys_in_one(own_key, own_bound_bls), "bad-stake-bls-conflict")
         self.log.info("Two keys for one staker in one block, from two transactions each with its statement: refused in the block")
-        self.force_all(self.two_keys_in_two(own_key, r_bls), "bad-stake-bls-conflict")
+        self.force_all(self.two_keys_in_two(own_key, own_bound_bls), "bad-stake-bls-conflict")
         assert_equal(self.bls_of(own_key.pub), r_bls[0])
 
         self.log.info("Rotation in one transaction; the old authorization cannot be copied back")
@@ -326,17 +326,17 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         old_auth = n0.getblsauthorization(pool.wif, self.script(pool.pub, p_old).hex(), old_coin[0], old_coin[1], 0)
         old_tx = self.build([(COIN, self.script(pool.pub, p_old)), (0, bytes.fromhex(old_auth["script"]))], old_coin)[0]
         self.send(old_tx)
-        p_new = self.reg(Key())
+        p_new = self.reg(Key(), pool)
         self.send(self.authorized(pool, p_new))
         assert_equal(self.bls_of(pool.pub), p_new[0])
         self.refused(self.build([(1000, self.script(pool.pub, p_old)), (0, bytes.fromhex(old_auth["script"]))])[0])
         assert_equal(self.bls_of(pool.pub), p_new[0])
 
         self.log.info("A statement mined after a rotation decides inside its window, and is refused after it")
-        late_bls = self.reg(Key())
+        late_bls = self.reg(Key(), pool)
         held_back = self.authorized(pool, late_bls, value=1000, expiry=n0.getblockcount() + 4)
         expired_too = self.authorized(pool, late_bls, value=1000, expiry=n0.getblockcount() + 2)
-        current = self.reg(Key())
+        current = self.reg(Key(), pool)
         self.send(self.authorized(pool, current))
         assert_equal(self.bls_of(pool.pub), current[0])
         self.send(held_back)
@@ -364,6 +364,8 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.log.info("Delegation: the controller cannot set the signer's key, nor the signer the controller's")
         self.refused(self.authorized(pool, c_bls, value=1000, signer=controller))
         self.refused(self.authorized(controller, p_new, value=1000, signer=pool))
+
+        self.uniqueness_and_frontrun_checks(s_bls)
 
         self.log.info("Reorg, restart and reindex keep the same registry")
         view = n0.getstakerinfo(True)
@@ -442,7 +444,7 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         n0 = self.nodes[0]
         self.log.info("Two of the staker's own registrations, in their windows, mined in the other order")
         staker = Key()
-        old_key, new_key = self.reg(Key()), self.reg(Key())
+        old_key, new_key = self.reg(Key(), staker), self.reg(Key(), staker)
         expiry = n0.getblockcount() + 20
         first = self.authorized(staker, old_key, expiry=expiry)
         second = self.authorized(staker, new_key, expiry=expiry)
@@ -489,6 +491,10 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
 
     def spend_stake(self, staker, txid, value, script):
         """The staker moves its stake output 0 to its unbonding output, by hand."""
+        tx = self.build_spend_stake(staker, txid, value, script)
+        self.send(tx)
+
+    def build_spend_stake(self, staker, txid, value, script):
         unbond = CScript([b"SEQUNBOND", OP_DROP, bytes.fromhex(staker.pub), OP_CHECKSIG])
         fee_coin = self.next_coin()
         tx = CTransaction()
@@ -498,11 +504,54 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         sighash, err = PosRecordSignatureHash(CScript(script), tx, 0, SIGHASH_ALL, value)
         assert err is None
         tx.vin[0].scriptSig = CScript([staker.k.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])])
-        self.send(tx)
+        return tx
+
+    def uniqueness_and_frontrun_checks(self, pre_activation_unbound_bls):
+        """Anti-squatting staker-bound PoP and complete-UTXO-lifecycle BLS key uniqueness."""
+        self.log.info("Front-running: copying another staker's (blspubkey, pop) or an unbound PoP is refused with bad-stake-bls-pop")
+        victim, squatter = Key(), Key()
+        hot_bls_key = Key()
+        victim_bls = self.reg(hot_bls_key, victim)
+        # Squatter signs a valid SEQBLS statement with squatter's own ECDSA key over victim's (blspubkey, pop).
+        self.refused(self.authorized(squatter, victim_bls, value=1000), "bad-stake-bls-pop")
+        # Replaying an unbound pre-activation PoP under a valid SEQBLS statement is also refused.
+        self.refused(self.authorized(squatter, pre_activation_unbound_bls, value=1000), "bad-stake-bls-pop")
+
+        self.log.info("Lifecycle uniqueness: rotated key stays reserved until its older registering UTXO is spent")
+        k1_script = self.script(victim.pub, victim_bls)
+        k1_tx = self.authorized(victim, victim_bls, value=COIN)
+        k1_txid = self.send(k1_tx)
+        assert_equal(self.bls_of(victim.pub), victim_bls[0])
+
+        # Another staker holding hot_bls_key (able to produce a valid PoP bound to itself) cannot register K1 while victim holds it.
+        adopter = Key()
+        adopter_k1 = self.reg(hot_bls_key, adopter)
+        assert_equal(adopter_k1[0], victim_bls[0])
+        self.refused(self.authorized(adopter, adopter_k1, value=COIN), "bad-stake-bls-duplicate")
+
+        # Victim rotates to K2 while keeping the K1 output unspent: K1 MUST remain reserved to victim!
+        victim_k2 = self.reg(Key(), victim)
+        self.send(self.authorized(victim, victim_k2, value=COIN))
+        assert_equal(self.bls_of(victim.pub), victim_k2[0])
+        self.refused(self.authorized(adopter, adopter_k1, value=COIN), "bad-stake-bls-duplicate")
+
+        # Mature victim's older K1 output; spending K1 and registering K1 for adopter in the SAME block is still refused
+        # against the block's parent registry state, then once K1's spend confirms, adopter can register K1 cleanly.
+        for _ in range(UNBONDING):
+            self.produce()
+        spend_k1_tx = self.build_spend_stake(victim, k1_txid, COIN, k1_script)
+        adopter_reg_tx = self.authorized(adopter, adopter_k1, value=COIN)
+        self.force_all([spend_k1_tx, adopter_reg_tx], "bad-stake-bls-duplicate")
+
+        self.send(spend_k1_tx)
+        assert_equal(self.bls_of(victim.pub), victim_k2[0])
+        self.send(adopter_reg_tx)
+        assert_equal(self.bls_of(adopter.pub), victim_bls[0])
+        assert_equal(self.bls_of(victim.pub), victim_k2[0])
 
     def two_keys_in_one(self, staker, bls):
         """One block's worth of two different keys for one staker, in one transaction."""
-        other = self.reg(Key())
+        other = self.reg(Key(), staker)
         coin = self.next_coin()
         first, second = self.script(staker.pub, bls), self.script(staker.pub, other)
         return self.build([(COIN, first), (COIN, second), (0, self.statement(staker, first, coin, 0)),
@@ -510,7 +559,7 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
 
     def two_keys_in_two(self, staker, bls):
         """Two different keys for one staker, each in a transaction of its own and with its own statement."""
-        other = self.reg(Key())
+        other = self.reg(Key(), staker)
         return self.authorized(staker, bls), self.authorized(staker, other)
 
     def script_with(self, staker_pub, bls, csv):
