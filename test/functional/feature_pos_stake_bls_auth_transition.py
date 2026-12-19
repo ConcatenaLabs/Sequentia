@@ -315,6 +315,7 @@ class PosStakeBlsAuthTest(BitcoinTestFramework):
         self.send(self.authorized(locked_owner, lv_bls, value=1000))
         assert_equal(self.bls_of(locked_owner.pub), lv_bls[0])
         self.log.info("Two keys for one staker in one transaction: refused in the mempool and in a block")
+        r_bls = self.reg(own_key)
         self.refused(self.two_keys_in_one(own_key, r_bls), "bad-stake-bls-conflict")
         self.log.info("Two keys for one staker in one block, from two transactions each with its statement: refused in the block")
         self.force_all(self.two_keys_in_two(own_key, r_bls), "bad-stake-bls-conflict")
