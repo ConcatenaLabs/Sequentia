@@ -288,7 +288,12 @@ struct PosFinalityNetwork {
             it = peer.headers.emplace(block,Connection::Pending{now+10000,{}}).first;
         }
         auto& items = it->second.items;
-        if (!cmd.empty() && items.size() < 6) items.emplace_back(cmd,PosBytes(data.begin(),data.end()));
+        if (!cmd.empty() && items.size() < 6) {
+            items.emplace_back(cmd,PosBytes(data.begin(),data.end()));
+        } else if (cmd == POSFINPROOF || cmd == POSRNDCERT) {
+            auto share = std::find_if(items.begin(),items.end(),[](const auto& item){ return item.first == POSFINALSIG; });
+            if (share != items.end()) *share = {cmd,PosBytes(data.begin(),data.end())};
+        }
         return true;
     }
 
@@ -512,10 +517,15 @@ struct PosFinalityNetwork {
     {
         auto* b = Block(f.block);
         if (!b || !b->pprev || !PosRoundCommitteeOf(f.parent)) return Result::DROP;
-        if (!prechecked && !engine.CheckFinal(f,nullptr,{true})) return Result::DROP;
+        if (b->nHeight != int(f.height) || b->pprev->GetBlockHash() != f.parent) return Result::DROP;
         auto s = Scope(f.height,f.parent);
+        if (f.member >= s.committee.identities.size()) return Result::DROP;
         auto k = Key('S',std::make_pair(s.key,std::make_pair(f.block,s.committee.identities[f.member])));
-        if (stores.db.Exists(k)) return Result::VERIFIED;
+        PosBytes existing;
+        const bool known_share = stores.db.Read(k,existing);
+        if (known_share && existing == PosEncode(f)) return Result::VERIFIED;
+        if (!prechecked && !engine.CheckFinal(f,nullptr,{true})) return Result::DROP;
+        if (known_share) return Result::VERIFIED;
         if (!DetectFinal(f,s.committee.identities[f.member],s.key,ip,now,out)) {
             if (pending) *pending = true;
             return Result::DROP;
@@ -592,6 +602,8 @@ struct PosFinalityNetwork {
 
     Result Certificate(Connection& peer,const PosRoundCertMsg& m,const std::string& ip,int64_t now,Output& out)
     {
+        if (auto best = stores.certs.Best(m.block,m.cert.gen,m.cert.round); best && PosEncode(*best) == PosEncode(m))
+            return Result::VERIFIED;
         auto s = Scope(m.height,m.parent);
         if (!engine.VerifyLeader(s,m,{true})) return Result::DROP;
         DetectHeader(peer,s,m,ip,now,out);
@@ -1093,7 +1105,7 @@ struct PosFinalityNetwork {
         // Let the activation parent announcement precede the first walk.
         // A peer still processing that block ignores activated traffic.
         if (!w.started && !w.retry && chain.Height()+1 == g_pos_finality_height) {
-            w.retry = now+500;
+            w.retry = now+3000;
             return;
         }
         if (w.deadline && now >= w.deadline) {

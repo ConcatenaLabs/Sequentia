@@ -272,14 +272,20 @@ int PosRoundBook::Seats(uint32_t height, const uint256& parent, uint32_t round, 
 {
     const PosRoundCommitteeView* committee = m_view.committee ? m_view.committee(height, parent) : nullptr;
     if (!committee) return 0;
+    // Match CanonicalHolder: greater weight wins, first index breaks ties.
+    std::map<std::vector<unsigned char>, size_t> holders;
+    for (size_t i = 0; i < committee->bls.size() && i < committee->seats.size(); ++i) {
+        auto [it, inserted] = holders.emplace(committee->bls[i], i);
+        if (!inserted && committee->seats[i] > committee->seats[it->second]) it->second = i;
+    }
     int seats = 0;
     for (const auto& [slot, f] : m_filed) {
         if (std::get<1>(slot) != height || std::get<2>(slot) != parent || std::get<3>(slot) != round ||
             std::get<4>(slot) != (uint8_t)kind || f.vote.block != block) {
             continue;
         }
-        const std::optional<size_t> holder = committee->CanonicalHolder(std::get<0>(slot));
-        if (holder) seats += committee->seats[*holder];
+        const auto holder = holders.find(std::get<0>(slot));
+        if (holder != holders.end()) seats += committee->seats[holder->second];
     }
     return seats;
 }

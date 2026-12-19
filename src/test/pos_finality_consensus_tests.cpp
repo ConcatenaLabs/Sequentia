@@ -632,14 +632,15 @@ BOOST_AUTO_TEST_CASE(outbound_identity_and_round_bounds)
 
 BOOST_AUTO_TEST_CASE(evidence_snapshot_request_pacing)
 {
+    BOOST_CHECK_EQUAL(POS_SYNC_PAGE_TIMEOUT_MS,15000);
     PosEvidenceSnapshotPacing budget;
     BOOST_CHECK(budget.Start(1000));
     BOOST_CHECK(budget.Start(2000));
     BOOST_CHECK(!budget.Start(3000));
-    BOOST_CHECK(!budget.Start(15999));
-    BOOST_CHECK(budget.Start(16000));
-    BOOST_CHECK(!budget.Start(16999));
-    BOOST_CHECK(budget.Start(17000));
+    BOOST_CHECK(!budget.Start(25999));
+    BOOST_CHECK(budget.Start(26000));
+    BOOST_CHECK(!budget.Start(26999));
+    BOOST_CHECK(budget.Start(27000));
 }
 
 BOOST_AUTO_TEST_CASE(all_snapshot_walks_have_independent_address_windows)
@@ -659,8 +660,8 @@ BOOST_AUTO_TEST_CASE(all_snapshot_walks_have_independent_address_windows)
         }
         BOOST_CHECK(!server.Start(walk,"e","net",1001));
         BOOST_CHECK(server.Start(walk,"e","other",1001));
-        BOOST_CHECK(!client.Start(15999));
-        BOOST_CHECK(client.Start(16000));
+        BOOST_CHECK(!client.Start(25999));
+        BOOST_CHECK(client.Start(26000));
         BOOST_CHECK(server.Start(walk,"b","net",16000));
         // Loopback proxies represent many connections at one socket address.
         // Reconnecting consumes the same bounded shared window.
@@ -974,6 +975,42 @@ BOOST_FIXTURE_TEST_CASE(replaced_admission_preserves_conflict, FinalityNetworkSe
     d = engine.Decision(scope);
     BOOST_CHECK_EQUAL(d.conflict,0);
     BOOST_CHECK(d.candidates.count(old->GetBlockHash()));
+}
+
+BOOST_FIXTURE_TEST_CASE(missing_block_prioritizes_proof_and_certificate, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    const auto header = Header(base);
+    auto f = Final(header);
+    for (int i = 0; i < 6; ++i)
+        BOOST_CHECK(Receive(lock,NetMsgType::POSFINALSIG,PosEncode(f)) == PosNetworkResult::DROP);
+    PosFinalProof proof;
+    static_cast<PosFinalTarget&>(proof) = f;
+    proof.chain.ancestor = f.block;
+    proof.signers = {4,{7}};
+    proof.sig = BlsAggregate({f.sig,Final(header,1).sig,Final(header,2).sig}).value();
+    BOOST_CHECK(Receive(lock,NetMsgType::POSFINPROOF,PosEncode(proof)) == PosNetworkResult::DROP);
+    CBlockIndex index(header);
+    index.nHeight = 1;
+    index.pprev = base;
+    index.phashBlock = &f.block;
+    auto cert = Cert(index);
+    BOOST_CHECK(Receive(lock,NetMsgType::POSRNDCERT,PosEncode(cert)) == PosNetworkResult::DROP);
+    Add(header);
+    SetMockTime(base->GetBlockTime());
+    {
+        REVERSE_LOCK(lock);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    SetMockTime(0);
+    BOOST_CHECK(Stores().final.Get(f.block));
+    BOOST_CHECK(Stores().certs.Best(f.block,0,0));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSRNDCERT,PosEncode(cert)) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(Receive(lock,NetMsgType::POSFINALSIG,PosEncode(f)) == PosNetworkResult::VERIFIED);
+    f.sig.back() ^= 1;
+    BOOST_CHECK(Receive(lock,NetMsgType::POSFINALSIG,PosEncode(f)) == PosNetworkResult::BAD_SIGNATURE);
+    cert.cert.agg_sig.back() ^= 1;
+    BOOST_CHECK(Receive(lock,NetMsgType::POSRNDCERT,PosEncode(cert)) == PosNetworkResult::BAD_SIGNATURE);
 }
 
 BOOST_FIXTURE_TEST_CASE(sync_evidence_verifies_nonidentical_representatives, FinalityNetworkSetup)

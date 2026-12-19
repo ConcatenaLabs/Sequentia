@@ -254,6 +254,20 @@ BOOST_AUTO_TEST_CASE(testnet_pos_consensus_flags_are_refused_when_conflicting)
     SelectParams(CBaseChainParams::REGTEST);
 }
 
+BOOST_AUTO_TEST_CASE(regtest_public_committee_size)
+{
+    ArgsManager args;
+    for (const auto flag : {"-con_pos","-posvrf","-posbls","-pospubliccommittee"}) args.ForceSetArg(flag,"1");
+    for (int size : {250,MAX_POS_PUBLIC_COMMITTEE_SIZE}) {
+        args.ForceSetArg("-poscommitteesize",std::to_string(size));
+        BOOST_CHECK_NO_THROW(CreateChainParams(args,"elementsregtest"));
+        BOOST_CHECK_EQUAL(g_pos_committee_size,size);
+    }
+    args.ForceSetArg("-poscommitteesize",std::to_string(MAX_POS_PUBLIC_COMMITTEE_SIZE+1));
+    BOOST_CHECK_THROW(CreateChainParams(args,"elementsregtest"),std::runtime_error);
+    SelectParams(CBaseChainParams::REGTEST);
+}
+
 //! A value EQUAL to the network's is still accepted. Existing testnet configs
 //! legitimately pin these — they had to, before the defaults matched the live
 //! network — and refusing those too would break every current node's config on

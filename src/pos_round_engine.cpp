@@ -262,7 +262,9 @@ bool PosRoundEngine::OwnLocked(const PosVote& vote, std::vector<std::pair<PosVot
 
 bool PosRoundEngine::PolkaHeldLocked(uint32_t height, const uint256& parent, uint32_t round, int quorum) const
 {
+    std::set<uint256> counted;
     for (const PosVote& pv : m_book->Votes(height, parent, round, PosVoteKind::PREVOTE)) {
+        if (!counted.insert(pv.block).second) continue;
         if (m_book->Seats(height, parent, round, PosVoteKind::PREVOTE, pv.block) >= quorum) return true;
     }
     return false;

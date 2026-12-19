@@ -206,6 +206,21 @@ struct PosForkCache {
     std::optional<std::pair<int,uint256>> bitcoin, previous;
     uint64_t generation{0};
     std::map<Ref,PosAnchorPath> anchors;
+    void Trim(const CChain& active)
+    {
+        constexpr size_t limit = 4096;
+        if (anchors.size() <= limit) return;
+        // Protect the most recent distinct active anchors. A side branch
+        // can use only the remaining capacity, even on a synchronous query.
+        std::set<Ref> keep;
+        for (auto* b = active.Tip(); b && PosFinalityActiveAt(b->nHeight) && keep.size() < limit; b = b->pprev) {
+            keep.emplace(b->m_anchor_height,b->m_anchor_hash);
+        }
+        for (auto it = anchors.begin(); anchors.size() > limit;) {
+            if (keep.count(it->first)) ++it;
+            else it = anchors.erase(it);
+        }
+    }
     std::set<Ref> pending;
     using Relation = std::pair<Ref,Ref>;
     std::set<Relation> requests;
@@ -332,7 +347,7 @@ void PosRefreshAnchors(ChainstateManager& manager)
         if (cache.anchors.emplace(refs[i],PosAnchorPath{answers[i],int(std::min<int64_t>(INT_MAX,depth))}).second)
             cache.evaluated.reset();
     }
-    while (cache.anchors.size() > 4096) cache.anchors.erase(cache.anchors.begin());
+    cache.Trim(manager.ActiveChain());
 }
 
 PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches, const CBlockIndex* query,bool cached_only)
@@ -395,7 +410,7 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
             ++resolved;
         }
     }
-    while (cache.anchors.size() > 4096) cache.anchors.erase(cache.anchors.begin());
+    cache.Trim(manager.ActiveChain());
     uint64_t current;
     const bool changed = tip && (MainchainValidatedTip(&current) != tip || current != generation);
     if (changed) {

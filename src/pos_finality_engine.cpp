@@ -576,7 +576,13 @@ bool PosFinalityEngine::KeepSignature(const PosLiveScope& s, const PosFinalSig& 
             if (!lower(worst,slot)) return false;
             signatures.erase(worst);
         }
-        signatures.emplace(slot,std::make_pair(f.parent,PosMemberBits{uint16_t(s.committee.seats.size()),{}}));
+        // A restart or hot eviction can leave durable shares behind.
+        // Seed the tally once so the quorum shortcut never undercounts.
+        PosMemberBits tally{uint16_t(s.committee.seats.size()),{}};
+        Each<CPubKey,PosBytes>(stores.db,Key('S',std::make_pair(s.key,f.block)),[&](const auto&,const auto& bytes) {
+            PosBitfieldSet(tally.bits,PosDecode<PosFinalSig>(bytes).member);
+        });
+        signatures.emplace(slot,std::make_pair(f.parent,std::move(tally)));
     }
     PosBitfieldSet(signatures.at(slot).second.bits,f.member);
     return true;
@@ -594,7 +600,14 @@ bool PosFinalityEngine::Signature(const PosFinalSig& f, bool prechecked)
 
 bool PosFinalityEngine::CompleteProof(const PosLiveScope& s, const PosFinalSig& f)
 {
+    if (stores.final.Get(f.block)) return true;
     const auto& c = s.committee;
+    if (auto it = signatures.find({f.height,f.block}); it != signatures.end()) {
+        // Local shares are written directly by the signing journal.
+        auto& bits = it->second.second.bits;
+        PosBitfieldSet(bits,f.member);
+        if (s.Weight(bits,{}) < c.quorum) return true;
+    }
     PosFinalProof proof;
     static_cast<PosFinalTarget&>(proof) = f;
     proof.signers = {uint16_t(c.seats.size()),PosRoundBitfield(c.seats.size())};

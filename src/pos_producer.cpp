@@ -2707,8 +2707,14 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     }
     for (uint64_t pr64 = 0; pr64 <= r; ++pr64) { // wider: no wrap at the top round
         const uint32_t pr = (uint32_t)pr64;
-        for (const PosVote& v : e.Votes(pr, PosVoteKind::PREVOTE)) in.prevote_seats[{pr, v.block}] = e.Seats(pr, PosVoteKind::PREVOTE, v.block);
-        for (const PosVote& v : e.Votes(pr, PosVoteKind::PRECOMMIT)) in.precommit_seats[{pr, v.block}] = e.Seats(pr, PosVoteKind::PRECOMMIT, v.block);
+        auto tally = [&](PosVoteKind kind, auto& counts) {
+            for (const PosVote& v : e.Votes(pr, kind)) {
+                auto [it, inserted] = counts.try_emplace({pr, v.block});
+                if (inserted) it->second = e.Seats(pr, kind, v.block);
+            }
+        };
+        tally(PosVoteKind::PREVOTE, in.prevote_seats);
+        tally(PosVoteKind::PRECOMMIT, in.precommit_seats);
     }
     for (const PosVote& v : e.Votes(0, PosVoteKind::VALVE)) in.escape_blocks.insert(v.block);
     if (r >= 1) {

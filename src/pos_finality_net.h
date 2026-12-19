@@ -12,7 +12,7 @@ class ChainstateManager;
 enum class PosNetworkResult { DROP, VERIFIED, BAD_SIGNATURE };
 size_t PosSyncTarget(bool custom,const std::vector<std::string>& connections,const std::vector<std::string>& added);
 bool PosSyncQuorum(size_t target,const std::vector<CNetAddr>& completed);
-constexpr int64_t POS_SYNC_PAGE_TIMEOUT_MS{5000};
+constexpr int64_t POS_SYNC_PAGE_TIMEOUT_MS{15000};
 
 class PosEvidenceSnapshotPacing
 {

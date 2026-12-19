@@ -29,7 +29,7 @@ class Restart(FinalityNetwork, BitcoinTestFramework):
             MESSAGEMAP[cmd] = raw_message(cmd)
         silent = signer.add_outbound_p2p_connection(Witness(), p2p_idx=0)
         self.wait_until(lambda: bool(silent.events[b"getposev"]))
-        silent.wait_for_disconnect(timeout=12)
+        silent.wait_for_disconnect(timeout=25)
         assert not signer.getposfinality()["peers_synced"]
         signer.addnode(f"127.0.0.1:{p2p_port(2)}", "onetry")
         other.addnode(f"127.0.0.1:{p2p_port(1)}", "onetry")

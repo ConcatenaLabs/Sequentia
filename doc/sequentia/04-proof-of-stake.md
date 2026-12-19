@@ -979,7 +979,9 @@ entering the signature pool. Escape retries retain the exact signed body
 for the same parent and Bitcoin anchor.
 After initial download, outbound connections walk evidence, conflict proofs
 and signatures in order. A page must answer the outstanding request on the
-same connection within five seconds. Public networks require two completed
+same connection within 15 seconds. At the activation parent the first
+walk waits three seconds for the block announcement.
+Public networks require two completed
 outbound peers with distinct network addresses. A private network with one
 configured peer requires one. A walk completes after its pending dependencies
 resolve, including evidence derived from its finality shares. Live evidence
@@ -1931,7 +1933,9 @@ three Bitcoin blocks and the required Bitcoin median-time gap.
 At activation, selection requires a validated Bitcoin tip. Disabling
 anchor validation leaves the active tip in place. The node checks missing
 anchors from highest to lowest and reuses standing and replaced verdicts
-only on the same Bitcoin tip and cache generation. A side branch is
+only on the same Bitcoin tip and cache generation. The cache retains up to
+4,096 distinct anchors, giving the most recent active chain anchors
+priority over side branches. A side branch is
 checked in a private coin view in steps of at most 32 blocks, yielding
 between blocks after 100 milliseconds. Scratch verification does not
 create disk undo data. Selection resumes a paused walk after releasing the
