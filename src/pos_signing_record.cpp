@@ -4162,9 +4162,18 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
         it = obligations.insert_or_assign(e.staker, std::move(index)).first;
     }
     auto& index = it->second;
-    for (const auto& prior : index.rivals) {
+    // A signature can precede activation of its block. Fold it into the
+    // active prefix on the next call once it has become an ancestor.
+    for (auto prior_it = index.rivals.begin(); prior_it != index.rivals.end();) {
+        const auto& prior = *prior_it;
         const auto* held = history(prior.block);
         if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return {};
+        if (active.Contains(held) && candidate->GetAncestor(held->nHeight) == held) {
+            index.active.emplace(prior.height,prior.block);
+            prior_it = index.rivals.erase(prior_it);
+            continue;
+        }
+        ++prior_it;
         if (candidate->GetAncestor(held->nHeight) == held || held->GetAncestor(candidate->nHeight) == candidate) continue;
         if (incomparable && held->m_anchor_hash != candidate->m_anchor_hash &&
             incomparable(*held, *candidate) == AnchorVerdict{Standing::REPLACED, PosAnchorRelation::INCOMPARABLE}) continue;
@@ -4190,6 +4199,18 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     if (final) hw << e.epoch << e.block;
     else hw << (e.kind == PosSignKind::GEN0_NOMINATE ? e.parent : e.scope) << e.gen << e.round;
     const auto k = std::make_pair(std::make_pair(uint8_t(final ? 'L' : 'Z'), e.staker), hw.GetHash());
+    // A nomination previously recorded by scope still binds its actual
+    // parent. A different escape parent has an independent nomination slot.
+    if (e.kind == PosSignKind::GEN0_NOMINATE && e.parent != e.scope && !db.Exists(k)) {
+        CHashWriter legacy(SER_DISK, 0);
+        legacy << uint8_t(e.kind) << e.height << e.scope << e.gen << e.round;
+        const auto prior_key = std::make_pair(k.first, legacy.GetHash());
+        if (db.Exists(prior_key)) {
+            PosFinalityEntry prior;
+            if (!db.Read(prior_key, prior)) return {};
+            if (prior.parent == e.parent && !db.Write(k, prior, true)) return {};
+        }
+    }
     if (db.Exists(k)) {
         PosFinalityEntry saved;
         if (!db.Read(k, saved) || saved.bytes.empty() || saved.block != e.block || saved.root != e.root ||
