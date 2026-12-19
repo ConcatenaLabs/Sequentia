@@ -34,9 +34,23 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <univalue.h>
+#include <util/system.h>
+#include <util/time.h>
+
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -554,6 +568,531 @@ BOOST_AUTO_TEST_CASE(btcpay_early_post_activation_and_rollback_snapshot_lifecycl
         const BtcPayEarlyOutcome out2 = BtcPayEarlyOffer(cs, claim_104, /*max_fee_value=*/0, /*source=*/8);
         BOOST_CHECK(out2 == BtcPayEarlyOutcome::HELD_UNVERIFIED);
     }
+}
+
+namespace {
+class LocalMockMainchainRpc
+{
+public:
+    using Handler = std::function<UniValue(const std::string& method, const UniValue& params)>;
+
+    explicit LocalMockMainchainRpc(Handler handler) : m_handler(std::move(handler))
+    {
+        m_listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        BOOST_REQUIRE_GE(m_listen_fd, 0);
+        int reuse = 1;
+        setsockopt(m_listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        BOOST_REQUIRE_EQUAL(bind(m_listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        BOOST_REQUIRE_EQUAL(listen(m_listen_fd, 32), 0);
+        socklen_t len = sizeof(addr);
+        BOOST_REQUIRE_EQUAL(getsockname(m_listen_fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+        m_port = ntohs(addr.sin_port);
+        m_thread = std::thread([this] { ServeLoop(); });
+    }
+
+    ~LocalMockMainchainRpc()
+    {
+        m_stop.store(true);
+        const int wake_fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (wake_fd >= 0) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(m_port);
+            (void)connect(wake_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+            close(wake_fd);
+        }
+        if (m_thread.joinable()) m_thread.join();
+        if (m_listen_fd >= 0) close(m_listen_fd);
+    }
+
+    uint16_t Port() const { return m_port; }
+
+    void SetHandler(Handler h)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_handler = std::move(h);
+    }
+
+private:
+    static size_t ParseContentLength(const std::string& headers)
+    {
+        std::string lower = headers;
+        for (char& ch : lower) ch = (char)std::tolower((unsigned char)ch);
+        const std::string key = "content-length:";
+        const size_t pos = lower.find(key);
+        if (pos == std::string::npos) return 0;
+        size_t i = pos + key.size();
+        while (i < lower.size() && (lower[i] == ' ' || lower[i] == '\t')) ++i;
+        size_t end = i;
+        while (end < lower.size() && std::isdigit((unsigned char)lower[end])) ++end;
+        return end > i ? (size_t)std::stoull(lower.substr(i, end - i)) : 0;
+    }
+
+    UniValue DispatchOne(const UniValue& req)
+    {
+        Handler h;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            h = m_handler;
+        }
+        const UniValue& m = find_value(req, "method");
+        const UniValue& p = find_value(req, "params");
+        UniValue reply = h ? h(m.isStr() ? m.get_str() : "", p) : UniValue(UniValue::VOBJ);
+        if (!reply.isObject()) {
+            UniValue wrap(UniValue::VOBJ);
+            wrap.pushKV("result", reply);
+            wrap.pushKV("error", NullUniValue);
+            reply = std::move(wrap);
+        }
+        reply.pushKV("id", find_value(req, "id"));
+        return reply;
+    }
+
+    void ServeLoop()
+    {
+        while (!m_stop.load()) {
+            sockaddr_in peer{};
+            socklen_t plen = sizeof(peer);
+            const int conn = accept(m_listen_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
+            if (conn < 0) continue;
+            if (m_stop.load()) {
+                close(conn);
+                break;
+            }
+            std::string raw;
+            size_t header_end = std::string::npos;
+            size_t content_len = 0;
+            char buf[4096];
+            while (true) {
+                const ssize_t n = recv(conn, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                raw.append(buf, (size_t)n);
+                if (header_end == std::string::npos) {
+                    const size_t pos = raw.find("\r\n\r\n");
+                    if (pos != std::string::npos) {
+                        header_end = pos + 4;
+                        content_len = ParseContentLength(raw.substr(0, pos));
+                    }
+                }
+                if (header_end != std::string::npos && raw.size() >= header_end + content_len) break;
+            }
+            if (header_end != std::string::npos && raw.size() >= header_end + content_len) {
+                const std::string body = raw.substr(header_end, content_len);
+                UniValue req;
+                UniValue out;
+                if (req.read(body)) {
+                    if (req.isArray()) {
+                        UniValue arr(UniValue::VARR);
+                        for (size_t i = 0; i < req.size(); ++i) arr.push_back(DispatchOne(req[i]));
+                        out = std::move(arr);
+                    } else if (req.isObject()) {
+                        out = DispatchOne(req);
+                    }
+                }
+                const std::string payload = out.write();
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                    std::to_string(payload.size()) + "\r\n\r\n" + payload;
+                size_t sent = 0;
+                while (sent < resp.size()) {
+                    const ssize_t w = send(conn, resp.data() + sent, resp.size() - sent, 0);
+                    if (w <= 0) break;
+                    sent += (size_t)w;
+                }
+            }
+            close(conn);
+        }
+    }
+
+    int m_listen_fd{-1};
+    uint16_t m_port{0};
+    std::atomic<bool> m_stop{false};
+    std::mutex m_mutex;
+    Handler m_handler;
+    std::thread m_thread;
+};
+
+UniValue MakeRpcResult(const UniValue& res)
+{
+    UniValue o(UniValue::VOBJ);
+    o.pushKV("result", res);
+    o.pushKV("error", NullUniValue);
+    return o;
+}
+
+UniValue MakeRpcError(int code, const std::string& msg)
+{
+    UniValue err(UniValue::VOBJ);
+    err.pushKV("code", code);
+    err.pushKV("message", msg);
+    UniValue o(UniValue::VOBJ);
+    o.pushKV("result", NullUniValue);
+    o.pushKV("error", err);
+    return o;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(btcpay_early_interleaved_single_height_read_and_offer_tip_move_guard)
+{
+    ChainstateManager& chainman = *m_node.chainman;
+    CChainState& cs = chainman.ActiveChainstate();
+    Consensus::Params& mutable_consensus = const_cast<Consensus::Params&>(cs.m_params.GetConsensus());
+    const int saved_btcpay_h = mutable_consensus.btc_payment_height;
+    const uint256 saved_btcpay_gen = mutable_consensus.btc_payment_chain_genesis;
+    const bool saved_require_std = fRequireStandard;
+    const CAsset saved_policy_asset = ::policyAsset;
+    mutable_consensus.btc_payment_height = 2;
+    mutable_consensus.btc_payment_chain_genesis.SetNull();
+    fRequireStandard = false;
+    ::policyAsset = mutable_consensus.pegged_asset;
+    const CAsset& asset = mutable_consensus.pegged_asset;
+
+    CBlockIndex* orig_tip = nullptr;
+    uint32_t orig_anchor_h = 0;
+    CBlockIndex* active_h1 = nullptr;
+    {
+        LOCK(cs_main);
+        orig_tip = cs.m_chain.Tip();
+        BOOST_REQUIRE(orig_tip != nullptr);
+        orig_anchor_h = orig_tip->m_anchor_height;
+        orig_tip->m_anchor_height = 100;
+        active_h1 = new CBlockIndex();
+        const uint256 h1_hash = InsecureRand256();
+        auto [it, inserted] = chainman.m_blockman.m_block_index.emplace(h1_hash, active_h1);
+        BOOST_REQUIRE(inserted);
+        active_h1->phashBlock = &it->first;
+        active_h1->pprev = orig_tip;
+        active_h1->nHeight = 1;
+        active_h1->nTime = orig_tip->nTime + 60;
+        active_h1->m_anchor_height = 100;
+        active_h1->m_anchor_hash = orig_tip->m_anchor_hash;
+        active_h1->BuildSkip();
+    }
+
+    std::vector<COutPoint> added_coins;
+    LocalMockMainchainRpc mock_rpc([](const std::string&, const UniValue&) {
+        return MakeRpcError(-28, "unconfigured");
+    });
+    gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
+    gArgs.ForceSetArg("-mainchainrpcport", std::to_string(mock_rpc.Port()));
+    gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
+    gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
+
+    struct RestoreAll {
+        ChainstateManager* cm;
+        CChainState* chainstate;
+        Consensus::Params* cons;
+        int orig_btcpay_h;
+        uint256 orig_btcpay_gen;
+        bool orig_std;
+        CAsset orig_asset;
+        CBlockIndex* orig;
+        uint32_t orig_anc;
+        CBlockIndex* h1;
+        uint256 h1_hash;
+        std::vector<COutPoint>* coins;
+        ~RestoreAll()
+        {
+            SetMainchainValidatedTipForTesting(uint256(), -1, uint256());
+            {
+                LOCK(cs_main);
+                for (const COutPoint& op : *coins) {
+                    Coin spent;
+                    chainstate->CoinsTip().SpendCoin(op, &spent);
+                }
+                orig->m_anchor_height = orig_anc;
+                chainstate->m_chain.SetTip(orig);
+                chainstate->CoinsTip().SetBestBlock(orig->GetBlockHash());
+                cm->m_blockman.m_block_index.erase(h1_hash);
+                delete h1;
+            }
+            BtcPaymentReattachTick(*cm);
+            cons->btc_payment_height = orig_btcpay_h;
+            cons->btc_payment_chain_genesis = orig_btcpay_gen;
+            fRequireStandard = orig_std;
+            ::policyAsset = orig_asset;
+            gArgs.ForceSetArg("-mainchainrpcport", "1");
+        }
+    } restore_all{&chainman, &cs, &mutable_consensus, saved_btcpay_h, saved_btcpay_gen,
+                  saved_require_std, saved_policy_asset, orig_tip, orig_anchor_h,
+                  active_h1, active_h1->GetBlockHash(), &added_coins};
+
+    // Enable early set and move Sequentia tip to height 1 (next_height = 2 >= 2, rule active; tip_anchor = 100).
+    BtcPaymentReattachTick(chainman);
+    {
+        LOCK(cs_main);
+        cs.m_chain.SetTip(active_h1);
+        cs.CoinsTip().SetBestBlock(active_h1->GetBlockHash());
+    }
+
+    // 1. Interleaved watcher publication during a single-height BtcPayEarlyReadBitcoin (from == count == 101):
+    // BtcPayEarlyReadBitcoin reads count=101 and stale_branch_a, while mid-read the watcher publishes newer_branch_b!
+    // The stale single-height read MUST NOT overwrite newer_branch_b!
+    const uint256 stale_branch_a = InsecureRand256();
+    const uint256 newer_branch_b = InsecureRand256();
+    std::atomic<bool> injected_watcher{false};
+    mock_rpc.SetHandler([&](const std::string& method, const UniValue&) -> UniValue {
+        if (method == "getblockcount") {
+            return MakeRpcResult(UniValue(101));
+        }
+        if (method == "getblockhash") {
+            if (!injected_watcher.exchange(true)) {
+                BtcPayEarlyNoteMainchainTip(chainman, /*count=*/101, newer_branch_b, uint256(), /*extension=*/false);
+            }
+            return MakeRpcResult(UniValue(stale_branch_a.GetHex()));
+        }
+        return MakeRpcError(-32601, "unknown");
+    });
+    BtcPayEarlyReadBitcoin(chainman);
+    BOOST_REQUIRE(injected_watcher.load());
+    BOOST_CHECK(BtcPayEarlySnapshotHashAtForTesting(101) == newer_branch_b);
+
+    // 2. Tip-move invalidation during BtcPayEarlyOffer (between pre-test snapshot check and post-BtcPayEarlyTest re-lock):
+    // Build a slow Tapscript leaf (1,800 OP_SHA256 iterations) so BtcPayEarlyTest reliably overlaps an unclassified tip move!
+    CScript slow_leaf;
+    slow_leaf << std::vector<unsigned char>(32, 0x42);
+    for (int i = 0; i < 1800; ++i) slow_leaf << OP_SHA256;
+    slow_leaf << OP_DROP << OP_INSPECTBTCPAYMENT << OP_2DROP << OP_TRUE;
+    const XOnlyPubKey internal_key{ParseHex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")};
+    TaprootBuilder tr_builder;
+    tr_builder.Add(0, slow_leaf, TAPROOT_LEAF_TAPSCRIPT);
+    tr_builder.Finalize(internal_key);
+    const CScript tr_spk = GetScriptForDestination(tr_builder.GetOutput());
+    const auto spend_data = tr_builder.GetSpendData();
+    const std::vector<unsigned char> control_block = *spend_data.scripts.at({slow_leaf, TAPROOT_LEAF_TAPSCRIPT}).begin();
+
+    Sidechain::Bitcoin::CMutableTransaction btc_mtx;
+    btc_mtx.nVersion = 2;
+    btc_mtx.vin.emplace_back(Sidechain::Bitcoin::COutPoint(InsecureRand256(), 0));
+    btc_mtx.vout.emplace_back(10000, CScript() << OP_TRUE);
+    CDataStream ss_pay(SER_NETWORK, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS);
+    ss_pay << btc_mtx;
+    const std::vector<unsigned char> pay_stripped(UCharCast(ss_pay.data()), UCharCast(ss_pay.data() + ss_pay.size()));
+    const std::vector<unsigned char> fake_cb{'c', 'b', '9', '9'};
+    uint256 cb_sha256;
+    CSHA256().Write(fake_cb.data(), fake_cb.size()).Finalize(cb_sha256.begin());
+    const uint256 leaf0 = Hash(fake_cb);
+    const uint256 leaf1 = Hash(pay_stripped);
+    const std::vector<uint256> leaves{leaf0, leaf1};
+
+    Sidechain::Bitcoin::CBlockHeader btc_hdr;
+    btc_hdr.nVersion = 0x20000000;
+    btc_hdr.hashPrevBlock = InsecureRand256();
+    btc_hdr.hashMerkleRoot = Hash(leaf0, leaf1);
+    btc_hdr.nTime = 1700000500;
+    btc_hdr.nBits = 0x207fffff;
+    btc_hdr.nNonce = 77;
+    const uint256 hash_101 = btc_hdr.GetHash();
+    const std::vector<unsigned char> rec = BtcPayment::BuildPaymentRecord(
+        /*target_height=*/101, /*coin_anchor_height=*/100, btc_hdr, cb_sha256, /*index=*/1,
+        BtcPayment::MerkleBranch(leaves, 1), BtcPayment::MerkleBranch(leaves, 0), {}, pay_stripped);
+
+    const COutPoint prevout(InsecureRand256(), 0);
+    {
+        LOCK(cs_main);
+        cs.CoinsTip().AddCoin(prevout, Coin(CTxOut(asset, 100000, tr_spk), 0, false), false);
+    }
+    added_coins.push_back(prevout);
+
+    CMutableTransaction claim_mtx;
+    claim_mtx.nVersion = 2;
+    claim_mtx.vin.emplace_back(prevout);
+    claim_mtx.vout.emplace_back(asset, 80000, tr_spk);
+    claim_mtx.vout.emplace_back(asset, 10000, CScript());
+    claim_mtx.witness.vtxinwit.resize(1);
+    claim_mtx.witness.vtxinwit[0].scriptWitness.stack = {
+        std::vector<unsigned char>(slow_leaf.begin(), slow_leaf.end()),
+        control_block,
+    };
+    claim_mtx.witness.vtxinwit[0].m_pegin_witness.stack = {rec};
+    const CTransactionRef slow_claim = MakeTransactionRef(std::move(claim_mtx));
+
+    // Reset early set, then seed both MainchainValidatedTip and g_btcpay_btc_snapshot with (101, hash_101).
+    {
+        LOCK(cs_main);
+        cs.m_chain.SetTip(orig_tip);
+        cs.CoinsTip().SetBestBlock(orig_tip->GetBlockHash());
+    }
+    BtcPaymentReattachTick(chainman);
+    {
+        LOCK(cs_main);
+        cs.m_chain.SetTip(active_h1);
+        cs.CoinsTip().SetBestBlock(active_h1->GetBlockHash());
+    }
+    SetMainchainValidatedTipForTesting(hash_101, 101, hash_101);
+    BtcPayEarlyNoteMainchainTip(chainman, 101, hash_101, uint256(), /*extension=*/false);
+    BOOST_REQUIRE_EQUAL(BtcPayEarlyUsage().bitcoin_view, 101);
+
+    std::atomic<bool> offer_entering{false};
+    const uint256 hash_102_unclassified = InsecureRand256();
+    std::thread mover([&] {
+        while (!offer_entering.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+        SetMainchainValidatedTipForTesting(hash_102_unclassified, 101, hash_101);
+        BtcPayEarlyNoteUnclassifiedTipMove(hash_101, /*extension=*/false);
+    });
+
+    BtcPayEarlyOutcome offer_out = BtcPayEarlyOutcome::NOT_EARLY;
+    {
+        LOCK(cs_main);
+        offer_entering.store(true, std::memory_order_release);
+        offer_out = BtcPayEarlyOffer(cs, slow_claim, /*max_fee_value=*/0, /*source=*/9);
+    }
+    mover.join();
+
+    // The intervening unclassified tip move MUST NOT be overwritten with stale (101, hash_101):
+    // snapshot view must remain -1 and the claim must only be admitted as HELD_UNVERIFIED!
+    BOOST_CHECK_EQUAL(BtcPayEarlyUsage().bitcoin_view, -1);
+    BOOST_CHECK(!BtcPayEarlySnapshotHashAtForTesting(101).has_value());
+    BOOST_CHECK(offer_out == BtcPayEarlyOutcome::HELD_UNVERIFIED);
+}
+
+BOOST_AUTO_TEST_CASE(anchor_watch_incomplete_checkpoint_scan_retries_on_quiet_tick)
+{
+    ChainstateManager& chainman = *m_node.chainman;
+    const bool saved_anchor = g_con_bitcoin_anchor;
+    const bool saved_validate = g_validate_anchor;
+    const bool saved_pos = g_con_pos;
+    g_con_bitcoin_anchor = true;
+    g_validate_anchor = true;
+    g_con_pos = true;
+
+    Sidechain::Bitcoin::CBlock btc_blk;
+    btc_blk.nVersion = 0x20000000;
+    btc_blk.hashPrevBlock = InsecureRand256();
+    btc_blk.nTime = 1700010000;
+    btc_blk.nBits = 0x207fffff;
+    btc_blk.nNonce = 42;
+    const uint256 ckpt_seq_hash = InsecureRand256();
+    const std::vector<unsigned char> ckpt_payload = BuildCheckpointPayload(ckpt_seq_hash, /*height=*/77);
+    Sidechain::Bitcoin::CMutableTransaction cb;
+    cb.nVersion = 2;
+    cb.vin.emplace_back(Sidechain::Bitcoin::COutPoint(), CScript() << 105 << OP_0);
+    cb.vout.emplace_back(0, CScript() << OP_RETURN << ckpt_payload);
+    btc_blk.vtx.push_back(Sidechain::Bitcoin::MakeTransactionRef(std::move(cb)));
+    btc_blk.hashMerkleRoot = Hash(btc_blk.vtx[0]->GetHash());
+    const uint256 btc_tip = btc_blk.GetHash();
+    CDataStream ss_blk(SER_NETWORK, PROTOCOL_VERSION);
+    ss_blk << btc_blk;
+    const std::string raw_blk_hex = HexStr(MakeUCharSpan(ss_blk));
+
+    std::atomic<int> phase{0};
+    std::atomic<int> header_calls{0};
+    std::atomic<int> block_calls{0};
+    LocalMockMainchainRpc mock_rpc([&](const std::string& method, const UniValue& params) -> UniValue {
+        if (method == "getbestblockhash") {
+            return MakeRpcResult(UniValue(btc_tip.GetHex()));
+        }
+        if (method == "getchaintips") {
+            UniValue tip_obj(UniValue::VOBJ);
+            tip_obj.pushKV("height", 105);
+            tip_obj.pushKV("hash", btc_tip.GetHex());
+            tip_obj.pushKV("branchlen", 0);
+            tip_obj.pushKV("status", "active");
+            UniValue arr(UniValue::VARR);
+            arr.push_back(tip_obj);
+            return MakeRpcResult(arr);
+        }
+        if (method == "getblockchaininfo") {
+            UniValue info(UniValue::VOBJ);
+            info.pushKV("blocks", 105);
+            info.pushKV("headers", 105);
+            info.pushKV("initialblockdownload", false);
+            return MakeRpcResult(info);
+        }
+        if (method == "getblockheader") {
+            const std::string asked = (params.size() >= 1 && params[0].isStr()) ? params[0].get_str() : "";
+            if (asked == btc_tip.GetHex()) {
+                ++header_calls;
+                if (phase.load() == 0) {
+                    return MakeRpcError(-28, "Loading block index...");
+                }
+                UniValue hdr(UniValue::VOBJ);
+                hdr.pushKV("hash", btc_tip.GetHex());
+                hdr.pushKV("height", 105);
+                hdr.pushKV("confirmations", 1);
+                hdr.pushKV("previousblockhash", btc_blk.hashPrevBlock.GetHex());
+                return MakeRpcResult(hdr);
+            }
+            return MakeRpcError(-5, "Block not found");
+        }
+        if (method == "getblock") {
+            ++block_calls;
+            if (phase.load() <= 1) {
+                return MakeRpcError(-28, "Transient block read failure");
+            }
+            return MakeRpcResult(UniValue(raw_blk_hex));
+        }
+        return MakeRpcError(-32601, "unknown");
+    });
+
+    gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
+    gArgs.ForceSetArg("-mainchainrpcport", std::to_string(mock_rpc.Port()));
+    gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
+    gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
+    gArgs.ForceSetArg("-poscheckpointscan", "1");
+
+    struct RestoreAnchor {
+        bool anc;
+        bool val;
+        bool pos;
+        ~RestoreAnchor()
+        {
+            SetMockTime(0);
+            SetMainchainValidatedTipForTesting(uint256(), -1, uint256());
+            g_con_bitcoin_anchor = anc;
+            g_validate_anchor = val;
+            g_con_pos = pos;
+            gArgs.ForceSetArg("-mainchainrpcport", "1");
+            gArgs.ForceSetArg("-poscheckpointscan", std::to_string(DEFAULT_POS_CHECKPOINT_SCAN));
+        }
+    } restore_anchor{saved_anchor, saved_validate, saved_pos};
+
+    auto has_ckpt = [&]() {
+        for (const PosCheckpoint& c : GetPosCheckpoints()) {
+            if (c.seq_hash == ckpt_seq_hash && c.seq_height == 77 && c.btc_height == 105 && c.btc_hash == btc_tip) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    SetMainchainValidatedTipForTesting(uint256(), -1, uint256());
+
+    // Tick 1 (phase 0): getchaintips populates g_last_btc_tip_height_hash = btc_tip, while getblockheader fails!
+    SetMockTime(1700010100);
+    AnchorWatchTask(chainman);
+    BOOST_REQUIRE(MainchainValidatedTip().has_value());
+    BOOST_CHECK_EQUAL(MainchainValidatedTip()->first, 105);
+    BOOST_CHECK(!has_ckpt());
+
+    // Tick 2 (phase 1, quiet stationary tip after backoff): getblockheader now succeeds, getblock fails (interrupted scan)!
+    phase.store(1);
+    SetMockTime(1700010105);
+    AnchorWatchTask(chainman);
+    BOOST_CHECK_GE(block_calls.load(), 1);
+    BOOST_CHECK(!has_ckpt());
+
+    // Tick 3 (phase 2, quiet stationary tip after backoff): getblock succeeds -> checkpoint discovered!
+    phase.store(2);
+    SetMockTime(1700010115);
+    AnchorWatchTask(chainman);
+    BOOST_CHECK(has_ckpt());
+
+    // Tick 4 (quiet stationary tip after completed scan): ZERO extra getblockheader or getblock calls!
+    const int hdr_after_complete = header_calls.load();
+    const int blk_after_complete = block_calls.load();
+    SetMockTime(1700010130);
+    AnchorWatchTask(chainman);
+    BOOST_CHECK_EQUAL(header_calls.load(), hdr_after_complete);
+    BOOST_CHECK_EQUAL(block_calls.load(), blk_after_complete);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

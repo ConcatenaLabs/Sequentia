@@ -108,6 +108,9 @@ int g_pos_finalized_height GUARDED_BY(g_anchor_mutex) = -1;
 uint256 g_pos_finalized_hash GUARDED_BY(g_anchor_mutex);
 //! Last parent-chain block already scanned for checkpoints.
 uint256 g_last_checkpoint_scan_tip GUARDED_BY(g_anchor_mutex);
+uint256 g_checkpoint_scan_retry_tip GUARDED_BY(g_anchor_mutex);
+int64_t g_checkpoint_scan_next_retry_ms GUARDED_BY(g_anchor_mutex) = 0;
+int g_checkpoint_scan_failures GUARDED_BY(g_anchor_mutex) = 0;
 //! Last known parent-chain tip height (for finality updates on quiet ticks),
 //! paired with the exact tip hash that height was observed for.
 int g_last_btc_tip_height GUARDED_BY(g_anchor_mutex) = -1;
@@ -654,6 +657,12 @@ void SetMainchainValidatedTipForTesting(const uint256& best_tip, int validated_h
     g_last_mainchain_tip = best_tip;
     g_last_btc_tip_height = validated_height;
     g_last_btc_tip_height_hash = validated_height_hash;
+    if (best_tip.IsNull()) {
+        g_last_checkpoint_scan_tip.SetNull();
+        g_checkpoint_scan_retry_tip.SetNull();
+        g_checkpoint_scan_next_retry_ms = 0;
+        g_checkpoint_scan_failures = 0;
+    }
 }
 
 int MainchainKnownHeight()
@@ -2299,25 +2308,6 @@ void AnchorWatchTask(ChainstateManager& chainman)
     }
     RefetchDeferredBlocks(best);
 
-    // PoS checkpoints (paper §11): scan new parent blocks for committed
-    // Sequentia checkpoints when the parent moves, and re-evaluate
-    // finality/conflicts on *every* tick — our own chain may have changed
-    // (e.g. new blocks, a peer-fed fork) even when the parent has not.
-    if (g_con_pos) {
-        const bool need_scan = tip_changed || WITH_LOCK(g_anchor_mutex, return g_last_btc_tip_height_hash != best);
-        if (need_scan) {
-            ScanNewMainchainBlocks(chainman, best);
-        } else {
-            int last_height = -1;
-            {
-                LOCK(g_anchor_mutex);
-                if (g_last_btc_tip_height_hash == best) {
-                    last_height = g_last_btc_tip_height;
-                }
-            }
-            if (last_height >= 0) UpdatePosFinality(chainman, last_height);
-        }
-    }
     int observed_tip_height = -1;
     if (have_reading) {
         const auto active_it = reading.find(best);
@@ -2326,6 +2316,37 @@ void AnchorWatchTask(ChainstateManager& chainman)
             LOCK(g_anchor_mutex);
             g_last_btc_tip_height = observed_tip_height;
             g_last_btc_tip_height_hash = best;
+        }
+    }
+
+    // PoS checkpoints (paper §11): scan new parent blocks for committed
+    // Sequentia checkpoints when the parent moves (or retry an incomplete scan
+    // on subsequent quiet ticks with bounded backoff, tracked independently of
+    // g_last_btc_tip_height_hash), and re-evaluate finality/conflicts on *every*
+    // tick — our own chain may have changed even when the parent has not.
+    if (g_con_pos) {
+        const int64_t now_ms = GetTime<std::chrono::milliseconds>().count();
+        bool need_scan = false;
+        int last_height = -1;
+        {
+            LOCK(g_anchor_mutex);
+            if (g_last_btc_tip_height_hash == best) {
+                last_height = g_last_btc_tip_height;
+            }
+            const bool scan_incomplete = (g_last_checkpoint_scan_tip != best) || (last_height < 0);
+            if (tip_changed) {
+                need_scan = true;
+            } else if (scan_incomplete) {
+                need_scan = (g_checkpoint_scan_retry_tip != best) ||
+                            (g_checkpoint_scan_next_retry_ms <= 0) ||
+                            (now_ms >= g_checkpoint_scan_next_retry_ms) ||
+                            (now_ms + 1000 < g_checkpoint_scan_next_retry_ms - 60000);
+            }
+        }
+        if (need_scan) {
+            ScanNewMainchainBlocks(chainman, best);
+        } else if (last_height >= 0) {
+            UpdatePosFinality(chainman, last_height);
         }
     }
     if (observed_tip_height < 0) {
@@ -3208,7 +3229,30 @@ void ScanNewMainchainBlocks(ChainstateManager& chainman, const uint256& new_tip)
     } catch (const std::exception& e) {
         LogPrintf("WARNING: could not read the height of parent tip %s: %s\n", new_tip.ToString(), e.what());
     }
-    if (tip_height < 0) return;   // cannot place the window; try again next tick
+    auto note_scan_incomplete = [&]() EXCLUSIVE_LOCKS_REQUIRED(g_anchor_mutex) {
+        const int64_t now_ms = GetTime<std::chrono::milliseconds>().count();
+        if (g_checkpoint_scan_retry_tip != new_tip) {
+            g_checkpoint_scan_retry_tip = new_tip;
+            g_checkpoint_scan_failures = 0;
+        }
+        ++g_checkpoint_scan_failures;
+        const int shift = std::min(g_checkpoint_scan_failures - 1, 6);
+        const int64_t delay_ms = std::min<int64_t>(60000, 1000LL << shift);
+        g_checkpoint_scan_next_retry_ms = now_ms + delay_ms;
+    };
+
+    if (tip_height < 0) {
+        int known_height = -1;
+        {
+            LOCK(g_anchor_mutex);
+            note_scan_incomplete();
+            if (g_last_btc_tip_height_hash == new_tip) {
+                known_height = g_last_btc_tip_height;
+            }
+        }
+        if (known_height >= 0) UpdatePosFinality(chainman, known_height);
+        return; // cannot place the window; retry after backoff
+    }
 
     const WindowScan outcome = ScanWindowSequential(new_tip, tip_height, window, last_scanned);
 
@@ -3220,7 +3264,14 @@ void ScanNewMainchainBlocks(ChainstateManager& chainman, const uint256& new_tip)
         // blocks it never reached are recorded as read and their checkpoints
         // are lost: the next tick starts at the new tip and stops here. The
         // cost of being wrong in the other direction is merely rescanning.
-        if (outcome == WindowScan::Complete) g_last_checkpoint_scan_tip = new_tip;
+        if (outcome == WindowScan::Complete) {
+            g_last_checkpoint_scan_tip = new_tip;
+            g_checkpoint_scan_retry_tip.SetNull();
+            g_checkpoint_scan_next_retry_ms = 0;
+            g_checkpoint_scan_failures = 0;
+        } else {
+            note_scan_incomplete();
+        }
         g_last_btc_tip_height = tip_height;
         g_last_btc_tip_height_hash = new_tip;
     }
