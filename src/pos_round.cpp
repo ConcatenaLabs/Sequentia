@@ -529,8 +529,27 @@ void PosCommitteeAddressBook::Note(const std::string& addr, int64_t now_s)
     m_seen[addr] = now_s;
 }
 
+namespace {
+
+int64_t ClampToInt64(__int128 v)
+{
+    if (v > (__int128)std::numeric_limits<int64_t>::max()) return std::numeric_limits<int64_t>::max();
+    if (v < (__int128)std::numeric_limits<int64_t>::min()) return std::numeric_limits<int64_t>::min();
+    return (int64_t)v;
+}
+
+int64_t OffsetUsToSaturatedMs(int64_t origin_ms, __int128 offset_us)
+{
+    const __int128 delta_ms = offset_us >= 0 ? (offset_us + 999) / 1000 : offset_us / 1000;
+    return ClampToInt64((__int128)origin_ms + delta_ms);
+}
+
+} // namespace
+
 int64_t PosRoundSchedule::StepUs(uint32_t r) const
 {
+    if (step0_us <= 0) return 0;
+    if (step0_us >= STEP_CAP_US) return STEP_CAP_US;
     // s(0)·(5/4)^r, exact in 128 bits until the cap, which it reaches by round 12
     // at s(0) = 2.36 s (and by round 47 even at 1 ms).
     __int128 num = step0_us;
@@ -545,54 +564,58 @@ int64_t PosRoundSchedule::StepUs(uint32_t r) const
 
 int64_t PosRoundSchedule::LengthUs(uint32_t r) const
 {
-    return r == 0 ? window_us + 2 * StepUs(0) : 4 * StepUs(r);
+    const __int128 len = r == 0 ? (__int128)window_us + 2 * (__int128)StepUs(0)
+                                : 4 * (__int128)StepUs(r);
+    return ClampToInt64(len);
 }
 
 int64_t PosRoundSchedule::StartUs(uint32_t r) const
 {
-    int64_t t = 0;
+    __int128 t = 0;
     uint32_t i = 0;
     for (; i < r; ++i) {
-        const int64_t len = LengthUs(i);
+        const __int128 len = (__int128)LengthUs(i);
         if (i > 0 && StepUs(i) == STEP_CAP_US) {
             // Every round from here lasts four capped steps.
-            return t + (int64_t)(r - i) * 4 * STEP_CAP_US;
+            return ClampToInt64(t + (__int128)(r - i) * 4 * (__int128)STEP_CAP_US);
         }
         t += len;
     }
-    return t;
+    return ClampToInt64(t);
 }
 
 PosRoundSchedule::Position PosRoundSchedule::At(int64_t now_ms) const
 {
     Position p;
-    const int64_t off_us = (now_ms - origin_ms) * 1000;
-    if (off_us < 0) {
+    if (now_ms < origin_ms) {
         p.step_end_ms = origin_ms;
         return p;
     }
-    // Find the round: walk until the cap, then divide.
+    const __int128 off_us = ((__int128)now_ms - (__int128)origin_ms) * 1000;
+    // Find the round: walk until the cap, then divide, clamping round and
+    // start in lockstep at UINT32_MAX.
     uint32_t r = 0;
-    int64_t start = 0;
+    __int128 start = 0;
     while (true) {
         if (r > 0 && StepUs(r) == STEP_CAP_US) {
-            const int64_t len = 4 * STEP_CAP_US;
-            const int64_t k = (off_us - start) / len;
-            r += (uint32_t)std::min<int64_t>(k, (int64_t)std::numeric_limits<uint32_t>::max() - r);
+            const __int128 len = 4 * (__int128)STEP_CAP_US;
+            const __int128 max_advance = (__int128)(std::numeric_limits<uint32_t>::max() - r);
+            const __int128 k = std::min<__int128>((off_us - start) / len, max_advance);
+            r += (uint32_t)k;
             start += k * len;
             break;
         }
-        const int64_t len = LengthUs(r);
+        const __int128 len = (__int128)LengthUs(r);
         if (off_us < start + len) break;
-        start += len;
         if (r == std::numeric_limits<uint32_t>::max()) break;
+        start += len;
         ++r;
     }
     p.round = r;
-    const int64_t s = StepUs(r);
-    const int64_t propose = r == 0 ? window_us : 2 * s;
-    const int64_t into = off_us - start;
-    int64_t step_start, step_end;
+    const __int128 s = (__int128)StepUs(r);
+    const __int128 propose = r == 0 ? (__int128)window_us : 2 * s;
+    const __int128 into = off_us - start;
+    __int128 step_start, step_end;
     if (into < propose) {
         p.step = Step::PROPOSE;
         step_start = start;
@@ -606,29 +629,34 @@ PosRoundSchedule::Position PosRoundSchedule::At(int64_t now_ms) const
         step_start = start + propose + s;
         step_end = start + propose + 2 * s;
     }
-    p.step_start_ms = origin_ms + (step_start + 999) / 1000;
-    p.step_end_ms = origin_ms + (step_end + 999) / 1000;
+    p.step_start_ms = OffsetUsToSaturatedMs(origin_ms, step_start);
+    p.step_end_ms = OffsetUsToSaturatedMs(origin_ms, step_end);
     return p;
 }
 
 int64_t PosRoundSchedule::PrevoteStartMs(uint32_t r) const
 {
-    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r)) + 999) / 1000;
+    const __int128 off = (__int128)StartUs(r) + (r == 0 ? (__int128)window_us : 2 * (__int128)StepUs(r));
+    return OffsetUsToSaturatedMs(origin_ms, off);
 }
 
 int64_t PosRoundSchedule::PrecommitStartMs(uint32_t r) const
 {
-    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r)) + StepUs(r) + 999) / 1000;
+    const __int128 s = (__int128)StepUs(r);
+    const __int128 off = (__int128)StartUs(r) + (r == 0 ? (__int128)window_us : 2 * s) + s;
+    return OffsetUsToSaturatedMs(origin_ms, off);
 }
 
 int64_t PosRoundSchedule::EndMs(uint32_t r) const
 {
-    return origin_ms + (StartUs(r) + LengthUs(r) + 999) / 1000;
+    const __int128 off = (__int128)StartUs(r) + (__int128)LengthUs(r);
+    return OffsetUsToSaturatedMs(origin_ms, off);
 }
 
 int64_t PosRoundSchedule::NominateAtMs(uint32_t r) const
 {
-    return origin_ms + (StartUs(r) + StepUs(r) + 999) / 1000;
+    const __int128 off = (__int128)StartUs(r) + (__int128)StepUs(r);
+    return OffsetUsToSaturatedMs(origin_ms, off);
 }
 
 bool PosRoundSchedule::NominationCounts(uint32_t r, int64_t received_ms) const
@@ -658,7 +686,7 @@ bool PosRoundSchedule::MayPrecommit(uint32_t r, int64_t now_ms) const
 
 bool PosRoundStampInBound(int64_t stamp_s, int64_t now_ms)
 {
-    return stamp_s * 1000 <= now_ms + POS_PARENT_AHEAD_SLACK_SECONDS * 1000;
+    return (__int128)stamp_s * 1000 <= (__int128)now_ms + (__int128)POS_PARENT_AHEAD_SLACK_SECONDS * 1000;
 }
 
 std::optional<std::string> PosRoundAddressKey(const CNetAddr& a)

@@ -2310,4 +2310,88 @@ BOOST_AUTO_TEST_CASE(round_schedule_fractional_ms_ceiling_boundaries_and_cap_rou
     BOOST_CHECK_EQUAL(s_def.PrevoteStartMs(12), 1000000 + 573751);
 }
 
+BOOST_AUTO_TEST_CASE(round_schedule_widened_arithmetic_and_extreme_saturation)
+{
+    using St = PosRoundSchedule::Step;
+    constexpr uint32_t MAX_R = std::numeric_limits<uint32_t>::max();
+    constexpr int64_t MAX_MS = std::numeric_limits<int64_t>::max();
+    constexpr int64_t MIN_MS = std::numeric_limits<int64_t>::min();
+
+    // 1. Extreme negative timestamp span (now_ms - origin_ms < INT64_MIN, or |diff| * 1000 > INT64_MAX):
+    // must classify cleanly as BEFORE without signed overflow.
+    {
+        PosRoundSchedule s;
+        s.origin_ms = MAX_MS - 1000;
+        s.window_us = 6750000;
+        s.step0_us = 2360000;
+
+        const PosRoundSchedule::Position p_min = s.At(MIN_MS + 1000);
+        BOOST_CHECK_EQUAL(p_min.round, 0u);
+        BOOST_CHECK(p_min.step == St::BEFORE);
+        BOOST_CHECK_EQUAL(p_min.step_end_ms, s.origin_ms);
+
+        const PosRoundSchedule::Position p_large_neg = s.At(0);
+        BOOST_CHECK_EQUAL(p_large_neg.round, 0u);
+        BOOST_CHECK(p_large_neg.step == St::BEFORE);
+        BOOST_CHECK_EQUAL(p_large_neg.step_end_ms, s.origin_ms);
+    }
+
+    // 2. Max round (UINT32_MAX) boundaries and saturation past EndMs(UINT32_MAX):
+    {
+        PosRoundSchedule s;
+        s.origin_ms = 1000000;
+        s.window_us = 6750000;
+        s.step0_us = 2360000;
+
+        const int64_t max_nom = s.NominateAtMs(MAX_R);
+        const int64_t max_pv = s.PrevoteStartMs(MAX_R);
+        const int64_t max_pc = s.PrecommitStartMs(MAX_R);
+        const int64_t max_end = s.EndMs(MAX_R);
+        BOOST_CHECK_LT(max_nom, max_pv);
+        BOOST_CHECK_LT(max_pv, max_pc);
+        BOOST_CHECK_LT(max_pc, max_end);
+
+        const PosRoundSchedule::Position at_max_pv = s.At(max_pv);
+        BOOST_CHECK_EQUAL(at_max_pv.round, MAX_R);
+        BOOST_CHECK(at_max_pv.step == St::PREVOTE);
+        BOOST_CHECK_EQUAL(at_max_pv.step_start_ms, max_pv);
+        BOOST_CHECK_EQUAL(at_max_pv.step_end_ms, max_pc);
+
+        const PosRoundSchedule::Position at_max_pc = s.At(max_pc);
+        BOOST_CHECK_EQUAL(at_max_pc.round, MAX_R);
+        BOOST_CHECK(at_max_pc.step == St::PRECOMMIT);
+        BOOST_CHECK_EQUAL(at_max_pc.step_start_ms, max_pc);
+        BOOST_CHECK_EQUAL(at_max_pc.step_end_ms, max_end);
+
+        // Beyond EndMs(UINT32_MAX), including INT64_MAX: round and step boundaries MUST saturate consistently at MAX_R!
+        for (int64_t far_ms : {max_end, max_end + int64_t{500000000}, MAX_MS}) {
+            const PosRoundSchedule::Position p_far = s.At(far_ms);
+            BOOST_CHECK_EQUAL(p_far.round, MAX_R);
+            BOOST_CHECK(p_far.step == St::PRECOMMIT);
+            BOOST_CHECK_EQUAL(p_far.step_start_ms, max_pc);
+            BOOST_CHECK_EQUAL(p_far.step_end_ms, max_end);
+        }
+    }
+
+    // 3. Extreme positive origin_ms near INT64_MAX: boundary helpers and At() MUST saturate monotonically to INT64_MAX.
+    {
+        PosRoundSchedule s;
+        s.origin_ms = MAX_MS - 500;
+        s.window_us = 6750000;
+        s.step0_us = 2360000;
+
+        BOOST_CHECK_EQUAL(s.PrevoteStartMs(0), MAX_MS);
+        BOOST_CHECK_EQUAL(s.PrecommitStartMs(0), MAX_MS);
+        BOOST_CHECK_EQUAL(s.EndMs(0), MAX_MS);
+        BOOST_CHECK_EQUAL(s.NominateAtMs(1), MAX_MS);
+        BOOST_CHECK_EQUAL(s.EndMs(MAX_R), MAX_MS);
+
+        const PosRoundSchedule::Position at_max = s.At(MAX_MS);
+        BOOST_CHECK_EQUAL(at_max.round, 0u);
+        BOOST_CHECK(at_max.step == St::PROPOSE);
+        BOOST_CHECK_EQUAL(at_max.step_start_ms, s.origin_ms);
+        BOOST_CHECK_EQUAL(at_max.step_end_ms, MAX_MS);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
