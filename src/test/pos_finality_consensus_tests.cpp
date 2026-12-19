@@ -11,6 +11,7 @@
 #include <pos_signing_record.h>
 #include <test/util/setup_common.h>
 #include <undo.h>
+#include <validation.h>
 #include <vrf.h>
 
 #include <boost/test/unit_test.hpp>
@@ -654,6 +655,59 @@ BOOST_AUTO_TEST_CASE(header_walk_and_failure_windows)
     BOOST_CHECK(!PosCheckFinalHeader(block,index[0],c,genesis,invalid));
     BOOST_CHECK(invalid.GetResult() == BlockValidationResult::BLOCK_MUTATED);
     BOOST_CHECK_EQUAL(invalid.GetRejectReason(),"bad-pos-finality-cert");
+}
+
+BOOST_FIXTURE_TEST_CASE(reject_malformed_archive_in_template, TestingSetup)
+{
+    LOCK(cs_main);
+    auto& chain = m_node.chainman->ActiveChainstate();
+    auto* tip = chain.m_chain.Tip();
+    BOOST_REQUIRE(tip);
+    struct Settings {
+        bool pos{g_con_pos}, vrf{g_pos_vrf}, bls{g_pos_bls}, pub{g_pos_public_committee};
+        int size{g_pos_committee_size}, activation{g_pos_finality_height};
+        uint64_t minimum{g_pos_min_stake};
+        StakeRegistry* registry{StakeRegistry::t_scratch};
+        ~Settings()
+        {
+            StakeRegistry::t_scratch = registry;
+            g_con_pos = pos;
+            g_pos_vrf = vrf;
+            g_pos_bls = bls;
+            g_pos_public_committee = pub;
+            g_pos_committee_size = size;
+            g_pos_finality_height = activation;
+            g_pos_min_stake = minimum;
+        }
+    };
+    StakeRegistry local;
+    Settings settings;
+    StakeRegistry::t_scratch = &local;
+    g_con_pos = g_pos_vrf = g_pos_bls = g_pos_public_committee = true;
+    g_pos_min_stake = 0;
+    g_pos_finality_height = 1;
+    g_pos_committee_size = 4;
+    CKey leader;
+    leader.MakeNewKey(true);
+    local.SetStake(leader.GetPubKey(),100);
+    local.SetBls(leader.GetPubKey(),BlsDerivePubKey(PosBytes(32,1)).value());
+    CBlock candidate;
+    candidate.nVersion = 0x20000000;
+    candidate.block_height = tip->nHeight+1;
+    candidate.hashPrevBlock = tip->GetBlockHash();
+    candidate.nTime = tip->GetBlockTime()+3600;
+    candidate.nBits = tip->nBits;
+    candidate.proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
+    CMutableTransaction coinbase;
+    coinbase.vin.emplace_back(COutPoint(),CScript() << 1 << OP_0);
+    const auto& asset = Params().GetConsensus().pegged_asset;
+    coinbase.vout.emplace_back(asset,0,BuildPosVrfCommitment(VrfProve(leader,PosSeedForChild(tip)).value()));
+    coinbase.vout.emplace_back(asset,0,CScript() << OP_RETURN << PosBytes{'S','E','Q','C','P'});
+    candidate.vtx = {MakeTransactionRef(coinbase)};
+    BlockValidationState state;
+    BOOST_CHECK(!TestBlockValidity(state,Params(),chain,candidate,tip,false,false));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(),"bad-pos-archives");
+    BOOST_CHECK(state.GetResult() == BlockValidationResult::BLOCK_CONSENSUS);
 }
 
 BOOST_AUTO_TEST_CASE(template_and_rival_archive_context)
