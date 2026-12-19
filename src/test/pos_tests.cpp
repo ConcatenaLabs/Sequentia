@@ -3377,6 +3377,65 @@ BOOST_FIXTURE_TEST_CASE(find_bls_key_owner_config_overlay_and_mixed_invalid_reje
         BOOST_CHECK(!TestBlockValidity(bstate, Params(), cs, blk, tip, /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false));
         BOOST_CHECK_EQUAL(bstate.GetRejectReason(), mempool_reason);
     }
+
+    // 3. Two-output mixed-invalid transactions: BOTH output orderings MUST produce identical reject reasons
+    // in mempool (PosCheckTxRecords) and block validation (CheckPosStakeRules / TestBlockValidity)!
+    // Output A: compressed staking key + valid SEQBLS auth + bogus PoP -> "bad-stake-bls-pop".
+    // Output B: uncompressed staking key (no BLS) -> "bad-stake-uncompressed-key".
+    const CScript bad_pop_spk = BuildStakeScript(pub_b, 10, *bls_cfg, bogus_pop);
+    const CScript uncomp_only_spk = BuildStakeScript(uncomp_pub, 10);
+
+    auto check_two_output_parity = [&](bool pop_first, const std::string& expected_reason) {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.emplace_back(fund_op);
+        if (pop_first) {
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, bad_pop_spk);
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, uncomp_only_spk);
+            std::vector<unsigned char> sig;
+            BOOST_REQUIRE(PosSignStakeAuth(kb, chain_cons.hashGenesisBlock, bad_pop_spk, fund_op, 50, sig));
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 0, BuildStakeAuthScript(0, 50, sig));
+        } else {
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, uncomp_only_spk);
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, bad_pop_spk);
+            std::vector<unsigned char> sig;
+            BOOST_REQUIRE(PosSignStakeAuth(kb, chain_cons.hashGenesisBlock, bad_pop_spk, fund_op, 50, sig));
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 0, BuildStakeAuthScript(1, 50, sig));
+        }
+        mtx.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript());
+        const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
+
+        PosRecordState st;
+        std::string mp_reason, mp_debug;
+        BOOST_CHECK(!PosCheckTxRecords(*tx, {Coin(CTxOut(chain_cons.pegged_asset, 10000, CScript() << OP_TRUE), 0, false)},
+                                       /*height=*/1, chain_cons, st, mp_reason, mp_debug));
+        BOOST_CHECK_EQUAL(mp_reason, expected_reason);
+
+        CBlock b;
+        LOCK(cs_main);
+        CBlockIndex* tip = cs.m_chain.Tip();
+        BOOST_REQUIRE(tip != nullptr);
+        b.nVersion = 0x20000000;
+        b.hashPrevBlock = tip->GetBlockHash();
+        b.nTime = tip->GetBlockTime() + 60;
+        b.nBits = tip->nBits;
+        b.proof.challenge = BuildPosBlsChallenge(pub_a);
+
+        CMutableTransaction cb;
+        cb.nVersion = 2;
+        cb.vin.emplace_back(COutPoint(), CScript() << 1 << OP_0);
+        cb.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript() << OP_TRUE);
+        b.vtx.push_back(MakeTransactionRef(std::move(cb)));
+        b.vtx.push_back(tx);
+
+        BlockValidationState bst;
+        BOOST_CHECK(!TestBlockValidity(bst, Params(), cs, b, tip, /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false));
+        BOOST_CHECK_EQUAL(bst.GetRejectReason(), expected_reason);
+        BOOST_CHECK_EQUAL(bst.GetRejectReason(), mp_reason);
+    };
+
+    check_two_output_parity(/*pop_first=*/true, "bad-stake-bls-pop");
+    check_two_output_parity(/*pop_first=*/false, "bad-stake-uncompressed-key");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

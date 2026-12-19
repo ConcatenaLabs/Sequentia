@@ -3971,7 +3971,7 @@ PosCertificateService::EnqueueStatus PosCertificateService::EnqueuePairingJob(
         return EnqueueStatus::RetryLater;
     }
 
-    if (job.key.provisional && HasVerifiedQuorumForBlockLocked(job.parsed.block_hash, job.key.content_id)) {
+    if (job.key.provisional && HasVerifiedQuorumForBlockLocked(job.parsed.block_hash, job.key.rules_id, job.key.content_id)) {
         return EnqueueStatus::Dropped;
     }
 
@@ -4563,7 +4563,8 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
             if (std::optional<PosRoundCommitteeRecord> rec = PosRoundCommitteeOf(parent_hash)) {
                 if (rec->parent == parent_hash && rec->height == child_height &&
                     rec->quorum > 0 && !rec->bls.empty() && rec->bls.size() == rec->seats.size() &&
-                    (rec->has_leader_weights || effective_pinfo.self_connected_validated)) {
+                    ((rec->has_leader_weights && rec->has_election_config_fingerprint) ||
+                     effective_pinfo.self_connected_validated)) {
                     persisted_rc = std::move(*rec);
                 }
             }
@@ -4747,7 +4748,7 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
     bool already_tried_base = false;
     {
         LOCK(m_mutex);
-        if (HasVerifiedQuorumForBlockLocked(parsed.block_hash, parsed.content_id)) {
+        if (HasVerifiedQuorumForBlockLocked(parsed.block_hash, rules_id, parsed.content_id)) {
             return PosCertOutcome::DuplicateVerified;
         }
         auto pit = m_pending.find(parsed.content_id);
@@ -5187,6 +5188,8 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
                         if (w > 0) rec.leader_weights.emplace(pk, w);
                     }
                     rec.has_leader_weights = true;
+                    rec.election_config_fingerprint = PosElectionConfigFingerprint();
+                    rec.has_election_config_fingerprint = true;
                     rec.bls.reserve(ev.committee.members.size());
                     std::map<std::vector<unsigned char>, size_t> holder;
                     for (size_t i = 0; i < ev.committee.members.size(); ++i) {
@@ -5560,20 +5563,7 @@ void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
     {
         LOCK(m_mutex);
         chainman = m_chainman;
-    }
-
-    bool upgraded = false;
-    if (chainman && PosUpgradeCertificate(*chainman, header)) {
-        upgraded = true;
-        BlockValidationState state;
-        if (!chainman->ActiveChainstate().ActivateBestChain(state)) {
-            LogPrintf("PoS: fork choice after a certificate upgrade failed: %s\n", state.ToString());
-        }
-    }
-
-    {
-        LOCK(m_mutex);
-        if (upgraded || post_pinfo.self_carries_quorum) {
+        if (post_pinfo.self_carries_quorum) {
             m_awaiting_upgrade_certs.erase(block_hash);
         } else if (m_startup_ready && m_startup_epoch == startup_epoch &&
                    CurrentRulesIdLocked() == job.key.rules_id &&
@@ -5585,6 +5575,28 @@ void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
                 job.key.rules_id,
                 /*last_invalidated_gen=*/0,
                 post_pinfo.self_have_data && !post_pinfo.self_carries_quorum);
+        }
+    }
+
+    bool upgraded = false;
+    if (chainman && PosUpgradeCertificate(*chainman, header)) {
+        upgraded = true;
+        BlockValidationState state;
+        if (!chainman->ActiveChainstate().ActivateBestChain(state)) {
+            LogPrintf("PoS: fork choice after a certificate upgrade failed: %s\n", state.ToString());
+        }
+    }
+
+    if (upgraded) {
+        LOCK(m_mutex);
+        m_awaiting_upgrade_certs.erase(block_hash);
+    } else if (chainman && !post_pinfo.self_carries_quorum) {
+        const bool now_carries_quorum = WITH_LOCK(::cs_main,
+            const CBlockIndex* pindex = chainman->m_blockman.LookupBlockIndex(block_hash);
+            return pindex && pindex->PosCarriesQuorum());
+        if (now_carries_quorum) {
+            LOCK(m_mutex);
+            m_awaiting_upgrade_certs.erase(block_hash);
         }
     }
 
@@ -6007,7 +6019,8 @@ void PosCertificateService::HandleBlocksRevivedEvent(const RevivedEventBatch& ba
             }
         }
         for (const auto& [bh, ue] : m_awaiting_upgrade_certs) {
-            if (m_verified_certs.count(bh) > 0 || ue.rules_id != cur_rules) continue;
+            const auto vit = m_verified_certs.find(bh);
+            if ((vit != m_verified_certs.end() && vit->second.rules_id == cur_rules) || ue.rules_id != cur_rules) continue;
             if (ue.last_invalidated_gen > batch.enqueued_inv_gen) continue;
             if (IsInvalidatedLocked(bh, ue.header.hashPrevBlock)) continue;
             const CBlockIndex* self_idx = chainman->m_blockman.LookupBlockIndex(bh);
@@ -6222,7 +6235,8 @@ void PosCertificateService::ReconcileRevivedOverflow(uint64_t overflow_inv_gen)
             non_failed_verified.push_back(bh);
         }
         for (const auto& [bh, ue] : m_awaiting_upgrade_certs) {
-            if (m_verified_certs.count(bh) > 0 || ue.rules_id != cur_rules) continue;
+            const auto vit = m_verified_certs.find(bh);
+            if ((vit != m_verified_certs.end() && vit->second.rules_id == cur_rules) || ue.rules_id != cur_rules) continue;
             if (ue.last_invalidated_gen > overflow_inv_gen) continue;
             if (IsInvalidatedLocked(bh, ue.header.hashPrevBlock)) continue;
             const CBlockIndex* self_idx = chainman->m_blockman.LookupBlockIndex(bh);
@@ -6244,7 +6258,8 @@ void PosCertificateService::ReconcileRevivedOverflow(uint64_t overflow_inv_gen)
             }
         }
         for (const auto& [bh, ue] : m_awaiting_upgrade_certs) {
-            if (m_verified_certs.count(bh) == 0 &&
+            const auto vit = m_verified_certs.find(bh);
+            if (!(vit != m_verified_certs.end() && vit->second.rules_id == cur_rules) &&
                 ue.rules_id == cur_rules &&
                 ue.last_invalidated_gen <= overflow_inv_gen &&
                 !IsInvalidatedLocked(bh, ue.header.hashPrevBlock)) {

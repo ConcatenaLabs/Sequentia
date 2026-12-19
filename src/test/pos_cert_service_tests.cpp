@@ -6368,4 +6368,207 @@ BOOST_AUTO_TEST_CASE(saturated_verified_certs_escape_to_quorum_upgrades_and_rule
     PosRoundCommitteesResetForTesting();
 }
 
+BOOST_AUTO_TEST_CASE(provisional_alt_cert_for_verified_block_hits_duplicate_fast_path_before_pairing)
+{
+    PosCertificateService& svc = PosCertificateService::GetInstance();
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    svc.ResetForTesting();
+
+    std::vector<TestStaker> stakers;
+    for (int i = 0; i < 4; ++i) stakers.push_back(MakeStaker());
+    for (const TestStaker& s : stakers) {
+        reg.SetStake(s.pub, 100 * COIN);
+        reg.SetBls(s.pub, s.bls_pk);
+    }
+
+    int64_t clock_ms = 200000;
+    svc.SetSteadyClockForTesting([&] { return clock_ms; });
+    svc.SeedStartupTip();
+
+    const CBlockIndex* genesis = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Genesis());
+    BOOST_REQUIRE(genesis != nullptr);
+    const uint256 g_seed = PosSeedForChild(genesis);
+    const PosCommitteeSeats g_comm = PosPublicCommitteeSeats(reg, g_seed, 1);
+
+    // Off-active rival parent with no authoritative rival snapshot, so worker attempts provisional path.
+    const uint256 rival_p_hash = InsecureRand256();
+    auto rival_p = std::make_unique<CBlockIndex>(CBlockHeader{});
+    {
+        LOCK(cs_main);
+        rival_p->pprev = const_cast<CBlockIndex*>(genesis);
+        rival_p->nHeight = 1;
+        rival_p->nTime = genesis->nTime + 50;
+        rival_p->nChainWork = genesis->nChainWork;
+        rival_p->nStatus = BLOCK_VALID_TREE;
+        auto it = m_node.chainman->m_blockman.m_block_index.emplace(rival_p_hash, rival_p.get()).first;
+        rival_p->phashBlock = &it->first;
+        rival_p->BuildSkip();
+    }
+    struct CleanupRp {
+        ChainstateManager* cm;
+        uint256 h;
+        ~CleanupRp()
+        {
+            LOCK(cs_main);
+            cm->m_blockman.m_block_index.erase(h);
+        }
+    } cleanup_rp{m_node.chainman.get(), rival_p_hash};
+
+    const uint256 r_seed = PosSeedForChild(rival_p.get());
+    const PosCommitteeSeats r_comm = PosPublicCommitteeSeats(reg, r_seed, 2);
+
+    // 1. Warm verified block: record a 3-signer verified cert for block B, then submit an alternate 4-signer
+    // provisional certificate (distinct content_id, same block_hash). Worker MUST hit duplicate fast path
+    // before running any pairing!
+    const CBlockHeader verified_3 = SignPublicBitfieldCert(
+        rival_p_hash, r_seed, 2, rival_p->GetBlockTime() + 60, stakers[0], stakers, r_comm, 3);
+    const CBlockHeader alt_prov_4 = SignPublicBitfieldCert(
+        rival_p_hash, r_seed, 2, rival_p->GetBlockTime() + 60, stakers[0], stakers, r_comm, 4);
+    BOOST_REQUIRE_EQUAL(verified_3.GetHash(), alt_prov_4.GetHash());
+    BOOST_REQUIRE(PosGossipContentId(verified_3) != PosGossipContentId(alt_prov_4));
+
+    svc.NoteLocalCertificate(verified_3, /*height=*/2, /*signer_count=*/3, /*active_tip_height=*/0);
+    BOOST_REQUIRE(svc.HasVerifiedCertForTesting(verified_3.GetHash()));
+
+    const uint64_t pairings_before_warm = svc.GetStats().pairing_verifications;
+    const uint64_t prov_before_warm = svc.GetStats().provisional_verifications;
+    BOOST_REQUIRE(svc.SubmitCertificate(alt_prov_4, 5501) == PosCertOutcome::MissingSnapshot);
+    svc.FlushForTesting();
+    BOOST_CHECK_EQUAL(svc.GetStats().pairing_verifications, pairings_before_warm);
+    BOOST_CHECK_EQUAL(svc.GetStats().provisional_verifications, prov_before_warm);
+    BOOST_CHECK_EQUAL(svc.GetStats().provisional_holds, 0U);
+
+    // 2. Terminal-only verified block (saturated m_verified_certs at protected height 1):
+    // alternate provisional cert for block B2 MUST ALSO hit duplicate fast path with zero pairings!
+    for (size_t i = 0; i < PosCertificateService::MAX_VERIFIED_CERTS; ++i) {
+        const CBlockHeader fill_hdr = SignPublicBitfieldCert(
+            genesis->GetBlockHash(), g_seed, 1, genesis->GetBlockTime() + 100 + (uint32_t)i,
+            stakers[i % 4], stakers, g_comm, 3);
+        svc.NoteLocalCertificate(fill_hdr, /*height=*/1, /*signer_count=*/3, /*active_tip_height=*/0);
+    }
+    BOOST_REQUIRE_EQUAL(svc.GetStats().verified_certs, PosCertificateService::MAX_VERIFIED_CERTS);
+
+    const CBlockHeader term_verified_3 = SignPublicBitfieldCert(
+        rival_p_hash, r_seed, 2, rival_p->GetBlockTime() + 120, stakers[1], stakers, r_comm, 3);
+    const CBlockHeader term_alt_prov_4 = SignPublicBitfieldCert(
+        rival_p_hash, r_seed, 2, rival_p->GetBlockTime() + 120, stakers[1], stakers, r_comm, 4);
+    BOOST_REQUIRE_EQUAL(term_verified_3.GetHash(), term_alt_prov_4.GetHash());
+
+    svc.NoteLocalCertificate(term_verified_3, /*height=*/2, /*signer_count=*/3, /*active_tip_height=*/0);
+    BOOST_REQUIRE(!svc.HasVerifiedCertForTesting(term_verified_3.GetHash()));
+    BOOST_REQUIRE(svc.HasVerifiedCertificate(term_verified_3.GetHash()));
+
+    const uint64_t pairings_before_term = svc.GetStats().pairing_verifications;
+    const uint64_t prov_before_term = svc.GetStats().provisional_verifications;
+    BOOST_REQUIRE(svc.SubmitCertificate(term_alt_prov_4, 5502) == PosCertOutcome::MissingSnapshot);
+    svc.FlushForTesting();
+    BOOST_CHECK_EQUAL(svc.GetStats().pairing_verifications, pairings_before_term);
+    BOOST_CHECK_EQUAL(svc.GetStats().provisional_verifications, prov_before_term);
+    BOOST_CHECK_EQUAL(svc.GetStats().provisional_holds, 0U);
+
+    svc.SetSteadyClockForTesting(nullptr);
+    svc.ResetForTesting();
+}
+
+BOOST_AUTO_TEST_CASE(persisted_round_committee_prc2_v2_fingerprint_refusal_refresh_and_v1_compat)
+{
+    StakeRegistry& reg = StakeRegistry::GetCanonicalInstance();
+    reg.Clear();
+    PosRoundCommitteesResetForTesting();
+    const fs::path path = gArgs.GetDataDirNet() / "posroundcommittees.dat";
+    fs::remove(path);
+
+    const uint64_t saved_min_stake = g_pos_min_stake;
+    const int saved_comm_size = g_pos_committee_size;
+    struct RestoreCfg {
+        uint64_t min_stake;
+        int comm_size;
+        fs::path file;
+        ~RestoreCfg()
+        {
+            g_pos_min_stake = min_stake;
+            g_pos_committee_size = comm_size;
+            PosRoundCommitteesResetForTesting();
+            fs::remove(file);
+        }
+    } restore_cfg{saved_min_stake, saved_comm_size, path};
+
+    g_pos_min_stake = 40 * COIN;
+    g_pos_committee_size = 5;
+
+    const TestStaker s0 = MakeStaker();
+    reg.SetStake(s0.pub, 100 * COIN);
+    reg.SetBls(s0.pub, s0.bls_pk);
+
+    const uint256 parent_hash = InsecureRand256();
+    PosRoundCommitteeRecord rec1;
+    rec1.height = 10;
+    rec1.parent = parent_hash;
+    rec1.quorum = 3;
+    rec1.bls = {s0.bls_pk};
+    rec1.seats = {4};
+    rec1.leader_weights = {{s0.pub, 100 * COIN}};
+    rec1.has_leader_weights = true;
+
+    // 1. Persist v2 record and reload under identical election config -> accepted with matching fingerprint.
+    const uint256 fp1 = PosElectionConfigFingerprint();
+    PosRecordRoundCommittee(rec1);
+    BOOST_REQUIRE(PosRoundCommitteesFlush(-1, nullptr));
+    PosRoundCommitteesResetForTesting();
+    const auto reloaded1 = PosRoundCommitteeOf(parent_hash);
+    BOOST_REQUIRE(reloaded1.has_value());
+    BOOST_CHECK(reloaded1->has_leader_weights);
+    BOOST_CHECK(reloaded1->has_election_config_fingerprint);
+    BOOST_CHECK_EQUAL(reloaded1->election_config_fingerprint, fp1);
+
+    // 2. Change election configuration -> stale persisted record MUST be refused by PosRoundCommitteeOf!
+    g_pos_min_stake = 50 * COIN;
+    const uint256 fp2 = PosElectionConfigFingerprint();
+    BOOST_REQUIRE(fp2 != fp1);
+    BOOST_CHECK(!PosRoundCommitteeOf(parent_hash).has_value());
+
+    // Refreshing the record under the new configuration replaces the complete record and persists cleanly!
+    PosRoundCommitteeRecord rec2 = rec1;
+    rec2.quorum = 4;
+    rec2.seats = {5};
+    PosRecordRoundCommittee(rec2);
+    BOOST_REQUIRE(PosRoundCommitteesFlush(-1, nullptr));
+    PosRoundCommitteesResetForTesting();
+    const auto reloaded2 = PosRoundCommitteeOf(parent_hash);
+    BOOST_REQUIRE(reloaded2.has_value());
+    BOOST_CHECK_EQUAL(reloaded2->quorum, 4);
+    BOOST_CHECK_EQUAL(reloaded2->seats[0], 5);
+    BOOST_CHECK(reloaded2->has_election_config_fingerprint);
+    BOOST_CHECK_EQUAL(reloaded2->election_config_fingerprint, fp2);
+
+    // 3. Backward-compatible PRC2 v1 file (weights trailer, no fingerprint) loads without error and upgrades on refresh.
+    PosRoundCommitteesResetForTesting();
+    {
+        FILE* f = fsbridge::fopen(path, "wb");
+        BOOST_REQUIRE(f != nullptr);
+        CAutoFile file(f, SER_DISK, CLIENT_VERSION);
+        std::map<uint256, PosRoundCommitteeRecord> recs{{parent_hash, rec1}};
+        std::map<uint256, std::map<CPubKey, uint64_t>> weights{{parent_hash, rec1.leader_weights}};
+        const uint32_t magic = 0x32435250U;
+        const uint8_t v1 = 1;
+        file << recs << magic << v1 << weights;
+    }
+    const auto loaded_v1 = PosRoundCommitteeOf(parent_hash);
+    BOOST_REQUIRE(loaded_v1.has_value());
+    BOOST_CHECK(loaded_v1->has_leader_weights);
+    BOOST_CHECK(!loaded_v1->has_election_config_fingerprint);
+    BOOST_CHECK_EQUAL(loaded_v1->quorum, 3);
+
+    // Refreshing replaces v1 with stamped v2 record.
+    PosRecordRoundCommittee(rec2);
+    BOOST_REQUIRE(PosRoundCommitteesFlush(-1, nullptr));
+    PosRoundCommitteesResetForTesting();
+    const auto upgraded = PosRoundCommitteeOf(parent_hash);
+    BOOST_REQUIRE(upgraded.has_value());
+    BOOST_CHECK(upgraded->has_election_config_fingerprint);
+    BOOST_CHECK_EQUAL(upgraded->election_config_fingerprint, fp2);
+    BOOST_CHECK_EQUAL(upgraded->quorum, 4);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

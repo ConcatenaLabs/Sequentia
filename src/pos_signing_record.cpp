@@ -48,6 +48,7 @@ constexpr uint32_t CERT_FRAME_MAGIC = 0x31545243; // "CRT1" (poscerts.dat)
 constexpr uint32_t CERT_HOLD_MAGIC = 0x32444C48;  // "HLD2" (poscerts.hold)
 constexpr uint32_t MAX_PAYLOAD = 32 * 1024 * 1024;
 constexpr uint32_t MAX_HOLD_PAYLOAD = 64 * 1024;
+constexpr uint32_t MAX_FLOORS_PAYLOAD = 256 * 1024;
 
 enum class PosCertRecordKind : uint8_t {
     CERT = 1,
@@ -412,6 +413,11 @@ bool SaveRecoveredRoundFloorsLocked(std::string& why) EXCLUSIVE_LOCKS_REQUIRED(g
 
     CDataStream payload(SER_DISK, CLIENT_VERSION);
     payload << ROUND_FLOORS_VERSION << g_genesis << g_recovered_round_floors;
+    if (payload.size() > MAX_FLOORS_PAYLOAD) {
+        why = strprintf("round floors payload (%u bytes) exceeds limit (%u bytes)",
+                        (unsigned)payload.size(), (unsigned)MAX_FLOORS_PAYLOAD);
+        return false;
+    }
     CDataStream frame(SER_DISK, CLIENT_VERSION);
     frame << ROUND_FLOORS_MAGIC << (uint32_t)payload.size();
     frame.write(MakeByteSpan(payload));
@@ -457,14 +463,25 @@ bool LoadRecoveredRoundFloorsLocked(const uint256& genesis, std::string& error) 
         return true;
     }
     std::vector<std::byte> data;
+    bool oversize = false;
     {
         std::byte buf[4096];
         size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) data.insert(data.end(), buf, buf + n);
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            if (data.size() + n > (size_t)MAX_FLOORS_PAYLOAD + 12) {
+                oversize = true;
+                break;
+            }
+            data.insert(data.end(), buf, buf + n);
+        }
         const bool bad = ferror(f);
         fclose(f);
         if (bad) {
             error = "cannot read the signing record round floors " + fs::PathToString(path);
+            return false;
+        }
+        if (oversize) {
+            error = "the signing record round floors file " + fs::PathToString(path) + " exceeds the size limit";
             return false;
         }
     }
@@ -475,7 +492,7 @@ bool LoadRecoveredRoundFloorsLocked(const uint256& genesis, std::string& error) 
     uint32_t magic = 0, len = 0, sum = 0;
     std::memcpy(&magic, &data[0], 4);
     std::memcpy(&len, &data[4], 4);
-    if (magic != ROUND_FLOORS_MAGIC || len > MAX_HOLD_PAYLOAD || data.size() != 12 + (size_t)len) {
+    if (magic != ROUND_FLOORS_MAGIC || len > MAX_FLOORS_PAYLOAD || data.size() != 12 + (size_t)len) {
         error = "the signing record round floors file " + fs::PathToString(path) + " is damaged";
         return false;
     }

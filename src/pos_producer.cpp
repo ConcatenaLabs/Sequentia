@@ -4314,7 +4314,7 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
         std::optional<PosRoundCommitteeRecord> record;
         if (!parent_is_tip) {
             record = PosRoundCommitteeOf(header.hashPrevBlock);
-            if (record && !record->has_leader_weights && !self_connected_validated) {
+            if (record && !(record->has_leader_weights && record->has_election_config_fingerprint) && !self_connected_validated) {
                 record.reset();
             }
         }

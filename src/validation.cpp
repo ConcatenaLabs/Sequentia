@@ -3457,15 +3457,33 @@ void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const u
                                  const uint256& old_tip, bool extension)
 {
     if (count < 0 || top.IsNull()) return;
+    const auto invalidate_snapshot_on_held_tip_move = [&]() EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex) {
+        if (g_btcpay_btc_snapshot_count >= 0 &&
+            (g_btcpay_btc_snapshot_count != count || g_btcpay_btc_snapshot_tip != top)) {
+            if (extension && !old_tip.IsNull() &&
+                old_tip == g_btcpay_btc_snapshot_tip &&
+                count >= g_btcpay_btc_snapshot_count) {
+                g_btcpay_btc_snapshot_complete = false;
+            } else {
+                g_btcpay_btc_snapshot.clear();
+                g_btcpay_btc_snapshot_count = -1;
+                g_btcpay_btc_snapshot_tip.SetNull();
+                g_btcpay_btc_snapshot_complete = false;
+            }
+            g_btcpay_early_no_room.clear();
+        }
+    };
     if (g_btcpay_early_size.load() > 0) {
         // Claims are waiting: leave the authoritative snapshot refresh to
         // BtcPayEarlyReadBitcoin on btcpayattach so we never overwrite or mask
         // a reorg that happened between anchor-watcher polls, while still
-        // advancing the generation on genuine watcher tip changes.
+        // invalidating stale snapshot entries and advancing the generation on
+        // genuine watcher tip changes.
         LOCK(g_btcpay_early_mutex);
         if (count != g_btcpay_last_watcher_count || top != g_btcpay_last_watcher_tip) {
             g_btcpay_last_watcher_count = count;
             g_btcpay_last_watcher_tip = top;
+            invalidate_snapshot_on_held_tip_move();
             ++g_btcpay_btc_snapshot_gen;
         }
         g_btcpay_attach_wake = true;
@@ -3483,7 +3501,10 @@ void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const u
     g_btcpay_last_watcher_count = count;
     g_btcpay_last_watcher_tip = top;
     if (!g_btcpay_early.empty()) {
-        if (watcher_moved) ++g_btcpay_btc_snapshot_gen;
+        if (watcher_moved) {
+            invalidate_snapshot_on_held_tip_move();
+            ++g_btcpay_btc_snapshot_gen;
+        }
         g_btcpay_attach_wake = true;
         return;
     }
@@ -5303,8 +5324,30 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
             if (w > 0) committee_out->leader_weights.emplace(pk, w);
         }
         committee_out->has_leader_weights = true;
+        committee_out->election_config_fingerprint = PosElectionConfigFingerprint();
+        committee_out->has_election_config_fingerprint = true;
     }
     return PosCheckRoundCertificate(*cert, rc, ctx, reason);
+}
+
+uint256 PosElectionConfigFingerprint()
+{
+    const Consensus::Params& consensus = Params().GetConsensus();
+    CHashWriter hw(SER_GETHASH, 0);
+    const uint8_t flags = (g_con_pos ? 1u : 0u) |
+                          (g_pos_vrf ? 2u : 0u) |
+                          (g_pos_bls ? 4u : 0u) |
+                          (g_pos_public_committee ? 8u : 0u);
+    hw << consensus.hashGenesisBlock
+       << flags
+       << (int32_t)g_pos_committee_size
+       << (uint64_t)g_pos_min_stake
+       << (int32_t)g_pos_hardening_height
+       << (int32_t)consensus.pos_round_certs_height
+       << (int32_t)g_pos_round_certs_height
+       << (uint32_t)consensus.max_block_signature_size
+       << StakeRegistry::GetCanonicalInstance().ConfigFingerprint();
+    return hw.GetHash();
 }
 
 // --- The committee an escape-form block was connected with ---------------------
@@ -5322,7 +5365,8 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
 namespace {
 constexpr int POS_ROUND_COMMITTEE_KEEP = 1440;
 constexpr uint32_t POS_ROUND_COMMITTEES_EXT_MAGIC = 0x32435250U; // "PRC2"
-constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION = 1;
+constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION_V1 = 1;
+constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION = 2;
 Mutex g_round_committees_mutex;
 std::optional<std::map<uint256, PosRoundCommitteeRecord>> g_round_committees GUARDED_BY(g_round_committees_mutex); //!< by parent hash
 bool g_round_committees_dirty GUARDED_BY(g_round_committees_mutex){false};
@@ -5344,7 +5388,9 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
             uint32_t ext_magic = 0;
             uint8_t ext_version = 0;
             file >> ext_magic >> ext_version;
-            if (ext_magic != POS_ROUND_COMMITTEES_EXT_MAGIC || ext_version != POS_ROUND_COMMITTEES_EXT_VERSION) {
+            if (ext_magic != POS_ROUND_COMMITTEES_EXT_MAGIC ||
+                (ext_version != POS_ROUND_COMMITTEES_EXT_VERSION_V1 &&
+                 ext_version != POS_ROUND_COMMITTEES_EXT_VERSION)) {
                 throw std::ios_base::failure("unknown round committee extension header");
             }
             std::map<uint256, std::map<CPubKey, uint64_t>> weights_by_parent;
@@ -5354,6 +5400,17 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
                 if (it != g_round_committees->end()) {
                     it->second.leader_weights = std::move(weights);
                     it->second.has_leader_weights = true;
+                }
+            }
+            if (ext_version == POS_ROUND_COMMITTEES_EXT_VERSION) {
+                std::map<uint256, uint256> fingerprints_by_parent;
+                file >> fingerprints_by_parent;
+                for (const auto& [parent, fp] : fingerprints_by_parent) {
+                    auto it = g_round_committees->find(parent);
+                    if (it != g_round_committees->end()) {
+                        it->second.election_config_fingerprint = fp;
+                        it->second.has_election_config_fingerprint = true;
+                    }
                 }
             }
         }
@@ -5379,12 +5436,17 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
     try {
         file << *g_round_committees;
         std::map<uint256, std::map<CPubKey, uint64_t>> weights_by_parent;
+        std::map<uint256, uint256> fingerprints_by_parent;
         for (const auto& [parent, rec] : *g_round_committees) {
             if (rec.has_leader_weights) {
                 weights_by_parent.emplace(parent, rec.leader_weights);
             }
+            if (rec.has_election_config_fingerprint) {
+                fingerprints_by_parent.emplace(parent, rec.election_config_fingerprint);
+            }
         }
-        file << POS_ROUND_COMMITTEES_EXT_MAGIC << POS_ROUND_COMMITTEES_EXT_VERSION << weights_by_parent;
+        file << POS_ROUND_COMMITTEES_EXT_MAGIC << POS_ROUND_COMMITTEES_EXT_VERSION
+             << weights_by_parent << fingerprints_by_parent;
     } catch (const std::exception& e) {
         LogPrintf("PoS: cannot write %s (%s)\n", fs::PathToString(tmp), e.what());
         return false;
@@ -5425,18 +5487,28 @@ void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
 {
     LOCK(g_round_committees_mutex);
     LoadRoundCommittees();
+    PosRoundCommitteeRecord stamped = record;
+    if (!stamped.has_election_config_fingerprint) {
+        stamped.election_config_fingerprint = PosElectionConfigFingerprint();
+        stamped.has_election_config_fingerprint = true;
+    }
     auto& m = *g_round_committees;
     // One entry per parent: siblings share the parent's state and committee.
-    auto it = m.find(record.parent);
+    auto it = m.find(stamped.parent);
     if (it != m.end()) {
-        if (!it->second.has_leader_weights && record.has_leader_weights) {
-            it->second.leader_weights = record.leader_weights;
+        const bool stale_fp = !it->second.has_election_config_fingerprint ||
+                              it->second.election_config_fingerprint != stamped.election_config_fingerprint;
+        if (stale_fp) {
+            it->second = std::move(stamped);
+            g_round_committees_dirty = true;
+        } else if (!it->second.has_leader_weights && stamped.has_leader_weights) {
+            it->second.leader_weights = std::move(stamped.leader_weights);
             it->second.has_leader_weights = true;
             g_round_committees_dirty = true;
         }
         return;
     }
-    m.emplace(record.parent, record);
+    m.emplace(stamped.parent, std::move(stamped));
     g_round_committees_dirty = true;
 }
 
@@ -5446,6 +5518,10 @@ std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent
     LoadRoundCommittees();
     const auto it = g_round_committees->find(parent);
     if (it == g_round_committees->end()) return std::nullopt;
+    if (it->second.has_election_config_fingerprint &&
+        it->second.election_config_fingerprint != PosElectionConfigFingerprint()) {
+        return std::nullopt;
+    }
     return it->second;
 }
 
@@ -5830,21 +5906,10 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
     // staker replaces any key an older output carries, and how it rotates a key
     // with no moment without one. Only one key per staker within a block, so
     // "newest" has one answer.
-    const Consensus::Params& block_consensus = Params().GetConsensus();
-    if (block_consensus.PosHardeningActiveAt(pindexPrev->nHeight + 1)) {
-        for (const CTransactionRef& tx : block.vtx) {
-            for (const CTxOut& out : tx->vout) {
-                if (PosOutputWeightsUncompressedKey(out)) {
-                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-uncompressed-key",
-                                         "stake weight bound to an uncompressed key, which can never prove a VRF output");
-                }
-            }
-        }
-    }
-
-    if (g_pos_public_committee) {
-        const Consensus::Params& consensus = Params().GetConsensus();
-        const bool auth_rule = consensus.PosStakeAuthActiveAt(pindexPrev->nHeight + 1);
+    const Consensus::Params& consensus = Params().GetConsensus();
+    const bool hardening = consensus.PosHardeningActiveAt(pindexPrev->nHeight + 1);
+    if (hardening || g_pos_public_committee) {
+        const bool auth_rule = g_pos_public_committee && consensus.PosStakeAuthActiveAt(pindexPrev->nHeight + 1);
         std::map<CPubKey, std::vector<unsigned char>> block_keys;
         std::map<std::vector<unsigned char>, CPubKey> block_bls_owners;
         for (const CTransactionRef& tx : block.vtx) {
@@ -5852,7 +5917,11 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
             bool auths_read{false};
             for (size_t n = 0; n < tx->vout.size(); ++n) {
                 const CTxOut& out = tx->vout[n];
-                if (!StakeFromTxOut(out)) continue;
+                if (hardening && PosOutputWeightsUncompressedKey(out)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-uncompressed-key",
+                                         "stake weight bound to an uncompressed key, which can never prove a VRF output");
+                }
+                if (!g_pos_public_committee || !StakeFromTxOut(out)) continue;
                 auto full = ParseStakeScriptFull(out.scriptPubKey);
                 if (!full || full->bls_pubkey.empty()) continue;
                 if (auth_rule) {
@@ -8554,7 +8623,7 @@ class PosRivalVerifier
             return false;
         }
         ScratchScope scope(m_base_stake, m_base_supervision);
-        if (chainstate.DisconnectBlock(block, m_base_at, *m_base) == DISCONNECT_FAILED) {
+        if (chainstate.DisconnectBlock(block, m_base_at, *m_base) != DISCONNECT_OK) {
             m_why = strprintf("active block %s cannot be undone", m_base_at->GetBlockHash().ToString());
             return false;
         }
@@ -8778,8 +8847,11 @@ class PosRivalVerifier
                 if (LowerBase(chainstate, consensus)) return true;
                 const int failed_active_h = m_base_at ? m_base_at->nHeight : 0;
                 if (failed_active_h > 0) {
-                    m_unreadable_active_height = std::max(m_unreadable_active_height, failed_active_h);
-                    m_unreadable_backoff_until = SteadySeconds() + RESCAN_SECONDS;
+                    const int64_t now_s = SteadySeconds();
+                    m_unreadable_active_height = (now_s < m_unreadable_backoff_until)
+                                                     ? std::max(m_unreadable_active_height, failed_active_h)
+                                                     : failed_active_h;
+                    m_unreadable_backoff_until = now_s + RESCAN_SECONDS;
                     m_unreadable_why = m_why;
                 }
                 DropWalk();

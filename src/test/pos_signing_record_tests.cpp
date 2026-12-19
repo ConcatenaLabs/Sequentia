@@ -4516,4 +4516,102 @@ BOOST_AUTO_TEST_CASE(damaged_v2_round_floor_survives_two_reloads_hold_release_co
     }
 }
 
+BOOST_AUTO_TEST_CASE(recovered_round_floors_shared_size_cap_enforced_on_write_and_read)
+{
+    AnchoredChain anchored;
+    Fresh();
+    std::string error;
+
+    struct FloorRec {
+        int32_t height;
+        uint256 parent;
+        uint32_t round;
+        int32_t anchor_height;
+    };
+
+    const fs::path floors_path = gArgs.GetDataDirNet() / "possigned.floors";
+    auto write_floors_file = [&](const std::vector<FloorRec>& recs) -> size_t {
+        CDataStream payload(SER_DISK, CLIENT_VERSION);
+        const uint8_t version = 1;
+        payload << version << GENESIS;
+        WriteCompactSize(payload, recs.size());
+        for (const FloorRec& r : recs) {
+            payload << r.height << r.parent << r.round << r.anchor_height;
+        }
+        const uint256 h = Hash(MakeByteSpan(payload));
+        uint32_t checksum = 0;
+        std::memcpy(&checksum, h.begin(), 4);
+        const uint32_t magic = 0x31464753U; // "SGF1"
+        CDataStream frame(SER_DISK, CLIENT_VERSION);
+        frame << magic << (uint32_t)payload.size();
+        frame.write(MakeByteSpan(payload));
+        frame << checksum;
+        FILE* f = fsbridge::fopen(floors_path, "wb");
+        BOOST_REQUIRE(f != nullptr);
+        BOOST_REQUIRE_EQUAL(fwrite(frame.data(), 1, frame.size(), f), frame.size());
+        fclose(f);
+        return payload.size();
+    };
+
+    // Ensure possigned.dat exists and is non-empty so PosSigningRecordLoad reads possigned.floors.
+    BOOST_REQUIRE(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 100, 0x20, 0xa0, 500)));
+
+    // 1. Payload > 64 KiB (1,600 entries ~70 KiB) and <= 256 KiB MUST load cleanly.
+    std::vector<FloorRec> mid_recs;
+    mid_recs.reserve(1600);
+    for (int i = 0; i < 1600; ++i) {
+        uint256 parent;
+        std::memset(parent.begin(), 0, 32);
+        std::memcpy(parent.begin(), &i, sizeof(i));
+        mid_recs.push_back(FloorRec{200 + i, parent, 5u, -1});
+    }
+    const size_t mid_bytes = write_floors_file(mid_recs);
+    BOOST_REQUIRE_GT(mid_bytes, 64U * 1024U);
+    BOOST_REQUIRE_LE(mid_bytes, 256U * 1024U);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK_EQUAL(PosSigningHighestRound(200, mid_recs[0].parent).value_or(0), 5u);
+    BOOST_CHECK_EQUAL(PosSigningHighestRound(1799, mid_recs.back().parent).value_or(0), 5u);
+
+    // 2. Near-cap valid file (5,957 entries = 262,144 bytes, exactly 256 KiB): loads cleanly, and adding one
+    // more damaged V2 floor MUST fail the writer BEFORE overwriting/corrupting the existing valid file on disk!
+    std::vector<FloorRec> cap_recs;
+    cap_recs.reserve(5957);
+    for (int i = 0; i < 5957; ++i) {
+        uint256 parent;
+        std::memset(parent.begin(), 0, 32);
+        std::memcpy(parent.begin(), &i, sizeof(i));
+        cap_recs.push_back(FloorRec{500 + i, parent, 3u, -1});
+    }
+    const size_t cap_bytes = write_floors_file(cap_recs);
+    BOOST_REQUIRE_LE(cap_bytes, 256U * 1024U);
+    BOOST_REQUIRE_GT(cap_bytes + 44U, 256U * 1024U);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+
+    const uintmax_t orig_record_size = fs::file_size(RecordFile());
+    const uintmax_t orig_file_size = fs::file_size(floors_path);
+    BOOST_REQUIRE(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 9000, 0x77, 0x88, 0xa1, 510, 12)));
+    FlipByteFromEnd(12);
+    // Reload attempts to persist the 5,958th floor (> 256 KiB): MUST fail cleanly without overwriting possigned.floors!
+    BOOST_CHECK(!Reload(error));
+    BOOST_CHECK_EQUAL(fs::file_size(floors_path), orig_file_size);
+
+    // Truncate back the damaged tail in possigned.dat and confirm the existing possigned.floors on disk is untouched!
+    fs::resize_file(RecordFile(), orig_record_size);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK_EQUAL(PosSigningHighestRound(500, cap_recs[0].parent).value_or(0), 3u);
+
+    // 3. Oversized file (> 256 KiB) on disk MUST be rejected cleanly by the reader.
+    cap_recs.push_back(FloorRec{9001, Hash32(0x99), 4u, -1});
+    const size_t over_bytes = write_floors_file(cap_recs);
+    BOOST_REQUIRE_GT(over_bytes, 256U * 1024U);
+    BOOST_CHECK(!Reload(error));
+
+    fs::remove(floors_path);
+    for (const auto& entry : fs::directory_iterator(gArgs.GetDataDirNet())) {
+        if (fs::PathToString(entry.path().filename()).rfind("possigned.dat.unreadable-", 0) == 0) {
+            fs::remove(entry.path());
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

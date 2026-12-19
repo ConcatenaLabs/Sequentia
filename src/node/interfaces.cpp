@@ -714,18 +714,18 @@ public:
         // its inputs as a consensus refusal does; if such a reorganization lifts
         // the refusal, the wallet locks them again and resends it.
         const bool statement_expired = reason == "bad-stake-bls-auth-expired" || reason == "bad-record-auth-expired";
-        const bool pop_domain_crossed = reason == "bad-stake-bls-pop";
+        const bool pop_invalid = reason == "bad-stake-bls-pop";
         if (statement_expired) {
             reason += ": its stake statement has expired, so it cannot be mined unless the chain reorganizes "
                       "back below its expiry height; its coins are spendable again, and the operation can be "
                       "issued again";
-        } else if (pop_domain_crossed) {
-            reason += ": its stake BLS proof of possession is for the other side of the stake-authorization "
-                      "height, so it cannot be mined unless the chain reorganizes across that height; its coins "
-                      "are spendable again, and the operation can be issued again";
+        } else if (pop_invalid) {
+            reason += ": its stake BLS proof of possession does not verify for the next block (malformed or "
+                      "wrong side of stake-authorization activation); its coins are spendable again, and the "
+                      "operation can be issued again";
         }
         return interfaces::MempoolRefusal{reason,
-                                          statement_expired || pop_domain_crossed ||
+                                          statement_expired || pop_invalid ||
                                               state.GetResult() == TxValidationResult::TX_CONSENSUS};
     }
     bool broadcastTransaction(const CTransactionRef& tx,

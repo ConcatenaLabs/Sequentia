@@ -114,6 +114,14 @@ bool StakeRegistry::AddFromSpec(const std::string& spec, std::string& error)
     return true;
 }
 
+uint256 StakeRegistry::ConfigFingerprint() const
+{
+    LOCK(m_mutex);
+    CHashWriter hw(SER_GETHASH, 0);
+    hw << m_config << m_bls;
+    return hw.GetHash();
+}
+
 void StakeRegistry::CaptureRawElectionInputs(RawElectionInputs& out) const
 {
     LOCK(m_mutex);

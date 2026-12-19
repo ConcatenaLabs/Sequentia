@@ -862,6 +862,10 @@ public:
         return !m_config.empty() || !m_bls.empty();
     }
 
+    /** Deterministic fingerprint of local config-layer stake weights and BLS
+     *  key overrides, stable across restarts for identical configuration. */
+    uint256 ConfigFingerprint() const;
+
     /** Capture raw election inputs (effective signer weights, registered BLS
      *  public keys, and local-override flag) under a single m_mutex hold with
      *  zero nested locks and zero committee-cache or cryptographic work. */
@@ -1482,6 +1486,8 @@ struct PosRoundCommitteeRecord {
     std::vector<int> seats;
     std::map<CPubKey, uint64_t> leader_weights;
     bool has_leader_weights{false};
+    uint256 election_config_fingerprint;
+    bool has_election_config_fingerprint{false};
 
     uint64_t GetLeaderWeight(const CPubKey& pk) const
     {
@@ -1504,6 +1510,7 @@ struct PosRoundCommitteeRecord {
  *  escape form, and always 1,440 heights below the newest. About 13 KB an entry
  *  at 250 members: a few entries usually, about 19 MB at the 1,440 bound.
  *  Defined in validation.cpp. */
+uint256 PosElectionConfigFingerprint();
 void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record);
 std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent);
 /** Prune (`escape_held_at(h)`: the active block at h is held with the escape

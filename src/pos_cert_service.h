@@ -670,7 +670,7 @@ private:
     void EraseTerminalLocked(const TerminalKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool HasVerifiedQuorumForBlockLocked(const uint256& block_hash,
                                          const uint256& rules_id,
-                                         const uint256& content_id = uint256()) const
+                                         const uint256& content_id) const
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void RecordVerifiedCertLocked(const CBlockHeader& header,
                                   const uint256& content_id,
