@@ -2266,6 +2266,10 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
                                 req_quorum = PosSlotQuorum(StakeRegistry::GetInstance());
                             } else if (m_chainman.ActiveChain().Tip() == pindex->pprev) {
                                 req_quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), height);
+                            } else if (PosRoundCertsActiveAt(m_chainparams.GetConsensus().hashGenesisBlock, height)) {
+                                if (const auto rec = PosRoundCommitteeOf(pindex->pprev->GetBlockHash())) {
+                                    req_quorum = rec->quorum;
+                                }
                             }
                         }
                     }
@@ -2281,6 +2285,12 @@ bool PosProducer::SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
         // Only record and broadcast as a quorum POSCERT when the actual submitted header
         // satisfies full quorum (never let an upgraded block index promote a sub-quorum header).
         if (verified_quorum) {
+            if (PosUpgradeCertificate(m_chainman, submitted_hdr)) {
+                BlockValidationState state;
+                if (!m_chainman.ActiveChainstate().ActivateBestChain(state)) {
+                    LogPrintf("PoS: fork choice after assembled certificate upgrade failed: %s\n", state.ToString());
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
                 RecordCertifiedLocked(final_hash, height, submitted_hdr, active_tip_height);

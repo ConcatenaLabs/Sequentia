@@ -404,7 +404,13 @@ private:
     struct TerminalEntry {
         TerminalVerdict verdict{TerminalVerdict::ObjectiveInvalid};
         uint256 block_hash;
+        uint256 parent_hash;
         std::list<TerminalKey>::iterator lru_it;
+    };
+
+    struct TerminalVerifiedBlockState {
+        size_t refcount{0};
+        uint256 parent_hash;
     };
 
     struct ProvisionalBaseKey {
@@ -556,6 +562,7 @@ private:
         CBlockHeader header;
         PosCertCheapParsed parsed;
         std::shared_ptr<const PosElectionSnapshot> snapshot;
+        std::optional<PosRoundCommitteeRecord> persisted_round_committee;
         ProvisionalBaseKey provisional_base;
         int child_height{0};
         uint256 child_seed;
@@ -633,7 +640,10 @@ private:
 
     // Terminal cache, verified certs, provisional certs, requested blocks & invalidation (under m_mutex)
     std::optional<TerminalVerdict> LookupTerminalLocked(const TerminalKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
-    void InsertTerminalLocked(const TerminalKey& key, TerminalVerdict verdict, const uint256& block_hash = uint256())
+    void InsertTerminalLocked(const TerminalKey& key,
+                              TerminalVerdict verdict,
+                              const uint256& block_hash = uint256(),
+                              const uint256& parent_hash = uint256())
         EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void EraseTerminalLocked(const TerminalKey& key) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     bool HasVerifiedQuorumForBlockLocked(const uint256& block_hash, const uint256& content_id = uint256()) const
@@ -729,6 +739,9 @@ private:
                                         const uint256& eval_child_seed,
                                         bool provisional,
                                         int& candidate_signers_out);
+    PrePairingStatus EvaluatePrePairingWithRoundRecord(const PosCertCheapParsed& parsed,
+                                                       const PosRoundCommitteeRecord& record,
+                                                       int& candidate_signers_out);
     PosCertOutcome EvaluateAndScheduleWithParent(const CBlockHeader& header,
                                                  const PosCertCheapParsed& parsed,
                                                  NodeId peer_id,
@@ -752,7 +765,8 @@ private:
     void DeliverVerifiedQuorum(const PairingJob& job,
                                int signer_count,
                                int active_tip_height,
-                               const std::vector<NodeId>& peers);
+                               const std::vector<NodeId>& peers,
+                               const std::optional<PosRoundCommitteeRecord>& round_committee_rec = std::nullopt);
     void DeliverProvisionalQuorum(const PairingJob& job,
                                   int signer_count,
                                   const std::vector<NodeId>& peers);
@@ -796,7 +810,7 @@ private:
     // Terminal cache (cap 20,000, O(1) incremental LRU)
     std::list<TerminalKey> m_terminal_lru GUARDED_BY(m_mutex);
     std::unordered_map<TerminalKey, TerminalEntry, TerminalKeyHasher> m_terminal_cache GUARDED_BY(m_mutex);
-    std::unordered_map<uint256, size_t, SaltedTxidHasher> m_terminal_verified_block_refcount GUARDED_BY(m_mutex);
+    std::unordered_map<uint256, TerminalVerifiedBlockState, SaltedTxidHasher> m_terminal_verified_block_refcount GUARDED_BY(m_mutex);
 
     // Verified quorum certificates (cap 256 hashes, coordinated eviction)
     uint64_t m_next_verified_seq GUARDED_BY(m_mutex){0};

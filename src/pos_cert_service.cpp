@@ -220,6 +220,7 @@ uint256 PosComputeCertRulesId(const Consensus::Params& consensus)
        << (uint64_t)g_pos_min_stake
        << (int32_t)g_pos_hardening_height
        << (int32_t)consensus.pos_round_certs_height
+       << (int32_t)g_pos_round_certs_height
        << (uint32_t)consensus.max_block_signature_size
        << StakeRegistry::GetCanonicalInstance().ConfigVersion();
     return hw.GetHash();
@@ -602,8 +603,8 @@ void PosCertificateService::SeedStartupTip()
                     if (it->second.verdict == TerminalVerdict::VerifiedQuorum && !it->second.block_hash.IsNull()) {
                         auto rcit = m_terminal_verified_block_refcount.find(it->second.block_hash);
                         if (rcit != m_terminal_verified_block_refcount.end()) {
-                            if (rcit->second <= 1) m_terminal_verified_block_refcount.erase(rcit);
-                            else --rcit->second;
+                            if (rcit->second.refcount <= 1) m_terminal_verified_block_refcount.erase(rcit);
+                            else --rcit->second.refcount;
                         }
                     }
                     m_terminal_lru.erase(it->second.lru_it);
@@ -1710,10 +1711,16 @@ bool PosCertificateService::HasAdmittedCert(const uint256& block_hash) const
 
 bool PosCertificateService::HasVerifiedCertificate(const uint256& block_hash) const
 {
+    if (block_hash.IsNull()) return false;
     LOCK(m_mutex);
     const auto vit = m_verified_certs.find(block_hash);
-    return vit != m_verified_certs.end() &&
-           !IsInvalidatedLocked(block_hash, vit->second.header.hashPrevBlock);
+    if (vit != m_verified_certs.end()) {
+        return !IsInvalidatedLocked(block_hash, vit->second.header.hashPrevBlock);
+    }
+    const auto rcit = m_terminal_verified_block_refcount.find(block_hash);
+    return rcit != m_terminal_verified_block_refcount.end() &&
+           rcit->second.refcount > 0 &&
+           !IsInvalidatedLocked(block_hash, rcit->second.parent_hash);
 }
 
 void PosCertificateService::RecordRequestedBlockLocked(const uint256& block_hash,
@@ -1783,20 +1790,23 @@ std::optional<PosCertificateService::TerminalVerdict> PosCertificateService::Loo
 
 void PosCertificateService::InsertTerminalLocked(const TerminalKey& key,
                                                  TerminalVerdict verdict,
-                                                 const uint256& block_hash)
+                                                 const uint256& block_hash,
+                                                 const uint256& parent_hash)
 {
     auto dec_verified_block = [&](const TerminalEntry& te) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
         if (te.verdict == TerminalVerdict::VerifiedQuorum && !te.block_hash.IsNull()) {
             auto rcit = m_terminal_verified_block_refcount.find(te.block_hash);
             if (rcit != m_terminal_verified_block_refcount.end()) {
-                if (rcit->second <= 1) m_terminal_verified_block_refcount.erase(rcit);
-                else --rcit->second;
+                if (rcit->second.refcount <= 1) m_terminal_verified_block_refcount.erase(rcit);
+                else --rcit->second.refcount;
             }
         }
     };
     auto inc_verified_block = [&](const TerminalEntry& te) EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
         if (te.verdict == TerminalVerdict::VerifiedQuorum && !te.block_hash.IsNull()) {
-            ++m_terminal_verified_block_refcount[te.block_hash];
+            TerminalVerifiedBlockState& st = m_terminal_verified_block_refcount[te.block_hash];
+            ++st.refcount;
+            if (!te.parent_hash.IsNull()) st.parent_hash = te.parent_hash;
         }
     };
 
@@ -1806,8 +1816,10 @@ void PosCertificateService::InsertTerminalLocked(const TerminalKey& key,
         it->second.verdict = verdict;
         if (verdict == TerminalVerdict::VerifiedQuorum) {
             if (!block_hash.IsNull()) it->second.block_hash = block_hash;
+            if (!parent_hash.IsNull()) it->second.parent_hash = parent_hash;
         } else {
             it->second.block_hash.SetNull();
+            it->second.parent_hash.SetNull();
         }
         inc_verified_block(it->second);
         m_terminal_lru.splice(m_terminal_lru.end(), m_terminal_lru, it->second.lru_it);
@@ -1816,7 +1828,8 @@ void PosCertificateService::InsertTerminalLocked(const TerminalKey& key,
     m_terminal_lru.push_back(key);
     auto lru_it = std::prev(m_terminal_lru.end());
     const uint256 stored_bh = (verdict == TerminalVerdict::VerifiedQuorum) ? block_hash : uint256();
-    auto emp = m_terminal_cache.emplace(key, TerminalEntry{verdict, stored_bh, lru_it});
+    const uint256 stored_ph = (verdict == TerminalVerdict::VerifiedQuorum) ? parent_hash : uint256();
+    auto emp = m_terminal_cache.emplace(key, TerminalEntry{verdict, stored_bh, stored_ph, lru_it});
     inc_verified_block(emp.first->second);
     while (m_terminal_cache.size() > MAX_TERMINAL_CACHE && !m_terminal_lru.empty()) {
         const TerminalKey oldest = m_terminal_lru.front();
@@ -1836,8 +1849,8 @@ void PosCertificateService::EraseTerminalLocked(const TerminalKey& key)
     if (it->second.verdict == TerminalVerdict::VerifiedQuorum && !it->second.block_hash.IsNull()) {
         auto rcit = m_terminal_verified_block_refcount.find(it->second.block_hash);
         if (rcit != m_terminal_verified_block_refcount.end()) {
-            if (rcit->second <= 1) m_terminal_verified_block_refcount.erase(rcit);
-            else --rcit->second;
+            if (rcit->second.refcount <= 1) m_terminal_verified_block_refcount.erase(rcit);
+            else --rcit->second.refcount;
         }
     }
     m_terminal_lru.erase(it->second.lru_it);
@@ -1915,7 +1928,7 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
                 ve.sources.push_back(pid);
             }
         }
-        InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash);
+        InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
         return;
     }
 
@@ -1954,7 +1967,7 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
         auto lowest = m_verified_by_height.begin();
         if (height < lowest->first) {
             // Still record VerifiedQuorum in terminal cache so duplicates do not re-run pairings.
-            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash);
+            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
             return;
         }
         evict_oldest_at_height(lowest);
@@ -1973,11 +1986,11 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
                 }
                 break;
             }
-            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash);
+            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
             return;
         }
         if (height >= highest->first) {
-            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash);
+            InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
             return;
         }
         evict_oldest_at_height(highest);
@@ -1998,7 +2011,7 @@ void PosCertificateService::RecordVerifiedCertLocked(const CBlockHeader& header,
     }
     m_verified_certs.emplace(block_hash, std::move(ve));
     m_verified_by_height[height].insert(block_hash);
-    InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash);
+    InsertTerminalLocked(TerminalKey{content_id, uint256(), uint256()}, TerminalVerdict::VerifiedQuorum, block_hash, header.hashPrevBlock);
 }
 
 void PosCertificateService::AttachVerifiedSourceLocked(const uint256& block_hash,
@@ -3696,6 +3709,73 @@ PosCertificateService::PrePairingStatus PosCertificateService::EvaluatePrePairin
     return PrePairingStatus::Passed;
 }
 
+PosCertificateService::PrePairingStatus PosCertificateService::EvaluatePrePairingWithRoundRecord(
+    const PosCertCheapParsed& parsed,
+    const PosRoundCommitteeRecord& record,
+    int& candidate_signers_out)
+{
+    candidate_signers_out = 0;
+    if (!parsed.is_public_mode || !parsed.round_cert) {
+        return PrePairingStatus::RegistryMismatch;
+    }
+    const PosRoundCert& cert = *parsed.round_cert;
+    if (cert.form != PosRoundCertForm::QUORUM) {
+        LOCK(m_mutex);
+        ++m_stats.pre_pairing_subquorum_rejects;
+        return PrePairingStatus::SubQuorum;
+    }
+    if (record.quorum <= 0 || record.bls.empty() || record.bls.size() != record.seats.size()) {
+        return PrePairingStatus::RegistryMismatch;
+    }
+    if (cert.bitfield.size() != (record.bls.size() + 7) / 8) {
+        return PrePairingStatus::RegistryMismatch;
+    }
+
+    std::map<std::vector<unsigned char>, size_t> holder;
+    for (size_t i = 0; i < record.bls.size(); ++i) {
+        const std::vector<unsigned char>& bls = record.bls[i];
+        if (bls.size() != BLS_PK_SIZE) continue;
+        const auto [it, fresh] = holder.emplace(bls, i);
+        if (!fresh && record.seats[i] > record.seats[it->second]) it->second = i;
+    }
+
+    std::set<std::vector<unsigned char>> named_bls;
+    int resolved_members = 0;
+    int signed_seats = 0;
+    for (size_t i = 0; i < record.bls.size(); ++i) {
+        if (!PosBitfieldTest(cert.bitfield, i)) continue;
+        const std::vector<unsigned char>& bls = record.bls[i];
+        if (bls.size() != BLS_PK_SIZE) return PrePairingStatus::RegistryMismatch;
+        const auto hit = holder.find(bls);
+        if (hit == holder.end() || hit->second != i || !named_bls.insert(bls).second) {
+            return PrePairingStatus::RegistryMismatch;
+        }
+        ++resolved_members;
+        signed_seats += record.seats[i];
+    }
+    if (parsed.set_bits != resolved_members || resolved_members <= 0 || cert.seats != signed_seats) {
+        return PrePairingStatus::RegistryMismatch;
+    }
+    if (signed_seats < record.quorum) {
+        LOCK(m_mutex);
+        ++m_stats.pre_pairing_subquorum_rejects;
+        return PrePairingStatus::SubQuorum;
+    }
+
+    {
+        LOCK(m_mutex);
+        const auto vit = m_verified_certs.find(parsed.block_hash);
+        if (vit != m_verified_certs.end() && signed_seats <= vit->second.signer_count) {
+            ++m_stats.pre_pairing_fuller_dups;
+            candidate_signers_out = signed_seats;
+            return PrePairingStatus::FullerDuplicate;
+        }
+    }
+
+    candidate_signers_out = signed_seats;
+    return PrePairingStatus::Passed;
+}
+
 PosCertificateService::EnqueueStatus PosCertificateService::EnqueuePairingJob(
     PairingJob&& job,
     const std::vector<NodeId>& peers,
@@ -3848,6 +3928,7 @@ PosCertificateService::EnqueueStatus PosCertificateService::EnqueuePairingJob(
                     jit->header = job.header;
                     jit->parsed = job.parsed;
                     jit->snapshot = job.snapshot;
+                    jit->persisted_round_committee = job.persisted_round_committee;
                     jit->provisional_base = job.provisional_base;
                     jit->child_height = job.child_height;
                     jit->child_seed = job.child_seed;
@@ -4279,9 +4360,24 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
         }
     }
 
+    std::optional<PosRoundCommitteeRecord> persisted_rc;
+    if (!auth_snap && from_worker && parsed.is_public_mode) {
+        const CChainParams* cp = WITH_LOCK(m_mutex, return m_chainparams);
+        const Consensus::Params& cons = cp ? cp->GetConsensus() : Params().GetConsensus();
+        const int child_height = effective_pinfo.parent_height + 1;
+        if (PosRoundCertsActiveAt(cons.hashGenesisBlock, child_height)) {
+            if (std::optional<PosRoundCommitteeRecord> rec = PosRoundCommitteeOf(parent_hash)) {
+                if (rec->parent == parent_hash && rec->height == child_height &&
+                    rec->quorum > 0 && !rec->bls.empty() && rec->bls.size() == rec->seats.size()) {
+                    persisted_rc = std::move(*rec);
+                }
+            }
+        }
+    }
+
     // When self is marked failed on an off-active parent (or non-tip ancestor without an in-memory snapshot),
     // hold in m_pending for potential revival without running provisional verification or undo disk reads.
-    if (!auth_snap && effective_pinfo.self_failed && (!effective_pinfo.on_active || !effective_pinfo.is_tip)) {
+    if (!auth_snap && !persisted_rc && effective_pinfo.self_failed && (!effective_pinfo.on_active || !effective_pinfo.is_tip)) {
         if (!from_worker && IsLeaderEligibleAgainstRecent(parsed.leader)) {
             LOCK(m_mutex);
             (void)AdmitPendingLocked(header, parsed, peer_id, now_ms);
@@ -4289,7 +4385,7 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
         return PosCertOutcome::MissingSnapshot;
     }
 
-    if (auth_snap) {
+    if (auth_snap || persisted_rc) {
         std::vector<NodeId> all_peers;
         if (peer_id >= 0) all_peers.push_back(peer_id);
         {
@@ -4306,11 +4402,16 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
 
         const int child_height = effective_pinfo.parent_height + 1;
         int candidate_signers = 0;
-        const PrePairingStatus pre = EvaluatePrePairing(
-            header, parsed, *auth_snap, child_height, effective_pinfo.child_seed, /*provisional=*/false, candidate_signers);
+        const PrePairingStatus pre = auth_snap
+            ? EvaluatePrePairing(
+                  header, parsed, *auth_snap, child_height, effective_pinfo.child_seed, /*provisional=*/false, candidate_signers)
+            : EvaluatePrePairingWithRoundRecord(parsed, *persisted_rc, candidate_signers);
 
         if (pre == PrePairingStatus::LeaderIneligible || pre == PrePairingStatus::RegistryMismatch) {
-            const bool blame_peer = effective_pinfo.is_tip && !auth_snap->has_local_overrides;
+            const bool has_local_overrides = auth_snap
+                ? auth_snap->has_local_overrides
+                : StakeRegistry::GetCanonicalInstance().HasLocalElectionOverrides();
+            const bool blame_peer = effective_pinfo.is_tip && !has_local_overrides;
             const TerminalVerdict tv = blame_peer ? TerminalVerdict::ContextInvalid : TerminalVerdict::ContextRejected;
             {
                 LOCK(m_mutex);
@@ -4353,6 +4454,7 @@ PosCertOutcome PosCertificateService::EvaluateAndScheduleWithParent(
         job.header = header;
         job.parsed = parsed;
         job.snapshot = auth_snap;
+        job.persisted_round_committee = std::move(persisted_rc);
         job.child_height = child_height;
         job.child_seed = effective_pinfo.child_seed;
         job.candidate_signers = candidate_signers;
@@ -4805,106 +4907,162 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
 
     if (pre_verify_hook) pre_verify_hook(job.parsed.block_hash);
 
-    const PosElectionSnapshot& snap = *job.snapshot;
-    const PosElectionSnapshot::ChildEvaluation ev = snap.EvaluateForChild(job.child_height, job.child_seed);
     const uint256& block_hash = job.parsed.block_hash;
 
     if (job.parsed.is_public_mode) {
-        const uint256& genesis = Params().GetConsensus().hashGenesisBlock;
+        const CChainParams* cp = WITH_LOCK(m_mutex, return m_chainparams);
+        const uint256& genesis = (cp ? cp->GetConsensus() : Params().GetConsensus()).hashGenesisBlock;
         const bool round_active = PosRoundCertsActiveAt(genesis, job.child_height);
         int signed_seats = 0;
+        int req_quorum = 0;
         bool reg_ok = true;
         bool agg_ok = false;
+        const bool has_local_overrides = job.snapshot
+            ? job.snapshot->has_local_overrides
+            : StakeRegistry::GetCanonicalInstance().HasLocalElectionOverrides();
         std::optional<PosRoundCommitteeRecord> round_committee_rec;
 
-        if (round_active) {
-            reg_ok = job.parsed.round_cert.has_value() &&
+        if (!job.snapshot && job.persisted_round_committee) {
+            const PosRoundCommitteeRecord& persisted = *job.persisted_round_committee;
+            req_quorum = persisted.quorum;
+            reg_ok = round_active &&
+                     req_quorum > 0 &&
+                     !persisted.bls.empty() &&
+                     persisted.bls.size() == persisted.seats.size() &&
+                     job.parsed.round_cert.has_value() &&
                      job.parsed.round_cert->form == PosRoundCertForm::QUORUM &&
-                     job.parsed.round_cert->bitfield.size() == (ev.committee.members.size() + 7) / 8;
-            std::vector<std::vector<unsigned char>> raw_pks;
+                     job.parsed.round_cert->bitfield.size() == (persisted.bls.size() + 7) / 8;
             if (reg_ok) {
                 const PosRoundCert& cert = *job.parsed.round_cert;
-                PosRoundCommitteeRecord rec;
-                rec.height = job.child_height;
-                rec.parent = job.key.parent_hash;
-                rec.quorum = ev.quorum;
-                rec.seats = ev.committee.seats;
-                rec.bls.reserve(ev.committee.members.size());
                 std::map<std::vector<unsigned char>, size_t> holder;
-                for (size_t i = 0; i < ev.committee.members.size(); ++i) {
-                    const std::vector<unsigned char>* bls = snap.GetRawBlsKey(ev.committee.members[i]);
-                    rec.bls.push_back(bls ? *bls : std::vector<unsigned char>{});
-                    if (!bls) continue;
-                    const auto [it, fresh] = holder.emplace(*bls, i);
-                    if (!fresh && ev.committee.seats[i] > ev.committee.seats[it->second]) it->second = i;
+                for (size_t i = 0; i < persisted.bls.size(); ++i) {
+                    const std::vector<unsigned char>& bls = persisted.bls[i];
+                    if (bls.size() != BLS_PK_SIZE) continue;
+                    const auto [it, fresh] = holder.emplace(bls, i);
+                    if (!fresh && persisted.seats[i] > persisted.seats[it->second]) it->second = i;
                 }
                 std::set<std::vector<unsigned char>> named_bls;
+                std::vector<std::vector<unsigned char>> raw_pks;
                 raw_pks.reserve((size_t)job.parsed.set_bits);
-                for (size_t i = 0; reg_ok && i < ev.committee.members.size(); ++i) {
+                for (size_t i = 0; reg_ok && i < persisted.bls.size(); ++i) {
                     if (!PosBitfieldTest(cert.bitfield, i)) continue;
-                    const std::vector<unsigned char>* bls = snap.GetRawBlsKey(ev.committee.members[i]);
-                    if (!bls) {
+                    const std::vector<unsigned char>& bls = persisted.bls[i];
+                    if (bls.size() != BLS_PK_SIZE) {
                         reg_ok = false;
                         break;
                     }
-                    const auto hit = holder.find(*bls);
-                    if (hit == holder.end() || hit->second != i || !named_bls.insert(*bls).second) {
+                    const auto hit = holder.find(bls);
+                    if (hit == holder.end() || hit->second != i || !named_bls.insert(bls).second) {
                         reg_ok = false;
                         break;
                     }
-                    raw_pks.push_back(*bls);
-                    signed_seats += ev.committee.seats[i];
+                    raw_pks.push_back(bls);
+                    signed_seats += persisted.seats[i];
                 }
                 if (reg_ok && ((int)raw_pks.size() != job.parsed.set_bits || raw_pks.empty() || cert.seats != signed_seats)) {
                     reg_ok = false;
                 }
-                if (reg_ok && signed_seats >= ev.quorum) {
+                if (reg_ok && signed_seats >= req_quorum) {
                     const uint256 digest = PosPrecommitDigest(
                         genesis, (uint32_t)job.child_height, job.key.parent_hash, cert.round, block_hash);
                     agg_ok = BlsFastAggregateVerifyIn(
                         BlsDomain::PRECOMMIT, raw_pks, Span<const unsigned char>(digest.begin(), 32), cert.agg_sig);
-                    if (agg_ok && !job.key.provisional) {
-                        round_committee_rec = std::move(rec);
-                    }
                 }
             }
         } else {
-            reg_ok = job.parsed.bitfield_cert.has_value();
-            if (reg_ok) {
-                const PosBlsBitfieldCert& cert = *job.parsed.bitfield_cert;
-                std::vector<std::shared_ptr<const BlsDecodedPubKey>> owned_pks;
-                std::vector<const BlsDecodedPubKey*> pks;
-                owned_pks.reserve((size_t)job.parsed.set_bits);
-                pks.reserve((size_t)job.parsed.set_bits);
-                reg_ok = (ev.seats_active == (cert.seats >= 0));
-                for (size_t i = 0; reg_ok && i < ev.committee.members.size(); ++i) {
-                    if (!PosBitfieldTest(cert.bitfield, i)) continue;
-                    std::shared_ptr<const BlsDecodedPubKey> dec = snap.DecodeBlsKey(ev.committee.members[i]);
-                    if (!dec) {
-                        reg_ok = false;
-                        break;
+            if (!job.snapshot) return;
+            const PosElectionSnapshot& snap = *job.snapshot;
+            const PosElectionSnapshot::ChildEvaluation ev = snap.EvaluateForChild(job.child_height, job.child_seed);
+            req_quorum = ev.quorum;
+            if (round_active) {
+                reg_ok = job.parsed.round_cert.has_value() &&
+                         job.parsed.round_cert->form == PosRoundCertForm::QUORUM &&
+                         job.parsed.round_cert->bitfield.size() == (ev.committee.members.size() + 7) / 8;
+                std::vector<std::vector<unsigned char>> raw_pks;
+                if (reg_ok) {
+                    const PosRoundCert& cert = *job.parsed.round_cert;
+                    PosRoundCommitteeRecord rec;
+                    rec.height = job.child_height;
+                    rec.parent = job.key.parent_hash;
+                    rec.quorum = ev.quorum;
+                    rec.seats = ev.committee.seats;
+                    rec.bls.reserve(ev.committee.members.size());
+                    std::map<std::vector<unsigned char>, size_t> holder;
+                    for (size_t i = 0; i < ev.committee.members.size(); ++i) {
+                        const std::vector<unsigned char>* bls = snap.GetRawBlsKey(ev.committee.members[i]);
+                        rec.bls.push_back(bls ? *bls : std::vector<unsigned char>{});
+                        if (!bls) continue;
+                        const auto [it, fresh] = holder.emplace(*bls, i);
+                        if (!fresh && ev.committee.seats[i] > ev.committee.seats[it->second]) it->second = i;
                     }
-                    pks.push_back(dec.get());
-                    owned_pks.push_back(std::move(dec));
-                    signed_seats += ev.committee.seats[i];
+                    std::set<std::vector<unsigned char>> named_bls;
+                    raw_pks.reserve((size_t)job.parsed.set_bits);
+                    for (size_t i = 0; reg_ok && i < ev.committee.members.size(); ++i) {
+                        if (!PosBitfieldTest(cert.bitfield, i)) continue;
+                        const std::vector<unsigned char>* bls = snap.GetRawBlsKey(ev.committee.members[i]);
+                        if (!bls) {
+                            reg_ok = false;
+                            break;
+                        }
+                        const auto hit = holder.find(*bls);
+                        if (hit == holder.end() || hit->second != i || !named_bls.insert(*bls).second) {
+                            reg_ok = false;
+                            break;
+                        }
+                        raw_pks.push_back(*bls);
+                        signed_seats += ev.committee.seats[i];
+                    }
+                    if (reg_ok && ((int)raw_pks.size() != job.parsed.set_bits || raw_pks.empty() || cert.seats != signed_seats)) {
+                        reg_ok = false;
+                    }
+                    if (reg_ok && signed_seats >= ev.quorum) {
+                        const uint256 digest = PosPrecommitDigest(
+                            genesis, (uint32_t)job.child_height, job.key.parent_hash, cert.round, block_hash);
+                        agg_ok = BlsFastAggregateVerifyIn(
+                            BlsDomain::PRECOMMIT, raw_pks, Span<const unsigned char>(digest.begin(), 32), cert.agg_sig);
+                        if (agg_ok && !job.key.provisional) {
+                            round_committee_rec = std::move(rec);
+                        }
+                    }
                 }
-                if (reg_ok && ((int)pks.size() != job.parsed.set_bits || pks.empty() ||
-                    (ev.seats_active && cert.seats != signed_seats))) {
-                    reg_ok = false;
-                }
-                if (reg_ok && signed_seats >= ev.quorum) {
-                    agg_ok = BlsFastAggregateVerifyDecoded(
-                        pks, Span<const unsigned char>(block_hash.begin(), 32), cert.agg_sig);
+            } else {
+                reg_ok = job.parsed.bitfield_cert.has_value();
+                if (reg_ok) {
+                    const PosBlsBitfieldCert& cert = *job.parsed.bitfield_cert;
+                    std::vector<std::shared_ptr<const BlsDecodedPubKey>> owned_pks;
+                    std::vector<const BlsDecodedPubKey*> pks;
+                    owned_pks.reserve((size_t)job.parsed.set_bits);
+                    pks.reserve((size_t)job.parsed.set_bits);
+                    reg_ok = (ev.seats_active == (cert.seats >= 0));
+                    for (size_t i = 0; reg_ok && i < ev.committee.members.size(); ++i) {
+                        if (!PosBitfieldTest(cert.bitfield, i)) continue;
+                        std::shared_ptr<const BlsDecodedPubKey> dec = snap.DecodeBlsKey(ev.committee.members[i]);
+                        if (!dec) {
+                            reg_ok = false;
+                            break;
+                        }
+                        pks.push_back(dec.get());
+                        owned_pks.push_back(std::move(dec));
+                        signed_seats += ev.committee.seats[i];
+                    }
+                    if (reg_ok && ((int)pks.size() != job.parsed.set_bits || pks.empty() ||
+                        (ev.seats_active && cert.seats != signed_seats))) {
+                        reg_ok = false;
+                    }
+                    if (reg_ok && signed_seats >= ev.quorum) {
+                        agg_ok = BlsFastAggregateVerifyDecoded(
+                            pks, Span<const unsigned char>(block_hash.begin(), 32), cert.agg_sig);
+                    }
                 }
             }
         }
 
-        if (!reg_ok || signed_seats < ev.quorum) {
+        if (!reg_ok || signed_seats < req_quorum) {
             if (!job.key.provisional) {
                 const ParentLookupInfo cur = LookupParentInfo(block_hash, job.key.parent_hash);
-                const bool blame = job.parent_was_tip && cur.is_tip && !snap.has_local_overrides;
+                const bool blame = job.parent_was_tip && cur.is_tip && !has_local_overrides;
                 const bool subquorum_only =
-                    (signed_seats < ev.quorum && reg_ok) ||
+                    (signed_seats < req_quorum && reg_ok) ||
                     (round_active && job.parsed.round_cert && job.parsed.round_cert->form != PosRoundCertForm::QUORUM);
                 bool active_epoch = false;
                 {
@@ -4934,7 +5092,7 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
         if (!agg_ok) {
             if (!job.key.provisional) {
                 const ParentLookupInfo cur = LookupParentInfo(block_hash, job.key.parent_hash);
-                const bool blame = job.parent_was_tip && cur.is_tip && !snap.has_local_overrides;
+                const bool blame = job.parent_was_tip && cur.is_tip && !has_local_overrides;
                 bool active_epoch = false;
                 {
                     LOCK(m_mutex);
@@ -4958,19 +5116,18 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
             return;
         }
 
-        if (round_committee_rec) {
-            PosRecordRoundCommittee(*round_committee_rec);
-        }
-
         if (pre_delivery_hook) pre_delivery_hook(block_hash);
         const ParentLookupInfo cur = LookupParentInfo(block_hash, job.key.parent_hash);
         if (job.key.provisional) {
             DeliverProvisionalQuorum(job, signed_seats, peers);
         } else {
-            DeliverVerifiedQuorum(job, signed_seats, cur.active_tip_height, peers);
+            DeliverVerifiedQuorum(job, signed_seats, cur.active_tip_height, peers, round_committee_rec);
         }
         return;
     }
+
+    if (!job.snapshot) return;
+    const PosElectionSnapshot& snap = *job.snapshot;
 
     // Full-member mode: PoP, aggregate signature, and VRF proofs are objective for ANY parent,
     // gated strictly on m_startup_ready && m_startup_epoch == job.startup_epoch before mutating state or punishing!
@@ -5090,7 +5247,8 @@ void PosCertificateService::ExecutePairingJob(const PairingJob& job, const std::
 void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
                                                   int signer_count,
                                                   int active_tip_height,
-                                                  const std::vector<NodeId>& peers)
+                                                  const std::vector<NodeId>& peers,
+                                                  const std::optional<PosRoundCommitteeRecord>& round_committee_rec)
 {
     const CBlockHeader& header = job.header;
     const uint256& block_hash = job.parsed.block_hash;
@@ -5147,6 +5305,10 @@ void PosCertificateService::DeliverVerifiedQuorum(const PairingJob& job,
             }
         }
         ErasePendingByCidLocked(content_id);
+    }
+
+    if (round_committee_rec) {
+        PosRecordRoundCommittee(*round_committee_rec);
     }
 
     PosSigningNoteCertificate(
@@ -5371,7 +5533,7 @@ void PosCertificateService::HandlePendingIndexUpgrades(const std::deque<uint256>
             const CBlockIndex* pindex = chainman->m_blockman.LookupBlockIndex(bh);
             if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA) &&
                 !HasFailedOffChainAncestry(chainman->ActiveChain(), pindex) &&
-                ve_signers > (int)pindex->m_pos_countersigs) {
+                (!pindex->PosCarriesQuorum() || ve_signers > (int)pindex->m_pos_countersigs)) {
                 LOCK(m_mutex);
                 if (m_startup_ready && m_startup_epoch == epoch &&
                     !IsInvalidatedLocked(bh, ve_hdr.hashPrevBlock)) {
@@ -5632,7 +5794,7 @@ void PosCertificateService::HandleBlocksRevivedEvent(const RevivedEventBatch& ba
                 const CBlockIndex* pindex = chainman->m_blockman.LookupBlockIndex(h);
                 if (pindex && (pindex->nStatus & BLOCK_HAVE_DATA) &&
                     !HasFailedOffChainAncestry(chainman->ActiveChain(), pindex) &&
-                    signer_count > (int)pindex->m_pos_countersigs) {
+                    (!pindex->PosCarriesQuorum() || signer_count > (int)pindex->m_pos_countersigs)) {
                     should_try_upgrade = true;
                 }
             }

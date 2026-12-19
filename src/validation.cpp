@@ -9225,7 +9225,7 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     if (g_con_pos && this == &m_chainman.ActiveChainstate()) {
         if (std::optional<CBlockHeader> fuller_hdr =
                 PosCertificateService::GetInstance().GetFullerVerifiedHeader(
-                    pindexNew->GetBlockHash(), pindexNew->m_pos_countersigs)) {
+                    pindexNew->GetBlockHash(), pindexNew->PosCarriesQuorum() ? pindexNew->m_pos_countersigs : 0)) {
             (void)PosUpgradeCertificate(m_chainman, *fuller_hdr);
         }
         if (PosIndexCertifies(pindexNew)) {
@@ -11108,7 +11108,7 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     if (g_con_pos) {
         const std::optional<CBlockHeader> fuller_hdr =
             PosCertificateService::GetInstance().GetFullerVerifiedHeader(
-                pindex->GetBlockHash(), pindex->m_pos_countersigs);
+                pindex->GetBlockHash(), pindex->PosCarriesQuorum() ? pindex->m_pos_countersigs : 0);
         const bool upgraded = fuller_hdr && PosUpgradeCertificate(m_chainman, *fuller_hdr);
         if (!upgraded) {
             PosAnnounceStallEscapeCertificate(*this, pindex, block.GetBlockHeader());
