@@ -131,6 +131,7 @@ public:
     bool Signature(const PosFinalSig&);
     bool VerifyConflict(const PosLiveScope&, const PosConflictProof&) const;
     bool VerifyVote(const PosLiveScope&, const PosRevoteVote&, bool precommit) const;
+    bool VerifyLeader(const PosLiveScope&, const PosRoundCertMsg&) const;
     bool VerifyCertificate(const PosLiveScope&, const PosRoundCertMsg&) const;
     bool Polka(const PosLiveScope&, const PosRevotePolka&);
     void Recount(uint32_t height);

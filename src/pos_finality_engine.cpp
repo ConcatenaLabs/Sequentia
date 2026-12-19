@@ -399,6 +399,27 @@ PosConflictProof PosFinalityEngine::Void(const PosLiveScope& s, const PosRoundCe
     return p;
 }
 
+bool PosFinalityEngine::VerifyLeader(const PosLiveScope& s, const PosRoundCertMsg& m) const
+{
+    const auto* b = history(m.block);
+    const auto& q = m.cert;
+    if (m.height != s.key.first || !Linked(b,s,m.parent) || q.form == PosRoundCertForm::ESCAPE) return false;
+    if (q.gen) return s.committee.identities.at(s.Leader(genesis,q.gen,q.round)).Verify(
+        PosRevoteCertHdrDigest(genesis,m.height,s.key.second,q.gen,q.round,m.block,q.root,q.bitfield,q.agg_sig),
+        q.leader_sig);
+    if (b->trimmed()) return false;
+    auto parts = ParsePosBlockChallenge(b->get_proof().challenge);
+    if (!parts || !parts->is_bls) return false;
+    auto leader = parts->leader;
+    if (q.round) {
+        if (m.witness.size() != 114) return false;
+        leader = CPubKey(m.witness.begin(),m.witness.begin()+33);
+        if (!Eligible(s,leader,q.round,PosBytes(m.witness.begin()+33,m.witness.end()))) return false;
+    }
+    return leader.Verify(PosQuorumCertHdrDigest(genesis,m.height,m.parent,q.round,m.block,q.bitfield,q.agg_sig),
+                         q.leader_sig);
+}
+
 bool PosFinalityEngine::VerifyCertificate(const PosLiveScope& s, const PosRoundCertMsg& msg) const
 {
     if (msg.height != s.key.first || msg.cert.form == PosRoundCertForm::ESCAPE) return false;
@@ -844,9 +865,12 @@ const CBlockIndex* PosFinalityEngine::EscapeParent(const CPubKey& id, int64_t bt
     const auto d = Decision(s);
     const auto w = d.Winner();
     if (w && d.Certified(*w)) {
-        const auto it = waits.find(s.key);
-        if (it == waits.end() || it->second.block != *w || it->second.gen != d.candidates.at(*w).cert->first ||
-            view.now-it->second.since < int64_t{1000}*g_pos_finality_wait) return nullptr;
+        const auto* wb = history(*w);
+        if (wb && active.Contains(wb) && view.standing(*wb)) {
+            if (!Waited(*wb,d,view)) return nullptr;
+        } else {
+            waits.erase(s.key);
+        }
     }
     return p;
 }

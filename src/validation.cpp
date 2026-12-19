@@ -10192,7 +10192,8 @@ try {
             return tip;
         } else if (!leaf->IsValid(BLOCK_VALID_TRANSACTIONS) || !leaf->HaveTxsDownloaded()) {
             auto* parent = leaf->pprev;
-            while (parent != floor && !m_verified_branches.count(parent)) parent = parent->pprev;
+            while (parent != floor && !m_verified_branches.count(parent) &&
+                   !parent->IsValid(BLOCK_VALID_SCRIPTS) && !m_chain.Contains(parent)) parent = parent->pprev;
             append(parent);
         }
     }

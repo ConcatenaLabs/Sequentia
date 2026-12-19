@@ -275,9 +275,34 @@ struct PosFinalityNetwork {
         if (auto proof = engine.Preferred(s)) out.flood.emplace_back(POSCONFPRF,PosEncode(*proof));
     }
 
-    bool Evidence(Connection& peer, const PosEvidenceRecord& e, const std::string& ip, int64_t now, Output& out, bool sync)
+    uint256 EvidenceParent(const PosEvidenceRecord& e, const std::optional<PosHeaderPair>& pair) const
     {
-        auto s = Scope(e.height);
+        if (pair) return pair->first.parent;
+        if (e.type == 4) {
+            auto a = PosDecode<PosFinalSig>(e.first);
+            return a.height == e.height ? a.parent : PosDecode<PosFinalSig>(e.second).parent;
+        }
+        uint256 scope, block;
+        if (e.type <= 2) {
+            if (e.first.size() == 170) return PosDecode<PosVote>(e.first).parent;
+            auto v = PosDecode<PosRevoteVote>(e.first);
+            scope = v.scope;
+            block = v.block;
+        } else {
+            try { return PosDecode<PosNominationStub>(e.first).parent; }
+            catch (const std::ios_base::failure&) {}
+            auto n = PosDecode<PosRevoteNomination>(e.first);
+            scope = n.scope;
+            block = n.block;
+        }
+        if (auto* b = Block(block); b && b->pprev) return b->pprev->GetBlockHash();
+        if (auto* p = Block(scope); p && p->nHeight+1 == int(e.height)) return scope;
+        return {};
+    }
+
+    bool Evidence(Connection& peer, const PosEvidenceRecord& e, const std::string& ip, int64_t now,
+                  Output& out, bool sync, uint256 actual_parent = {})
+    {
         std::optional<PosHeaderPair> pair;
         if (Detached(e)) {
             auto it = peer.pairs.find(e.Id());
@@ -288,6 +313,8 @@ struct PosFinalityNetwork {
             pair = it->second;
             peer.pairs.erase(it);
         }
+        if (actual_parent.IsNull() || e.type == 4) actual_parent = EvidenceParent(e,pair);
+        auto s = Scope(e.height,actual_parent);
         auto before = stores.certs.Conflict(s.key);
         auto result = engine.Evidence(s,e,Relate,pair,ip,now/1000);
         if (result == PosEvidenceResult::Deferred && deferred.size() < 256)
@@ -298,14 +325,14 @@ struct PosFinalityNetwork {
         }
         if (pair) out.flood.emplace_back(POSHDRPAIR,PosEncode(*pair));
         out.flood.emplace_back(POSEVIDENCE,PosEncode(e));
-        Changed(Scope(e.height),before,now,out);
+        Changed(Scope(e.height,actual_parent),before,now,out);
         return true;
     }
 
     bool Conflict(Connection& peer, const PosConflictProof& p, const std::string& ip, int64_t now, Output& out)
     {
         if (p.citations.empty()) return false;
-        for (const auto& e : p.records) if (!Evidence(peer,e,ip,now,out,true)) return false;
+        for (const auto& e : p.records) if (!Evidence(peer,e,ip,now,out,true,p.citations.front().parent)) return false;
         auto s = Scope(p.height,p.citations.front().parent);
         auto before = stores.certs.Conflict(s.key);
         if (!engine.Conflict(s,p)) return stores.db.Exists(Key('D',p.Key(genesis).second)) && engine.VerifyConflict(s,p);
@@ -314,7 +341,39 @@ struct PosFinalityNetwork {
         return true;
     }
 
-    Result Signature(const PosFinalSig& f, Output& out)
+    // Index only block slots. Read the identity's exact durable row at each
+    // slot so committee rotation and different member indices are immaterial.
+    using Slot = std::pair<PosCompetition,uint256>;
+    std::optional<std::set<Slot>> signed_blocks;
+    void DetectFinal(const PosFinalSig& f,const CPubKey& id,const PosCompetition& key,
+                     const std::string& ip,int64_t now,Output& out)
+    {
+        if (!signed_blocks) {
+            std::set<Slot> slots;
+            std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
+            for (it->Seek(uint8_t{'S'});it->Valid();it->Next()) {
+                std::pair<uint8_t,std::pair<PosCompetition,std::pair<uint256,CPubKey>>> k;
+                if (!it->GetKey(k) || k.first != 'S') break;
+                slots.emplace(k.second.first,k.second.second.first);
+            }
+            signed_blocks.emplace(std::move(slots));
+        }
+        for (const auto& [scope,other] : *signed_blocks) {
+            if (other == f.block) continue;
+            auto* a = Block(other);
+            auto* b = Block(f.block);
+            if (!a || !b || a->GetAncestor(b->nHeight) == b || b->GetAncestor(a->nHeight) == a) continue;
+            PosBytes raw;
+            if (!stores.db.Read(Key('S',std::make_pair(scope,std::make_pair(other,id))),raw)) continue;
+            PosEvidenceRecord e{4,std::max(f.height,scope.first),id,PosEncode(f),raw};
+            if (Hash(e.second) < Hash(e.first)) std::swap(e.first,e.second);
+            Connection local;
+            Evidence(local,e,ip,now,out,false);
+        }
+        signed_blocks->emplace(key,f.block);
+    }
+
+    Result Signature(const PosFinalSig& f, Output& out,const std::string& ip,int64_t now)
     {
         auto* b = Block(f.block);
         if (!b || !b->pprev || !PosRoundCommitteeOf(f.parent)) return Result::DROP;
@@ -322,6 +381,7 @@ struct PosFinalityNetwork {
         auto s = Scope(f.height,f.parent);
         auto k = Key('S',std::make_pair(s.key,std::make_pair(f.block,s.committee.identities[f.member])));
         if (stores.db.Exists(k)) return Result::VERIFIED;
+        DetectFinal(f,s.committee.identities[f.member],s.key,ip,now,out);
         const bool known = bool(stores.final.Get(f.block));
         if (!engine.Signature(f)) return Result::DROP;
         out.flood.emplace_back(POSFINALSIG,PosEncode(f));
@@ -389,15 +449,16 @@ struct PosFinalityNetwork {
         pair.ev_id = e.Id();
         if (peer.pairs.size() >= 64) peer.pairs.erase(peer.pairs.begin());
         peer.pairs[pair.ev_id] = pair;
-        Evidence(peer,e,ip,now,out,false);
+        Evidence(peer,e,ip,now,out,false,m.parent);
     }
 
     Result Certificate(Connection& peer,const PosRoundCertMsg& m,const std::string& ip,int64_t now,Output& out)
     {
         auto s = Scope(m.height,m.parent);
-        if (!engine.VerifyCertificate(s,m)) return Result::DROP;
+        if (!engine.VerifyLeader(s,m)) return Result::DROP;
         DetectHeader(peer,s,m,ip,now,out);
         s = Scope(m.height,m.parent);
+        if (!engine.VerifyCertificate(s,m)) return Result::DROP;
         auto before = stores.certs.Conflict(s.key);
         if (engine.Certificate(s,m)) {
             out.flood.emplace_back(POSRNDCERT,PosEncode(m));
@@ -660,7 +721,7 @@ struct PosFinalityNetwork {
             Continuity(page,std::make_pair(r->cursor_block,r->start_member),[](const auto& f){return std::make_pair(f.block,f.member);});
             for (const auto& f : page.rows) {
                 if (f.height != r->height || Scope(f.height,f.parent).key.second != r->scope ||
-                    Signature(f,out) != Result::VERIFIED) throw std::runtime_error("invalid signature projection");
+                    Signature(f,out,ip,now) != Result::VERIFIED) throw std::runtime_error("invalid signature projection");
             }
             if (page.more_available) std::tie(r->cursor_block,r->start_member) = page.next;
             else w.tasks.pop_front();
@@ -689,7 +750,7 @@ struct PosFinalityNetwork {
             for (const auto& [cmd,bytes] : batch.mapped().items) {
                 if (cmd == POSRNDCERT)
                     Certificate(peer,PosDecode<PosRoundCertMsg>(bytes),node.addr.ToStringIP(),now,out);
-                else if (cmd == POSFINALSIG) Signature(PosDecode<PosFinalSig>(bytes),out);
+                else if (cmd == POSFINALSIG) Signature(PosDecode<PosFinalSig>(bytes),out,node.addr.ToStringIP(),now);
                 else Proof(PosDecode<PosFinalProof>(bytes),out);
             }
         }
@@ -775,7 +836,7 @@ struct PosFinalityNetwork {
         if (cmd == POSFINALSIG) {
             auto f = PosDecode<PosFinalSig>(data);
             if (!PosFinalityActiveAt(f.height)) return Result::DROP;
-            return Missing(peer,f.block,cmd,data,now,out) ? Result::DROP : Signature(f,out);
+            return Missing(peer,f.block,cmd,data,now,out) ? Result::DROP : Signature(f,out,ip,now);
         }
         if (cmd == POSFINPROOF) {
             auto p = PosDecode<PosFinalProof>(data);
@@ -992,7 +1053,8 @@ bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key)
     LOCK(cs_main);
     auto& net = Network(manager);
     if (!EligibleProposal(net,b) || !PosCanPropose(manager,*net.chain.Tip())) return false;
-    return PosFinalityJournal(net.stores.db).Proposal(key.GetPubKey(),b,[&] {
+    return PosFinalityJournal(net.stores.db).Proposal(key.GetPubKey(),b,net.chain,
+        [&](const auto& h){ return net.Block(h); },Relate,[&] {
         PosBytes sig;
         if (!key.Sign(b.GetHash(),sig)) sig.clear();
         return sig;
@@ -1133,8 +1195,7 @@ void DriveRevote(PosFinalityNetwork& net,const PosLiveScope& s,const PosDecision
 {
     if (!d.Unresolved() || d.conflict >= UINT32_MAX) return;
     const auto winner = d.Winner();
-    const auto* b = winner ? net.Block(*winner) : nullptr;
-    if (!b || !b->pprev) return;
+    if (!winner) return;
     auto& engine = net.engine;
     auto& clock = engine.Clock(s,view.now,net.OrdinarySchedule(s,view.now));
     if (!clock.running) return;
@@ -1142,69 +1203,73 @@ void DriveRevote(PosFinalityNetwork& net,const PosLiveScope& s,const PosDecision
     if (!proof) return;
     const auto gen = uint32_t(d.conflict+1);
     const auto r = clock.schedule.At(view.now).round;
-    PosRevote v{s.key.first,s.key.second,gen,r,*winner,proof->Key(net.genesis).second};
-    for (auto& [key,box] : net.rounds) {
+    std::vector<PosRevote> choices{{s.key.first,s.key.second,gen,r,*winner,proof->Key(net.genesis).second}};
+    for (const auto& [key,box] : net.rounds) {
         if (!box.nomination) continue;
-        auto& n = *box.nomination;
-        if (n.height == v.height && n.scope == v.scope && n.gen == gen && n.round == r && n.block == *winner &&
-            engine.Nomination(s,n)) {
-            v.root = n.root;
-            break;
-        }
+        const auto& n = *box.nomination;
+        if (n.height != s.key.first || n.scope != s.key.second || n.gen != gen || n.round != r ||
+            !engine.Nomination(s,n)) continue;
+        if (n.block == *winner) choices.front() = n;
+        else choices.push_back(n);
     }
-    if (net.rounds.size() >= 128 && !net.rounds.count(Round(v))) net.rounds.erase(net.rounds.begin());
-    auto& pool = net.rounds[Round(v)];
-    const auto& c = s.committee;
-    auto leader = s.Leader(net.genesis,gen,r);
-    for (const auto& k : keys) {
-        auto id = k.GetPubKey();
-        auto it = std::find(c.identities.begin(),c.identities.end(),id);
-        if (it == c.identities.end()) continue;
-        const uint16_t member = it-c.identities.begin();
-        auto entry = Ordinary(*b,id,PosSignKind::REVOTE_NOMINATE,r);
-        entry.gen = gen;
-        entry.root = v.root;
-        if (member == leader && !pool.nomination) {
-            if (auto prior = engine.Prior(s,v)) entry.vr = prior->round;
-            auto raw = engine.Act(s,entry,{},std::nullopt,view,[&]() -> PosBytes {
-                PosRevoteNomination n;
-                static_cast<PosRevote&>(n) = v;
-                n.member = member;
-                n.vr = entry.vr;
-                if (!k.Sign(PosRevoteNominateDigest(net.genesis,v.height,v.scope,gen,r,v.block,n.vr,v.root),n.sig))
-                    return {};
-                return PosEncode(n);
-            });
-            if (raw) {
-                pool.nomination = PosDecode<PosRevoteNomination>(*raw);
-                out.flood.emplace_back(POSCONFPRF,PosEncode(*proof));
-                out.flood.emplace_back(POSREVNOM,*raw);
+    // Act applies the voter's own binding to each nominated candidate.
+    for (const auto& v : choices) {
+        const auto* b = net.Block(v.block);
+        if (!b || !b->pprev) continue;
+        if (net.rounds.size() >= 128 && !net.rounds.count(Round(v))) net.rounds.erase(net.rounds.begin());
+        auto& pool = net.rounds[Round(v)];
+        const auto& c = s.committee;
+        auto leader = s.Leader(net.genesis,gen,r);
+        for (const auto& k : keys) {
+            auto id = k.GetPubKey();
+            auto it = std::find(c.identities.begin(),c.identities.end(),id);
+            if (it == c.identities.end()) continue;
+            const uint16_t member = it-c.identities.begin();
+            auto entry = Ordinary(*b,id,PosSignKind::REVOTE_NOMINATE,r);
+            entry.gen = gen;
+            entry.root = v.root;
+            if (member == leader && !pool.nomination) {
+                if (auto prior = engine.Prior(s,v)) entry.vr = prior->round;
+                auto raw = engine.Act(s,entry,{},std::nullopt,view,[&]() -> PosBytes {
+                    PosRevoteNomination n;
+                    static_cast<PosRevote&>(n) = v;
+                    n.member = member;
+                    n.vr = entry.vr;
+                    if (!k.Sign(PosRevoteNominateDigest(net.genesis,v.height,v.scope,gen,r,v.block,n.vr,v.root),n.sig))
+                        return {};
+                    return PosEncode(n);
+                });
+                if (raw) {
+                    pool.nomination = PosDecode<PosRevoteNomination>(*raw);
+                    out.flood.emplace_back(POSCONFPRF,PosEncode(*proof));
+                    out.flood.emplace_back(POSREVNOM,*raw);
+                }
             }
-        }
-        if (!pool.nomination) continue;
-        entry.vr = -1;
-        for (bool pc : {false,true}) {
-            auto& votes = pc ? pool.precommits : pool.prevotes;
-            if (std::any_of(votes.begin(),votes.end(),[&](const auto& vote){return vote.member == member;})) continue;
-            entry.kind = pc ? PosSignKind::REVOTE_PRECOMMIT : PosSignKind::REVOTE_PREVOTE;
-            auto raw = engine.Act(s,entry,{},pool.nomination,view,[&]() -> PosBytes {
-                PosRevoteVote vote;
-                static_cast<PosRevote&>(vote) = v;
-                vote.member = member;
-                auto digest = pc ? PosRevotePrecommitDigest : PosRevotePrevoteDigest;
-                auto sig = BlsSignIn(pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
-                                     PosBlsSeedFromKey(k),digest(net.genesis,v.height,v.scope,gen,r,v.block,v.root));
-                if (!sig) return {};
-                vote.sig = *sig;
-                return PosEncode(vote);
-            });
-            if (!raw) continue;
-            votes.push_back(PosDecode<PosRevoteVote>(*raw));
-            out.flood.emplace_back(pc ? POSREVPREC : POSREVPREV,*raw);
-            if (!pc) {
-                if (auto polka = engine.Prevotes(s,votes)) {
-                    out.flood.emplace_back(POSREVPOLKA,PosEncode(*polka));
-                    out.reconcile = true;
+            if (!pool.nomination) continue;
+            entry.vr = -1;
+            for (bool pc : {false,true}) {
+                auto& votes = pc ? pool.precommits : pool.prevotes;
+                if (std::any_of(votes.begin(),votes.end(),[&](const auto& vote){return vote.member == member;})) continue;
+                entry.kind = pc ? PosSignKind::REVOTE_PRECOMMIT : PosSignKind::REVOTE_PREVOTE;
+                auto raw = engine.Act(s,entry,{},pool.nomination,view,[&]() -> PosBytes {
+                    PosRevoteVote vote;
+                    static_cast<PosRevote&>(vote) = v;
+                    vote.member = member;
+                    auto digest = pc ? PosRevotePrecommitDigest : PosRevotePrevoteDigest;
+                    auto sig = BlsSignIn(pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
+                                         PosBlsSeedFromKey(k),digest(net.genesis,v.height,v.scope,gen,r,v.block,v.root));
+                    if (!sig) return {};
+                    vote.sig = *sig;
+                    return PosEncode(vote);
+                });
+                if (!raw) continue;
+                votes.push_back(PosDecode<PosRevoteVote>(*raw));
+                out.flood.emplace_back(pc ? POSREVPREC : POSREVPREV,*raw);
+                if (!pc) {
+                    if (auto polka = engine.Prevotes(s,votes)) {
+                        out.flood.emplace_back(POSREVPOLKA,PosEncode(*polka));
+                        out.reconcile = true;
+                    }
                 }
             }
         }
@@ -1212,7 +1277,7 @@ void DriveRevote(PosFinalityNetwork& net,const PosLiveScope& s,const PosDecision
     for (auto& [slot,box] : net.rounds) {
         if (!box.nomination || box.precommits.empty()) continue;
         const auto& n = *box.nomination;
-        if (n.scope != v.scope || n.height != v.height || n.gen != gen || n.block != *winner) continue;
+        if (n.scope != s.key.second || n.height != s.key.first || n.gen != gen || n.block != *winner) continue;
         for (const auto& k : keys) {
             auto msg = engine.Assemble(n,k.GetPubKey(),{},view,[&](const uint256& digest){
                 PosBytes sig;
@@ -1287,6 +1352,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
                     return PosEncode(f);
                 });
                 if (!raw) continue;
+                net.DetectFinal(PosDecode<PosFinalSig>(*raw),*it,s.key,{},now,out);
                 out.flood.emplace_back(POSFINALSIG,*raw);
                 out.reconcile = true;
                 if (auto proof = net.stores.final.Get(block)) {

@@ -4127,22 +4127,15 @@ std::vector<PosFinalityEntry> PosFinalityJournal::Finals(const CPubKey& id) cons
     return out;
 }
 
-std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CChain& active,
-    const History& history, const Incomparable& incomparable, const Sign& sign)
+PosFinalityJournal::Obligations* PosFinalityJournal::Authorize(const CPubKey& id, const CBlockIndex* candidate,
+    const CChain& active, const History& history, const Incomparable& incomparable)
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
-    if (!PosFinalityActiveAt(e.height) || !e.staker.IsCompressed() || !e.staker.IsFullyValid() ||
-        !e.bytes.empty() || e.block.IsNull()) return {};
-    const auto* candidate = history(e.block);
-    if (!candidate || !candidate->pprev || candidate->nHeight != int(e.height) ||
-        candidate->pprev->GetBlockHash() != e.parent || PosScopeParent(candidate->pprev)->GetBlockHash() != e.scope ||
-        candidate->finality_epoch != e.epoch || IsEscapeBlock(candidate)) return {};
     // All active obligations through the last signed ancestor are comparable
     // by transitivity. Rebuild after a reorg or a write by another journal.
-    const auto revision_key = std::make_pair(uint8_t{'V'}, e.staker);
+    const auto revision_key = std::make_pair(uint8_t{'V'}, id);
     uint64_t revision{0};
     if (!db.Read(revision_key, revision) && db.Exists(revision_key)) return {};
-    auto it = obligations.find(e.staker);
+    auto it = obligations.find(id);
     auto covers = [&](const Obligations& index) {
         if (index.active.empty()) return true;
         const auto& [height, hash] = *index.active.rbegin();
@@ -4152,7 +4145,7 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     if (it == obligations.end() || it->second.revision != revision || !covers(it->second)) {
         Obligations index;
         index.revision = revision;
-        for (const auto& prior : Finals(e.staker)) {
+        for (const auto& prior : Finals(id)) {
             const auto* held = history(prior.block);
             if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return {};
             if (active.Contains(held) && candidate->GetAncestor(held->nHeight) == held) {
@@ -4161,7 +4154,7 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
                 index.rivals.push_back(prior);
             }
         }
-        it = obligations.insert_or_assign(e.staker, std::move(index)).first;
+        it = obligations.insert_or_assign(id, std::move(index)).first;
     }
     auto& index = it->second;
     // A signature can precede activation of its block. Fold it into the
@@ -4189,6 +4182,24 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
         }
         if (!released) return {};
     }
+    return &index;
+}
+
+std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CChain& active,
+    const History& history, const Incomparable& incomparable, const Sign& sign)
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    if (!PosFinalityActiveAt(e.height) || !e.staker.IsCompressed() || !e.staker.IsFullyValid() ||
+        !e.bytes.empty() || e.block.IsNull()) return {};
+    const auto* candidate = history(e.block);
+    if (!candidate || !candidate->pprev || candidate->nHeight != int(e.height) ||
+        candidate->pprev->GetBlockHash() != e.parent || PosScopeParent(candidate->pprev)->GetBlockHash() != e.scope ||
+        candidate->finality_epoch != e.epoch || IsEscapeBlock(candidate)) return {};
+    auto* authorized = Authorize(e.staker,candidate,active,history,incomparable);
+    if (!authorized) return {};
+    auto& index = *authorized;
+    const auto revision = index.revision;
+    const auto revision_key = std::make_pair(uint8_t{'V'}, e.staker);
     const bool final = e.kind == PosSignKind::FINAL_SIG;
     const bool header = e.kind == PosSignKind::CERT_HDR_SIGN;
     const bool ordinary = e.kind == PosSignKind::GEN0_NOMINATE || e.kind == PosSignKind::PREVOTE || e.kind == PosSignKind::PRECOMMIT;
@@ -4264,10 +4275,23 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     return e.bytes;
 }
 
-bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const Sign& sign)
+bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain& active,
+    const History& history, const Incomparable& incomparable, const Sign& sign)
 {
     std::lock_guard<std::mutex> guard(g_gate_mutex);
-    if (!PosFinalityActiveAt(block.block_height)) return false;
+    const auto* parent = active.Tip();
+    if (!PosFinalityActiveAt(block.block_height) || !parent || parent->GetBlockHash() != block.hashPrevBlock ||
+        parent->nHeight+1 != int(block.block_height)) return false;
+    auto allowed = [&](const CBlock& body) {
+        const auto hash = body.GetHash();
+        if (auto indexed = history(hash)) return Authorize(id,indexed,active,history,incomparable) != nullptr;
+        CBlockIndex candidate(body);
+        candidate.phashBlock = &hash;
+        candidate.pprev = parent;
+        candidate.nHeight = body.block_height;
+        candidate.finality_epoch = parent->finality_epoch;
+        return Authorize(id,&candidate,active,history,incomparable) != nullptr;
+    };
     const auto k = std::make_pair(uint8_t{'b'},std::make_pair(std::make_pair(id,block.hashPrevBlock),block.m_anchor_hash));
     if (db.Exists(k)) {
         CBlock saved;
@@ -4278,10 +4302,11 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const Sign& 
         opcodetype op;
         PosBytes sig;
         if (!saved.proof.solution.GetOp(it,op,sig) || it != saved.proof.solution.end() ||
-            !id.Verify(saved.GetHash(),sig)) return false;
+            !id.Verify(saved.GetHash(),sig) || !allowed(saved)) return false;
         block = std::move(saved);
         return true;
     }
+    if (!allowed(block)) return false;
     auto sig = sign();
     if (!id.Verify(block.GetHash(),sig)) return false;
     block.proof.solution = CScript{} << sig;
