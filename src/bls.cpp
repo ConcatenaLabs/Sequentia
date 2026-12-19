@@ -24,6 +24,9 @@ const std::string STAKER_POP_DST = "SEQ_STAKER_POP_BLS12381G2_XMD:SHA-256_SSWU_R
 //! IETF suite they otherwise follow.
 const std::string PREVOTE_DST = "SEQ_PREVOTE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 const std::string PRECOMMIT_DST = "SEQ_PRECOMMIT_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+const std::string FINAL_DST = "SEQ_FINAL_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+const std::string REVOTE_PREVOTE_DST = "SEQ_REVOTE_PREVOTE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+const std::string REVOTE_PRECOMMIT_DST = "SEQ_REVOTE_PRECOMMIT_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 const std::string VALVE_DST = "SEQ_VALVE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 const std::string& DomainDst(BlsDomain domain)
@@ -31,6 +34,9 @@ const std::string& DomainDst(BlsDomain domain)
     switch (domain) {
     case BlsDomain::PREVOTE: return PREVOTE_DST;
     case BlsDomain::PRECOMMIT: return PRECOMMIT_DST;
+    case BlsDomain::FINAL: return FINAL_DST;
+    case BlsDomain::REVOTE_PREVOTE: return REVOTE_PREVOTE_DST;
+    case BlsDomain::REVOTE_PRECOMMIT: return REVOTE_PRECOMMIT_DST;
     case BlsDomain::VALVE: return VALVE_DST;
     }
     assert(false);

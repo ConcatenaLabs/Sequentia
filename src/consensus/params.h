@@ -570,6 +570,7 @@ struct Params {
     //! scheduled. 0: from the first block, the shape for a fresh chain.
     //! Mirrored into pos.h's g_pos_round_certs_* by SelectParams; read it
     //! through PosRoundCertsActiveAt.
+    int pos_finality_height{0}; //!< Explicit finality and archive rules, zero disables.
     int pos_round_certs_height{std::numeric_limits<int>::max()};
     //! Genesis hash of the chain the height above was written for (null: none).
     //! On another chain the height does not apply and the rule holds from that

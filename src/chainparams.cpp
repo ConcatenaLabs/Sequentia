@@ -349,6 +349,28 @@ public:
     }
 };
 
+static void ConfigurePosCheckpoints(const ArgsManager& args)
+{
+    // Operator-configured static checkpoints: "-poscheckpoint=height:hash".
+    ClearConfiguredPosCheckpoints();
+    for (const std::string& spec : args.GetArgs("-poscheckpoint")) {
+        size_t colon = spec.find(':');
+        int height = -1;
+        if (colon == std::string::npos ||
+            !ParseInt32(spec.substr(0, colon), &height)) {
+            throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': expected <height>:<blockhash>", spec));
+        }
+        std::string hash_hex = spec.substr(colon + 1);
+        if (hash_hex.size() != 64 || !IsHex(hash_hex)) {
+            throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': block hash must be 64 hex chars", spec));
+        }
+        std::string err;
+        if (!AddConfiguredPosCheckpoint(height, uint256S(hash_hex), err)) {
+            throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': %s", spec, err));
+        }
+    }
+}
+
 class CSequentiaParams : public CChainParams {
 public:
     explicit CSequentiaParams(const ArgsManager& args) {
@@ -589,11 +611,7 @@ public:
                 throw std::runtime_error(fault_error);
             }
         }
-        // Parsed only on custom chains. Ignoring it here would leave an operator
-        // believing a static checkpoint protects them when nothing does.
-        if (args.IsArgSet("-poscheckpoint")) {
-            throw std::runtime_error("-poscheckpoint is only available on custom chains; on the Sequentia network the long-range defense is the parent-chain checkpoints");
-        }
+        ConfigurePosCheckpoints(args);
         g_pos_min_stake = 4000000000000ULL;              // 40,000 SEQ = 0.01% of 400M (§3.3)
         g_split_payout_height = 0;
         g_pos_slot_interval = 30;                        // 30s nominal block time (doc 11 §4)
@@ -1229,11 +1247,7 @@ public:
                 throw std::runtime_error(fault_error);
             }
         }
-        // Parsed only on custom chains. Ignoring it here would leave an operator
-        // believing a static checkpoint protects them when nothing does.
-        if (args.IsArgSet("-poscheckpoint")) {
-            throw std::runtime_error("-poscheckpoint is only available on custom chains; on the Sequentia testnet the long-range defense is the parent-chain checkpoints");
-        }
+        ConfigurePosCheckpoints(args);
         g_signed_blocks = true;
 
         // Calculate regcoin asset
@@ -1725,6 +1739,10 @@ public:
 class CRegTestParams : public CChainParams {
 public:
     explicit CRegTestParams(const ArgsManager& args) {
+        if (!ParseInt32(args.GetArg("-con_pos_finality_height", "0"), &consensus.pos_finality_height) ||
+            consensus.pos_finality_height < 0) {
+            throw std::runtime_error("Invalid -con_pos_finality_height");
+        }
         strNetworkID =  CBaseChainParams::REGTEST;
         // The audit hardening is off here (pos_hardening_height 0); custom
         // chains set it below. Reset the mirror, which another chain's
@@ -2293,24 +2311,7 @@ protected:
                 }
                 m_genesis_stake = std::make_pair(BuildStakeScript(pub, (uint32_t)csv64), (CAmount)amt);
             }
-            // Operator-configured static checkpoints: "-poscheckpoint=height:hash".
-            ClearConfiguredPosCheckpoints();
-            for (const std::string& spec : args.GetArgs("-poscheckpoint")) {
-                size_t colon = spec.find(':');
-                int height = -1;
-                if (colon == std::string::npos ||
-                    !ParseInt32(spec.substr(0, colon), &height)) {
-                    throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': expected <height>:<blockhash>", spec));
-                }
-                std::string hash_hex = spec.substr(colon + 1);
-                if (hash_hex.size() != 64 || !IsHex(hash_hex)) {
-                    throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': block hash must be 64 hex chars", spec));
-                }
-                std::string err;
-                if (!AddConfiguredPosCheckpoint(height, uint256S(hash_hex), err)) {
-                    throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': %s", spec, err));
-                }
-            }
+            ConfigurePosCheckpoints(args);
             // The block solution carries the leader's signature plus up to a
             // committee majority of countersignatures; budget ~80 bytes per
             // signature (DER + pushes) over the default single-signature cap,
@@ -2322,6 +2323,10 @@ protected:
         // Note: These globals are needed to avoid circular dependencies.
         // Default to true for custom chains.
         g_con_blockheightinheader = args.GetBoolArg("-con_blockheightinheader", true);
+        if (consensus.pos_finality_height && g_con_pos &&
+            (!g_con_blockheightinheader || !g_pos_public_committee || g_pos_committee_size <= 1)) {
+            throw std::runtime_error("PoS finality requires height-bearing headers and a public BLS committee with multiple seats");
+        }
         // SEQUENTIA: opt-in Bitcoin anchoring for custom chains
         g_con_bitcoin_anchor = args.GetBoolArg("-con_bitcoin_anchor", false);
         // SEQUENTIA: whether wallets give blinded addresses by default
@@ -3167,6 +3172,10 @@ bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, st
 
 std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, const std::string& chain)
 {
+    if (args.IsArgSet("-con_pos_finality_height") &&
+        (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::TESTNET)) {
+        throw std::runtime_error("-con_pos_finality_height is only available on custom chains");
+    }
     // Reserved names for non-custom chains
     if (chain == CBaseChainParams::MAIN) {
         // Bitcoin's own rules: it has no committee certificates to schedule.
@@ -3200,6 +3209,7 @@ void SelectParams(const std::string& network)
     // SEQUENTIA: mirror the round-certificate height for the common layer
     // (pos.h), from the chain actually selected, so no earlier selection leaks.
     static_assert(POS_ROUND_CERTS_NEVER == std::numeric_limits<int>::max());
+    g_pos_finality_height = globalChainParams->GetConsensus().pos_finality_height;
     g_pos_round_certs_height = globalChainParams->GetConsensus().pos_round_certs_height;
     g_pos_round_certs_genesis = globalChainParams->GetConsensus().pos_round_certs_chain_genesis;
 

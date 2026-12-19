@@ -5345,6 +5345,8 @@ uint256 PosElectionConfigFingerprint()
        << (int32_t)g_pos_hardening_height
        << (int32_t)consensus.pos_round_certs_height
        << (int32_t)g_pos_round_certs_height
+       << (int32_t)consensus.pos_finality_height
+       << (int32_t)g_pos_finality_height
        << (uint32_t)consensus.max_block_signature_size
        << StakeRegistry::GetCanonicalInstance().ConfigFingerprint();
     return hw.GetHash();

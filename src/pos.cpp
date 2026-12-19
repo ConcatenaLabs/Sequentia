@@ -1099,6 +1099,21 @@ public:
         m_h.Write(b, 4);
         return *this;
     }
+    RoundDigest& Bytes(Span<const unsigned char> bytes)
+    {
+        m_h.Write(bytes.data(), bytes.size());
+        return *this;
+    }
+    RoundDigest& Certificate(Span<const unsigned char> bits, Span<const unsigned char> sig)
+    {
+        // The raw bitfield has at most 125 bytes, hence a one-byte CompactSize.
+        if (bits.empty() || bits.size() > 125 || sig.size() != BLS_SIG_SIZE) {
+            throw std::invalid_argument("certificate digest field length");
+        }
+        const unsigned char length = bits.size();
+        m_h.Write(&length, 1);
+        return Bytes(bits).Bytes(sig);
+    }
     uint256 Final()
     {
         uint256 out;
@@ -1130,6 +1145,108 @@ uint256 PosValveDigest(const uint256& genesis, const uint256& block)
     return RoundDigest("SEQ/VALVE/1").Hash(genesis).Hash(block).Final();
 }
 
+uint256 PosFinalSigDigest(const uint256& genesis, uint32_t height, uint32_t epoch,
+    const uint256& block)
+{
+    return RoundDigest("SEQ/FINAL/2").Hash(genesis).U32(height).U32(epoch).Hash(block).Final();
+}
+
+uint256 PosQuorumCertHdrDigest(const uint256& genesis, uint32_t height, const uint256& parent,
+    uint32_t round, const uint256& block, Span<const unsigned char> bits,
+    Span<const unsigned char> sig)
+{
+    return RoundDigest("SEQ/QUORUM_CERT_HDR/1").Hash(genesis).U32(height)
+        .Hash(parent).U32(round).Hash(block)
+        .Certificate(bits, sig).Final();
+}
+
+uint256 PosRevoteCertHdrDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root, Span<const unsigned char> bits, Span<const unsigned char> sig)
+{
+    return RoundDigest("SEQ/REVOTE_CERT_HDR/1").Hash(genesis).U32(height)
+        .Hash(scope).U32(gen).U32(round).Hash(block)
+        .Hash(root)
+        .Certificate(bits, sig).Final();
+}
+
+uint256 PosRevoteNominateDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    int32_t vr, const uint256& root)
+{
+    return RoundDigest("SEQ/REVOTE_NOMINATE/1").Hash(genesis).U32(height)
+        .Hash(scope).U32(gen).U32(round).Hash(block).U32(vr)
+        .Hash(root).Final();
+}
+
+uint256 PosRevotePrevoteDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root)
+{
+    return RoundDigest("SEQ/REVOTE_PREVOTE/1").Hash(genesis).U32(height)
+        .Hash(scope).U32(gen).U32(round).Hash(block)
+        .Hash(root).Final();
+}
+
+uint256 PosRevotePrecommitDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root)
+{
+    return RoundDigest("SEQ/REVOTE_PRECOMMIT/1").Hash(genesis).U32(height)
+        .Hash(scope).U32(gen).U32(round).Hash(block)
+        .Hash(root).Final();
+}
+
+uint256 PosConflictProofRootVoid(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, const uint256& parent1, const uint256& block1,
+    uint32_t round1)
+{
+    return RoundDigest("SEQ/CONFLICT/VOID/1").Hash(genesis).U32(height)
+        .Hash(scope).U32(gen)
+        .Hash(parent1).Hash(block1).U32(round1).Final();
+}
+
+uint256 PosConflictProofRootDual(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, const uint256& parent1, const uint256& block1,
+    uint32_t round1, const uint256& parent2, const uint256& block2,
+    uint32_t round2)
+{
+    return RoundDigest("SEQ/CONFLICT/DUAL/1").Hash(genesis).U32(height)
+        .Hash(scope).U32(gen)
+        .Hash(parent1).Hash(block1).U32(round1)
+        .Hash(parent2).Hash(block2).U32(round2).Final();
+}
+
+
+uint256 PosEvidenceRefHash(const CPubKey& staker, uint32_t height)
+{
+    if (!staker.IsCompressed()) throw std::invalid_argument("uncompressed evidence identity");
+    CHashWriter hw(SER_GETHASH, 0);
+    hw.write(MakeByteSpan(staker));
+    hw << height;
+    return hw.GetHash();
+}
+
+PosSeatOwners::PosSeatOwners(const PosCommitteeSeats& committee)
+{
+    if (committee.members.size() != committee.seats.size() || committee.total <= 0 ||
+        committee.total > MAX_POS_PUBLIC_COMMITTEE_SIZE) throw std::invalid_argument("invalid committee");
+    for (size_t i = 0; i < committee.seats.size(); ++i) {
+        const int seats = committee.seats[i];
+        if (seats <= 0 || seats > committee.total - int(owners.size())) throw std::invalid_argument("invalid seats");
+        owners.insert(owners.end(), seats, i);
+    }
+    if (int(owners.size()) != committee.total) throw std::invalid_argument("invalid seat total");
+}
+
+size_t PosRevoteLeaderIndex(const uint256& genesis, uint32_t height, const uint256& scope_anchor,
+                            uint32_t gen, uint32_t round, const PosSeatOwners& owners)
+{
+    const auto digest = RoundDigest("SEQ/REVOTE_LEADER/1").Hash(genesis)
+        .Hash(ComputePosSeed(scope_anchor, height)).U32(height).U32(gen).U32(round).Final();
+    return owners.Owner(ReadLE64(digest.begin()));
+}
+
 bool PosRoundTestSignerAllowed(const std::string& network)
 {
     return network != CBaseChainParams::TESTNET && network != CBaseChainParams::SEQUENTIA && network != CBaseChainParams::MAIN;
@@ -1142,6 +1259,7 @@ bool PosRoundCertsApply(const uint256& genesis, int height)
 
 bool PosRoundCertsActiveAt(const uint256& genesis, int height)
 {
+    if (PosFinalityActiveAt(height)) return true;
     if (g_pos_round_certs_height == POS_ROUND_CERTS_NEVER) return false;
     if (!g_pos_round_certs_genesis.IsNull() && g_pos_round_certs_genesis != genesis) return true;
     return height >= g_pos_round_certs_height;

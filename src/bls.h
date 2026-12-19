@@ -115,6 +115,9 @@ enum class BlsDomain : uint8_t {
     PREVOTE,    //!< SEQ_PREVOTE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
     PRECOMMIT,  //!< SEQ_PRECOMMIT_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
     VALVE,      //!< SEQ_VALVE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+    FINAL,
+    REVOTE_PREVOTE,
+    REVOTE_PRECOMMIT,
 };
 
 /** The domain separation tag of `domain`. */

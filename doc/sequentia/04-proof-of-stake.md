@@ -917,6 +917,15 @@ form) when `-posbls` is enabled.
 members because each member is a separate pubkey and signature push. The
 aggregate forms above are the paper-scale path.)
 
+### Explicit finality activation
+
+On custom PoS chains, `-con_pos_finality_height=N` selects the first height
+with finality certificates and archive commitments. Zero disables activation.
+The public networks pin the height to zero. The format requires header heights
+and a public BLS committee. The finality, revote prevote and revote precommit
+domains are separate. Each revote leader draw uses the anchor of the nearest
+non-escape ancestor and samples a seat in committee order.
+
 ## 4b. Minimum block spacing
 
 The chain's cadence is a **consensus rule**, not a convention of the producer

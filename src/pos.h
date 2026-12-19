@@ -16,6 +16,7 @@
 
 #include <arith_uint256.h>
 #include <asset.h>
+#include <consensus/consensus.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/script.h>
@@ -1384,6 +1385,44 @@ uint256 PosPrecommitDigest(const uint256& genesis, uint32_t height, const uint25
 uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round,
                           const uint256& block, int32_t vr);
 uint256 PosValveDigest(const uint256& genesis, const uint256& block);
+
+uint256 PosFinalSigDigest(const uint256& genesis, uint32_t height, uint32_t epoch,
+    const uint256& block);
+uint256 PosQuorumCertHdrDigest(const uint256& genesis, uint32_t height, const uint256& parent,
+    uint32_t round, const uint256& block, Span<const unsigned char> bits,
+    Span<const unsigned char> sig);
+uint256 PosRevoteCertHdrDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root, Span<const unsigned char> bits, Span<const unsigned char> sig);
+uint256 PosRevoteNominateDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    int32_t vr, const uint256& root);
+uint256 PosRevotePrevoteDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root);
+uint256 PosRevotePrecommitDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root);
+uint256 PosConflictProofRootVoid(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, const uint256& parent1, const uint256& block1,
+    uint32_t round1);
+uint256 PosConflictProofRootDual(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, const uint256& parent1, const uint256& block1,
+    uint32_t round1, const uint256& parent2, const uint256& block2,
+    uint32_t round2);
+
+uint256 PosEvidenceRefHash(const CPubKey& staker, uint32_t height);
+
+/** Expands a committee once for repeated constant-time leader draws. */
+class PosSeatOwners {
+    std::vector<size_t> owners;
+
+public:
+    explicit PosSeatOwners(const PosCommitteeSeats& committee);
+    size_t Owner(uint64_t draw) const { return owners[draw % owners.size()]; }
+};
+size_t PosRevoteLeaderIndex(const uint256& genesis, uint32_t height, const uint256& scope_anchor,
+                            uint32_t gen, uint32_t round, const PosSeatOwners& owners);
 
 /** The round-certificate height, mirrored from Consensus::Params by
  *  chainparams.cpp (this module cannot see chainparams), and the genesis hash it
