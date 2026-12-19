@@ -7,6 +7,7 @@
 #include <node/blockstorage.h>
 #include <pow.h>
 #include <pos_finality_forkchoice.h>
+#include <pos_finality_net.h>
 #include <rpc/blockchain.h>
 #include <rpc/server.h>
 #include <validation.h>
@@ -41,6 +42,16 @@ struct PosFinalityTestAccess {
     static bool Empty(const PosFinalityEngine& e) { return e.waits.empty() && e.collections.empty() && e.clocks.empty(); }
     static bool Populated(const PosFinalityEngine& e) { return !e.waits.empty() && !e.collections.empty() && !e.clocks.empty(); }
     static size_t Capacity() { return PosFinalityEngine::MAX_COLLECTIONS; }
+    static void SetWait(PosFinalityEngine& engine,const PosCompetition& scope,const uint256& block,int64_t since)
+    {
+        engine.waits[scope] = {block,0,since};
+        engine.stall = {block,since};
+    }
+    static bool HasWait(const PosFinalityEngine& engine,const PosCompetition& scope,const uint256& block,int64_t since)
+    {
+        auto it = engine.waits.find(scope);
+        return it != engine.waits.end() && it->second.since == since && engine.stall && *engine.stall == std::make_pair(block,since);
+    }
 };
 
 namespace {
@@ -896,7 +907,7 @@ BOOST_AUTO_TEST_CASE(protect_earliest_unfinalized)
 
 BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
 {
-    LOCK(cs_main);
+    WAIT_LOCK(cs_main,lock);
     auto& manager = *m_node.chainman;
     auto& active = manager.ActiveChain();
     struct Restore {
@@ -928,11 +939,20 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
     PosCurrentFork(manager);
     BOOST_CHECK_EQUAL(order.size(),100U);
     order.clear();
-    SetMainchainValidatedTipForTesting(uint256{2},101,uint256{2});
-    BOOST_CHECK_EQUAL(PosCurrentFork(manager).Path(*active.Tip()).depth,2);
-    BOOST_CHECK_EQUAL(order.size(),100U);
+    SetMainchainValidatedTipForTesting(uint256{2},101,uint256{2},true);
+    BOOST_CHECK_EQUAL(PosCurrentFork(manager,{},nullptr,true).Path(*active.Tip()).depth,2);
+    BOOST_CHECK(!PosCurrentFork(manager,{},nullptr,true).incomplete);
+    BOOST_CHECK(order.empty());
     order.clear();
     DropAnchorCachesForTesting(-1);
+    auto& incomplete = PosCurrentFork(manager,{},nullptr,true);
+    BOOST_CHECK(incomplete.incomplete);
+    using Access = PosFinalityNetworkTestAccess;
+    auto& engine = Access::Engine(manager);
+    manager.FinalityStores().startup_synced = false;
+    Access::ResyncComplete(manager,1000);
+    BOOST_CHECK(!manager.FinalityStores().startup_synced);
+    BOOST_CHECK(PosFinalityTestAccess::Empty(engine));
     PosCurrentFork(manager);
     BOOST_CHECK_EQUAL(order.size(),100U);
     order.clear();
@@ -957,6 +977,57 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
     BOOST_CHECK(fork.conflicting.empty());
     BOOST_CHECK(order.empty());
     BOOST_CHECK(&fork == &PosCurrentFork(manager));
+    // A full node prunes durable share, header and polka rows in its peer tick.
+    PosRoundCommitteeRecord committee;
+    committee.parent = active.Tip()->GetBlockHash();
+    committee.height = active.Height()+1;
+    committee.has_leader_weights = true;
+    PosRecordRoundCommittee(committee);
+    CNode peer{42,NODE_NETWORK,nullptr,CAddress{},0,0,CAddress{},"",ConnectionType::INBOUND,false};
+    const auto scope = PosCompetition{1,active[0]->GetBlockHash()};
+    CKey member;
+    member.MakeNewKey(true);
+    const auto share = std::make_pair(uint8_t{'S'},std::make_pair(scope,std::make_pair(active[1]->GetBlockHash(),member.GetPubKey())));
+    const auto header = std::make_pair(uint8_t{'j'},std::make_pair(std::make_pair(scope,member.GetPubKey()),PosCoordinate{0,0}));
+    const auto polka = std::make_pair(uint8_t{'p'},std::make_pair(scope,uint256{1}));
+    BOOST_REQUIRE(store.db.Write(share,PosBytes{}));
+    BOOST_REQUIRE(store.db.Write(header,PosBytes{}));
+    BOOST_REQUIRE(store.db.Write(polka,PosBytes{}));
+    Access::PrimeSignatureIndex(manager);
+    BOOST_CHECK(Access::Inspect(manager,peer.GetId()).signed_blocks);
+    {
+        REVERSE_LOCK(lock);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    BOOST_CHECK_EQUAL(Access::Inspect(manager,peer.GetId()).pruned,100U);
+    BOOST_CHECK(!store.db.Exists(share));
+    BOOST_CHECK(!store.db.Exists(header));
+    BOOST_CHECK(!store.db.Exists(polka));
+    BOOST_CHECK(!Access::Inspect(manager,peer.GetId()).signed_blocks);
+    const PosCompetition tip_scope{100,active[99]->GetBlockHash()};
+    PosFinalityTestAccess::SetWait(engine,tip_scope,active.Tip()->GetBlockHash(),1000);
+    Access::PrimeSignatureIndex(manager);
+    SetMainchainValidatedTipForTesting(uint256{4},102,uint256{4},true);
+    {
+        REVERSE_LOCK(lock);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    BOOST_CHECK_EQUAL(Access::Inspect(manager,peer.GetId()).pruned,100U);
+    BOOST_CHECK(Access::Inspect(manager,peer.GetId()).signed_blocks);
+    BOOST_CHECK(PosFinalityTestAccess::HasWait(engine,tip_scope,active.Tip()->GetBlockHash(),1000));
+    // An incomplete refill cannot roll back the pruning point or resync.
+    DropAnchorCachesForTesting(-1);
+    BOOST_CHECK(PosCurrentFork(manager,{},nullptr,true).incomplete);
+    {
+        REVERSE_LOCK(lock);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    BOOST_CHECK_EQUAL(Access::Inspect(manager,peer.GetId()).pruned,100U);
+    BOOST_CHECK(Access::Inspect(manager,peer.GetId()).signed_blocks);
+    Access::ResyncComplete(manager,2000);
+    BOOST_CHECK(PosFinalityTestAccess::HasWait(engine,tip_scope,active.Tip()->GetBlockHash(),1000));
+    PosCurrentFork(manager);
+    order.clear();
     // An unchanged active tip must not hide a changed checkpoint set.
     std::string reason;
     fork.acknowledged = "stale";
