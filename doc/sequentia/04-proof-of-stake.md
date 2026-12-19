@@ -985,7 +985,10 @@ configured peer requires one. A walk completes after its pending dependencies
 resolve, including evidence derived from its finality shares. Live evidence
 continues to be adjudicated independently. Normal Bitcoin extensions retain
 known anchor verdicts and increase their standing depths. A discontinuity
-requires fresh verdicts on a dedicated scheduler. Incomplete anchor paths
+requires fresh verdicts on a dedicated scheduler. A failed Bitcoin tip
+poll withdraws the validated tip even when the next poll returns the same
+hash. Until validation resumes, activated anchors are undecided and
+finality signing pauses. Incomplete anchor paths
 hold startup completion and producer finality processing. Full nodes prune
 old signature, header and polka rows as the standing active finality height
 advances.
@@ -1894,7 +1897,11 @@ At the explicit finality height, the live committee discounts evidence from
 the shared non-escape ancestor and local observations. A certificate that
 falls short after carry-over cannot open a conflict. A certificate that loses
 quorum to live evidence can. A later certificate never lowers the conflict
-generation. Ordinary signing ends at the first conflict in that scope.
+generation. A replaced Bitcoin anchor removes its block from the live
+ranking while preserving the admission and any conflict it establishes.
+A replacement certificate can therefore require a revote. Disconnected
+blocks remain available for checking signing obligations and citations.
+Ordinary signing ends at the first conflict in that scope.
 
 The finality wait and the revote settle interval are each 15 seconds.
 A leader collects matching precommits for 15 seconds after quorum unless

@@ -943,6 +943,39 @@ struct FinalityNetworkSetup : RegTestingSetup {
 };
 }
 
+BOOST_FIXTURE_TEST_CASE(replaced_admission_preserves_conflict, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto* old = Add(Header(base,uint256{43}));
+    auto* current = Add(Header(base));
+    auto& engine = Engine();
+    const auto scope = engine.Scope(*base);
+    BOOST_REQUIRE(engine.Certificate(scope,Cert(*old)));
+    old->nStatus |= BLOCK_FAILED_VALID | BLOCK_FAILED_ANCHOR;
+    // Failure flags alone do not establish Bitcoin replacement.
+    BOOST_CHECK(engine.Decision(scope).Winner() == old->GetBlockHash());
+    SetAnchorStandingJudgeForTesting([](const auto& refs) {
+        return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Stale);
+    });
+    {
+        REVERSE_LOCK(lock);
+        PosRefreshAnchors(manager);
+    }
+    BOOST_CHECK(!engine.Decision(scope).Winner());
+    BOOST_REQUIRE(engine.Certificate(scope,Cert(*current)));
+    auto d = engine.Decision(scope);
+    BOOST_CHECK_EQUAL(d.conflict,0);
+    BOOST_CHECK(d.Unresolved());
+    BOOST_CHECK(d.Winner() == current->GetBlockHash());
+    const auto proof = engine.Preferred(scope);
+    BOOST_REQUIRE(proof);
+    BOOST_CHECK(engine.VerifyConflict(scope,*proof));
+    SetMainchainValidatedTipForTesting(uint256{43},12,uint256{43});
+    d = engine.Decision(scope);
+    BOOST_CHECK_EQUAL(d.conflict,0);
+    BOOST_CHECK(d.candidates.count(old->GetBlockHash()));
+}
+
 BOOST_FIXTURE_TEST_CASE(sync_evidence_verifies_nonidentical_representatives, FinalityNetworkSetup)
 {
     WAIT_LOCK(cs_main,lock);
@@ -1353,6 +1386,20 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
         BOOST_REQUIRE_EQUAL(response.back().block_height,uint32_t(height));
     }
     BOOST_CHECK_EQUAL(height,720);
+
+    // An assembled rival can leave the active chain before its
+    // certificate reaches a peer that needs its block for a revote.
+    CBlock rival = headers.back();
+    ++rival.nTime;
+    {
+        LOCK(cs_main);
+        auto* side = manager.m_blockman.AddToBlockIndex(rival);
+        side->RaiseValidity(BLOCK_VALID_SCRIPTS);
+    }
+    response.clear();
+    deliver(make.Make(NetMsgType::GETPOSHDRS,CBlockLocator({rival.hashPrevBlock}),rival.GetHash()));
+    BOOST_REQUIRE_EQUAL(response.size(),1U);
+    BOOST_CHECK(response.front().GetHash() == rival.GetHash());
 }
 
 BOOST_AUTO_TEST_CASE(saturated_header_windows)

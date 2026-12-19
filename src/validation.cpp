@@ -10124,7 +10124,10 @@ try {
     if (!checkpoint || !g_con_bitcoin_anchor || !g_validate_anchor || !MainchainValidatedTip()) return tip;
     auto& stores = m_chainman.FinalityStores();
     auto lookup = [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return m_blockman.LookupBlockIndex(hash); };
-    PosFinalityEngine engine(stores,m_params.GetConsensus().hashGenesisBlock,lookup,m_chain);
+    PosFinalityEngine engine(stores,m_params.GetConsensus().hashGenesisBlock,lookup,m_chain,PosRoundCommitteeOf,{},
+        [&](const CBlockIndex& b) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+            return PosCachedAnchor(m_chainman,{b.m_anchor_height,b.m_anchor_hash}) == AnchorStanding::Stale;
+        });
     auto& initial = PosCurrentFork(m_chainman);
     if (initial.Path(*tip).status == AnchorStanding::Unknown) return tip;
     auto* floor = initial.best ? const_cast<CBlockIndex*>(initial.best) : checkpoint;
@@ -10386,7 +10389,16 @@ CBlockIndex* CChainState::FindMostWorkChain()
     } while(true);
 }
 
-/** Delete all entries in setBlockIndexCandidates that are worse than the current tip. */
+// Activated branch selection visits the active suffix directly. Every
+// connectable side branch above the last pruning floor must stay reachable,
+// regardless of work, since later proofs and escapes can change its rank.
+static bool RequiredFinalityCandidate(const CBlockIndex* block, const CChain& chain, const CBlockIndex* floor)
+{
+    return block == chain.Tip() || block == floor ||
+        (!chain.Contains(block) && (!floor || block->GetAncestor(floor->nHeight) == floor));
+}
+
+/** Retain candidates required by the applicable fork choice. */
 void CChainState::PruneBlockIndexCandidates() {
     // Note that we can't delete the current block itself, as we may need to return to it later in case a
     // reorganization to a better block fails.
@@ -10407,8 +10419,7 @@ void CChainState::PruneBlockIndexCandidates() {
     for (auto it = setBlockIndexCandidates.begin(); it != setBlockIndexCandidates.end();) {
         auto* p = *it;
         if (g_con_pos && PosFinalityActiveAt(p->nHeight)) {
-            if (p != floor && p != m_chain.Tip() && (m_chain.Contains(p) ||
-                (floor && p->GetAncestor(floor->nHeight) != floor))) it = setBlockIndexCandidates.erase(it);
+            if (!RequiredFinalityCandidate(p,m_chain,floor)) it = setBlockIndexCandidates.erase(it);
             else ++it;
         } else if (setBlockIndexCandidates.value_comp()(p,m_chain.Tip())) {
             it = setBlockIndexCandidates.erase(it);
@@ -10449,6 +10460,11 @@ bool CChainState::ActivateBestChainStep(BlockValidationState& state, CBlockIndex
             AbortNode(state, "Failed to disconnect block; see debug.log for details");
             return false;
         }
+        // Pruning may have removed this active ancestor. Restore it as
+        // soon as it becomes the tip, even on a pure rollback with no
+        // subsequent ConnectTip. It may itself become a side candidate.
+        if (g_con_pos && PosFinalityActiveAt(m_chain.Height()+1))
+            setBlockIndexCandidates.insert(m_chain.Tip());
         fBlocksDisconnected = true;
     }
 
@@ -12796,14 +12812,15 @@ void CChainState::CheckBlockIndex()
             // Checks for not-invalid blocks.
             assert((pindex->nStatus & BLOCK_FAILED_MASK) == 0); // The failed mask cannot be set for blocks without invalid parents.
         }
-        if (!CBlockIndexWorkComparator()(pindex, m_chain.Tip()) && pindexFirstNeverProcessed == nullptr) {
+        const bool activated = g_con_pos && PosFinalityActiveAt(pindex->nHeight);
+        const bool required = activated ? RequiredFinalityCandidate(pindex,m_chain,m_pruned_floor)
+                                        : !CBlockIndexWorkComparator()(pindex,m_chain.Tip());
+        if (required && pindexFirstNeverProcessed == nullptr) {
             if (pindexFirstInvalid == nullptr) {
                 const bool is_active = this == &m_chainman.ActiveChainstate();
 
-                // If this block sorts at least as good as the current tip and
-                // is valid and we have all data for its parents, it must be in
-                // setBlockIndexCandidates.  m_chain.Tip() must also be there
-                // even if some data has been pruned.
+                // Require every eligible block with a complete data path,
+                // and the current tip even when some data has been pruned.
                 //
                 // Don't perform this check for the background chainstate since
                 // its setBlockIndexCandidates shouldn't have some entries (i.e. those past the
@@ -12827,16 +12844,15 @@ void CChainState::CheckBlockIndex()
                 // elementsregtest default (fDefaultConsistencyChecks), so the
                 // functional suite hits it while production nodes do not.
                 if (is_active && (pindexFirstMissing == nullptr || pindex == m_chain.Tip())) {
-                    assert(setBlockIndexCandidates.count(pindex) || PosFinalityGateRefuses(pindex) ||
-                           (g_con_pos && PosFinalityActiveAt(pindex->nHeight) && m_pruned_floor &&
-                            pindex->GetAncestor(m_pruned_floor->nHeight) != m_pruned_floor));
+                    assert(setBlockIndexCandidates.count(pindex) || PosFinalityGateRefuses(pindex));
                 }
                 // If some parent is missing, then it could be that this block was in
                 // setBlockIndexCandidates but had to be removed because of the missing data.
                 // In this case it must be in m_blocks_unlinked -- see test below.
             }
-        } else { // If this block sorts worse than the current tip or some ancestor's block has never been seen, it cannot be in setBlockIndexCandidates.
-            if (!g_con_pos || !PosFinalityActiveAt(pindex->nHeight) || pindexFirstNeverProcessed)
+        } else {
+            // Optional activated entries can remain until the next pruning pass.
+            if (!activated || pindexFirstNeverProcessed)
                 assert(setBlockIndexCandidates.count(pindex) == 0);
         }
         // Check whether this block is in m_blocks_unlinked.
@@ -12867,9 +12883,8 @@ void CChainState::CheckBlockIndex()
             //    tip.
             // So if this block is itself better than m_chain.Tip() and it wasn't in
             // setBlockIndexCandidates, then it must be in m_blocks_unlinked.
-            if (!CBlockIndexWorkComparator()(pindex, m_chain.Tip()) && setBlockIndexCandidates.count(pindex) == 0) {
-                if (pindexFirstInvalid == nullptr && !(g_con_pos && PosFinalityActiveAt(pindex->nHeight) &&
-                    m_pruned_floor && pindex->GetAncestor(m_pruned_floor->nHeight) != m_pruned_floor)) {
+            if (required && !CBlockIndexWorkComparator()(pindex, m_chain.Tip()) && setBlockIndexCandidates.count(pindex) == 0) {
+                if (pindexFirstInvalid == nullptr) {
                     assert(foundInUnlinked);
                 }
             }

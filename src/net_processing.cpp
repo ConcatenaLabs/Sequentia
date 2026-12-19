@@ -3874,10 +3874,19 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
         else
         {
-            // Find the last block the caller has in the main chain
-            pindex = m_chainman.ActiveChainstate().FindForkInGlobalIndex(locator);
-            if (pindex)
-                pindex = m_chainman.ActiveChain().Next(pindex);
+            // A certificate may name a child that left the active chain
+            // pending a revote. Serve that exact header if the locator
+            // already supplies its parent, subject to normal relay limits.
+            const auto* target = pos_headers && !hashStop.IsNull() ?
+                m_chainman.m_blockman.LookupBlockIndex(hashStop) : nullptr;
+            if (target && target->pprev && PosFinalityActiveAt(target->nHeight) &&
+                !m_chainman.ActiveChain().Contains(target) && BlockRequestAllowed(target) &&
+                std::find(locator.vHave.begin(), locator.vHave.end(), target->pprev->GetBlockHash()) != locator.vHave.end()) {
+                pindex = target;
+            } else {
+                pindex = m_chainman.ActiveChainstate().FindForkInGlobalIndex(locator);
+                if (pindex) pindex = m_chainman.ActiveChain().Next(pindex);
+            }
         }
 
         // we must use CBlocks, as CBlockHeaders won't include the 0x00 nTx count at the end

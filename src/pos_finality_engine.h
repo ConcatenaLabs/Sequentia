@@ -91,6 +91,9 @@ class PosFinalityEngine {
     static constexpr size_t MAX_COLLECTIONS{16 * 8};
     const uint256 genesis;
     PosHistory history;
+    // Historical obligations and conflict citations survive anchor invalidation.
+    PosHistory retained;
+    PosPredicate replaced;
     PosCommitteeLookup lookup;
     const CChain& active;
     PosFinalityJournal journal;
@@ -120,8 +123,10 @@ class PosFinalityEngine {
     bool KeepPolka(const PosLiveScope&, const PosRevotePolka&);
 public:
     PosFinalityEngine(PosFinalityStores& data, const uint256& chain, PosHistory blocks,
-                      const CChain& current, PosCommitteeLookup committees = PosRoundCommitteeOf)
-        : stores(data), genesis(chain), history(std::move(blocks)), lookup(std::move(committees)),
+                      const CChain& current, PosCommitteeLookup committees = PosRoundCommitteeOf,
+                      PosHistory records = {}, PosPredicate stale = {})
+        : stores(data), genesis(chain), history(std::move(blocks)), retained(records ? std::move(records) : history),
+          replaced(std::move(stale)), lookup(std::move(committees)),
           active(current), journal(data.db) {}
     PosLiveScope Scope(const CBlockIndex& parent) const;
     PosDecision Decision(const PosLiveScope&) const;

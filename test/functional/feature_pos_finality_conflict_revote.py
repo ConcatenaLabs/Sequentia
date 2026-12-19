@@ -74,7 +74,7 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         return sorted((bytes.fromhex(pub) for _, pub in self.stakers),
                       key=lambda pub: hash256(ser_string(b"SEQSEAT") + draw + ser_string(pub)))
 
-    def run_test(self):
+    def competing_blocks(self):
         left, right = self.members[:2], self.members[2:]
         a, b = left[0], right[0]
         keys = [k for k, _ in self.stakers]
@@ -107,6 +107,11 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         self.wait_walks()
         self.wait_until(lambda: all(n.getblockcount() == 2 for n in self.members), timeout=60)
         assert a.getblockhash(2) != b.getblockhash(2)
+        return left, right
+
+    def run_test(self):
+        left, right = self.competing_blocks()
+        a, b = left[0], right[0]
         # With no finality shares yet, equal-rank certificates tie on serialized hash.
         if wire(a.getblockhash(2)) > wire(b.getblockhash(2)):
             left, right = right, left

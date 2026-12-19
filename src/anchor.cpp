@@ -2010,6 +2010,14 @@ void AnchorWatchTask(ChainstateManager& chainman)
     // moment, never before it (§8's fresh answer, KR188 H6).
     const int64_t asked_ms = GetTimeMillis();
     if (!GetMainchainBestBlockHash(best)) {
+        // Preserve the last observed hash for reorg detection, but withdraw
+        // validation even if Bitcoin later returns at exactly that hash.
+        LOCK(g_anchor_mutex);
+        if (!s_daemon_was_unreachable) {
+            g_last_btc_tip_height = -1;
+            g_last_btc_tip_height_hash.SetNull();
+            DropAnchorCachesAbove(-1);
+        }
         s_daemon_was_unreachable = true;
         g_mainchain_failed_since_refetch = true;
         return;

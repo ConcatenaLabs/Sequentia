@@ -202,6 +202,15 @@ PosDecision PosFinalityEngine::Decision(const PosLiveScope& s) const
         auto p = PosDecode<PosRevotePolka>(bytes);
         if (s.Live(p.signers.bits) >= s.committee.quorum) Raise(result.candidates[p.block].polka,p.gen,p.round);
     });
+    // Suppress only positively replaced anchors in the live ranking.
+    // The durable admission, conflict generation and signing locks survive.
+    if (replaced) {
+        for (auto it = result.candidates.begin(); it != result.candidates.end();) {
+            const auto* b = retained(it->first);
+            if (b && replaced(*b)) it = result.candidates.erase(it);
+            else ++it;
+        }
+    }
     for (auto& [block,b] : result.candidates) {
         Each<PosCoordinate,PosBytes>(stores.db,Key('C',block),[&](const auto&, const auto& bytes) {
             auto msg = PosDecode<PosRoundCertMsg>(bytes);
@@ -342,7 +351,7 @@ bool PosFinalityEngine::Justified(const PosLiveScope& s, uint32_t gen, uint32_t 
 
 bool PosFinalityEngine::CheckCitation(const PosLiveScope& s, const PosCitation& x, PosSignatureCheck check) const
 {
-    auto b = history(x.block);
+    auto b = retained(x.block);
     const auto& q = x.cert;
     if (!Linked(b,s,x.parent) || s.Weight(q.bitfield,s.carry) < s.committee.quorum ||
         s.Weight(q.bitfield,{}) != q.seats || !Justified(s,q.gen,q.round,q.root)) return false;
@@ -434,7 +443,7 @@ bool PosFinalityEngine::VerifyLeader(const PosLiveScope& s, const PosRoundCertMs
 
 bool PosFinalityEngine::VerifyCertificate(const PosLiveScope& s, const PosRoundCertMsg& msg, PosSignatureCheck check) const
 {
-    if (msg.height != s.key.first || msg.cert.form == PosRoundCertForm::ESCAPE) return false;
+    if (msg.height != s.key.first || msg.cert.form == PosRoundCertForm::ESCAPE || !history(msg.block)) return false;
     try { PosEncode(msg); } catch (const std::ios_base::failure&) { return false; }
     if (!CheckCitation(s,{msg.parent,msg.block,msg.cert,msg.witness},check)) return false;
     if (msg.cert.gen) {
@@ -537,7 +546,7 @@ bool PosFinalityEngine::KeepSignature(const PosLiveScope& s, const PosFinalSig& 
             while (it != signatures.end() && it->first.first == victim) it = signatures.erase(it);
         }
         auto rank = [&](const Slot& k) {
-            auto* b = history(k.second);
+            auto* b = retained(k.second);
             auto d = Decision(Scope(*b->pprev));
             const auto win = d.Winner();
             const auto& item = d.candidates[k.second];
@@ -796,7 +805,15 @@ bool PosFinalityEngine::MayVote(const PosLiveScope& s, const CPubKey& id, uint32
         const auto& k = it->first;
         if (k.first == std::make_pair(s.key,id)) {
             auto found = d.candidates.find(k.second.second);
-            if (now - it->second >= 29000 || (found != d.candidates.end() && found->second.cert)) {
+            // A replaced winner still satisfied the precommit collection
+            // hold. Its certificate does not release the signing lock.
+            bool certified = found != d.candidates.end() && found->second.cert;
+            if (found == d.candidates.end()) {
+                const auto& [gen,round] = k.second.first;
+                const auto cert = stores.certs.Best(k.second.second,gen,round);
+                certified = cert && s.Live(cert->cert.bitfield) >= s.committee.quorum;
+            }
+            if (now - it->second >= 29000 || certified) {
                 if (!stores.db.Erase(Key('v',k),true)) return false;
                 it = holds.erase(it);
                 continue;
@@ -856,12 +873,12 @@ std::optional<PosBytes> PosFinalityEngine::FinalSign(const CBlockIndex& b, uint1
         !Waited(b,Decision(s),view)) return {};
     const auto& id = s.committee.identities[i];
     for (const auto& prior : journal.Finals(id)) {
-        auto held = history(prior.block);
+        auto held = retained(prior.block);
         if (!held) return {};
         if (held->GetAncestor(b.nHeight) == &b || b.GetAncestor(held->nHeight) == held) continue;
         if (!view.anchors || view.anchors(*held,b).first == PosFinalityJournal::Standing::UNDECIDED) return {};
     }
-    auto saved = journal.Record(Entry(b,id),active,history,view.anchors,[&]() -> PosBytes {
+    auto saved = journal.Record(Entry(b,id),active,retained,view.anchors,[&]() -> PosBytes {
         auto bytes = sign();
         const auto f = PosDecode<PosFinalSig>(bytes);
         return CheckFinal(f,&id) ? bytes : PosBytes{};
@@ -1006,7 +1023,11 @@ std::optional<PosRoundCertMsg> PosFinalityEngine::Assemble(const PosRevote& v, c
         PosBytes raw;
         if (!stores.db.Read(Key('D',v.root),raw)) return {};
         q.form = PosRoundCertForm::REVOTE_QUORUM;
-        q.seqcp = PosEncode<PosColdConflict>(PosDecode<PosConflictProof>(raw));
+        // Later ordinary rounds carry a live leader witness. SEQCP
+        // commits only the cold citations, without those witnesses.
+        PosColdConflict cold = PosDecode<PosConflictProof>(raw);
+        for (auto& citation : cold.citations) citation.witness.clear();
+        q.seqcp = PosEncode(cold);
     } else if (v.round) {
         if (witness.size() != 114 || CPubKey(witness.begin(),witness.begin()+33) != id ||
             !Eligible(s,id,v.round,PosBytes(witness.begin()+33,witness.end()))) return {};
@@ -1037,7 +1058,7 @@ std::optional<PosRoundCertMsg> PosFinalityEngine::Assemble(const PosRevote& v, c
     e.root = q.root;
     e.digest = q.gen ? PosRevoteCertHdrDigest(genesis,v.height,v.scope,q.gen,q.round,v.block,q.root,q.bitfield,*agg)
                      : PosQuorumCertHdrDigest(genesis,v.height,msg.parent,q.round,v.block,q.bitfield,*agg);
-    auto sig = journal.Record(e,active,history,view.anchors,[&]{return sign(e.digest);});
+    auto sig = journal.Record(e,active,retained,view.anchors,[&]{return sign(e.digest);});
     if (!sig) return {};
     q.leader_sig = *sig;
     return msg;
@@ -1132,7 +1153,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
         row.nomination = nomination->block;
     }
     for (const auto& f : journal.Finals(e.staker)) {
-        auto held = history(f.block);
+        auto held = retained(f.block);
         if (!held) return {};
         if (held->GetAncestor(b->nHeight) != b && b->GetAncestor(held->nHeight) != held) {
             if (!view.anchors) return {};
@@ -1152,7 +1173,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
         }
     });
     if (row.lock) {
-        const auto* held = history(row.lock->block);
+        const auto* held = retained(row.lock->block);
         if (!held) return {};
         row.released = PosEscapeReleases(*held,*b,&active);
         if (held != b && view.anchors) {
@@ -1182,7 +1203,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
     } else if ((!row.leader && (e.kind != PosSignKind::REVOTE_PREVOTE || !schedule.MayPrevote(e.round,view.now))) ||
                row.Choose() != e.block) return {};
     // The journal's precommit row is also the durable lock on (block,gen,round).
-    auto bytes = journal.Record(e,active,history,view.anchors,[&]() -> PosBytes {
+    auto bytes = journal.Record(e,active,retained,view.anchors,[&]() -> PosBytes {
         const auto raw = sign();
         if (row.leader) {
             auto n = PosDecode<PosRevoteNomination>(raw);

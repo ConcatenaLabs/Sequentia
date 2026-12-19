@@ -225,7 +225,19 @@ struct PosFinalityNetwork {
         : manager(m), chain(m.ActiveChain()), stores(m.FinalityStores()), genesis(Params().GetConsensus().hashGenesisBlock),
           engine(stores,genesis,[this](const auto& h){
               return proposal && proposal->GetBlockHash() == h ? proposal : Block(h);
-          },chain) {}
+          },chain,PosRoundCommitteeOf,[this](const auto& h){
+              return proposal && proposal->GetBlockHash() == h ? proposal : Retained(h);
+          },[this](const auto& b){
+              return PosCachedAnchor(manager,{b.m_anchor_height,b.m_anchor_hash}) == AnchorStanding::Stale;
+          }) {}
+
+    // A disconnected block can still bind a signer. Its failure flags
+    // neither release the obligation nor authorize live message admission.
+    const CBlockIndex* Retained(const uint256& h) const
+    {
+        const auto* b = manager.m_blockman.LookupBlockIndex(h);
+        return b && (b->nStatus & BLOCK_VALID_MASK) >= BLOCK_VALID_TRANSACTIONS ? b : nullptr;
+    }
 
     const CBlockIndex* Block(const uint256& h) const
     {
@@ -1494,7 +1506,7 @@ bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
     auto& net = Network(manager);
     if (!EligibleProposal(net,b) || !PosCanPropose(manager,*net.chain.Tip())) return false;
     return PosFinalityJournal(net.stores.db).Proposal(key.GetPubKey(),b,net.chain,
-        [&](const auto& h){ return net.Block(h); },net.relate,[&] {
+        [&](const auto& h){ return net.Retained(h); },net.relate,[&] {
         PosBytes sig;
         if (!key.Sign(b.GetHash(),sig)) sig.clear();
         return sig;
@@ -1551,7 +1563,7 @@ std::optional<PosBytes> PosOrdinarySign(ChainstateManager& manager,const CBlock&
     if (!net.engine.MayVote(s,e.staker,0,e.round,PosSigningSteadyMs())) return {};
     if (e.kind == PosSignKind::PRECOMMIT && !net.stores.db.Write(Key('u',e.block),b.GetBlockHeader(),true)) return {};
     return PosFinalityJournal(net.stores.db).Record(e,net.chain,[&](const auto& h){
-        return h == e.block ? &proposal.index : net.Block(h);
+        return h == e.block ? &proposal.index : net.Retained(h);
     },net.relate,sign);
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
