@@ -1727,6 +1727,7 @@ void PeerManagerImpl::PosActivateAfterCertificateUpgrade()
 
 void PeerManagerImpl::PosCertificateToRelay(const CBlockHeader& header)
 {
+    if (PosFinalityActiveAt(header.block_height)) return;
     (void)PosCertificateSeenBefore(header);
     int height = (int)header.block_height;
     int signer_count = 0;
@@ -2553,6 +2554,17 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
     BlockValidationState state;
     bool all_duplicate = false;
     if (!m_chainman.ProcessNewBlockHeaders(headers, state, m_chainparams, &pindexLast, &all_duplicate)) {
+        if (state.GetRejectReason() == "pos-header-needs-body") {
+            LOCK(cs_main);
+            for (const auto& header : headers) {
+                if (m_chainman.m_blockman.LookupBlockIndex(header.GetHash())) continue;
+                if (!m_chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock)) break;
+                const std::vector<CInv> request{CInv(MSG_WITNESS_BLOCK, header.GetHash())};
+                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, request));
+                break;
+            }
+            return;
+        }
         if (state.IsInvalid()) {
             MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
             return;
@@ -4495,11 +4507,20 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             Misbehaving(pfrom.GetId(), 20, strprintf("headers message size = %u", nCount));
             return;
         }
-        headers.resize(nCount);
+        // Stage one walk at a time. Unverified suffixes are refetched once
+        // their parent contexts are available, never retained across messages.
+        size_t staged = 0;
         for (unsigned int n = 0; n < nCount; n++) {
-            vRecv >> headers[n];
-            ReadCompactSize(vRecv); // ignore tx count; assume it is 0.
+            const auto before = vRecv.size();
+            auto& header = headers.emplace_back();
+            vRecv >> header;
+            const auto tx_count = ReadCompactSize(vRecv);
+            if (g_con_pos && PosFinalityActiveAt(header.block_height)) {
+                staged += before - vRecv.size();
+                if (staged > 100 * 1024 || nCount > 144 || tx_count != 0) return;
+            }
         }
+        if (staged && !vRecv.empty()) return;
 
         return ProcessHeadersMessage(pfrom, *peer, headers, /*via_compact_block=*/false);
     }
@@ -5027,6 +5048,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         uint256 hash;
         vRecv >> hash;
         if (std::optional<CBlockHeader> cert = PosCertificateService::GetInstance().GetCertificate(hash, pfrom.GetId())) {
+            if (PosFinalityActiveAt(cert->block_height)) return;
             m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSCERT, *cert));
         }
         return;
@@ -5037,6 +5059,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         // queueing, and delivery for both producers and non-producers.
         CBlockHeader header;
         vRecv >> header;
+        if (PosFinalityActiveAt(header.block_height)) return;
         (void)PosCertificateService::GetInstance().SubmitCertificate(header, pfrom.GetId());
         return;
     }

@@ -1722,7 +1722,7 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, const PosTip
                 if (h.escaped) continue;
                 if (!h.queried) {
                     h.queried = true;
-                    queries.push_back(held[i].first);
+                    if (!PosFinalityActiveAt(h.height)) queries.push_back(held[i].first);
                 }
                 if (now_ms - h.grace_start_ms >= round_ms) {
                     LogPrintf("Signing record: no certificate for %s at height %d within a round; its escape signature no longer holds the height\n",
@@ -1828,7 +1828,7 @@ PosSignCheck RunCheck(const PosSigningEntry& entry, int64_t now_ms, const PosTip
         }
         if (!h.queried) {
             h.queried = true;
-            queries.push_back(held[i].first);
+            if (!PosFinalityActiveAt(h.height)) queries.push_back(held[i].first);
         }
         if (now_ms - h.grace_start_ms >= round_ms) {
             LogPrintf("Signing record: no certificate for %s at height %d within a round; it no longer holds the height\n",

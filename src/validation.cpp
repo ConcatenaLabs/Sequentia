@@ -38,6 +38,7 @@
 #include <bls.h>
 #include <musig.h>
 #include <pos.h>
+#include <pos_finality_consensus.h>
 #include <pos_cert_service.h>
 #include <pos_signing_record.h>
 #include <vrf.h>
@@ -964,6 +965,7 @@ static int PosQuorumAfter(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::
 static std::optional<bool> PosJudgeCertified(const CBlockIndex* pindex, int parent_quorum, bool* by_parent = nullptr)
 {
     if (by_parent) *by_parent = false;
+    if (PosFinalityActiveAt(pindex->nHeight)) return false;
     // A block whose keys were never measured (header only) names nobody.
     if (pindex->pprev == nullptr || pindex->m_pos_countersigs == 0) return false;
     if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight)) {
@@ -5234,6 +5236,7 @@ int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* 
 int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& committee,
                              const PosRoundCertContext& ctx, std::string& reason)
 {
+    if (cert.form == PosRoundCertForm::REVOTE_QUORUM) { reason = "bad-posround-context"; return -1; }
     if (committee.bls.size() != committee.seats.size()) { reason = "bad-posround-committee"; return -1; }
     // One encoding per certificate. The block hash leaves the certificate out,
     // so every second encoding of a valid one would be another content id that
@@ -5294,11 +5297,16 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
                               const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form,
                               PosRoundCommitteeRecord* committee_out)
 {
-    std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
+    const int height = pindexPrev->nHeight + 1;
+    const bool active = PosFinalityActiveAt(height);
+    auto cert = ParsePosRoundCertSolution(header.proof.solution, active);
     if (!cert) { reason = "bad-posround-malformed"; return -1; }
     if (form) *form = cert->form;
-    const int height = pindexPrev->nHeight + 1;
-    const PosCommitteeSeats committee = PosPublicCommitteeSeats(registry, PosSeedForChild(pindexPrev), height);
+    // Escape blocks cannot change stake, so the parent registry is the scope registry.
+    const auto seed = active ? ComputePosSeed(PosScopeParent(pindexPrev)->m_anchor_hash, height) : PosSeedForChild(pindexPrev);
+    const PosCommitteeSeats committee = PosPublicCommitteeSeats(registry, seed, height);
+    PosRoundCommitteeRecord local;
+    if (active && !committee_out) committee_out = &local;
     PosRoundCommittee rc;
     rc.seats = committee.seats;
     rc.bls.reserve(committee.members.size());
@@ -5314,6 +5322,7 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
     ctx.valve_eligible = g_con_bitcoin_anchor &&
         PosEscapingStallAllowed(pindexPrev->m_anchor_height, header.m_anchor_height);
     if (committee_out) {
+        if (active) committee_out->identities = committee.members;
         committee_out->height = height;
         committee_out->parent = ctx.parent;
         committee_out->quorum = ctx.quorum;
@@ -5326,6 +5335,13 @@ int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pin
         committee_out->has_leader_weights = true;
         committee_out->election_config_fingerprint = PosElectionConfigFingerprint();
         committee_out->has_election_config_fingerprint = true;
+    }
+    if (active) {
+        if (!PosVerifyFinalCertificate(header, pindexPrev, *cert, *committee_out, ctx.genesis, ctx.valve_eligible)) {
+            reason = "bad-pos-finality-cert";
+            return -1;
+        }
+        return cert->seats;
     }
     return PosCheckRoundCertificate(*cert, rc, ctx, reason);
 }
@@ -5368,7 +5384,7 @@ namespace {
 constexpr int POS_ROUND_COMMITTEE_KEEP = 1440;
 constexpr uint32_t POS_ROUND_COMMITTEES_EXT_MAGIC = 0x32435250U; // "PRC2"
 constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION_V1 = 1;
-constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION = 2;
+constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION = 3;
 Mutex g_round_committees_mutex;
 std::optional<std::map<uint256, PosRoundCommitteeRecord>> g_round_committees GUARDED_BY(g_round_committees_mutex); //!< by parent hash
 bool g_round_committees_dirty GUARDED_BY(g_round_committees_mutex){false};
@@ -5391,7 +5407,7 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
             uint8_t ext_version = 0;
             file >> ext_magic >> ext_version;
             if (ext_magic != POS_ROUND_COMMITTEES_EXT_MAGIC ||
-                (ext_version != POS_ROUND_COMMITTEES_EXT_VERSION_V1 &&
+                (ext_version != POS_ROUND_COMMITTEES_EXT_VERSION_V1 && ext_version != 2 &&
                  ext_version != POS_ROUND_COMMITTEES_EXT_VERSION)) {
                 throw std::ios_base::failure("unknown round committee extension header");
             }
@@ -5405,6 +5421,11 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
                 }
             }
             if (ext_version == POS_ROUND_COMMITTEES_EXT_VERSION) {
+                std::map<uint256, std::vector<CPubKey>> identities;
+                file >> identities;
+                for (auto& [parent, keys] : identities) g_round_committees->at(parent).identities = std::move(keys);
+            }
+            if (ext_version >= 2) {
                 std::map<uint256, uint256> fingerprints_by_parent;
                 file >> fingerprints_by_parent;
                 for (const auto& [parent, fp] : fingerprints_by_parent) {
@@ -5447,8 +5468,14 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
                 fingerprints_by_parent.emplace(parent, rec.election_config_fingerprint);
             }
         }
-        file << POS_ROUND_COMMITTEES_EXT_MAGIC << POS_ROUND_COMMITTEES_EXT_VERSION
-             << weights_by_parent << fingerprints_by_parent;
+        std::map<uint256, std::vector<CPubKey>> identities;
+        for (const auto& [parent, rec] : *g_round_committees) {
+            if (!rec.identities.empty()) identities.emplace(parent, rec.identities);
+        }
+        file << POS_ROUND_COMMITTEES_EXT_MAGIC << uint8_t(identities.empty() ? 2 : POS_ROUND_COMMITTEES_EXT_VERSION)
+             << weights_by_parent;
+        if (!identities.empty()) file << identities;
+        file << fingerprints_by_parent;
     } catch (const std::exception& e) {
         LogPrintf("PoS: cannot write %s (%s)\n", fs::PathToString(tmp), e.what());
         return false;
@@ -5540,7 +5567,8 @@ bool PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& e
         // block there is not held with the escape form (whose quorum form may
         // still come); always once 1,440 heights below the newest.
         const bool final_done = final_height >= 0 && h <= final_height && !(escape_held_at && escape_held_at(h));
-        if (final_done || h + POS_ROUND_COMMITTEE_KEEP < top) {
+        // SEQFIN can target any activated ancestor, including after pruning.
+        if (!PosFinalityActiveAt(h) && (final_done || int64_t(h) + POS_ROUND_COMMITTEE_KEEP < top)) {
             it = m.erase(it);
             g_round_committees_dirty = true;
         } else {
@@ -5910,6 +5938,10 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
     // "newest" has one answer.
     const Consensus::Params& consensus = Params().GetConsensus();
     const bool hardening = consensus.PosHardeningActiveAt(pindexPrev->nHeight + 1);
+    const bool finality = PosFinalityActiveAt(pindexPrev->nHeight + 1);
+    if (finality && (!parts->is_bls || !registry.UniqueBlsOwners())) {
+        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pos-finality-registry");
+    }
     if (hardening || g_pos_public_committee) {
         const bool auth_rule = g_pos_public_committee && consensus.PosStakeAuthActiveAt(pindexPrev->nHeight + 1);
         std::map<CPubKey, std::vector<unsigned char>> block_keys;
@@ -5955,7 +5987,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
                 if (seen != block_keys.end() && seen->second != full->bls_pubkey) {
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-conflict", "two staking outputs register different BLS keys for one staker");
                 }
-                if (auth_rule) {
+                if (auth_rule || finality) {
                     if (registry.FindBlsKeyOwner(full->bls_pubkey, full->pubkey).IsValid()) {
                         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-stake-bls-duplicate", "staking output BLS key is already registered to another staker");
                     }
@@ -6357,7 +6389,7 @@ int PosCertificateMembers(const CBlockHeader& header, int height)
 static void SetPosForkChoiceKeys(ChainstateManager& chainman, CBlockIndex* pindex, const CBlock& block)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
-    if (!g_con_pos || pindex == nullptr || pindex->pprev == nullptr) return;
+    if (!g_con_pos || pindex == nullptr || pindex->pprev == nullptr || PosFinalityActiveAt(pindex->nHeight)) return;
     std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(block.proof.challenge);
     if (!parts) return;
     // Countersigners: the named committee (agg form: the SEQCMT set; multisig
@@ -7184,6 +7216,19 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     if (fJustCheck)
         return true;
 
+    if (g_con_pos && check_pos_rules && PosFinalityActiveAt(pindex->nHeight)) {
+        PosArchives archives;
+        if (!PosValidateArchives(block, blockundo, pindex->pprev, consensusParams.hashGenesisBlock, archives, state)) return false;
+        if (!scratch_undo) {
+            pindex->nStatus |= BLOCK_POS_ARCHIVES;
+            if (archives.escape) pindex->nStatus |= BLOCK_POS_ESCAPE;
+            pindex->finality_epoch = pindex->pprev->finality_epoch + archives.escape;
+            pindex->pos_archived_height = archives.proof ? archives.proof->height : 0;
+            pindex->pos_archived_pairs.clear();
+            for (const auto& e : archives.records) pindex->pos_archived_pairs.push_back(e.Identity());
+            m_blockman.m_dirty_blockindex.insert(pindex);
+        }
+    }
     if (scratch_undo) {
         *scratch_undo = std::move(blockundo);
         view.SetBestBlock(pindex->GetBlockHash());
@@ -7788,6 +7833,7 @@ static CBlockIndex* PosUpgradableBlock(ChainstateManager& chainman, const uint25
 static bool PosOutranksHeldCertificate(const CBlockIndex* pindex, const CBlockHeader& header)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
+    if (PosFinalityActiveAt(pindex->nHeight)) return false;
     const int members = std::min(PosCertificateMembers(header, pindex->nHeight), PosMaxCommitteeMembers());
     if (g_pos_public_committee && PosRoundCertsAt(pindex->nHeight)) {
         const std::optional<PosRoundCert> cert = ParsePosRoundCertSolution(header.proof.solution);
@@ -7813,7 +7859,7 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
     if (!g_con_pos) return false;
     LOCK(::cs_main);
     CBlockIndex* pindex = PosUpgradableBlock(chainman, header.GetHash());
-    if (!pindex) return false;
+    if (!pindex || PosFinalityActiveAt(pindex->nHeight)) return false;
     const int members = std::min(PosCertificateMembers(header, pindex->nHeight), PosMaxCommitteeMembers());
     const int before = pindex->m_pos_countersigs;
     if (!PosOutranksHeldCertificate(pindex, header)) return false;
@@ -11229,7 +11275,7 @@ bool ChainstateManager::IsAnchorOrphaned(const CBlockIndex* pindex) const
     return root->nStatus & BLOCK_FAILED_ANCHOR;
 }
 
-bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex, bool* duplicate)
+bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex, bool* duplicate, bool have_body)
 {
     AssertLockHeld(cs_main);
     // SEQUENTIA: building on a block only a parent-chain reorg made invalid is
@@ -11289,6 +11335,17 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
             return false;
         }
 
+        if (g_con_pos && !have_body && PosFinalityActiveAt(pindexPrev->nHeight + 1)) {
+            const auto committee = PosRoundCommitteeOf(block.hashPrevBlock);
+            const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+            if (!committee || !cert || !pindexPrev->IsValid(BLOCK_VALID_SCRIPTS) ||
+                !PosVerifyFinalCertificate(block, pindexPrev, *cert, *committee,
+                                           chainparams.GetConsensus().hashGenesisBlock,
+                                           g_con_bitcoin_anchor && PosEscapingStallAllowed(pindexPrev->m_anchor_height, block.m_anchor_height))) {
+                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-header-needs-body");
+            }
+        }
+
         /* Determine if this block descends from any block which has been found
          * invalid (m_failed_blocks), then mark pindexPrev and any blocks between
          * them as failed. For example:
@@ -11329,6 +11386,7 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
         }
     }
     CBlockIndex* pindex{m_blockman.AddToBlockIndex(block)};
+    if (g_con_pos && pindex && PosFinalityActiveAt(pindex->nHeight)) pindex->nStatus |= BLOCK_POS_ARCHIVES;
     if (g_con_pos && pindex) {
         PosCertificateService::GetInstance().NotifyBlockIndexed(pindex->GetBlockHash());
     }
@@ -11387,7 +11445,7 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     CBlockIndex *pindexDummy = nullptr;
     CBlockIndex *&pindex = ppindex ? *ppindex : pindexDummy;
 
-    bool accepted_header{m_chainman.AcceptBlockHeader(block, state, m_params, &pindex)};
+    bool accepted_header{m_chainman.AcceptBlockHeader(block, state, m_params, &pindex, nullptr, true)};
     CheckBlockIndex();
 
     if (!accepted_header)
@@ -11533,6 +11591,11 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     // SEQUENTIA: fix the PoS fork-choice keys before the block becomes a
     // chain-selection candidate (ReceivedBlockTransactions inserts it into
     // setBlockIndexCandidates); they must never change afterward.
+    if (g_con_pos && PosFinalityActiveAt(pindex->nHeight) && !(pindex->nStatus & BLOCK_HAVE_DATA)) {
+        // A staged header can have a different solution from the first stored body.
+        pindex->proof = block.proof;
+        pindex->nStatus |= BLOCK_POS_ARCHIVES;
+    }
     SetPosForkChoiceKeys(m_chainman, pindex, block);
 
     // Write block to history file

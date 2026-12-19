@@ -240,6 +240,7 @@ BITCOIN_CORE_H = \
   pos.h \
   pos_cert_service.h \
   pos_producer.h \
+  pos_finality_consensus.h \
   pos_round.h \
   pos_round_engine.h \
   pos_round_nominate.h \
@@ -432,6 +433,7 @@ libbitcoin_node_a_SOURCES = \
   node/minisketchwrapper.cpp \
   pos_cert_service.cpp \
   pos_producer.cpp \
+  pos_finality_consensus.cpp \
   pos_round.cpp \
   pos_round_engine.cpp \
   pos_round_nominate.cpp \

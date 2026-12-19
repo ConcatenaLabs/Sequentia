@@ -4099,6 +4099,7 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
 
 void PosProducer::BroadcastCertificate(const CBlockHeader& header)
 {
+    if (PosFinalityActiveAt(header.block_height)) return;
     if (!m_connman) return;
     m_connman->ForEachNode([&](CNode* pnode) {
         m_connman->PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));

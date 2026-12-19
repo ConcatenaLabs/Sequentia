@@ -1,0 +1,238 @@
+// Distributed under the MIT software license, see COPYING.
+#include <pos_finality_consensus.h>
+
+#include <chain.h>
+#include <consensus/validation.h>
+#include <pos_round_nominate.h>
+#include <undo.h>
+#include <vrf.h>
+
+#include <numeric>
+
+bool IsEscapeBlock(const CBlockIndex* p)
+{
+    return p && PosFinalityActiveAt(p->nHeight) && (p->nStatus & BLOCK_POS_ESCAPE);
+}
+
+const CBlockIndex* PosAnchorParent(const CBlockIndex* p)
+{
+    while (IsEscapeBlock(p)) p = p->pprev;
+    return p;
+}
+
+namespace {
+bool Aggregate(const PosRoundCommitteeRecord& c, const PosBytes& bits, const PosBytes& sig,
+               BlsDomain domain, const uint256& digest, int claimed, int threshold)
+{
+    if (c.bls.empty() || c.bls.size() != c.seats.size() || bits.size() != (c.bls.size()+7)/8) return false;
+    std::vector<PosBytes> keys;
+    std::set<PosBytes> unique;
+    int seats = 0;
+    for (size_t i = 0; i < c.bls.size(); ++i) {
+        if (!PosBitfieldTest(bits, i)) continue;
+        if (c.bls[i].size() != BLS_PK_SIZE || !unique.insert(c.bls[i]).second) return false;
+        keys.push_back(c.bls[i]);
+        seats += c.seats[i];
+    }
+    return seats >= threshold && (claimed < 0 || seats == claimed) &&
+        PosBitfieldPopcount(bits) == int(keys.size()) && BlsFastAggregateVerifyIn(domain, keys, digest, sig);
+}
+
+bool MutatesStake(const CTxOut& out)
+{
+    return StakeFromTxOut(out) || DelegationFromTxOut(out) || PayoutFromTxOut(out);
+}
+} // namespace
+
+bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* parent,
+                               const PosRoundCert& cert, const PosRoundCommitteeRecord& c,
+                               const uint256& genesis, bool valve)
+{
+    const auto* s = PosScopeParent(parent);
+    const uint32_t h = parent->nHeight + 1;
+    const uint256 block = header.GetHash();
+    const auto parts = ParsePosBlockChallenge(header.proof.challenge);
+    if (!s || !parts || !parts->is_bls || h != header.block_height || c.height != int(h) ||
+        c.parent != parent->GetBlockHash() || header.hashPrevBlock != c.parent ||
+        c.identities.size() != c.seats.size() || c.seats.empty() || c.quorum <= 0) return false;
+    const auto& witness = header.proof.pos_witness;
+    if (witness.size() != (cert.form == PosRoundCertForm::QUORUM && cert.round ? 114U : 0U)) return false;
+    if (cert.form == PosRoundCertForm::ESCAPE) {
+        return valve && parts->leader.Verify(block, cert.leader_sig) &&
+            Aggregate(c, cert.bitfield, cert.agg_sig, BlsDomain::VALVE, PosValveDigest(genesis, block), cert.seats, 1);
+    }
+    const auto& scope = s->GetBlockHash();
+    auto ordinary = [&](const PosRoundCert& q, const uint256& p, const uint256& b) {
+        return Aggregate(c, q.bitfield, q.agg_sig, BlsDomain::PRECOMMIT,
+                         PosPrecommitDigest(genesis, h, p, q.round, b), q.seats, c.quorum);
+    };
+    if (cert.form == PosRoundCertForm::QUORUM) {
+        CPubKey leader = parts->leader;
+        if (cert.round) {
+            leader = CPubKey(witness.begin(), witness.begin()+33);
+            if (!leader.IsFullyValid() || !c.IsEligibleLeader(leader)) return false;
+            uint64_t total = 0;
+            for (const auto& entry : c.leader_weights) if (PosIsEligibleStake(entry.second)) total += entry.second;
+            uint256 beta;
+            const auto alpha = PosRoundVrfAlpha(ComputePosSeed(s->m_anchor_hash, h), cert.round);
+            if (!total || !VrfVerify(leader, alpha, {witness.data()+33, 81}, beta) ||
+                !PosRoundProposerEligible(PosRoundProposerScore(beta, c.GetLeaderWeight(leader), total))) return false;
+        }
+        return leader.Verify(PosQuorumCertHdrDigest(genesis, h, c.parent, cert.round, block, cert.bitfield, cert.agg_sig),
+                             cert.leader_sig) && ordinary(cert, c.parent, block);
+    }
+    PosColdConflict proof;
+    if (!PosCheckColdStructure(cert, &proof) || proof.Root(genesis, h, scope) != cert.root) return false;
+    PosCommitteeSeats seats{c.identities, c.seats, std::accumulate(c.seats.begin(), c.seats.end(), 0)};
+    const PosSeatOwners owners(seats);
+    auto revote = [&](const PosRoundCert& q, const uint256& b) {
+        const auto i = PosRevoteLeaderIndex(genesis, h, s->m_anchor_hash, q.gen, q.round, owners);
+        const auto digest = PosRevoteCertHdrDigest(genesis, h, scope, q.gen, q.round, b, q.root, q.bitfield, q.agg_sig);
+        return c.identities[i].Verify(digest, q.leader_sig) &&
+            Aggregate(c, q.bitfield, q.agg_sig, BlsDomain::REVOTE_PRECOMMIT,
+                      PosRevotePrecommitDigest(genesis, h, scope, q.gen, q.round, b, q.root), q.seats, c.quorum);
+    };
+    if (!revote(cert, block)) return false;
+    for (const auto& citation : proof.citations) {
+        if (!IsEscapeBlock(parent) && citation.parent != c.parent) return false;
+        if (citation.cert.gen ? !revote(citation.cert, citation.block)
+                              : !ordinary(citation.cert, citation.parent, citation.block)) return false;
+    }
+    return true;
+}
+
+bool PosReadArchives(const CBlock& block, PosRoundCertForm form, PosArchives& result)
+{
+    result = {};
+    if (block.vtx.empty()) return false;
+    try {
+        for (const auto& output : block.vtx[0]->vout) {
+            const auto& script = output.scriptPubKey;
+            if (script.empty() || script[0] != OP_RETURN) continue;
+            auto pc = script.begin()+1;
+            opcodetype op;
+            PosBytes data;
+            const bool parsed = script.GetOp(pc, op, data);
+            // Also recognize a reserved tag after a truncated push length.
+            if (!parsed) {
+                if (script.size() < 2 || script[1] > OP_PUSHDATA4) continue;
+                size_t offset = 2;
+                if (script[1] >= OP_PUSHDATA1) offset += size_t{1} << (script[1] - OP_PUSHDATA1);
+                if (script.size() < offset) continue;
+                data.assign(script.begin()+offset, script.end());
+            }
+            auto tagged = [&](const char* tag, size_t len) {
+                return data.size() >= len && !memcmp(data.data(), tag, len);
+            };
+            const bool escape = tagged("SEQESC", 6), final = tagged("SEQFIN", 6), evidence = tagged("SEQEV", 5);
+            if (!escape && !final && !evidence) continue;
+            if (!parsed || pc != script.end() || !output.nValue.IsExplicit() || output.nValue.GetAmount() != 0 ||
+                script.size() > (escape ? 8U : final ? 280U : 16384U) ||
+                script != (CScript() << OP_RETURN << data)) return false;
+            if (escape) {
+                if (result.escape || data.size() != 6) return false;
+                result.escape = true;
+            } else if (final) {
+                if (result.proof) return false;
+                result.proof = PosDecode<PosArchiveFinal>({data.data()+6, data.size()-6}).proof;
+            } else {
+                if (!result.records.empty()) return false;
+                result.records = PosDecode<PosArchiveEvidence>({data.data()+5, data.size()-5}).rows;
+            }
+        }
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+    return result.escape == (form == PosRoundCertForm::ESCAPE);
+}
+
+bool ValidateSeqEvRecord(const PosEvidenceRecord& rec, int height, const CBlockIndex* parent,
+                         const PosRoundCommitteeRecord& c, const uint256& genesis)
+{
+    if (!parent || (rec.type != 1 && rec.type != 2) || !PosFinalityActiveAt(rec.height) ||
+        rec.height > uint32_t(height) || height - int(rec.height) > 100 || c.height != int(rec.height) ||
+        parent->nHeight + 1 != height || !(Hash(rec.first) < Hash(rec.second))) return false;
+    const auto* p = parent->GetAncestor(rec.height-1);
+    if (!p || c.parent != p->GetBlockHash()) return false;
+    for (auto* a = parent; a != p; a = a->pprev) {
+        const auto& pairs = a->pos_archived_pairs;
+        if (std::find(pairs.begin(), pairs.end(), rec.Identity()) != pairs.end()) return false;
+    }
+    const bool pc = rec.type == 1;
+    auto verify = [&](const auto& vote, BlsDomain domain, const uint256& digest) {
+        return vote.height == rec.height && vote.member < c.bls.size() && vote.member < c.identities.size() &&
+               c.identities[vote.member] == rec.staker && BlsVerifyIn(domain, c.bls[vote.member], digest, vote.sig);
+    };
+    try {
+        if (rec.first.size() == 170) {
+            auto check = [&](PosVote v) {
+                v.kind = pc ? PosVoteKind::PRECOMMIT : PosVoteKind::PREVOTE;
+                return v.parent == c.parent && verify(v, v.Domain(), v.Digest(genesis));
+            };
+            auto a = PosDecode<PosVote>(rec.first);
+            auto b = PosDecode<PosVote>(rec.second);
+            return a.round == b.round && a.block != b.block && check(a) && check(b);
+        }
+        auto check = [&](const PosRevoteVote& v) {
+            auto digest = pc ? PosRevotePrecommitDigest : PosRevotePrevoteDigest;
+            return v.scope == PosScopeParent(p)->GetBlockHash() &&
+                verify(v, pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
+                       digest(genesis, v.height, v.scope, v.gen, v.round, v.block, v.root));
+        };
+        auto a = PosDecode<PosRevoteVote>(rec.first);
+        auto b = PosDecode<PosRevoteVote>(rec.second);
+        return a.round == b.round && a.gen == b.gen && (a.block != b.block || a.root != b.root) && check(a) && check(b);
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+}
+
+bool PosVerifyFinalProof(const PosFinalProof& proof, const CBlockIndex* target,
+                         const PosRoundCommitteeRecord& c, const uint256& genesis)
+{
+    return target && target->pprev && PosFinalityActiveAt(target->nHeight) && !IsEscapeBlock(target) &&
+        int(proof.height) == target->nHeight && proof.epoch == target->finality_epoch &&
+        proof.block == target->GetBlockHash() && proof.parent == target->pprev->GetBlockHash() &&
+        c.height == target->nHeight && c.parent == proof.parent && proof.signers.count == c.seats.size() &&
+        Aggregate(c, proof.signers.bits, proof.sig, BlsDomain::FINAL,
+                  PosFinalSigDigest(genesis, proof.height, proof.epoch, proof.block), -1, c.quorum);
+}
+
+bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlockIndex* parent,
+                         const uint256& genesis, PosArchives& result, BlockValidationState& state)
+{
+    const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+    const int h = parent->nHeight + 1;
+    if (!cert || !PosReadArchives(block, cert->form, result)) {
+        return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-archives");
+    }
+    if (result.escape) {
+        for (const auto& tx : block.vtx) {
+            for (const auto& out : tx->vout) if (MutatesStake(out)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-escape-stake");
+        }
+        for (const auto& tx : undo.vtxundo) {
+            for (const auto& coin : tx.vprevout) if (MutatesStake(coin.out)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-escape-spend");
+        }
+    }
+    if (result.proof) {
+        auto& f = *result.proof;
+        if (f.height >= uint32_t(h) || !PosFinalityActiveAt(f.height)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqfin-height");
+        auto* target = parent->GetAncestor(f.height);
+        for (auto* a = parent; a != target; a = a->pprev) {
+            if (a->pos_archived_height == f.height) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "duplicate-seqfin");
+        }
+        f.parent = target->pprev->GetBlockHash();
+        f.chain.ancestor = f.block;
+        const auto c = PosRoundCommitteeOf(f.parent);
+        if (!c) return state.Error("missing final proof committee, reindex required");
+        if (!PosVerifyFinalProof(f, target, *c, genesis)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqfin");
+    }
+    for (const auto& e : result.records) {
+        if (e.height > uint32_t(h) || !PosFinalityActiveAt(e.height) || h - int(e.height) > 100)
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqev-height");
+        const auto c = PosRoundCommitteeOf(parent->GetAncestor(e.height-1)->GetBlockHash());
+        if (!c) return state.Error("missing evidence committee, reindex required");
+        if (!ValidateSeqEvRecord(e, h, parent, *c, genesis)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqev");
+    }
+    return true;
+}

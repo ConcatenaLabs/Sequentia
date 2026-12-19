@@ -425,6 +425,9 @@ bool CBlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, 
                 // so this heals existing datadirs with no reindex.
                 pindexNew->m_pos_countersigs = diskindex.m_pos_countersigs;
                 pindexNew->m_pos_vrf_score = diskindex.m_pos_vrf_score;
+                pindexNew->finality_epoch = diskindex.finality_epoch;
+                pindexNew->pos_archived_height = diskindex.pos_archived_height;
+                pindexNew->pos_archived_pairs = std::move(diskindex.pos_archived_pairs);
                 pindexNew->nStatus        = diskindex.nStatus;
                 pindexNew->nTx            = diskindex.nTx;
 

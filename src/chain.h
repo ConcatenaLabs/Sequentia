@@ -10,6 +10,7 @@
 #include <consensus/params.h>
 #include <flatfile.h>
 #include <primitives/block.h>
+#include <pubkey.h>
 #include <sync.h>
 #include <tinyformat.h>
 #include <uint256.h>
@@ -173,6 +174,8 @@ enum BlockStatus : uint32_t {
     //! index's proof is the one it is served by (node::PosServedCertificate).
     //! Pure bookkeeping, outside every validity and failure mask.
     BLOCK_POS_ADOPTED        =  4096,
+    BLOCK_POS_ESCAPE         =  8192, //!< Validated coinbase commitment
+    BLOCK_POS_ARCHIVES       = 16384, //!< Index entry carries finality metadata
 };
 
 /** The block chain is a tree shaped structure starting with the
@@ -335,6 +338,9 @@ public:
     //! only when its own ancestry is revived (never because another branch
     //! was), and costs memory bounded by the index, not by a revival history.
     uint64_t m_pos_revived{0};
+    uint32_t finality_epoch{0};
+    uint32_t pos_archived_height{0};
+    std::vector<std::pair<CPubKey, uint32_t>> pos_archived_pairs;
 
     //! SEQUENTIA PoS certification and fork-choice keys (whitepaper §3.8).
     //! m_pos_countersigs is the number of committee members on the fullest
@@ -640,6 +646,11 @@ public:
                 READWRITE(obj.m_signblock_witness.value().stack);
             } else {
                 READWRITE(obj.proof.value());
+                if (obj.nStatus & BLOCK_POS_ARCHIVES) {
+                    SER_WRITE(obj, obj.proof->WriteWitness(s));
+                    SER_READ(obj, obj.proof->ReadWitness(s));
+                    READWRITE(obj.finality_epoch, obj.pos_archived_height, obj.pos_archived_pairs);
+                }
             }
         } else {
             READWRITE(obj.nBits);

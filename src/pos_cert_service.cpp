@@ -2258,6 +2258,7 @@ void PosCertificateService::NoteLocalCertificate(const CBlockHeader& header,
                                                  int signer_count,
                                                  int active_tip_height)
 {
+    if (PosFinalityActiveAt(header.block_height)) return;
     if (!g_con_pos || !g_pos_bls || g_pos_committee_size <= 1) return;
     if (header.proof.solution.empty()) return;
     const CChainParams* chainparams = nullptr;
@@ -4325,6 +4326,7 @@ PosCertificateService::EnqueueStatus PosCertificateService::EnqueuePairingJob(
 
 PosCertOutcome PosCertificateService::SubmitCertificate(const CBlockHeader& header, NodeId peer_id)
 {
+    if (PosFinalityActiveAt(header.block_height)) return PosCertOutcome::Ignore;
     // Non-PoS / non-BLS nodes ignore POSCERT completely without caching ObjectiveInvalid or punishing peers.
     if (!g_con_pos || !g_pos_bls || g_pos_committee_size <= 1) {
         return PosCertOutcome::Ignore;
@@ -6387,6 +6389,7 @@ void PosCertificateService::RequestBodyFromPeers(const uint256& block_hash,
 
 void PosCertificateService::RelayCertToPeers(const CBlockHeader& header, const std::vector<NodeId>& exclude_peers)
 {
+    if (PosFinalityActiveAt(header.block_height)) return;
     CConnman* connman = nullptr;
     std::function<void(const CBlockHeader&, const std::set<NodeId>&)> relay_hook;
     {

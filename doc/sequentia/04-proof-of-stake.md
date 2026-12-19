@@ -926,6 +926,16 @@ and a public BLS committee. The finality, revote prevote and revote precommit
 domains are separate. Each revote leader draw uses the anchor of the nearest
 non-escape ancestor and samples a seat in committee order.
 
+Activated headers carry a length-prefixed witness after the solution. The
+length is 114 for later ordinary rounds and zero otherwise. The header hash
+excludes both fields. The leader signs the exact bitfield and aggregate.
+Revote certificates carry cold citations in a sixth push tagged `SEQCP`.
+
+A zero-value coinbase output tagged `SEQESC` fixes escape status. Escapes
+preserve stake and increment the epoch. Optional `SEQFIN` and `SEQEV`
+outputs archive an ancestor proof and up to 32 pairs of conflicting votes.
+Verification uses the block's own ancestry and retained parent committees.
+
 ## 4b. Minimum block spacing
 
 The chain's cadence is a **consensus rule**, not a convention of the producer

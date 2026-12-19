@@ -523,6 +523,22 @@ public:
         }
         return CPubKey();
     }
+    bool UniqueBlsOwners() const
+    {
+        LOCK(m_mutex);
+        std::map<std::vector<unsigned char>, CPubKey> seen;
+        auto unique = [&](const auto& key, const auto& pk) {
+            return key.empty() || seen.emplace(key, pk).first->second == pk;
+        };
+        for (const auto& [pk, key] : m_bls) if (!unique(key, pk)) return false;
+        for (const auto& [pk, history] : m_bls_utxo) {
+            for (const auto& item : history) {
+                const auto& entry = item.second;
+                if (entry.second && !unique(entry.first, pk)) return false;
+            }
+        }
+        return true;
+    }
     //! Replace the UTXO-derived layers wholesale (startup rebuild): weights and
     //! the UTXO BLS registrations, both pure functions of the UTXO set.
     void SetUtxoStake(std::map<CPubKey, uint64_t>&& utxo,
@@ -1528,6 +1544,7 @@ struct PosRoundCommitteeRecord {
     int quorum{0};
     std::vector<std::vector<unsigned char>> bls;
     std::vector<int> seats;
+    std::vector<CPubKey> identities;
     std::map<CPubKey, uint64_t> leader_weights;
     bool has_leader_weights{false};
     uint256 election_config_fingerprint;

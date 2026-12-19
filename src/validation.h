@@ -1334,7 +1334,7 @@ private:
         BlockValidationState& state,
         const CChainParams& chainparams,
         CBlockIndex** ppindex,
-        bool* duplicate = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+        bool* duplicate = nullptr, bool have_body = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     friend CChainState;
 
 public:

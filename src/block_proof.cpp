@@ -8,6 +8,7 @@
 #include <bls.h>
 #include <chain.h>
 #include <pos.h>
+#include <pos_finality_types.h>
 #include <primitives/block.h>
 #include <script/interpreter.h>
 #include <script/generic.hpp>
@@ -132,6 +133,17 @@ bool CheckProof(const CBlockHeader& block, const Consensus::Params& params)
 {
     if (g_signed_blocks) {
         const DynaFedParams& dynafed_params = block.m_dynafed_params;
+        if (g_con_pos && PosFinalityActiveAt(block.block_height)) {
+            if (!dynafed_params.IsNull() || !g_con_blockheightinheader || !g_pos_public_committee ||
+                !g_pos_bls || block.proof.solution.size() > params.max_block_signature_size) return false;
+            auto parts = ParsePosBlockChallenge(block.proof.challenge);
+            auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+            if (!parts || !parts->is_bls || !cert) return false;
+            const bool later = cert->form == PosRoundCertForm::QUORUM && cert->round;
+            if (block.proof.pos_witness.size() != (later ? 114 : 0)) return false;
+            if (cert->form == PosRoundCertForm::ESCAPE) return parts->leader.Verify(block.GetHash(), cert->leader_sig);
+            return cert->form == PosRoundCertForm::QUORUM || PosCheckColdStructure(*cert);
+        }
         if (g_con_pos && dynafed_params.IsNull()) {
             // SEQUENTIA PoS: verify the block signature against the per-block
             // leader challenge carried in the header (validated as the correct

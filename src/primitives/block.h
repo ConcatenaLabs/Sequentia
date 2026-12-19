@@ -6,6 +6,7 @@
 #ifndef BITCOIN_PRIMITIVES_BLOCK_H
 #define BITCOIN_PRIMITIVES_BLOCK_H
 
+#include <consensus/consensus.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <serialize.h>
@@ -28,6 +29,23 @@ class CProof
 public:
     CScript challenge{};
     CScript solution{};
+    std::vector<unsigned char> pos_witness;
+
+    template<typename Stream>
+    void WriteWitness(Stream& s) const
+    {
+        if (!pos_witness.empty() && pos_witness.size() != 114) throw std::ios_base::failure("invalid round witness");
+        s << pos_witness;
+    }
+
+    template<typename Stream>
+    void ReadWitness(Stream& s)
+    {
+        const auto n = ReadCompactSize(s);
+        if (n != 0 && n != 114) throw std::ios_base::failure("invalid round witness");
+        pos_witness.resize(n);
+        s.read(MakeWritableByteSpan(pos_witness));
+    }
 
     CProof() {}
     CProof(CScript challengeIn, CScript solutionIn) : challenge(challengeIn), solution(solutionIn) {}
@@ -60,6 +78,7 @@ public:
     {
         challenge.clear();
         solution.clear();
+        pos_witness.clear();
     }
 
     bool IsNull() const
@@ -300,6 +319,10 @@ public:
             }
             if (g_signed_blocks) {
                 s << proof;
+                if (g_con_pos && PosFinalityActiveAt(block_height) && !(s.GetType() & SER_GETHASH) &&
+                    !(s.GetVersion() & SERIALIZE_TRANSACTION_NO_WITNESS)) {
+                    proof.WriteWitness(s);
+                }
             } else {
                 s << nBits;
                 s << nNonce;
@@ -346,6 +369,11 @@ public:
             }
             if (g_signed_blocks) {
                 s >> proof;
+                proof.pos_witness.clear();
+                if (g_con_pos && PosFinalityActiveAt(block_height) && !(s.GetType() & SER_GETHASH) &&
+                    !(s.GetVersion() & SERIALIZE_TRANSACTION_NO_WITNESS)) {
+                    proof.ReadWitness(s);
+                }
             } else {
                 s >> nBits;
                 s >> nNonce;
