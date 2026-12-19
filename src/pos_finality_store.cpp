@@ -2,6 +2,7 @@
 #include <pos_finality_store.h>
 #include <chain.h>
 #include <hash.h>
+#include <util/time.h>
 #include <crypto/common.h>
 
 namespace {
@@ -80,7 +81,10 @@ std::optional<PosRoundCommitteeRecord> PosFinalityStores::Committee(const uint25
 
 bool PosFinalProofStore::Put(const PosFinalProof& proof)
 {
-    return db.Write(Key('F', proof.block), PosEncode(proof), true);
+    CDBBatch batch(db);
+    if (!db.Exists(Key('t',proof.block))) batch.Write(Key('t',proof.block),GetTimeSeconds());
+    batch.Write(Key('F',proof.block),PosEncode(proof));
+    return db.WriteBatch(batch,true);
 }
 std::optional<PosFinalProof> PosFinalProofStore::Get(const uint256& hash) const
 {

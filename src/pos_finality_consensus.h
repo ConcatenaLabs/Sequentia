@@ -5,6 +5,8 @@
 #include <pos_finality_types.h>
 #include <deque>
 
+extern int g_pos_exclusion_heights;
+
 /** Count the CompactSize prefix and the empty transaction vector of each header. */
 class PosHeaderBudget {
     size_t count{0}, bytes{0};

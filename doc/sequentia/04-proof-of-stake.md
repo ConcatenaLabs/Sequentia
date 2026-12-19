@@ -1857,3 +1857,35 @@ moving `possigned.dat` aside to start past a refusal.
 Operating a producer and the surrounding tooling are covered in
 [`05-operating-sequentia.md`](05-operating-sequentia.md); the security model and
 internal review findings in [`07-security-and-audit.md`](07-security-and-audit.md).
+
+## Activated finality and operator status
+
+At the explicit finality height, the live committee discounts evidence from
+the shared non-escape ancestor and local observations. A certificate that
+falls short after carry-over cannot open a conflict. A certificate that loses
+quorum to live evidence can. A later certificate never lowers the conflict
+generation. Ordinary signing ends at the first conflict in that scope.
+
+The finality wait and the revote settle interval are each 15 seconds.
+A leader collects matching precommits for 15 seconds after quorum unless
+every eligible seat has voted. A precommitter observing quorum holds higher
+rounds for up to 29 seconds or until a valid certificate arrives. Public
+networks fix `-posfinalitywait=15`, `-posrevotewait=15` and
+`-posexclusionheights=100`. A private network uses the same exclusion
+window on every node for both archival validation and live carry-over.
+
+Above the boundary, `getposfinality` describes the active tip.
+`getblock` and `getblockheader` describe the requested block.
+`poscertified` stays false. Use `posstatus` for display. Value release
+requires `posfinal`, sufficient `anchordepth`, standing `anchorstatus`,
+`chain_operational` and no `unresolvedconflict`. Depth includes every
+activated ancestor through the proving block at `proofheight`. A Bitcoin
+reorganization can remove inherited finality. A block flagged by
+`recent_epoch_change` remains in its epoch's initial six Bitcoin heights
+as the tip advances.
+
+Inspect `conflictproofs` and reconcile the affected branches before calling
+`ackposfinalityconflict` with the exact `current_conflict_id`. This records
+consent for every client using the node. A different conflict set requires
+separate consent. The acknowledgement leaves `finalityconflict` visible
+and never waives anchor, depth, resync or operational checks.

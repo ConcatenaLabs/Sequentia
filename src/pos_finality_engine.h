@@ -12,7 +12,6 @@ using PosCoordinate = std::pair<uint32_t, uint32_t>;
 using PosHistory = PosFinalityJournal::History;
 using PosCommitteeLookup = std::function<std::optional<PosRoundCommitteeRecord>(const uint256&)>;
 
-extern int g_pos_exclusion_heights;
 PosExcluded PosCarryExcl(const CBlockIndex& parent, const PosRoundCommitteeRecord& committee,
                          const PosCommitteeLookup& lookup = PosRoundCommitteeOf);
 bool PosEscapeReleases(const CBlockIndex& held, const CBlockIndex& target, const CChain* active);

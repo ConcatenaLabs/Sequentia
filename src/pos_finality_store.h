@@ -117,6 +117,10 @@ public:
 
 struct PosFinalityStores {
     CDBWrapper db;
+    bool startup_synced{false};
+    int64_t startup_btc{-1};
+    std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
+    std::map<uint256,std::chrono::steady_clock::time_point> observed;
     bool PutCommittee(const PosRoundCommitteeRecord& record);
     std::optional<PosRoundCommitteeRecord> Committee(const uint256& parent) const;
     PosFinalProofStore final;

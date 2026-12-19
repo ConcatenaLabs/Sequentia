@@ -644,7 +644,7 @@ void PosFinalityEngine::Resynced(int64_t now)
     holds.clear();
     stall.reset();
     Each<HoldKey,uint8_t>(stores.db,uint8_t{'v'},[&](const auto& k,auto){holds[k] = now;});
-    synced = true;
+    stores.startup_synced = synced = true;
 }
 
 bool PosFinalityEngine::MayVote(const PosLiveScope& s, const CPubKey& id, uint32_t gen, uint32_t round, int64_t now)

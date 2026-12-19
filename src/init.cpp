@@ -13,7 +13,7 @@
 #include <banman.h>
 #include <anchor.h>
 #include <pos.h>
-#include <pos_finality_consensus.h>
+#include <pos_finality_engine.h>
 #include <supervision.h>
 #include <pos_cert_service.h>
 #include <pos_producer.h>
@@ -740,6 +740,9 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-posdebugroundskewms", "SEQUENTIA TEST ONLY: add this many milliseconds of clock skew to the autonomous producer's gossip round scheduler, to measure how much inter-node synchrony loss the round anchor tolerates before rounds desync. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posanchorrecoverywait=<n>", "SEQUENTIA: seconds the autonomous producer refuses to treat a height as vacant while a quorum-certified block at that height awaits anchor-reorg recovery (committee-equivocation prevention: it neither proposes nor countersigns a rival there). The hold ends early when the block is restored or its anchor is confirmed off the parent chain's best chain; 0 disables the guard. (default: 30)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posescapestallmtpgap=<n>", strprintf("SEQUENTIA: seconds of parent-chain (Bitcoin) median-time-past that must separate a sub-quorum (escaping-stall) block's anchor from its parent's anchor, in addition to the consensus anchor-height gap. Real-time stall evidence: during a parent-chain block-storm heights advance in seconds, so the height gap alone can be met with the chain fully alive (the 2026-07-17 finality partition). 0 disables. Skipped with -validateanchor=0. (default: %d)", (int)DEFAULT_POS_ESCAPE_STALL_MTP_GAP), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posfinalitywait=<n>", "Seconds of continuous finality eligibility before signing (default 15)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posrevotewait=<n>", "Seconds to settle a conflict before revoting (default 15)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posexclusionheights=<n>", "Height window for archived evidence and carry-over (default 100)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posfinalitydelayms=<n>", strprintf("SEQUENTIA: finality observation window in milliseconds. A quorum-certified block becomes immediately final only after it has been on the active chain this long without a competing quorum-certified block at the same height; if one appears (provable equivocation by committee members), every node converges on the same block via the deterministic fork-choice comparator. Local fork-choice timing, not a consensus rule. 0 = final on connection. (default: %d)", DEFAULT_POS_FINALITY_DELAY_MS), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posfinalityholdms=<n>", strprintf("SEQUENTIA: longest this node keeps a height undecided after verifying a competing quorum certificate for it whose block it has not yet received and judged. Local fork-choice timing, not a consensus rule. (default: %d)", DEFAULT_POS_FINALITY_HOLD_MS), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posreconcile", "SEQUENTIA: enable the finality reconciliation monitor. When this node's finalized branch has received no quorum-certified block for -posreconcilepatience seconds while a rival branch carries quorum certificates strictly above the local finalized height with anchors settled on the parent best chain, release the local finalized point and adopt the network's branch (heals a finality partition; the local blocks are not invalidated, they become inactive history). Requires -validateanchor. (default: true)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
@@ -1819,6 +1822,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     g_pos_escape_stall_mtp_gap = std::clamp<int64_t>(
         gArgs.GetIntArg("-posescapestallmtpgap", DEFAULT_POS_ESCAPE_STALL_MTP_GAP), 0, 7200);
     g_pos_reconcile = gArgs.GetBoolArg("-posreconcile", true);
+    g_pos_finality_wait = gArgs.GetIntArg("-posfinalitywait",15);
+    g_pos_revote_wait = gArgs.GetIntArg("-posrevotewait",15);
+    g_pos_exclusion_heights = gArgs.GetIntArg("-posexclusionheights",100);
     g_pos_finality_hold_ms = std::clamp<int64_t>(
         gArgs.GetIntArg("-posfinalityholdms", DEFAULT_POS_FINALITY_HOLD_MS), 0, 600000);
     g_pos_finality_delay_ms = std::clamp<int64_t>(

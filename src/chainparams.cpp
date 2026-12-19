@@ -3172,6 +3172,14 @@ bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, st
 
 std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, const std::string& chain)
 {
+    const bool locked = !PosRoundTestSignerAllowed(chain);
+    for (const auto& [option, expected] : std::map<std::string,int>{
+        {"-posfinalitywait",15},{"-posrevotewait",15},{"-posexclusionheights",100}}) {
+        if (!args.IsArgSet(option)) continue;
+        int32_t value;
+        if (!ParseInt32(args.GetArg(option,""),&value) || value < 0 || (locked && value != expected))
+            throw std::runtime_error(strprintf("Invalid %s on %s (default %d)",option,chain,expected));
+    }
     if (args.IsArgSet("-con_pos_finality_height") &&
         (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::TESTNET)) {
         throw std::runtime_error("-con_pos_finality_height is only available on custom chains");

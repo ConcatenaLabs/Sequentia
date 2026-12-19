@@ -5303,6 +5303,7 @@ PosFinalityStores& ChainstateManager::FinalityStores()
         auto genesis = Params().GetConsensus().hashGenesisBlock;
         m_pos_stores = std::make_shared<PosFinalityStores>(
             gArgs.GetDataDirNet() / fs::PathFromString("posfinality-" + genesis.GetHex()), genesis);
+        if (const auto tip = MainchainValidatedTip()) m_pos_stores->startup_btc = tip->first;
         PosUseCommitteeHistory(m_pos_stores);
     }
     return *m_pos_stores;

@@ -12,6 +12,8 @@
 #include <chainparams.h>
 #include <key_io.h>
 #include <pos.h>
+#include <pos_finality_forkchoice.h>
+#include <timedata.h>
 #include <pos_producer.h>
 #include <vrf.h>
 #include <util/settings.h>
@@ -222,7 +224,7 @@ UniValue blockheaderToJSON(const CBlockIndex* tip, const CBlockIndex* blockindex
         LOCK(cs_main);
         blockindex = blockindex_->untrim_to(&tmpBlockIndexFull);
         if (g_con_pos) {
-            pos_certified = blockindex_->PosCarriesQuorum();
+            pos_certified = !PosFinalityActiveAt(blockindex_->nHeight) && blockindex_->PosCarriesQuorum();
             pos_certified_known = blockindex_->m_pos_cert_known;
             if (!g_pos_public_committee) {
                 pos_quorum = PosSlotQuorum(StakeRegistry::GetInstance()); // fixed by configuration
@@ -1002,6 +1004,111 @@ static RPCHelpMan getblockhash()
     };
 }
 
+void PosFinalityFields(UniValue& out, const CBlockIndex& b, const CChain& active, PosForkView& view,
+                       bool certified, bool stalled, bool synced, bool trusted)
+{
+    const auto result = view.Finality(b,active);
+    const bool final = result.proof != nullptr;
+    const auto status = result.path.status;
+    const bool conflict = !view.conflict_id.empty();
+    const bool unresolved = view.Unresolved(b);
+    const bool operational = !stalled && status == AnchorStanding::Standing && synced && trusted;
+    const CBlockIndex* escape = nullptr;
+    if (b.finality_epoch) {
+        escape = &b;
+        while (escape && !IsEscapeBlock(escape)) escape = escape->pprev;
+    }
+    const bool recent = b.finality_epoch && (!escape || view.judge(b).status == AnchorStanding::Unknown ||
+        view.judge(*escape).status == AnchorStanding::Unknown || int64_t{b.m_anchor_height}-escape->m_anchor_height < 6);
+    out.pushKV("posfinal",final);
+    out.pushKV("anchordepth",result.path.depth);
+    out.pushKV("proofheight",final ? result.proof->nHeight : -1);
+    out.pushKV("anchorstatus",status == AnchorStanding::Standing ? "standing" :
+        status == AnchorStanding::Stale ? "replaced" : "undecided");
+    out.pushKV("finalityepoch",int64_t{b.finality_epoch});
+    out.pushKV("blocks_since_epoch_change",escape ? b.nHeight-escape->nHeight : -1);
+    out.pushKV("recent_epoch_change",recent);
+    out.pushKV("finalityconflict",conflict);
+    out.pushKV("current_conflict_id",view.conflict_id);
+    out.pushKV("finalityconflict_acked",view.Acknowledged());
+    out.pushKV("finalityconflict_acked_id",view.acknowledged);
+    out.pushKV("unresolvedconflict",unresolved);
+    out.pushKV("posstatus",unresolved ? "conflict" : final ? "final" : certified ? "certified" : "unverified");
+    UniValue proofs(UniValue::VARR);
+    for (auto p : view.standing) {
+        if (!view.conflicting.count(p)) continue;
+        UniValue desc(UniValue::VOBJ);
+        desc.pushKV("height",p->nHeight);
+        desc.pushKV("hash",p->GetBlockHash().GetHex());
+        desc.pushKV("epoch",int64_t{p->finality_epoch});
+        desc.pushKV("disqualified_by_sec6_3",bool(view.disqualified.count(p)));
+        proofs.push_back(desc);
+    }
+    out.pushKV("conflictproofs",proofs);
+    out.pushKV("escapestall",stalled);
+    out.pushKV("peers_synced",synced);
+    out.pushKV("chain_operational",operational);
+    out.pushKV("healthy_chain",operational && !conflict);
+}
+
+static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, const CBlockIndex* block)
+{
+    if (!g_con_pos || (block && !PosFinalityActiveAt(block->nHeight))) return result;
+    auto& node = EnsureAnyNodeContext(request.context);
+    const auto outbound = node.connman ? node.connman->GetNodeCount(ConnectionDirection::Out) : 0;
+    const auto configured = gArgs.GetArgs("-connect").size()+gArgs.GetArgs("-addnode").size();
+    const auto required = PosRoundTestSignerAllowed(Params().NetworkIDString()) ? std::max<size_t>(1,configured) : 4;
+    const bool trusted = PosClockAgreesWithPeers(GetPeerClockOffset());
+    auto& manager = EnsureAnyChainman(request.context);
+    LOCK(cs_main);
+    auto& active = manager.ActiveChain();
+    const bool summary = !block;
+    if (!block) block = active.Tip();
+    if (!block || !PosFinalityActiveAt(block->nHeight)) return result;
+    auto& stores = manager.FinalityStores();
+    auto view = PosCurrentFork(manager,{},block);
+    const bool synced = stores.startup_synced && outbound >= required && !manager.ActiveChainstate().IsInitialBlockDownload();
+    const auto btc = MainchainValidatedTip();
+    const bool stalled = PosEscapeStall(stores,active,view,btc ? btc->first : -1,GetTimeSeconds(),std::chrono::steady_clock::now());
+    bool certified = false;
+    if (block->pprev && !IsEscapeBlock(block) && PosRoundCommitteeOf(block->pprev->GetBlockHash())) {
+        PosFinalityEngine engine(stores,Params().GetConsensus().hashGenesisBlock,
+            [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return manager.m_blockman.LookupBlockIndex(hash); },active);
+        certified = engine.Decision(engine.Scope(*block->pprev)).Certified(block->GetBlockHash());
+    }
+    if (summary) {
+        const CBlockIndex* last = nullptr;
+        for (auto p : view.standing) if (active.Contains(p) && (!last || last->nHeight < p->nHeight)) last = p;
+        result.pushKV("poscertified",false);
+        result.pushKV("finalized_height",last ? last->nHeight : -1);
+        if (last) result.pushKV("finalized_hash",last->GetBlockHash().GetHex());
+    }
+    PosFinalityFields(result,*block,active,view,certified,stalled,synced,trusted);
+    return result;
+}
+
+static RPCHelpMan ackposfinalityconflict()
+{
+    return RPCHelpMan{"ackposfinalityconflict",
+        "Acknowledge the current standing finality conflict for every client of this node. A changed conflict requires separate acknowledgement.",
+        {{"conflict_id",RPCArg::Type::STR,RPCArg::Optional::NO,"Current nonempty conflict identifier"}},
+        RPCResult{RPCResult::Type::BOOL,"","Acknowledged"},
+        RPCExamples{HelpExampleCli("ackposfinalityconflict","<conflict_id>")},
+        [&](const RPCHelpMan&,const JSONRPCRequest& request) -> UniValue {
+            auto& manager = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            if (!g_con_pos || !PosFinalityActiveAt(manager.ActiveChain().Height()))
+                throw JSONRPCError(RPC_MISC_ERROR,"PoS finality is inactive");
+            auto view = PosCurrentFork(manager);
+            const auto id = request.params[0].get_str();
+            if (id.empty() || id != view.conflict_id)
+                throw JSONRPCError(RPC_INVALID_PARAMETER,"Expected the current nonempty finality conflict ID");
+            if (!view.Acknowledge(manager.FinalityStores(),id))
+                throw JSONRPCError(RPC_DATABASE_ERROR,"Could not persist conflict acknowledgement");
+            return true;
+        }};
+}
+
 static RPCHelpMan getblockheader()
 {
     return RPCHelpMan{"getblockheader",
@@ -1089,7 +1196,7 @@ static RPCHelpMan getblockheader()
         return strHex;
     }
 
-    return blockheaderToJSON(tip, pblockindex);
+    return WithFinality(request,blockheaderToJSON(tip,pblockindex),pblockindex);
 },
     };
 }
@@ -1279,7 +1386,7 @@ static RPCHelpMan getblock()
         tx_verbosity = TxVerbosity::SHOW_DETAILS_AND_PREVOUT;
     }
 
-    return blockToJSON(block, tip, pblockindex, tx_verbosity);
+    return WithFinality(request,blockToJSON(block,tip,pblockindex,tx_verbosity),pblockindex);
 },
     };
 }
@@ -4704,16 +4811,17 @@ static RPCHelpMan getcheckpointpayload()
 static RPCHelpMan getposfinality()
 {
     return RPCHelpMan{"getposfinality",
-        "\nThe immediate-finality point of this node and what, if anything, is holding the next one: a\n"
+        "At explicit finality activation, report the active tip's proof, anchor, conflict and operational status.\n"
+        "Below activation, report the immediate-finality point and what holds the next one. A\n"
         "quorum-certified block becomes final after -posfinalitydelayms on the active chain, and not while a\n"
         "competing quorum certificate at its height awaits its block (at most -posfinalityholdms).\n",
         {},
         RPCResult{RPCResult::Type::OBJ, "", "", {
             {RPCResult::Type::NUM, "finalized_height", "height of the immediately-finalized block, or -1"},
             {RPCResult::Type::STR_HEX, "finalized_hash", /*optional=*/true, "its hash"},
-            {RPCResult::Type::NUM, "window_ms", "the observation window (-posfinalitydelayms)"},
-            {RPCResult::Type::NUM, "hold_ms", "the competing-certificate hold (-posfinalityholdms)"},
-            {RPCResult::Type::ARR, "held_by", "competing certificates whose blocks are still awaited", {
+            {RPCResult::Type::NUM, "window_ms", /*optional=*/true, "the observation window (-posfinalitydelayms)"},
+            {RPCResult::Type::NUM, "hold_ms", /*optional=*/true, "the competing-certificate hold (-posfinalityholdms)"},
+            {RPCResult::Type::ARR, "held_by", /*optional=*/true, "competing certificates whose blocks are still awaited", {
                 {RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::NUM, "height", "height of the contested block"},
                     {RPCResult::Type::STR_HEX, "hash", "the competing block"},
@@ -4725,6 +4833,12 @@ static RPCHelpMan getposfinality()
 {
     if (!g_con_pos) throw JSONRPCError(RPC_MISC_ERROR, "Proof-of-Stake (con_pos) is not enabled on this chain");
     ChainstateManager& chainman = EnsureAnyChainman(request.context);
+    bool activated;
+    {
+        LOCK(cs_main);
+        activated = PosFinalityActiveAt(chainman.ActiveChain().Height());
+    }
+    if (activated) return WithFinality(request,UniValue(UniValue::VOBJ),nullptr);
     const PosFinalityInfo info = PosGetFinalityInfo(chainman);
     UniValue result(UniValue::VOBJ);
     result.pushKV("finalized_height", info.final_height);
@@ -4885,6 +4999,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         &getpayoutinfo,                      },
     { "blockchain",         &getcheckpointpayload,               },
     { "blockchain",         &getcheckpointinfo,                  },
+    { "blockchain",         &ackposfinalityconflict,             },
     { "blockchain",         &getposfinality,                     },
 
     /* Not shown in help */

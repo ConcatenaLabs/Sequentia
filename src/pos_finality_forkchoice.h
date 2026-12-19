@@ -36,4 +36,6 @@ struct PosForkView {
     CBlockIndex* Select(CBlockIndex* checkpoint, const std::vector<CBlockIndex*>&, const PosDecide&);
 };
 PosForkView PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches = {}, const CBlockIndex* query = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+bool PosEscapeStall(PosFinalityStores&, const CChain&, const PosForkView&, int64_t btc, int64_t wall,
+                    std::chrono::steady_clock::time_point now);
 #endif

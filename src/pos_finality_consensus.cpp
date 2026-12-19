@@ -227,7 +227,7 @@ bool ValidateSeqEvRecord(const PosEvidenceRecord& rec, int height, const CBlockI
                          const PosRoundCommitteeRecord& c, const uint256& genesis)
 {
     if (!parent || !rec.staker.IsCompressed() || (rec.type != 1 && rec.type != 2) || !PosFinalityActiveAt(rec.height) ||
-        rec.height > uint32_t(height) || height - int(rec.height) > 100 || c.height != int(rec.height) ||
+        rec.height > uint32_t(height) || height - int(rec.height) > g_pos_exclusion_heights || c.height != int(rec.height) ||
         parent->nHeight + 1 != height || !(Hash(rec.first) < Hash(rec.second))) return false;
     const auto* p = parent->GetAncestor(rec.height-1);
     if (!p || c.parent != p->GetBlockHash()) return false;
@@ -305,7 +305,7 @@ bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlo
         if (!PosVerifyFinalProof(f, target, *c, genesis)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqfin");
     }
     for (const auto& e : result.records) {
-        if (e.height > uint32_t(h) || !PosFinalityActiveAt(e.height) || h - int(e.height) > 100)
+        if (e.height > uint32_t(h) || !PosFinalityActiveAt(e.height) || h - int(e.height) > g_pos_exclusion_heights)
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqev-height");
         const auto c = current && e.height == uint32_t(h) ? std::make_optional(*current) :
             PosRoundCommitteeOf(parent->GetAncestor(e.height-1)->GetBlockHash());

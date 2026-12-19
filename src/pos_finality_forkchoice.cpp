@@ -219,3 +219,29 @@ PosForkView PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockI
     if (!stores.db.Read(ACK,view.acknowledged) && stores.db.Exists(ACK)) throw dbwrapper_error("damaged conflict acknowledgement");
     return view;
 }
+
+bool PosEscapeStall(PosFinalityStores& stores, const CChain& active, const PosForkView& view,
+                    int64_t btc, int64_t wall, std::chrono::steady_clock::time_point now)
+{
+    const auto* tip = active.Tip();
+    if (!tip || !PosFinalityActiveAt(tip->nHeight)) return false;
+    const CBlockIndex* proof = nullptr;
+    for (auto p : view.standing) if (active.Contains(p) && (!proof || p->nHeight > proof->nHeight)) proof = p;
+    if (IsEscapeBlock(tip) && !proof) return true;
+    if (stores.startup_btc < 0) stores.startup_btc = btc;
+    auto start = stores.started;
+    auto anchor = stores.startup_btc;
+    if (proof) {
+        const auto hash = proof->GetBlockHash();
+        if (!stores.observed.count(hash)) {
+            int64_t timestamp;
+            if (!stores.db.Read(std::make_pair(uint8_t{'t'},hash),timestamp)) timestamp = proof->GetBlockTime();
+            const auto age = timestamp > wall ? 600 : std::min<int64_t>(600,wall-std::max<int64_t>(0,timestamp));
+            stores.observed.clear();
+            stores.observed.emplace(hash,now-std::chrono::seconds{age});
+        }
+        start = stores.observed.at(hash);
+        anchor = proof->m_anchor_height;
+    }
+    return IsEscapeBlock(tip) || (anchor >= 0 && btc-anchor >= 6) || now-start >= std::chrono::seconds{600};
+}
