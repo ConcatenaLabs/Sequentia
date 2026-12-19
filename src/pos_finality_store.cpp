@@ -399,7 +399,14 @@ bool PosEvidenceAndConflictStore::Admit(CDBBatch& batch, const PosConflictProof&
     const PosCompetition competition{p.height, p.scope};
     int64_t high{-1};
     if (!db.Read(Key('G', competition), high) && db.Exists(Key('G', competition))) return false;
-    if (high < p.gen) batch.Write(Key('G', competition), int64_t(p.gen));
+    if (high < p.gen) {
+        // A verified conflict received before its individual variants still
+        // supplies durable candidate identities, including a lone void.
+        for (const auto& x : p.citations) {
+            batch.Write(Key('A',std::make_pair(std::make_pair(competition,p.gen),x.block)),x.cert.round);
+        }
+        batch.Write(Key('G', competition), int64_t(p.gen));
+    }
     if (!db.WriteBatch(batch, true)) return false;
     proofs.swap(stage);
     for (const auto& ref : removed) {
