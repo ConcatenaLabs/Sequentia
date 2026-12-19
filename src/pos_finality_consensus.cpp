@@ -49,6 +49,7 @@ bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* pa
                                const PosRoundCert& cert, const PosRoundCommitteeRecord& c,
                                const uint256& genesis, bool valve)
 {
+    if (!parent) return false;
     const auto* s = PosScopeParent(parent);
     const uint32_t h = parent->nHeight + 1;
     const uint256 block = header.GetHash();

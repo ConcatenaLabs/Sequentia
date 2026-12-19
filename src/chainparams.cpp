@@ -2323,8 +2323,8 @@ protected:
         // Note: These globals are needed to avoid circular dependencies.
         // Default to true for custom chains.
         g_con_blockheightinheader = args.GetBoolArg("-con_blockheightinheader", true);
-        if (consensus.pos_finality_height && g_con_pos &&
-            (!g_con_blockheightinheader || !g_pos_public_committee || g_pos_committee_size <= 1)) {
+        if (consensus.pos_finality_height &&
+            (!g_con_pos || !g_pos_bls || !g_con_blockheightinheader || !g_pos_public_committee || g_pos_committee_size <= 1)) {
             throw std::runtime_error("PoS finality requires height-bearing headers and a public BLS committee with multiple seats");
         }
         // SEQUENTIA: opt-in Bitcoin anchoring for custom chains

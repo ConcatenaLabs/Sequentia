@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 extern int g_pos_finality_height;
-inline bool PosFinalityActiveAt(int height)
+inline bool PosFinalityActiveAt(int64_t height)
 {
     return g_pos_finality_height > 0 && height >= g_pos_finality_height;
 }

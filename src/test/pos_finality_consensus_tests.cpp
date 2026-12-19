@@ -478,6 +478,18 @@ BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
     BOOST_CHECK_EQUAL(journal.Finals(e.staker).size(),2U);
     BOOST_CHECK_EQUAL(calls,0);
 }
+BOOST_AUTO_TEST_CASE(activation_preflight)
+{
+    BOOST_CHECK(!PosVerifyFinalCertificate(block,nullptr,{}, {},genesis,false));
+    BOOST_CHECK(PosFinalityPreflight(1,registry));
+    CKey other;
+    other.MakeNewKey(true);
+    registry.SetStake(other.GetPubKey(),100);
+    registry.SetBls(other.GetPubKey(),registry.GetBls(signer.GetPubKey()));
+    BOOST_CHECK(!PosFinalityPreflight(17,registry));
+    BOOST_CHECK(PosFinalityPreflight(0,registry));
+}
+
 BOOST_AUTO_TEST_CASE(activation_and_archive_rejections)
 {
     BOOST_CHECK(PosFinalityActiveAt(uint32_t{0x80000000}));

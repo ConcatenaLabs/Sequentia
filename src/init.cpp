@@ -13,6 +13,7 @@
 #include <banman.h>
 #include <anchor.h>
 #include <pos.h>
+#include <pos_finality_consensus.h>
 #include <supervision.h>
 #include <pos_cert_service.h>
 #include <pos_producer.h>
@@ -2439,6 +2440,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return InitError(_("Failed to rebuild the stake registry from the UTXO set"));
         }
         const StakeRegistry& reg = StakeRegistry::GetInstance();
+        if (!PosFinalityPreflight(chainparams.GetConsensus().pos_finality_height, reg)) {
+            return InitError(_("Cannot enable PoS finality because the loaded stake registry has duplicate BLS owners"));
+        }
         LogPrintf("PoS: stake registry loaded: %u staker(s), total weight %llu\n",
                   (unsigned)reg.Size(), (unsigned long long)PosTotalWeight(reg));
     }
