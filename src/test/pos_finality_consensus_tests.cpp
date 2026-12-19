@@ -134,6 +134,10 @@ BOOST_FIXTURE_TEST_SUITE(pos_finality_consensus_tests, FinalitySetup)
 BOOST_AUTO_TEST_CASE(header_hash_and_round_witness)
 {
     const auto hash = block.GetHash();
+    const auto fingerprint = PosElectionConfigFingerprint();
+    ++g_pos_finality_height;
+    BOOST_CHECK(fingerprint != PosElectionConfigFingerprint());
+    --g_pos_finality_height;
     auto q = Ordinary(hashes[0], hash);
     block.proof.solution = EncodePosRoundCertSolution(q);
     BOOST_REQUIRE(CheckProof(block,params));
@@ -230,6 +234,8 @@ BOOST_AUTO_TEST_CASE(escape_bijection_and_archives)
 {
     PosArchives a;
     PosBytes tag{'S','E','Q','E','S','C'};
+    Coinbase({'S','E','Q','C','P'});
+    BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::QUORUM,a));
     Coinbase(tag,0);
     BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::ESCAPE,a));
     Coinbase(tag);
@@ -351,6 +357,47 @@ BOOST_AUTO_TEST_CASE(durable_proofs_variants_and_exclusions)
     BOOST_CHECK(!restored.final.Get(hashes[1]));
 }
 
+BOOST_AUTO_TEST_CASE(void_witness_and_frozen_walk)
+{
+    PosFinalityStores stores(gArgs.GetDataDirNet() / "variants",genesis);
+    PosRoundCertMsg msg{1,hashes[0],hashes[1],Ordinary(hashes[0],hashes[1]),{}};
+    auto proof = [&](const PosRoundCertMsg& m) {
+        PosConflictProof p;
+        p.type = p.height = 1;
+        p.scope = hashes[0];
+        p.citations.push_back({m.parent,m.block,m.cert,{}});
+        p.refs.push_back(PosEvidenceRefHash(signer.GetPubKey(),1));
+        return p;
+    };
+    auto zero = [](const auto&){ return 0; };
+    auto one = [](const auto&){ return 1; };
+    BOOST_REQUIRE(stores.certs.Admit(hashes[0],msg,1,one,proof));
+    BOOST_CHECK(stores.certs.Admit(hashes[0],msg,1,zero,proof));
+    BOOST_CHECK_EQUAL(stores.certs.Conflict({1,hashes[0]}),0);
+    BOOST_CHECK(!stores.certs.Admit(hashes[0],msg,1,zero,proof));
+    BOOST_CHECK(stores.certs.Admit(hashes[0],msg,1,one,proof));
+    GetPosConfMsg r;
+    r.height = 1;
+    r.scope = hashes[0];
+    auto conflicts = stores.evidence.Snapshot(r).Read({});
+    BOOST_REQUIRE_EQUAL(conflicts.rows.size(),1U);
+    r.known.push_back(conflicts.rows[0].Key(genesis).second);
+    BOOST_CHECK(stores.evidence.Snapshot(r).Read({}).rows.empty());
+    PosSnapshot<PosFSigSync> snapshot;
+    PosFinalSig sig;
+    sig.sig.resize(96);
+    for (uint16_t i = 0; i <= 250; ++i) {
+        sig.member = i;
+        snapshot.Add({sig.block,i}, sig);
+    }
+    const auto page = snapshot.Read({});
+    BOOST_REQUIRE_EQUAL(page.rows.size(),250U);
+    BOOST_CHECK(page.more_available && page.next.second == 250);
+    const auto last = snapshot.Read(page.next);
+    BOOST_REQUIRE_EQUAL(last.rows.size(),1U);
+    BOOST_CHECK(last.rows.front().member == 250 && !last.more_available);
+}
+
 BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
 {
     const auto path = gArgs.GetDataDirNet() / "journal";
@@ -400,6 +447,35 @@ BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
     e.digest.SetNull();
     e.vr = 0;
     BOOST_CHECK(!record(journal,again));
+    // A different block at the signed height remains bound across a BLS rotation.
+    registry.SetBls(e.staker, BlsDerivePubKey(PosBytes(32,2)).value());
+    index[3].nHeight = 1;
+    index[3].pprev = &index[0];
+    e.kind = PosSignKind::FINAL_SIG;
+    e.round = 0;
+    e.vr = -1;
+    e.block = hashes[3];
+    BOOST_CHECK(!record(journal,again));
+    BOOST_CHECK_EQUAL(calls,0);
+    // A lawful escape releases only its own descendants.
+    index[3].nStatus |= BLOCK_POS_ESCAPE;
+    index[3].finality_epoch = 1;
+    index[4].nHeight = 2;
+    index[4].finality_epoch = 1;
+    e.block = hashes[4];
+    e.parent = hashes[3];
+    e.height = 2;
+    e.epoch = 1;
+    BOOST_CHECK(!record(journal,again));
+    active.SetTip(&index[4]);
+    PosFinalSig after;
+    after.height = 2;
+    after.epoch = 1;
+    after.block = e.block;
+    after.parent = e.parent;
+    after.sig = Share(BlsDomain::FINAL,PosFinalSigDigest(genesis,2,1,e.block));
+    BOOST_CHECK(record(journal,[&]{return PosEncode(after);}));
+    BOOST_CHECK_EQUAL(journal.Finals(e.staker).size(),2U);
     BOOST_CHECK_EQUAL(calls,0);
 }
 BOOST_AUTO_TEST_SUITE_END()

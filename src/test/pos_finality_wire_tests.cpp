@@ -188,6 +188,21 @@ BOOST_AUTO_TEST_CASE(wire_bounds_and_minimal_lengths)
     pair(PosVote{},1,380);
     pair(v,2,452);
     pair(sig,4,380);
+    PosArchiveEvidence archive;
+    for (uint32_t i = 1; i <= 32; ++i) {
+        v.height = i;
+        v.block.SetNull();
+        PosEvidenceRecord row{2,i,key.GetPubKey(),PosEncode(v),{}};
+        v.block = uint256::ONE;
+        row.second = PosEncode(v);
+        if (Hash(row.second) < Hash(row.first)) std::swap(row.first,row.second);
+        archive.rows.push_back(row);
+    }
+    RoundTrip(archive,14465,16375);
+    archive.rows.push_back(archive.rows.back());
+    BOOST_CHECK_THROW(PosEncode(archive),std::ios_base::failure);
+    f.signers.count = 1000;
+    RoundTrip(PosArchiveFinal{f},264,270);
 }
 
 BOOST_AUTO_TEST_CASE(citations_and_conflict_limits)
@@ -214,11 +229,31 @@ BOOST_AUTO_TEST_CASE(citations_and_conflict_limits)
     }
     std::sort(proof.refs.begin(), proof.refs.end());
     RoundTrip(proof,24499,24818);
+    PosConfSync conflicts;
+    for (uint8_t i = 1; i <= 8; ++i) {
+        proof.citations[0].block = uint256{i};
+        conflicts.rows.push_back(proof);
+    }
+    std::sort(conflicts.rows.begin(), conflicts.rows.end(), [](const auto& a,const auto& b){
+        return a.Key({}) < b.Key({});
+    });
+    RoundTrip(conflicts,196030,204800);
+    proof.citations[0].block.SetNull();
+    PosEvSync events;
+    for (int i = 0; i < 64; ++i) {
+        key.MakeNewKey(true);
+        events.rows.push_back(Evidence(key.GetPubKey()));
+    }
+    std::sort(events.rows.begin(), events.rows.end(), [](const auto& a,const auto& b){ return a.Key()<b.Key(); });
+    RoundTrip(events,31910,33792);
     proof.refs.clear();
     proof.records.clear();
     proof.type = 2;
     proof.citations.push_back({{},uint256::ONE,WireCert(),witness});
     RoundTrip(proof,1013,1203);
+    auto too_long = PosEncode(proof);
+    too_long.resize(1204);
+    BOOST_CHECK_THROW(PosDecode<PosConflictProof>(too_long),std::ios_base::failure);
     PosRoundCertMsg msg{1,{},{},WireCert(),witness};
     RoundTrip(msg,490,1495);
     msg.witness.clear();

@@ -282,7 +282,12 @@ public:
         }
         Hashes(p.refs, 500, 1);
         for (size_t i = 1; i < p.refs.size(); ++i) Require(p.refs[i-1] < p.refs[i]);
-        p.records.resize(Count(p.records.size(), std::min<size_t>(16, p.refs.size())));
+        // The inline count is a u8, distinct from the CompactSize ref count.
+        if (!reading) Require(p.records.size() <= 16);
+        uint8_t inline_count = p.records.size();
+        Field(inline_count);
+        Require(inline_count <= 16 && inline_count <= p.refs.size());
+        p.records.resize(inline_count);
         auto it = p.refs.begin();
         for (auto& e : p.records) {
             Wire(e);
@@ -326,8 +331,19 @@ public:
         std::set<std::pair<CPubKey, uint32_t>> seen;
         for (const auto& e : p.rows) Require(seen.insert(e.Identity()).second);
     }
-    void Wire(PosConfSync& p) { PageFields(p, [&](const auto& c){ return c.Key(genesis); }); }
-    void Wire(PosFSigSync& p) { PageFields(p, [](const auto& s){ return std::make_pair(s.block, s.member); }); }
+    void Wire(PosConfSync& p)
+    {
+        PageFields(p, [&](const auto& c){ return c.Key(genesis); });
+        for (const auto& row : p.rows) {
+            Require(row.height == p.rows.front().height && row.scope == p.rows.front().scope);
+        }
+    }
+    void Wire(PosFSigSync& p)
+    {
+        PageFields(p, [](const auto& s){ return std::make_pair(s.block, s.member); });
+        Require(p.next.second < MAX_POS_PUBLIC_COMMITTEE_SIZE);
+        for (const auto& row : p.rows) Require(row.height == p.rows.front().height);
+    }
 };
 
 template<typename T> struct Limits;

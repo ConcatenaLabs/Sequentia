@@ -131,6 +131,7 @@ bool PosReadArchives(const CBlock& block, PosRoundCertForm form, PosArchives& re
                 return data.size() >= len && !memcmp(data.data(), tag, len);
             };
             const bool escape = tagged("SEQESC", 6), final = tagged("SEQFIN", 6), evidence = tagged("SEQEV", 5);
+            if (tagged("SEQCP", 5)) return false;
             if (!escape && !final && !evidence) continue;
             if (!parsed || pc != script.end() || !output.nValue.IsExplicit() || output.nValue.GetAmount() != 0 ||
                 script.size() > (escape ? 8U : final ? 280U : 16384U) ||

@@ -186,7 +186,8 @@ bool PosEvidenceAndConflictStore::Put(const PosEvidenceRecord& e, bool archive, 
 {
     const auto pair = e.Identity();
     const auto old = Get(pair);
-    if (archive && db.Exists(Key('P', pair))) return old && old->Id() == e.Id();
+    // A replayed active block replaces any pin left by a disconnected branch.
+    if (archive && old && old->Id() == e.Id() && db.Exists(Key('P', pair))) return true;
     if (archive && e.type > 2) return false;
     if (!archive && db.Exists(Key('P', pair))) return false;
     if (!archive && old) {
