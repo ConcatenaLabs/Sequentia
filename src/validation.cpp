@@ -7285,7 +7285,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 return AbortNode(state, "Failed to store historical committee");
             if (archives.proof && !stores.final.Put(*archives.proof)) return AbortNode(state, "Failed to store final proof");
             for (const auto& e : archives.records) {
-                if (!stores.evidence.Put(e, true)) return AbortNode(state, "Failed to pin archived evidence");
+                if (!stores.evidence.Put(e, true, {}, 0, {}, block_hash)) return AbortNode(state, "Failed to pin archived evidence");
             }
             // Cold validity alone cannot establish live carry or P3. Keep the
             // initial certificate available separately for live admission.
@@ -7926,7 +7926,8 @@ bool PosCertificateIsFuller(ChainstateManager& chainman, const CBlockHeader& hea
 
 bool PosAdmitVerifiedUpgrade(ChainstateManager& chainman, const CBlockHeader& header,
                              const PosRevoteCertSideIndex::Weight& non_excluded,
-                             const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness)
+                             const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness,
+                             const std::set<CPubKey>& carry, const PosActiveCompetition& active)
 {
     LOCK(cs_main);
     const auto* index = chainman.m_blockman.LookupBlockIndex(header.GetHash());
@@ -7938,7 +7939,7 @@ bool PosAdmitVerifiedUpgrade(ChainstateManager& chainman, const CBlockHeader& he
         !PosVerifyFinalCertificate(header, index->pprev, *cert, *c, Params().GetConsensus().hashGenesisBlock, false)) return false;
     const auto scope = PosScopeParent(index->pprev)->GetBlockHash();
     PosRoundCertMsg msg{header.block_height, header.hashPrevBlock, header.GetHash(), *cert, header.proof.pos_witness};
-    return chainman.FinalityStores().certs.Admit(scope, msg, c->quorum, non_excluded, witness);
+    return chainman.FinalityStores().certs.Admit(scope, msg, *c, non_excluded, witness, carry, active);
 }
 
 bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& header)
@@ -11862,7 +11863,8 @@ bool CChainState::LoadChainTip()
         }
     }
     m_chain.SetTip(pindex);
-    if (g_con_pos && g_pos_finality_height > 0) m_chainman.FinalityStores();
+    if (g_con_pos && g_pos_finality_height > 0 && !m_chainman.FinalityStores().evidence.ReconcilePins(m_chain))
+        return error("Failed to reconcile finality archive pins with the loaded tip, reindex required");
     PruneBlockIndexCandidates();
 
     tip = m_chain.Tip();

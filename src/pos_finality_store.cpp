@@ -1,5 +1,6 @@
 // Distributed under the MIT software license, see COPYING.
 #include <pos_finality_store.h>
+#include <chain.h>
 #include <hash.h>
 #include <crypto/common.h>
 
@@ -106,9 +107,11 @@ int64_t PosRevoteCertSideIndex::Conflict(const PosCompetition& key) const
     return value;
 }
 
-bool PosRevoteCertSideIndex::Admit(const uint256& scope, const PosRoundCertMsg& msg, int quorum,
-                                  const Weight& count, const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness)
+bool PosRevoteCertSideIndex::Admit(const uint256& scope, const PosRoundCertMsg& msg, const PosRoundCommitteeRecord& committee,
+                                  const Weight& count, const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness,
+                                  const std::set<CPubKey>& carry, const PosActiveCompetition& active)
 {
+    const int quorum = committee.quorum;
     if (msg.cert.form == PosRoundCertForm::ESCAPE || quorum <= 0) return false;
     const PosCompetition key{msg.height, scope};
     const auto gen = msg.cert.gen;
@@ -119,18 +122,21 @@ bool PosRevoteCertSideIndex::Admit(const uint256& scope, const PosRoundCertMsg& 
     const int weight = count(msg.cert);
     CDBBatch batch(db);
     bool changed = false;
-    auto conflict = [&](const PosConflictProof& p) {
-        if (p.height != msg.height || p.scope != scope || p.gen != gen) throw std::invalid_argument("wrong conflict scope");
+    bool admitted_incoming = false;
+    std::optional<PosConflictProof> conflict;
+    auto voided = [&](const PosRoundCertMsg& variant) {
         high = gen;
-        batch.Write(Key('G', key), high);
-        batch.Write(Key('W', slot), PosEncode(p));
-        batch.Write(Key('D', p.Key(genesis).second), PosEncode(p));
+        if (gen != UINT32_MAX) conflict = witness(variant);
+        else batch.Write(Key('G', key), high);
         changed = true;
     };
     if (old) {
         const int prior = count(old->cert);
         if (prior < quorum) {
-            if (high < gen) conflict(witness(*old));
+            if (high < gen) {
+                voided(*old);
+                admitted_incoming = weight < quorum && PosEncode(*old) == PosEncode(msg);
+            }
             batch.Erase(k);
             changed = true;
         } else if (prior >= weight && (weight >= quorum || high >= gen)) {
@@ -138,7 +144,10 @@ bool PosRevoteCertSideIndex::Admit(const uint256& scope, const PosRoundCertMsg& 
         }
     }
     if (weight < quorum) {
-        if (high < gen) conflict(witness(msg));
+        if (high < gen) {
+            voided(msg);
+            admitted_incoming = true;
+        }
     } else {
         auto first = Load<PosRoundCertMsg>(db, Key('B', slot));
         if (!first) {
@@ -151,16 +160,22 @@ bool PosRevoteCertSideIndex::Admit(const uint256& scope, const PosRoundCertMsg& 
             p.type = PosColdConflict::DUAL;
             p.citations = {Cite(*first), Cite(msg)};
             if (p.citations.back().Key() < p.citations.front().Key()) std::swap(p.citations[0], p.citations[1]);
-            conflict(p);
+            if (gen == UINT32_MAX) batch.Write(Key('G', key), int64_t(gen));
+            else conflict = std::move(p);
         } else if (first->block == msg.block && first->cert.round == msg.cert.round) {
             batch.Write(Key('B', slot), PosEncode(msg));
         }
         batch.Write(k, PosEncode(msg));
-        changed = true;
+        changed = admitted_incoming = true;
     }
     if (!changed) return false;
-    batch.Write(Key('A', std::make_pair(slot, msg.block)), msg.cert.round);
-    return db.WriteBatch(batch, true);
+    if (admitted_incoming) batch.Write(Key('A', std::make_pair(slot, msg.block)), msg.cert.round);
+    if (conflict) {
+        if (conflict->height != msg.height || conflict->scope != scope || conflict->gen != gen) return false;
+        batch.Write(Key('W', slot), PosEncode(*conflict));
+        return evidence.Admit(batch, *conflict, active, committee, carry) && admitted_incoming;
+    }
+    return db.WriteBatch(batch, true) && admitted_incoming;
 }
 
 PosEvidenceAndConflictStore::PosEvidenceAndConflictStore(CDBWrapper& d, uint256 chain, size_t limit)
@@ -169,9 +184,18 @@ PosEvidenceAndConflictStore::PosEvidenceAndConflictStore(CDBWrapper& d, uint256 
     Scan<uint256, PosBytes>(db, 'H', [&](const auto& root, const auto& raw) {
         proofs.emplace(root, PosDecode<PosConflictProof>(raw));
     });
-    auto keep = Protected(proofs);
-    if (keep.size() > capacity || proofs.size() > 32) throw dbwrapper_error("invalid hot proof quota");
-    for (const auto& pair : keep) Touch(Get(pair).value(), keep);
+    std::map<PosCompetition, size_t> counts;
+    for (const auto& [root, proof] : proofs) {
+        if (++counts[{proof.height,proof.scope}] > 4) throw dbwrapper_error("invalid scope proof quota");
+        for (const auto& ref : proof.refs) ++protected_refs[ref];
+    }
+    if (protected_refs.size() > capacity || proofs.size() > 32) throw dbwrapper_error("invalid hot proof quota");
+    for (const auto& [ref, count] : protected_refs) {
+        PosIdentity pair;
+        if (!db.Read(Key('R',ref),pair) || PosEvidenceRefHash(pair.first,pair.second) != ref)
+            throw dbwrapper_error("missing protected reference");
+        Touch(Get(pair).value());
+    }
 }
 
 bool PosEvidenceAndConflictStore::Excluded(const PosIdentity& pair) const
@@ -186,61 +210,46 @@ std::optional<PosEvidenceRecord> PosEvidenceAndConflictStore::Get(const PosIdent
     return pinned ? pinned : Load<PosEvidenceRecord>(db, Key('E', pair));
 }
 
-std::set<PosIdentity> PosEvidenceAndConflictStore::Protected(const std::map<uint256, PosConflictProof>& candidates) const
+void PosEvidenceAndConflictStore::Touch(const PosEvidenceRecord& e)
 {
-    std::set<PosIdentity> keep;
-    for (const auto& item : candidates) {
-        for (const auto& ref : item.second.refs) {
-            PosIdentity pair;
-            if (!db.Read(Key('R', ref), pair) || !Get(pair)) throw dbwrapper_error("missing protected evidence");
-            keep.insert(pair);
-        }
+    const auto ref = PosEvidenceRefHash(e.staker, e.height);
+    auto it = hot.find(ref);
+    if (it != hot.end()) {
+        if (it->second.position != lru.end()) lru.erase(it->second.position);
+    } else if (hot.size() >= capacity) {
+        if (lru.empty()) return;
+        hot.erase(lru.front());
+        lru.pop_front();
     }
-    return keep;
+    auto position = lru.end();
+    if (!protected_refs.count(ref)) position = lru.insert(lru.end(), ref);
+    hot.insert_or_assign(ref, Resident{position, PosEncode(e)});
 }
 
-void PosEvidenceAndConflictStore::Touch(const PosEvidenceRecord& e, const std::set<PosIdentity>& keep)
-{
-    if (!hot.count(e.Identity()) && hot.size() >= capacity) {
-        auto victim = hot.end();
-        for (auto it = hot.begin(); it != hot.end(); ++it) {
-            if (keep.count(it->first)) continue;
-            if (victim == hot.end() || it->second.used < victim->second.used ||
-                (it->second.used == victim->second.used && victim->second.id < it->second.id)) victim = it;
-        }
-        if (victim == hot.end()) return;
-        hot.erase(victim);
-    }
-    hot[e.Identity()] = {++clock, e.Id(), PosEncode(e)};
-}
-
-bool PosEvidenceAndConflictStore::Put(const PosEvidenceRecord& e, bool archive, int64_t peer, int64_t now,
-                                      const std::optional<PosHeaderPair>& dependency)
+bool PosEvidenceAndConflictStore::Put(const PosEvidenceRecord& e, bool archive, const std::string& peer_key, int64_t now,
+                                      const std::optional<PosHeaderPair>& dependency, const uint256& block)
 {
     const auto pair = e.Identity();
-    const auto old = Get(pair);
-    // A replayed active block replaces any pin left by a disconnected branch.
-    if (archive && old && old->Id() == e.Id() && db.Exists(Key('P', pair))) return true;
-    if (archive && e.type > 2) return false;
-    if (!archive && db.Exists(Key('P', pair))) return false;
-    if (!archive && old) {
-        if (!(e.Id() < old->Id())) return false;
-        if (peer >= 0) {
-            for (auto it = limits.begin(); it != limits.end();) {
-                if (now - it->second.first >= 10) it = limits.erase(it);
-                else ++it;
-            }
-            auto& window = limits[peer];
-            if (!window.second) window.first = now;
-            if (window.second >= 10) return false;
-            ++window.second;
-        }
-    }
     const bool detached = e.type == 5 && e.first.size() <= 104;
     if (detached != bool(dependency) || (dependency && dependency->ev_id != e.Id())) return false;
-    auto ref = PosEvidenceRefHash(e.staker, e.height);
+    const auto ref = PosEvidenceRefHash(e.staker, e.height);
     PosIdentity existing;
-    if (db.Read(Key('R', ref), existing) && existing != pair) return false;
+    if (db.Read(Key('R', ref), existing) ? existing != pair : db.Exists(Key('R', ref))) return false;
+    if (archive && e.type > 2) return false;
+    if (!archive && db.Exists(Key('P', pair))) return false;
+    const auto old = Load<PosEvidenceRecord>(db, Key('E',pair));
+    const bool replacement = !archive && old.has_value();
+    if (replacement) {
+        if (peer_key.empty() || !(e.Id() < old->Id())) return false;
+        if (limits.size() >= 4096) {
+            for (auto it = limits.begin(); it != limits.end();) {
+                if (now - it->second >= 10) it = limits.erase(it);
+                else ++it;
+            }
+        }
+        const auto it = limits.find(peer_key);
+        if ((it != limits.end() && now - it->second < 10) || limits.size() >= 4096) return false;
+    }
     CDBBatch batch(db);
     uint256 ordinal;
     if (!db.Read(Key('I', e.staker), ordinal)) {
@@ -257,20 +266,51 @@ bool PosEvidenceAndConflictStore::Put(const PosEvidenceRecord& e, bool archive, 
     // its 110 committees of at most 1,000 identities each.
     batch.Write(Key('X', std::make_pair(ordinal, e.height)), uint8_t{1});
     batch.Write(Key('R', ref), pair);
-    if (archive) batch.Write(Key('P', pair), PosEncode(e));
+    if (archive) {
+        batch.Write(Key('P', pair), PosEncode(e));
+        batch.Write(Key('U', pair), block);
+        batch.Write(Key('Y', std::make_pair(block, pair)), PosEncode(e));
+    }
     if (!old || e.Id() < old->Id()) {
         batch.Write(Key('E', pair), PosEncode(e));
         if (dependency) batch.Write(Key('T', pair), PosEncode(*dependency));
         else batch.Erase(Key('T', pair));
     }
     if (!db.WriteBatch(batch, true)) return false;
-    Touch(e, Protected(proofs));
+    if (replacement) limits[peer_key] = now;
+    Touch(e);
     return true;
 }
 bool PosEvidenceAndConflictStore::Unpin(const PosIdentity& pair)
 {
-    if (!db.Erase(Key('P', pair), true)) return false;
-    if (auto row = Get(pair)) Touch(*row, Protected(proofs));
+    CDBBatch batch(db);
+    batch.Erase(Key('P', pair));
+    batch.Erase(Key('U', pair));
+    if (!db.WriteBatch(batch, true)) return false;
+    if (auto row = Get(pair)) Touch(*row);
+    return true;
+}
+
+bool PosEvidenceAndConflictStore::ReconcilePins(const CChain& chain)
+{
+    // The coins tip can lag either a connect or a disconnect. Retain the
+    // archived bytes by block so both directions are recoverable after pruning.
+    std::map<PosIdentity, uint256> expected;
+    for (auto* p = chain.Tip(); p && PosFinalityActiveAt(p->nHeight); p = p->pprev) {
+        for (const auto& pair : p->pos_archived_pairs) expected.emplace(pair,p->GetBlockHash());
+    }
+    std::vector<PosIdentity> stale;
+    Scan<PosIdentity, PosBytes>(db, 'P', [&](const auto& pair, const auto&) {
+        auto it = expected.find(pair);
+        uint256 block;
+        if (it == expected.end()) stale.push_back(pair);
+        else if (db.Read(Key('U',pair),block) && block == it->second) expected.erase(it);
+    });
+    for (const auto& pair : stale) if (!Unpin(pair)) return false;
+    for (const auto& [pair, block] : expected) {
+        auto e = Load<PosEvidenceRecord>(db,Key('Y',std::make_pair(block,pair)));
+        if (!e || e->Identity() != pair || !Put(*e,true,{},0,{},block)) return false;
+    }
     return true;
 }
 
@@ -307,18 +347,31 @@ bool PosEvidenceAndConflictStore::ValidateVoidRefs(const PosConflictProof& p, co
 bool PosEvidenceAndConflictStore::Admit(const PosConflictProof& p, const std::function<bool(const PosCompetition&)>& active,
                                          const PosRoundCommitteeRecord& committee, const std::set<CPubKey>& carry)
 {
+    CDBBatch batch(db);
+    return Admit(batch,p,active,committee,carry);
+}
+
+bool PosEvidenceAndConflictStore::Admit(CDBBatch& batch, const PosConflictProof& p, const PosActiveCompetition& active,
+                                        const PosRoundCommitteeRecord& committee, const std::set<CPubKey>& carry)
+{
+    if (p.gen == UINT32_MAX) return false;
     const auto raw = PosEncode(p);
     if (p.type == PosColdConflict::VOID_PROOF && !ValidateVoidRefs(p, committee, carry)) return false;
     const auto root = p.Key(genesis).second;
     if (proofs.count(root)) return false;
+    std::map<uint256, PosEvidenceRecord> pinned;
     for (const auto& ref : p.refs) {
         PosIdentity pair;
-        if (!db.Read(Key('R', ref), pair) || pair.second != p.height || !Get(pair)) return false;
+        if (!db.Read(Key('R', ref), pair) || pair.second != p.height ||
+            PosEvidenceRefHash(pair.first,pair.second) != ref) return false;
+        auto e = Get(pair);
+        if (!e || e->Identity() != pair) return false;
+        pinned.emplace(ref,std::move(*e));
     }
     auto stage = proofs;
     auto local = [&](const auto& row) { return row.second.height == p.height && row.second.scope == p.scope; };
     const bool full = std::count_if(stage.begin(), stage.end(), local) >= 4;
-    CDBBatch batch(db);
+    std::vector<uint256> removed;
     if (full || stage.size() >= 32) {
         auto victim = stage.end();
         auto rank = [&](const auto& c) { return std::make_tuple(active({c.height,c.scope}), c.gen, c.height); };
@@ -329,11 +382,16 @@ bool PosEvidenceAndConflictStore::Admit(const PosConflictProof& p, const std::fu
         if (victim == stage.end() || rank(p) < rank(victim->second) ||
             (rank(p) == rank(victim->second) && victim->first < root)) return false;
         batch.Erase(Key('H', victim->first));
+        removed = victim->second.refs;
         stage.erase(victim);
     }
     stage.emplace(root, p);
-    const auto keep = Protected(stage);
-    if (keep.size() > capacity) return false;
+    size_t required = protected_refs.size();
+    for (const auto& ref : removed) {
+        if (protected_refs.at(ref) == 1 && !pinned.count(ref)) --required;
+    }
+    for (const auto& ref : p.refs) if (!protected_refs.count(ref)) ++required;
+    if (required > capacity) return false;
     batch.Write(Key('H', root), raw);
     batch.Write(Key('D', root), raw);
     const PosCompetition competition{p.height, p.scope};
@@ -342,7 +400,20 @@ bool PosEvidenceAndConflictStore::Admit(const PosConflictProof& p, const std::fu
     if (high < p.gen) batch.Write(Key('G', competition), int64_t(p.gen));
     if (!db.WriteBatch(batch, true)) return false;
     proofs.swap(stage);
-    for (const auto& pair : keep) if (!hot.count(pair)) Touch(Get(pair).value(), keep);
+    for (const auto& ref : removed) {
+        if (--protected_refs.at(ref) == 0) {
+            protected_refs.erase(ref);
+            hot.at(ref).position = lru.insert(lru.end(),ref);
+        }
+    }
+    // Protect resident rows before fetching any missing ones into a full cache.
+    for (const auto& ref : p.refs) {
+        if (++protected_refs[ref] == 1 && hot.count(ref)) {
+            lru.erase(hot.at(ref).position);
+            hot.at(ref).position = lru.end();
+        }
+    }
+    for (const auto& [ref, e] : pinned) if (!hot.count(ref)) Touch(e);
     return true;
 }
 

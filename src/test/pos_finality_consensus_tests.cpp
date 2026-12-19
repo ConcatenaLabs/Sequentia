@@ -308,6 +308,8 @@ BOOST_AUTO_TEST_CASE(durable_proofs_variants_and_exclusions)
     auto alt = Evidence(1,2);
     if (e.Id() < alt.Id()) std::swap(e,alt);
     PosRoundCertMsg msg{1,hashes[0],hashes[1],Ordinary(hashes[0],hashes[1]),{}};
+    PosRoundCommitteeRecord committee;
+    committee.height = committee.quorum = 1;
     auto weight = [](const auto& q){ return q.seats; };
     auto active = [](const PosCompetition&){ return true; };
     {
@@ -319,16 +321,16 @@ BOOST_AUTO_TEST_CASE(durable_proofs_variants_and_exclusions)
         f.sig = Share(BlsDomain::FINAL,PosFinalSigDigest(genesis,1,0,f.block));
         BOOST_CHECK(stores.final.Put(f));
         BOOST_CHECK(stores.final.Prune(2000, [](const auto&){return true;}));
-        BOOST_CHECK(stores.certs.Admit(hashes[0],msg,1,weight,{}));
-        BOOST_CHECK(!stores.certs.Admit(hashes[0],msg,1,weight,{}));
+        BOOST_CHECK(stores.certs.Admit(hashes[0],msg,committee,weight,{},{},active));
+        BOOST_CHECK(!stores.certs.Admit(hashes[0],msg,committee,weight,{},{},active));
         msg.cert.seats = 2;
-        BOOST_CHECK(stores.certs.Admit(hashes[0],msg,1,weight,{}));
+        BOOST_CHECK(stores.certs.Admit(hashes[0],msg,committee,weight,{},{},active));
         PosEvidenceAndConflictStore store(stores.db,genesis,1);
         BOOST_CHECK(store.Put(e));
-        BOOST_CHECK(store.Put(alt));
+        BOOST_CHECK(store.Put(alt,false,"group",1));
         BOOST_CHECK(store.Get(e.Identity())->Id() == alt.Id());
         BOOST_CHECK(store.Put(e,true));
-        BOOST_CHECK(!store.Put(alt));
+        BOOST_CHECK(!store.Put(alt,false,"group",1));
         auto next = Evidence(2);
         BOOST_CHECK(store.Put(next));
         BOOST_CHECK(!store.ResidentRaw(e.Identity()) && store.Excluded(e.Identity()));
@@ -377,13 +379,19 @@ BOOST_AUTO_TEST_CASE(void_witness_and_frozen_walk)
         p.refs.push_back(PosEvidenceRefHash(signer.GetPubKey(),1));
         return p;
     };
+    PosRoundCommitteeRecord c;
+    c.height = c.quorum = 1;
+    c.identities = {signer.GetPubKey()};
+    c.seats = {1};
+    const auto active = [](const auto&){return true;};
+    BOOST_REQUIRE(stores.evidence.Put(Evidence(1)));
     auto zero = [](const auto&){ return 0; };
     auto one = [](const auto&){ return 1; };
-    BOOST_REQUIRE(stores.certs.Admit(hashes[0],msg,1,one,proof));
-    BOOST_CHECK(stores.certs.Admit(hashes[0],msg,1,zero,proof));
+    BOOST_REQUIRE(stores.certs.Admit(hashes[0],msg,c,one,proof,{},active));
+    BOOST_CHECK(stores.certs.Admit(hashes[0],msg,c,zero,proof,{},active));
     BOOST_CHECK_EQUAL(stores.certs.Conflict({1,hashes[0]}),0);
-    BOOST_CHECK(!stores.certs.Admit(hashes[0],msg,1,zero,proof));
-    BOOST_CHECK(stores.certs.Admit(hashes[0],msg,1,one,proof));
+    BOOST_CHECK(!stores.certs.Admit(hashes[0],msg,c,zero,proof,{},active));
+    BOOST_CHECK(stores.certs.Admit(hashes[0],msg,c,one,proof,{},active));
     GetPosConfMsg r;
     r.height = 1;
     r.scope = hashes[0];
@@ -391,13 +399,16 @@ BOOST_AUTO_TEST_CASE(void_witness_and_frozen_walk)
     BOOST_REQUIRE_EQUAL(conflicts.rows.size(),1U);
     r.known.push_back(conflicts.rows[0].Key(genesis).second);
     BOOST_CHECK(stores.evidence.Snapshot(r).Read({}).rows.empty());
-    PosSnapshot<PosFSigSync> snapshot;
+    GetPosFSigsMsg request;
     PosFinalSig sig;
     sig.sig.resize(96);
     for (uint16_t i = 0; i <= 250; ++i) {
         sig.member = i;
-        snapshot.Add({sig.block,i}, sig);
+        CKey member;
+        member.MakeNewKey(true);
+        BOOST_REQUIRE(stores.evidence.AddSignature({},member.GetPubKey(),sig));
     }
+    const auto snapshot = stores.evidence.Snapshot(request);
     const auto page = snapshot.Read({});
     BOOST_REQUIRE_EQUAL(page.rows.size(),250U);
     BOOST_CHECK(page.more_available && page.next.second == 250);

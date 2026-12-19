@@ -4,6 +4,10 @@
 
 #include <dbwrapper.h>
 #include <pos_finality_types.h>
+#include <util/hasher.h>
+#include <chrono>
+#include <list>
+#include <unordered_map>
 
 using PosIdentity = std::pair<CPubKey, uint32_t>;
 using PosCompetition = std::pair<uint32_t, uint256>;
@@ -19,18 +23,22 @@ public:
     bool Prune(uint32_t tip, const std::function<bool(const PosFinalProof&)>& active_or_standing_or_conflict);
 };
 
+class CChain;
+class PosEvidenceAndConflictStore;
+using PosActiveCompetition = std::function<bool(const PosCompetition&)>;
 class PosRevoteCertSideIndex {
     CDBWrapper& db;
-    uint256 genesis;
+    PosEvidenceAndConflictStore& evidence;
 public:
     using Weight = std::function<int(const PosRoundCert&)>;
-    PosRevoteCertSideIndex(CDBWrapper& d, uint256 chain) : db(d), genesis(chain) {}
+    PosRevoteCertSideIndex(CDBWrapper& d, PosEvidenceAndConflictStore& store) : db(d), evidence(store) {}
     std::optional<PosRoundCertMsg> Best(const uint256& block, uint32_t gen, uint32_t round) const;
     int64_t Conflict(const PosCompetition& key) const;
     /** Recount after carry filtering, including any incumbent that became void.
      * The witness builder supplies verified evidence for a voided certificate. */
-    bool Admit(const uint256& scope, const PosRoundCertMsg& msg, int quorum, const Weight& count,
-               const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness);
+    bool Admit(const uint256& scope, const PosRoundCertMsg& msg, const PosRoundCommitteeRecord& committee, const Weight& count,
+               const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness,
+               const std::set<CPubKey>& carry, const PosActiveCompetition& active);
 };
 
 template<typename Page>
@@ -38,10 +46,16 @@ class PosSnapshot {
     using Rows = decltype(Page::rows);
     using Key = decltype(Page::next);
     std::map<Key, typename Rows::value_type> rows;
-public:
+    friend class PosEvidenceAndConflictStore;
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point expiry{Clock::now() + std::chrono::minutes{5}};
     void Add(const Key& key, const typename Rows::value_type& row) { rows.emplace(key, row); }
-    Page Read(const Key& cursor) const
+public:
+    // Keep this handle for all pages, including across rate-limit pauses.
+    // Expiration requires a fresh walk from zero, never a terminal page.
+    Page Read(const Key& cursor, Clock::time_point now = Clock::now()) const
     {
+        if (now >= expiry) throw std::runtime_error("expired finality snapshot");
         Page page;
         auto it = rows.lower_bound(cursor);
         while (it != rows.end() && page.rows.size() < Page::LIMIT) page.rows.push_back((it++)->second);
@@ -57,31 +71,36 @@ class ChainstateManager;
 /** Caller establishes P3 and carry eligibility before side-index admission. */
 bool PosAdmitVerifiedUpgrade(ChainstateManager& chainman, const CBlockHeader& header,
                              const PosRevoteCertSideIndex::Weight& non_excluded,
-                             const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness);
+                             const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness,
+               const std::set<CPubKey>& carry, const PosActiveCompetition& active);
 
 class PosEvidenceAndConflictStore {
     CDBWrapper& db;
     uint256 genesis;
+    friend class PosRevoteCertSideIndex;
+    using Lru = std::list<uint256>;
     struct Resident {
-        uint64_t used;
-        uint256 id;
+        Lru::iterator position;
         PosBytes bytes;
     };
-    std::map<PosIdentity, Resident> hot;
+    Lru lru; // unprotected references only
+    std::unordered_map<uint256, Resident, SaltedTxidHasher> hot;
+    std::unordered_map<uint256, uint32_t, SaltedTxidHasher> protected_refs;
     std::map<uint256, PosConflictProof> proofs;
-    std::map<int64_t, std::pair<int64_t, unsigned>> limits;
-    uint64_t clock{0};
+    std::map<std::string, int64_t> limits;
     size_t capacity;
-    std::set<PosIdentity> Protected(const std::map<uint256, PosConflictProof>& candidates) const;
-    void Touch(const PosEvidenceRecord& e, const std::set<PosIdentity>& keep);
+    void Touch(const PosEvidenceRecord& e);
+    bool Admit(CDBBatch& batch, const PosConflictProof& proof, const PosActiveCompetition& active,
+               const PosRoundCommitteeRecord& committee, const std::set<CPubKey>& carry);
 public:
     static constexpr size_t MAX_RAW = 16384;
     PosEvidenceAndConflictStore(CDBWrapper& d, uint256 chain, size_t limit = MAX_RAW);
-    bool Put(const PosEvidenceRecord& record, bool archive = false, int64_t peer = -1, int64_t now = 0,
-             const std::optional<PosHeaderPair>& dependency = {});
+    bool Put(const PosEvidenceRecord& record, bool archive = false, const std::string& peer_key = {}, int64_t now = 0,
+             const std::optional<PosHeaderPair>& dependency = {}, const uint256& block = {});
+    bool ReconcilePins(const CChain& chain);
     bool Unpin(const PosIdentity& pair);
     bool Excluded(const PosIdentity& pair) const;
-    bool ResidentRaw(const PosIdentity& pair) const { return hot.count(pair); }
+    bool ResidentRaw(const PosIdentity& pair) const { return hot.count(PosEvidenceRefHash(pair.first, pair.second)); }
     size_t ProofCount() const { return proofs.size(); }
     std::optional<PosEvidenceRecord> Get(const PosIdentity& pair) const;
     bool Admit(const PosConflictProof& proof, const std::function<bool(const PosCompetition&)>& active,
@@ -100,10 +119,10 @@ struct PosFinalityStores {
     bool PutCommittee(const PosRoundCommitteeRecord& record);
     std::optional<PosRoundCommitteeRecord> Committee(const uint256& parent) const;
     PosFinalProofStore final;
-    PosRevoteCertSideIndex certs;
     PosEvidenceAndConflictStore evidence;
+    PosRevoteCertSideIndex certs;
     PosFinalityStores(const fs::path& dir, const uint256& genesis)
-        : db(dir, 4 << 20), final(db), certs(db, genesis), evidence(db, genesis) {}
+        : db(dir, 4 << 20), final(db), evidence(db, genesis), certs(db, evidence) {}
 };
 
 void PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores);
