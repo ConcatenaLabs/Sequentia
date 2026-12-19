@@ -96,6 +96,8 @@ void Fresh()
 {
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.dat.new");
     fs::remove(gArgs.GetDataDirNet() / "poscerts.dat.tmp");
@@ -765,6 +767,8 @@ BOOST_AUTO_TEST_CASE(compaction_never_weakens_the_check)
     BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x21)), 0U);
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -1577,6 +1581,8 @@ BOOST_AUTO_TEST_CASE(gate_record_detects_concurrent_rival_certificates_and_heigh
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -1701,6 +1707,8 @@ BOOST_FIXTURE_TEST_CASE(gate_record_detects_binding_epoch_on_revival_connect_and
     g_con_pos = saved_pos;
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -1712,6 +1720,8 @@ BOOST_AUTO_TEST_CASE(poscerts_routes_coalescing_drop_gate_corruption_recovery_an
     // 1. Missing poscerts.dat on first upgrade -> clean empty load, possigned.dat stays byte-compatible ("SGR1").
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     std::string error;
     BOOST_REQUIRE(PosSigningRecordLoad(GENESIS, error));
@@ -1964,6 +1974,8 @@ BOOST_AUTO_TEST_CASE(poscerts_routes_coalescing_drop_gate_corruption_recovery_an
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2009,6 +2021,8 @@ BOOST_AUTO_TEST_CASE(cached_cert_pin_is_time_bounded_non_refreshing_and_drops_on
     PosSigningSetSteadyClockForTesting(nullptr);
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2057,6 +2071,8 @@ BOOST_FIXTURE_TEST_CASE(bare_hash_record_aborts_on_tip_disconnect_uncovering_cer
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2088,6 +2104,8 @@ BOOST_AUTO_TEST_CASE(parent_moved_bumps_binding_epoch_against_inflight_gone_verd
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2189,6 +2207,8 @@ BOOST_AUTO_TEST_CASE(orphaned_poscerts_temp_file_recovers_intact_or_holds_when_c
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(tmp_new);
     fs::remove(tmp_alt);
@@ -2291,6 +2311,8 @@ BOOST_AUTO_TEST_CASE(poscerts_startup_size_cap_and_window_capacity_fail_closed)
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2352,6 +2374,8 @@ BOOST_AUTO_TEST_CASE(stopped_cert_flusher_retains_signed_entries_and_fails_recor
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2460,6 +2484,8 @@ BOOST_FIXTURE_TEST_CASE(certs_damaged_hold_raises_floor_to_tip_and_refuses_below
     g_con_pos = saved_pos;
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2556,6 +2582,8 @@ BOOST_FIXTURE_TEST_CASE(musigpartialsign_couples_tip_snapshot_to_binding_epoch_a
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2598,6 +2626,8 @@ BOOST_AUTO_TEST_CASE(live_cert_clearing_from_disk_bumps_binding_epoch_and_aborts
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2680,6 +2710,8 @@ BOOST_AUTO_TEST_CASE(corrupt_poscerts_and_capacity_overflow_persist_holds_across
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2810,6 +2842,8 @@ BOOST_FIXTURE_TEST_CASE(reorg_lowers_window_ref_and_startup_prunes_before_index_
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2878,6 +2912,8 @@ BOOST_AUTO_TEST_CASE(prolonged_write_failure_coalesces_pending_queue_within_cap)
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -2926,6 +2962,8 @@ BOOST_AUTO_TEST_CASE(recoverable_startup_rewrite_failure_schedules_background_re
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 #endif
@@ -3048,6 +3086,8 @@ BOOST_FIXTURE_TEST_CASE(certs_damaged_hold_ignores_offchain_tall_index_and_keeps
     g_con_pos = saved_pos;
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -3117,6 +3157,8 @@ BOOST_AUTO_TEST_CASE(capacity_hold_retains_in_window_certs_through_recovery_and_
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -3234,6 +3276,8 @@ BOOST_AUTO_TEST_CASE(hold_marker_startup_merges_valid_new_and_discards_torn_firs
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
     fs::remove(hold_tmp_path);
@@ -3296,6 +3340,8 @@ BOOST_AUTO_TEST_CASE(runtime_capacity_overflow_flush_pending_hold_persists_befor
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
     fs::remove(hold_tmp_path);
@@ -3390,6 +3436,8 @@ BOOST_AUTO_TEST_CASE(startup_over_capacity_poscerts_holds_then_recovers_past_win
     }
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -3475,6 +3523,8 @@ BOOST_AUTO_TEST_CASE(certs_damaged_hold_window_release_is_anchor_aware)
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -3544,6 +3594,8 @@ BOOST_AUTO_TEST_CASE(in_window_cert_persists_during_capacity_hold_before_recover
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(gArgs.GetDataDirNet() / "poscerts.hold");
 }
@@ -3653,6 +3705,8 @@ BOOST_AUTO_TEST_CASE(recovery_rewrite_never_deletes_hold_on_mid_rewrite_overflow
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -3762,6 +3816,8 @@ BOOST_AUTO_TEST_CASE(flush_pending_hold_waits_for_target_seq_and_skips_redundant
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -3856,6 +3912,8 @@ BOOST_AUTO_TEST_CASE(certs_damaged_unknown_anchor_survives_startup_tip)
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -3900,6 +3958,8 @@ BOOST_AUTO_TEST_CASE(cert_hold_file_uses_hld2_magic)
     if (!backup_copy.empty()) fs::remove(fs::PathFromString(backup_copy));
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -3955,6 +4015,8 @@ BOOST_AUTO_TEST_CASE(sticky_unknown_damaged_hold_anchor_ignores_possigned_anchor
     if (!backup_copy.empty()) fs::remove(fs::PathFromString(backup_copy));
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -4033,6 +4095,8 @@ BOOST_AUTO_TEST_CASE(flush_pending_hold_wakes_within_100ms_slice_on_shutdown_wit
 
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
+    fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
     fs::remove(hold_path);
 }
@@ -4378,6 +4442,78 @@ BOOST_AUTO_TEST_CASE(round_entries_survive_certification_index_flush_compaction_
     const std::optional<uint32_t> fresh_hr = PosSigningHighestRound(310, Hash32(0x99));
     BOOST_REQUIRE(fresh_hr.has_value());
     BOOST_CHECK_EQUAL(*fresh_hr, 7u);
+}
+
+BOOST_AUTO_TEST_CASE(damaged_v2_round_floor_survives_two_reloads_hold_release_compaction_and_anchored_rollback)
+{
+    AnchoredChain anchored;
+    Fresh();
+    std::string error;
+
+    // Seed certified legacy entries at heights 100..107 so compaction (RewriteLocked) triggers on index flush.
+    for (int i = 0; i < 8; ++i) {
+        BOOST_REQUIRE(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 100 + i, (uint8_t)(0x20 + i), 0xa0, 500)));
+    }
+
+    // Record an undamaged round-2 prevote followed by a round-9 precommit at (height=150, parent=0x51, anchor=510),
+    // then corrupt a byte inside the precommit's V2 body so its V2 header checksum remains trustworthy while its body fails!
+    BOOST_REQUIRE(PosSigningRecordAppend(RoundVote(PosSignKind::PREVOTE, 150, 0x51, 0x61, 0xa1, 510, 2)));
+    BOOST_REQUIRE(PosSigningRecordAppend(RoundVote(PosSignKind::PRECOMMIT, 150, 0x51, 0x62, 0xa1, 510, 9)));
+    FlipByteFromEnd(12);
+
+    // 1. First reload: discovers damaged V2 tail, extracts trusted (150, 0x51, round=9), activates damaged hold, rewrites file.
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_REQUIRE(PosSigningGetDamagedHold().active);
+    BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
+
+    // 2. Second successive reload: trusted (150, 0x51, round=9) floor MUST survive durably across subsequent restarts!
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_REQUIRE(PosSigningGetDamagedHold().active);
+    BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
+
+    // 3. Release the temporary damaged-entry hold (asking at height 150 pins hold height, asking at 151 ends it and rewrites file).
+    BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 150, 0x51, 0x63, 0xa1, 510, 10), 10000).ok);
+    BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 151, 0x61, 0x71, 0xa2, 511, 0), 10000).ok);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
+
+    // Reload after hold release: hold stays inactive, while round floor 9 remains intact!
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
+
+    // 4. Advance > 144 Sequentia blocks (height 150 -> 350, +200 Sequentia blocks) while < 144 Bitcoin blocks
+    // (anchor 510 -> 560, +50 Bitcoin blocks) and force compaction via certified heights 100..107!
+    for (int i = 0; i < 8; ++i) {
+        Certify((uint8_t)(0x20 + i), 100 + i, 0xa0, 500, PosCertRoute::CONNECTED);
+    }
+    PosSigningFlushCertsForTesting();
+    const uint64_t rewrites_before = PosSigningRecordGetStats().rewrites;
+    PosSigningRecordIndexWritten(/*tip_height=*/350, /*tip_anchor_height=*/560, [](const uint256&) { return true; });
+    BOOST_CHECK_GT(PosSigningRecordGetStats().rewrites, rewrites_before);
+
+    BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
+
+    // 5. Rollback to height 149 (reopening height 150 on parent 0x51) + reload: floor 9 MUST still hold!
+    PosSigningRecordIndexWritten(/*tip_height=*/149, /*tip_anchor_height=*/509, [](const uint256&) { return false; });
+    BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
+
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
+    BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
+
+    // Cleanup unreadable backup copies created in datadir.
+    for (const auto& entry : fs::directory_iterator(gArgs.GetDataDirNet())) {
+        if (fs::PathToString(entry.path().filename()).rfind("possigned.dat.unreadable-", 0) == 0) {
+            fs::remove(entry.path());
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

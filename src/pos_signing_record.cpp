@@ -42,6 +42,8 @@ namespace {
 
 //! Each entry on disk: magic, payload length, payload, the payload's checksum.
 constexpr uint32_t FRAME_MAGIC = 0x31524753;      // "SGR1" (possigned.dat — untouched format)
+constexpr uint32_t ROUND_FLOORS_MAGIC = 0x31464753; // "SGF1" (possigned.floors)
+constexpr uint8_t ROUND_FLOORS_VERSION = 1;
 constexpr uint32_t CERT_FRAME_MAGIC = 0x31545243; // "CRT1" (poscerts.dat)
 constexpr uint32_t CERT_HOLD_MAGIC = 0x32444C48;  // "HLD2" (poscerts.hold)
 constexpr uint32_t MAX_PAYLOAD = 32 * 1024 * 1024;
@@ -170,13 +172,44 @@ uint64_t g_file_bytes GUARDED_BY(g_mutex){0};
 uint64_t g_dropped_bytes GUARDED_BY(g_mutex){0};
 bool g_failed GUARDED_BY(g_mutex){false};
 PosSigningRecordStats g_stats GUARDED_BY(g_mutex);
+struct RecoveredRoundFloor {
+    int32_t height{0};
+    uint256 parent;
+    uint32_t round{0};
+    int32_t anchor_height{-1};
+
+    SERIALIZE_METHODS(RecoveredRoundFloor, obj)
+    {
+        READWRITE(obj.height, obj.parent, obj.round, obj.anchor_height);
+    }
+};
+
 std::vector<PosSigningDamage> g_damage GUARDED_BY(g_mutex);
+std::vector<RecoveredRoundFloor> g_recovered_round_floors GUARDED_BY(g_mutex);
 std::map<std::pair<int, uint256>, uint32_t> g_high_round GUARDED_BY(g_mutex);
 
 void NoteRound(int height, const uint256& parent, uint32_t round) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     auto [it, fresh] = g_high_round.emplace(std::make_pair(height, parent), round);
     if (!fresh) it->second = std::max(it->second, round);
+}
+
+void RecordRecoveredRoundFloorLocked(int height, const uint256& parent, uint32_t round, int32_t anchor_height = -1)
+    EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    NoteRound(height, parent, round);
+    for (RecoveredRoundFloor& rf : g_recovered_round_floors) {
+        if (rf.height == height && rf.parent == parent) {
+            if (round > rf.round) {
+                rf.round = round;
+                rf.anchor_height = anchor_height;
+            } else if (round == rf.round && anchor_height < 0) {
+                rf.anchor_height = -1;
+            }
+            return;
+        }
+    }
+    g_recovered_round_floors.push_back(RecoveredRoundFloor{height, parent, round, anchor_height});
 }
 
 //! SEAM (the recovery of a damaged record, a later phase): every damaged entry
@@ -197,7 +230,9 @@ void NoteRound(int height, const uint256& parent, uint32_t round) EXCLUSIVE_LOCK
 void ReportDamaged(PosSigningDamage d) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     LogPrintf("Signing record: %s\n", d.Describe());
-    if (d.header_trusted && d.round) NoteRound(d.height, d.parent, *d.round);
+    if (d.header_trusted && d.round) {
+        RecordRecoveredRoundFloorLocked(d.height, d.parent, *d.round, /*anchor_height=*/-1);
+    }
     g_damage.push_back(std::move(d));
 }
 
@@ -241,6 +276,8 @@ std::function<void(const PosSigningEntry&)> g_before_record_hook GUARDED_BY(g_mu
 
 fs::path RecordPath() { return gArgs.GetDataDirNet() / "possigned.dat"; }
 fs::path RecordTmpPath() { return gArgs.GetDataDirNet() / "possigned.dat.new"; }
+fs::path RecordFloorsPath() { return gArgs.GetDataDirNet() / "possigned.floors"; }
+fs::path RecordFloorsTmpPath() { return gArgs.GetDataDirNet() / "possigned.floors.new"; }
 fs::path CertsPath() { return gArgs.GetDataDirNet() / "poscerts.dat"; }
 fs::path CertsTmpPath() { return gArgs.GetDataDirNet() / "poscerts.dat.new"; }
 fs::path CertsAltTmpPath() { return gArgs.GetDataDirNet() / "poscerts.dat.tmp"; }
@@ -349,6 +386,127 @@ bool SyncDirectory(const fs::path& dir, std::string& why)
         return false;
     }
 #endif
+    return true;
+}
+
+bool SaveRecoveredRoundFloorsLocked(std::string& why) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    const fs::path path = RecordFloorsPath();
+    const fs::path tmp = RecordFloorsTmpPath();
+    if (g_recovered_round_floors.empty()) {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        const bool existed = PathExists(path, ec);
+        if (ec) {
+            why = "cannot stat " + fs::PathToString(path) + " (" + ec.message() + ")";
+            return false;
+        }
+        if (!existed) return true;
+        fs::remove(path, ec);
+        if (ec) {
+            why = "cannot remove " + fs::PathToString(path) + " (" + ec.message() + ")";
+            return false;
+        }
+        return SyncDirectory(gArgs.GetDataDirNet(), why);
+    }
+
+    CDataStream payload(SER_DISK, CLIENT_VERSION);
+    payload << ROUND_FLOORS_VERSION << g_genesis << g_recovered_round_floors;
+    CDataStream frame(SER_DISK, CLIENT_VERSION);
+    frame << ROUND_FLOORS_MAGIC << (uint32_t)payload.size();
+    frame.write(MakeByteSpan(payload));
+    frame << Checksum(MakeByteSpan(payload));
+    const std::vector<std::byte> bytes(MakeByteSpan(frame).begin(), MakeByteSpan(frame).end());
+
+    FILE* f = fsbridge::fopen(tmp, "wb");
+    if (!f) {
+        why = "cannot open " + fs::PathToString(tmp);
+        return false;
+    }
+    if (!WriteAll(f, bytes)) {
+        fclose(f);
+        why = "cannot write " + fs::PathToString(tmp);
+        return false;
+    }
+    if (!FileCommit(f)) {
+        fclose(f);
+        why = "cannot sync " + fs::PathToString(tmp);
+        return false;
+    }
+    if (fclose(f) != 0) {
+        why = "cannot close " + fs::PathToString(tmp);
+        return false;
+    }
+    if (!RenameOver(tmp, path)) {
+        why = "cannot rename " + fs::PathToString(tmp);
+        return false;
+    }
+    return SyncDirectory(gArgs.GetDataDirNet(), why);
+}
+
+bool LoadRecoveredRoundFloorsLocked(const uint256& genesis, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    const fs::path path = RecordFloorsPath();
+    FILE* f = fsbridge::fopen(path, "rb");
+    if (!f) {
+        std::error_code exists_ec;
+        if (PathExists(path, exists_ec) || exists_ec) {
+            error = "cannot open the signing record round floors " + fs::PathToString(path);
+            return false;
+        }
+        return true;
+    }
+    std::vector<std::byte> data;
+    {
+        std::byte buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) data.insert(data.end(), buf, buf + n);
+        const bool bad = ferror(f);
+        fclose(f);
+        if (bad) {
+            error = "cannot read the signing record round floors " + fs::PathToString(path);
+            return false;
+        }
+    }
+    if (data.size() < 12) {
+        error = "the signing record round floors file " + fs::PathToString(path) + " is truncated";
+        return false;
+    }
+    uint32_t magic = 0, len = 0, sum = 0;
+    std::memcpy(&magic, &data[0], 4);
+    std::memcpy(&len, &data[4], 4);
+    if (magic != ROUND_FLOORS_MAGIC || len > MAX_HOLD_PAYLOAD || data.size() != 12 + (size_t)len) {
+        error = "the signing record round floors file " + fs::PathToString(path) + " is damaged";
+        return false;
+    }
+    std::memcpy(&sum, &data[8 + len], 4);
+    const Span<const std::byte> payload(&data[8], len);
+    if (Checksum(payload) != sum) {
+        error = "the signing record round floors file " + fs::PathToString(path) + " failed checksum verification";
+        return false;
+    }
+    uint8_t version = 0;
+    uint256 file_genesis;
+    std::vector<RecoveredRoundFloor> loaded;
+    try {
+        CDataStream st(payload, SER_DISK, CLIENT_VERSION);
+        st >> version >> file_genesis >> loaded;
+        if (!st.empty() || version != ROUND_FLOORS_VERSION) {
+            error = "the signing record round floors file " + fs::PathToString(path) + " has an unsupported version";
+            return false;
+        }
+    } catch (const std::exception&) {
+        error = "the signing record round floors file " + fs::PathToString(path) + " cannot be decoded";
+        return false;
+    }
+    if (file_genesis != genesis) {
+        error = strprintf("the signing record round floors file %s belongs to another chain (genesis %s; this node's is %s)",
+                          fs::PathToString(path), file_genesis.GetHex(), genesis.GetHex());
+        return false;
+    }
+    for (const RecoveredRoundFloor& rf : loaded) {
+        RecordRecoveredRoundFloorLocked(rf.height, rf.parent, rf.round, rf.anchor_height);
+    }
     return true;
 }
 
@@ -524,8 +682,9 @@ void PruneHeld(uint64_t ref) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
     }
 }
 
-void PruneHighRoundLocked(int tip_height) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+void PruneHighRoundLocked(const WindowRef& window_ref, bool& floors_changed_out) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
+    floors_changed_out = false;
     g_high_round.clear();
     for (const Stored& s : g_entries) {
         if (s.dropped) continue;
@@ -533,11 +692,18 @@ void PruneHighRoundLocked(int tip_height) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
             NoteRound(s.entry.height, s.entry.parent_hash, s.entry.round);
         }
     }
-    const uint64_t tip_h = (uint64_t)std::max(0, tip_height);
+    for (auto it = g_recovered_round_floors.begin(); it != g_recovered_round_floors.end();) {
+        if (g_hold.active || !PastWindow(window_ref, it->anchor_height, it->height)) {
+            NoteRound(it->height, it->parent, it->round);
+            ++it;
+        } else {
+            it = g_recovered_round_floors.erase(it);
+            floors_changed_out = true;
+        }
+    }
     for (const PosSigningDamage& d : g_damage) {
         if (!d.header_trusted || !d.round) continue;
-        const uint64_t dmg_h = (uint64_t)std::max(0, d.height);
-        if (g_hold.active || tip_h <= dmg_h + POS_SIGNING_RECORD_WINDOW) {
+        if (g_hold.active || !PastWindow(window_ref, /*anchor_height=*/-1, d.height)) {
             NoteRound(d.height, d.parent, *d.round);
         }
     }
@@ -1981,6 +2147,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         g_hold = PosSigningDamagedHold{};
         g_certs_damaged_hold = PosSigningDamagedHold{};
         g_damage.clear();
+        g_recovered_round_floors.clear();
         g_high_round.clear();
         g_cert_gen = 0;
         g_binding_epoch = 0;
@@ -2024,6 +2191,9 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 error = "cannot open the signing record " + fs::PathToString(path);
                 return false;
             }
+            std::error_code rm_ec;
+            fs::remove(RecordFloorsPath(), rm_ec);
+            fs::remove(RecordFloorsTmpPath(), rm_ec);
         } else {
             std::vector<std::byte> data;
             {
@@ -2037,6 +2207,14 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     return false;
                 }
             }
+            if (data.empty()) {
+                std::error_code rm_ec;
+                fs::remove(RecordFloorsPath(), rm_ec);
+                fs::remove(RecordFloorsTmpPath(), rm_ec);
+            } else if (!LoadRecoveredRoundFloorsLocked(genesis, error)) {
+                return false;
+            }
+            const size_t loaded_floors_count = g_recovered_round_floors.size();
             const std::string where = fs::PathToString(path);
             const auto magic_at = [&](size_t at) {
                 uint32_t m;
@@ -2304,6 +2482,13 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             }
             for (const Stored& st : g_entries) HoldEntry(st.entry, /*from_disk=*/true);
             LogPrintf("Signing record: %u entries loaded, %u height(s) signed\n", (unsigned)g_entries.size(), (unsigned)g_held.size());
+            if (g_recovered_round_floors.size() != loaded_floors_count || damaged) {
+                std::string why;
+                if (!SaveRecoveredRoundFloorsLocked(why)) {
+                    error = "cannot persist signing record round floors: " + why;
+                    return false;
+                }
+            }
             if (torn || damaged || (!chain_seen && !data.empty())) {
                 // Rewrite now, so that no later entry is appended after the bad one.
                 std::string why;
@@ -3651,8 +3836,9 @@ void PosSigningRecordIndexWritten(int tip_height, uint32_t tip_anchor_height, co
         LOCK(g_mutex);
         if (g_failed) return;
         const uint64_t ref = g_con_bitcoin_anchor ? tip_anchor_height : (uint64_t)std::max(0, tip_height);
+        const WindowRef window_ref{tip_height, tip_anchor_height};
         g_last_window_ref = ref;
-        MaybeReleaseCertsDamagedHoldPastWindowLocked(WindowRef{tip_height, tip_anchor_height});
+        MaybeReleaseCertsDamagedHoldPastWindowLocked(window_ref);
         size_t dropped = 0;
         for (Stored& s : g_entries) {
             if (s.dropped) continue;
@@ -3681,9 +3867,17 @@ void PosSigningRecordIndexWritten(int tip_height, uint32_t tip_anchor_height, co
             g_dropped_bytes += s.bytes;
             ++dropped;
         }
+        bool floors_changed = false;
         PruneHeld(ref);
-        PruneHighRoundLocked(tip_height);
+        PruneHighRoundLocked(window_ref, floors_changed);
         PruneCertsLocked(ref);
+        if (floors_changed) {
+            std::string why;
+            if (!SaveRecoveredRoundFloorsLocked(why)) {
+                Fail(why);
+                abort = true;
+            }
+        }
         if (dropped > 0) {
             LogPrint(BCLog::VALIDATION, "Signing record: %u entr%s dropped after the block index write\n",
                      (unsigned)dropped, dropped == 1 ? "y" : "ies");
@@ -3786,6 +3980,7 @@ void PosSigningRecordResetForTesting()
     g_stats = PosSigningRecordStats{};
     g_steady_clock = nullptr;
     g_damage.clear();
+    g_recovered_round_floors.clear();
     g_high_round.clear();
     g_cert_enqueued_seq = 0;
     g_cert_committed_seq = 0;

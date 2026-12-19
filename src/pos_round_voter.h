@@ -58,7 +58,7 @@ struct PosRoundVoteSink {
     std::function<bool(const std::vector<unsigned char>& sig)> send;
     //! A recorded vote that was not sent: mark it so (POS_SIGN_WITHHELD).
     std::function<void()> withhold;
-    //! After a send of a vote whose kind has a round (§4: rounds never go back).
+    //! Immediately after durably recording a vote whose kind has a round, before send or withhold (§4: rounds never go back).
     std::function<void()> acted;
 };
 bool PosRoundSignRecordSend(const PosRoundVoteSink& sink);

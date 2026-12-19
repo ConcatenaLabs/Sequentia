@@ -645,14 +645,17 @@ struct PosSigningDamagedHold {
 PosSigningDamagedHold PosSigningGetDamagedHold();
 PosSigningDamagedHold PosSigningGetCertsDamagedHold();
 
-/** The block index has just been written (cs_main held): drop every entry whose
- *  block the index carries with a verified full certificate (the check holds
- *  it as certified, and the scan at the next start finds it in the index
- *  again), and every entry more than POS_SIGNING_RECORD_WINDOW Bitcoin blocks
- *  (or, with no anchoring, Sequentia blocks) below the tip; forget certified
- *  blocks past the same window; rewrite the file once dropped entries are more
- *  than half of it. Nothing else is dropped: an entry is dropped only where
- *  something else answers for it, so compaction never weakens the check. */
+/** The block index has just been written (cs_main held): drop every non-round
+ *  entry whose block the index carries with a verified full certificate
+ *  already committed to poscerts.dat (the check holds it as certified, and the
+ *  scan at the next start finds it in the index again), and every entry more
+ *  than POS_SIGNING_RECORD_WINDOW Bitcoin blocks (or, with no anchoring,
+ *  Sequentia blocks) below the tip. Round-bound entries stay until past that
+ *  window so recorded-vote, lock-state, round-floor, and second-arm queries
+ *  survive certification, compaction, and restart; recovered round floors from
+ *  damaged round entries whose anchor height is unknown stay conservatively on
+ *  anchored chains. Forget certified blocks past the same window, and rewrite
+ *  the file once dropped entries are more than half of it. */
 //! Whether the block index carries `hash` with a verified full certificate
 //! (connected here at least once, carrying its parent's quorum).
 using PosIndexHoldsCertificate = std::function<bool(const uint256& hash)>;
