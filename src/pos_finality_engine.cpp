@@ -573,9 +573,9 @@ bool PosFinalityEngine::KeepSignature(const PosLiveScope& s, const PosFinalSig& 
     return true;
 }
 
-bool PosFinalityEngine::Signature(const PosFinalSig& f)
+bool PosFinalityEngine::Signature(const PosFinalSig& f, bool prechecked)
 {
-    if (!CheckFinal(f)) return false;
+    if (!prechecked && !CheckFinal(f)) return false;
     auto s = Scope(*history(f.parent));
     if (!KeepSignature(s,f)) return false;
     const auto& c = s.committee;

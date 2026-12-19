@@ -322,12 +322,17 @@ void PosRefreshAnchors(ChainstateManager& manager)
         if (cache.relations.size() >= 4096) cache.relations.erase(cache.relations.begin());
         cache.relations[*relation] = result;
     }
-    for (size_t i = 0; i < refs.size() && i < answers.size(); ++i) {
+    for (size_t i = 0; i < refs.size(); ++i) {
         const auto depth = int64_t{tip->first}+1-refs[i].first;
-        if (answers[i] == AnchorStanding::Unknown || refs[i].second.IsNull() || depth <= 0) continue;
-        cache.anchors.emplace(refs[i],PosAnchorPath{answers[i],int(std::min<int64_t>(INT_MAX,depth))});
-        cache.evaluated.reset();
+        if (refs[i].second.IsNull() || depth <= 0) continue;
+        if (i >= answers.size() || answers[i] == AnchorStanding::Unknown) {
+            if (cache.pending.size() < 4096) cache.pending.insert(refs[i]);
+            continue;
+        }
+        if (cache.anchors.emplace(refs[i],PosAnchorPath{answers[i],int(std::min<int64_t>(INT_MAX,depth))}).second)
+            cache.evaluated.reset();
     }
+    while (cache.anchors.size() > 4096) cache.anchors.erase(cache.anchors.begin());
 }
 
 PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches, const CBlockIndex* query,bool cached_only)
@@ -341,7 +346,7 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     const PosForkCache::Key key{active.Tip() ? active.Tip()->GetBlockHash() : uint256{},
                                 stores.final.revision,stores.ack_revision,PosCheckpointRevision(),g_pos_finality_height};
     auto& view = cache.view;
-    const bool reuse = cache.evaluated == key;
+    const bool reuse = cache.evaluated == key && (cached_only || !view.incomplete);
     std::vector<const CBlockIndex*> proofs;
     auto load_proofs = [&] {
         stores.final.ForEach([&](const auto& proof) {
@@ -358,7 +363,8 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     std::set<Ref,std::greater<Ref>> missing;
     std::unordered_set<const CBlockIndex*> seen;
     auto collect = [&](const CBlockIndex* b) {
-        while (tip && b && PosFinalityActiveAt(b->nHeight) && !(reuse && view.paths.count(b)) && seen.insert(b).second) {
+        while (tip && b && PosFinalityActiveAt(b->nHeight) && seen.insert(b).second) {
+            if (reuse && view.paths.count(b) && view.paths.at(b).status != AnchorStanding::Unknown) break;
             const Ref ref{b->m_anchor_height,b->m_anchor_hash};
             if (!cache.anchors.count(ref)) missing.insert(ref);
             b = b->pprev;
@@ -389,6 +395,7 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
             ++resolved;
         }
     }
+    while (cache.anchors.size() > 4096) cache.anchors.erase(cache.anchors.begin());
     uint64_t current;
     const bool changed = tip && (MainchainValidatedTip(&current) != tip || current != generation);
     if (changed) {
@@ -404,12 +411,13 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
         if (active.Tip()) view.Path(*active.Tip());
         cache.evaluated = key;
     }
-    // Unknown is never a durable verdict. Retry missing dependencies on the next call.
+    // Keep cached-only evaluations until a refreshed verdict invalidates them.
+    // A synchronous evaluation can retry missing dependencies immediately.
     view.incomplete = cached_only && (changed || !missing.empty() ||
         std::any_of(view.paths.begin(),view.paths.end(),[](const auto& entry) {
             return entry.second.status == AnchorStanding::Unknown;
         }));
-    if (changed || resolved != missing.size() || view.incomplete) cache.evaluated.reset();
+    if (changed || (!cached_only && resolved != missing.size())) cache.evaluated.reset();
     return view;
 }
 

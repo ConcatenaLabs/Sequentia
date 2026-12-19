@@ -654,8 +654,11 @@ BOOST_AUTO_TEST_CASE(all_snapshot_walks_have_independent_address_windows)
         }
         BOOST_CHECK(!client.Start(1001));
         BOOST_CHECK(!server.Start(walk,"a","net",1001));
-        BOOST_CHECK(!server.Start(walk,"b","net",1001));
-        BOOST_CHECK(server.Start(walk,"c","other",1001));
+        for (const auto& address : {"b","c","d"}) {
+            for (size_t i = 0; i < limit; ++i) BOOST_CHECK(server.Start(walk,address,"net",1001));
+        }
+        BOOST_CHECK(!server.Start(walk,"e","net",1001));
+        BOOST_CHECK(server.Start(walk,"e","other",1001));
         BOOST_CHECK(!client.Start(15999));
         BOOST_CHECK(client.Start(16000));
         BOOST_CHECK(server.Start(walk,"b","net",16000));
@@ -665,6 +668,19 @@ BOOST_AUTO_TEST_CASE(all_snapshot_walks_have_independent_address_windows)
         BOOST_CHECK(!server.Start(walk,"local","proxy",1001,true));
         BOOST_CHECK(server.Start(walk,"local","proxy",11000,true));
     }
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_window_eviction)
+{
+    PosSnapshotStartBudget server;
+    for (int i = 0; i < 2048; ++i) {
+        const auto address = std::to_string(i);
+        BOOST_REQUIRE(server.Start(PosSnapshotWalk::EVIDENCE,address,address,i));
+        BOOST_REQUIRE(server.Start(PosSnapshotWalk::EVIDENCE,address,address,i));
+    }
+    BOOST_CHECK(server.Start(PosSnapshotWalk::EVIDENCE,"new","new",2048));
+    BOOST_CHECK(!server.Start(PosSnapshotWalk::EVIDENCE,"2047","2047",2048));
+    BOOST_CHECK(server.Start(PosSnapshotWalk::EVIDENCE,"0","0",2048));
 }
 
 BOOST_FIXTURE_TEST_CASE(archive_weight_at_capacity, RegTestingSetup)
@@ -856,6 +872,7 @@ struct FinalityNetworkSetup : RegTestingSetup {
         PosSigningSetSteadyClockForTesting({});
         PosRoundCommitteesResetForTesting();
         SetMainchainValidatedTipForTesting({},-1,{});
+        SetAnchorStandingJudgeForTesting({});
     }
     PosBytes Material(int i) { return PosBytes(32,i+1); }
     void Committee(CBlockIndex* parent)
@@ -944,6 +961,8 @@ BOOST_FIXTURE_TEST_CASE(sync_evidence_verifies_nonidentical_representatives, Fin
         invalid = Evidence(f,incorrect);
     }
     BOOST_REQUIRE(saved.Id() < invalid.Id());
+    BOOST_CHECK(Receive(lock,NetMsgType::POSEVIDENCE,PosEncode(invalid)) == PosNetworkResult::DROP);
+    BOOST_CHECK(!peer.fDisconnect);
     Stage(GetPosEvMsg{1,1});
     PosEvSync page;
     page.rows = {invalid};
@@ -1018,6 +1037,84 @@ BOOST_FIXTURE_TEST_CASE(sync_invalid_share_and_conflict_disconnect, FinalityNetw
     page.rows = {proof};
     BOOST_CHECK(Receive(lock,NetMsgType::POSCONFSYNC,PosEncode(page,genesis)) == PosNetworkResult::DROP);
     BOOST_CHECK(peer.fDisconnect);
+}
+
+BOOST_FIXTURE_TEST_CASE(sync_capacity_capped_conflict_completes, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    const auto first = Cert(*Add(Header(base)));
+    std::map<uint256,PosConflictProof> proofs;
+    for (int i = 0; i < 5; ++i) {
+        const auto second = Cert(*Add(Header(base)));
+        PosConflictProof p;
+        p.type = PosColdConflict::DUAL;
+        p.height = 1;
+        p.scope = first.parent;
+        p.citations = {{first.parent,first.block,first.cert,{}},{second.parent,second.block,second.cert,{}}};
+        if (p.citations[1].Key() < p.citations[0].Key()) std::swap(p.citations[0],p.citations[1]);
+        proofs.emplace(p.Key(genesis).second,p);
+    }
+    const auto scope = Engine().Scope(*base);
+    for (auto it = proofs.begin(); it != std::prev(proofs.end()); ++it)
+        BOOST_REQUIRE(Engine().Conflict(scope,it->second));
+    const auto& capped = proofs.rbegin()->second;
+    BOOST_REQUIRE(Engine().VerifyConflict(scope,capped));
+    BOOST_REQUIRE(!Engine().Conflict(scope,capped));
+    Stage(GetPosConfMsg{1,capped.scope});
+    PosConfSync page;
+    page.rows = {capped};
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFSYNC,PosEncode(page,genesis)) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(!peer.fDisconnect);
+    BOOST_CHECK_EQUAL(Stores().evidence.ProofCount(),4U);
+}
+
+BOOST_FIXTURE_TEST_CASE(deferred_incomparable_shares_recovered, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    const auto a = Header(base), b = Header(base,uint256{43});
+    Add(a);
+    Add(b);
+    const auto f = Final(a), g = Final(b);
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSFINALSIG,PosEncode(f)) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(Receive(lock,NetMsgType::POSFINALSIG,PosEncode(g)) == PosNetworkResult::DROP);
+    BOOST_REQUIRE_EQUAL(State().deferred,1U);
+    const auto row = std::make_pair(uint8_t{'S'},std::make_pair(PosCompetition{1,g.parent},std::make_pair(g.block,keys[0].GetPubKey())));
+    BOOST_CHECK(!Stores().db.Exists(row));
+    SetAnchorStandingJudgeForTesting([](const auto& refs) {
+        return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Stale);
+    });
+    SetMockTime(base->GetBlockTime());
+    now += 1000;
+    {
+        REVERSE_LOCK(lock);
+        PosRefreshAnchors(manager);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    BOOST_CHECK_EQUAL(State().deferred,0U);
+    BOOST_CHECK(Stores().db.Exists(row));
+    BOOST_CHECK(!Stores().evidence.Get(Evidence(f,g).Identity()));
+    SetMockTime(0);
+}
+
+BOOST_FIXTURE_TEST_CASE(incomplete_anchors_keep_ordinary_rounds_running, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto* tip = Add(Header(base,uint256{43}));
+    Committee(tip);
+    manager.ActiveChain().SetTip(tip);
+    SetMockTime(tip->GetBlockTime());
+    Stage(GetPosEvMsg{1,1});
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSEVSYNC,PosEncode(PosEvSync{})) == PosNetworkResult::VERIFIED);
+    Stores().startup_synced = true;
+    BOOST_REQUIRE(PosCurrentFork(manager,{},nullptr,true).incomplete);
+    {
+        REVERSE_LOCK(lock);
+        BOOST_CHECK(PosDriveFinality(manager,m_node.connman.get(),{}));
+        SetMainchainValidatedTipForTesting({},-1,{});
+        BOOST_CHECK(PosDriveFinality(manager,m_node.connman.get(),{}));
+    }
+    manager.ActiveChain().SetTip(base);
+    SetMockTime(0);
 }
 
 BOOST_FIXTURE_TEST_CASE(sync_pool_drop_completes_share_row, FinalityNetworkSetup)
@@ -1112,6 +1209,9 @@ BOOST_FIXTURE_TEST_CASE(rival_restore_without_active_tip_change, FinalityNetwork
     BOOST_CHECK(!State().restore_pending);
     BOOST_CHECK(manager.ActiveChain().Tip() == base);
     BOOST_CHECK(Stores().db.Exists(std::make_pair(uint8_t{'S'},std::make_pair(PosCompetition{1,e.scope},std::make_pair(e.block,e.staker)))));
+    Access::PrimeSignatureIndex(manager);
+    BOOST_REQUIRE(PosRestoreFinality(manager));
+    BOOST_CHECK(State().signed_blocks);
     SetMockTime(0);
 }
 

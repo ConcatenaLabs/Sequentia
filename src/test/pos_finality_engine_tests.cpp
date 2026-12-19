@@ -42,6 +42,7 @@ struct PosFinalityTestAccess {
     static bool Empty(const PosFinalityEngine& e) { return e.waits.empty() && e.collections.empty() && e.clocks.empty(); }
     static bool Populated(const PosFinalityEngine& e) { return !e.waits.empty() && !e.collections.empty() && !e.clocks.empty(); }
     static size_t Capacity() { return PosFinalityEngine::MAX_COLLECTIONS; }
+    static uint32_t Finalized(const PosFinalityEngine& engine) { return engine.finalized; }
     static void SetWait(PosFinalityEngine& engine,const PosCompetition& scope,const uint256& block,int64_t since)
     {
         engine.waits[scope] = {block,0,since};
@@ -919,6 +920,7 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
             g_pos_finality_height = activation;
             SetMainchainValidatedTipForTesting({},-1,{});
             SetAnchorStandingJudgeForTesting({});
+            PosSigningSetSteadyClockForTesting({});
         }
     } restore;
     g_con_bitcoin_anchor = g_validate_anchor = true;
@@ -947,6 +949,8 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
     DropAnchorCachesForTesting(-1);
     auto& incomplete = PosCurrentFork(manager,{},nullptr,true);
     BOOST_CHECK(incomplete.incomplete);
+    incomplete.acknowledged = "cached";
+    BOOST_CHECK_EQUAL(PosCurrentFork(manager,{},nullptr,true).acknowledged,"cached");
     using Access = PosFinalityNetworkTestAccess;
     auto& engine = Access::Engine(manager);
     manager.FinalityStores().startup_synced = false;
@@ -993,6 +997,8 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
     BOOST_REQUIRE(store.db.Write(share,PosBytes{}));
     BOOST_REQUIRE(store.db.Write(header,PosBytes{}));
     BOOST_REQUIRE(store.db.Write(polka,PosBytes{}));
+    int64_t now = 100000;
+    PosSigningSetSteadyClockForTesting([&]{return now;});
     Access::PrimeSignatureIndex(manager);
     BOOST_CHECK(Access::Inspect(manager,peer.GetId()).signed_blocks);
     {
@@ -1004,6 +1010,19 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
     BOOST_CHECK(!store.db.Exists(header));
     BOOST_CHECK(!store.db.Exists(polka));
     BOOST_CHECK(!Access::Inspect(manager,peer.GetId()).signed_blocks);
+    fork.acknowledged = "cached";
+    PosInvalidateFork(store);
+    {
+        REVERSE_LOCK(lock);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    BOOST_CHECK_EQUAL(fork.acknowledged,"cached");
+    now += 1000;
+    {
+        REVERSE_LOCK(lock);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    BOOST_CHECK(fork.acknowledged.empty());
     const PosCompetition tip_scope{100,active[99]->GetBlockHash()};
     PosFinalityTestAccess::SetWait(engine,tip_scope,active.Tip()->GetBlockHash(),1000);
     Access::PrimeSignatureIndex(manager);
@@ -1027,6 +1046,19 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
     Access::ResyncComplete(manager,2000);
     BOOST_CHECK(PosFinalityTestAccess::HasWait(engine,tip_scope,active.Tip()->GetBlockHash(),1000));
     PosCurrentFork(manager);
+    SetAnchorStandingJudgeForTesting([](const auto& refs) {
+        std::vector<AnchorStanding> result;
+        for (const auto& ref : refs) result.push_back(ref.first == 100 ? AnchorStanding::Stale : AnchorStanding::Standing);
+        return result;
+    });
+    SetMainchainValidatedTipForTesting(uint256{5},102,uint256{5});
+    BOOST_REQUIRE(PosCurrentFork(manager).best == active[99]);
+    {
+        REVERSE_LOCK(lock);
+        PosSyncFinality(manager,*m_node.connman,peer,false);
+    }
+    BOOST_CHECK_EQUAL(Access::Inspect(manager,peer.GetId()).pruned,99U);
+    BOOST_CHECK_EQUAL(PosFinalityTestAccess::Finalized(engine),99U);
     order.clear();
     // An unchanged active tip must not hide a changed checkpoint set.
     std::string reason;
@@ -1059,6 +1091,53 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)
     });
     DropAnchorCachesForTesting(-1);
     BOOST_CHECK(!PosCurrentFork(manager).ChainAnchorsStand(*active.Tip()));
+}
+
+BOOST_FIXTURE_TEST_CASE(anchor_cache_capacity, RegTestingSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto& manager = *m_node.chainman;
+    struct Restore {
+        bool anchors{g_con_bitcoin_anchor}, validate{g_validate_anchor};
+        int activation{g_pos_finality_height};
+        ~Restore() {
+            g_con_bitcoin_anchor = anchors;
+            g_validate_anchor = validate;
+            g_pos_finality_height = activation;
+            SetMainchainValidatedTipForTesting({},-1,{});
+            SetAnchorStandingJudgeForTesting({});
+        }
+    } restore;
+    g_con_bitcoin_anchor = g_validate_anchor = true;
+    g_pos_finality_height = 1;
+    SetMainchainValidatedTipForTesting(uint256{42},5000,uint256{42});
+    SetAnchorStandingJudgeForTesting([](const auto& refs) {
+        return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Standing);
+    });
+    for (uint32_t height = 1; height <= 4096; ++height)
+        BOOST_CHECK(PosCachedAnchor(manager,{height,uint256{1}}) == AnchorStanding::Unknown);
+    {
+        REVERSE_LOCK(lock);
+        for (int i = 0; i < 29; ++i) PosRefreshAnchors(manager);
+    }
+    BOOST_CHECK(PosCachedAnchor(manager,{1,uint256{1}}) == AnchorStanding::Standing);
+    BOOST_CHECK(PosCachedAnchor(manager,{4097,uint256{1}}) == AnchorStanding::Unknown);
+    {
+        REVERSE_LOCK(lock);
+        PosRefreshAnchors(manager);
+    }
+    BOOST_CHECK(PosCachedAnchor(manager,{1,uint256{1}}) == AnchorStanding::Unknown);
+    BOOST_CHECK(PosCachedAnchor(manager,{4097,uint256{1}}) == AnchorStanding::Standing);
+    CBlockIndex query;
+    const uint256 hash{2};
+    query.phashBlock = &hash;
+    query.pprev = manager.ActiveChain().Tip();
+    query.nHeight = 1;
+    query.m_anchor_height = 4098;
+    query.m_anchor_hash = uint256{1};
+    PosCurrentFork(manager,{},&query);
+    BOOST_CHECK(PosCachedAnchor(manager,{2,uint256{1}}) == AnchorStanding::Unknown);
+    BOOST_CHECK(PosCachedAnchor(manager,{4098,uint256{1}}) == AnchorStanding::Standing);
 }
 
 BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)

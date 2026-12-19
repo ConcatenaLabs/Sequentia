@@ -131,7 +131,7 @@ public:
     bool Conflict(const PosLiveScope&, const PosConflictProof&);
     bool Certificate(const PosLiveScope&, const PosRoundCertMsg&);
     bool CheckFinal(const PosFinalSig&, const CPubKey* = nullptr, PosSignatureCheck = {}) const;
-    bool Signature(const PosFinalSig&);
+    bool Signature(const PosFinalSig&, bool prechecked = false);
     bool VerifyConflict(const PosLiveScope&, const PosConflictProof&) const;
     bool VerifyVote(const PosLiveScope&, const PosRevoteVote&, bool precommit, PosSignatureCheck = {}) const;
     bool VerifyLeader(const PosLiveScope&, const PosRoundCertMsg&, PosSignatureCheck = {}) const;
