@@ -11,6 +11,8 @@
 #include <logging.h>
 #include <mainchainrpc.h>
 #include <pos.h>
+#include <pos_finality_consensus.h>
+#include <dbwrapper.h>
 #include <primitives/block.h>
 #include <shutdown.h>
 #include <streams.h>
@@ -3522,6 +3524,12 @@ void PosSigningSnapshotTipAndEpoch(const ChainstateManager& chainman, int& tip_h
 
 PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms, const PosTipBindingSnapshot& tip_snapshot)
 {
+    if (PosFinalityActiveAt(entry.height)) {
+        PosSignCheck disabled;
+        disabled.ok = false;
+        disabled.why = "finality signing requires synchronized proof state";
+        return disabled;
+    }
     const int64_t now_steady_ms = EffectiveSteadyMs(steady_ms);
     std::vector<uint256> queries;
     PosSignCheck out = RunCheck(entry, now_steady_ms, tip_snapshot, queries);
@@ -4099,4 +4107,97 @@ std::optional<PosBoundBlock> PosSigningRoundArmBound(int parent_height, const ui
     const PosSigningEntry probe = PosSigningRoundEntryFor(PosSignKind::PRECOMMIT, parent_height + 1, parent, 0, parent,
                                                           anchor_height, anchor_hash, CPubKey());
     return PosSigningBoundAt(parent_height, parent, probe, steady_ms, /*escape_frees=*/false);
+}
+
+std::vector<PosFinalityEntry> PosFinalityJournal::Finals(const CPubKey& id) const
+{
+    std::vector<PosFinalityEntry> out;
+    const auto prefix = std::make_pair(uint8_t{'L'}, id);
+    std::unique_ptr<CDBIterator> it(db.NewIterator());
+    for (it->Seek(prefix); it->Valid(); it->Next()) {
+        std::pair<uint8_t, CPubKey> key;
+        if (!it->GetKey(key) || key != prefix) break;
+        PosFinalityEntry e;
+        if (!it->GetValue(e) || e.kind != PosSignKind::FINAL_SIG || e.staker != id ||
+            e.bytes.size() != 170) throw dbwrapper_error("damaged finality obligation");
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CChain& active,
+    const History& history, const Incomparable& incomparable, const Sign& sign)
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    if (!PosFinalityActiveAt(e.height) || !e.staker.IsCompressed() || !e.staker.IsFullyValid() ||
+        !e.bytes.empty() || e.block.IsNull()) return {};
+    const auto* candidate = history(e.block);
+    if (!candidate || !candidate->pprev || candidate->nHeight != int(e.height) ||
+        candidate->pprev->GetBlockHash() != e.parent || PosScopeParent(candidate->pprev)->GetBlockHash() != e.scope ||
+        candidate->finality_epoch != e.epoch || IsEscapeBlock(candidate)) return {};
+    for (const auto& prior : Finals(e.staker)) {
+        const auto* held = history(prior.block);
+        if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return {};
+        if (candidate->GetAncestor(held->nHeight) == held || held->GetAncestor(candidate->nHeight) == candidate) continue;
+        if (incomparable && incomparable(*held, *candidate)) continue;
+        bool released = false;
+        for (auto p = candidate->pprev; p && p->finality_epoch > prior.epoch; p = p->pprev) {
+            if (IsEscapeBlock(p) && active.Contains(p) && held->nHeight >= p->nHeight &&
+                held->GetAncestor(p->nHeight) != p && held->GetAncestor(p->nHeight - 1) == p->pprev) {
+                released = true;
+                break;
+            }
+        }
+        if (!released) return {};
+    }
+    const bool final = e.kind == PosSignKind::FINAL_SIG;
+    const bool header = e.kind == PosSignKind::CERT_HDR_SIGN;
+    const bool ordinary = e.kind == PosSignKind::GEN0_NOMINATE || e.kind == PosSignKind::PREVOTE || e.kind == PosSignKind::PRECOMMIT;
+    const bool revote = e.kind == PosSignKind::REVOTE_NOMINATE || e.kind == PosSignKind::REVOTE_PREVOTE ||
+                        e.kind == PosSignKind::REVOTE_PRECOMMIT;
+    if (!(final || header || ordinary || revote) || (revote && !e.gen) || (ordinary && e.gen) ||
+        (!e.gen && !e.root.IsNull()) || (final && (e.gen || e.round)) || (header && e.digest.IsNull())) return {};
+    CHashWriter hw(SER_DISK, 0);
+    hw << uint8_t(e.kind) << e.height;
+    if (final) hw << e.epoch << e.block;
+    else hw << e.scope << e.gen << e.round;
+    const auto k = std::make_pair(std::make_pair(uint8_t(final ? 'L' : 'Z'), e.staker), hw.GetHash());
+    if (db.Exists(k)) {
+        PosFinalityEntry saved;
+        if (!db.Read(k, saved) || saved.bytes.empty() || saved.block != e.block || saved.root != e.root ||
+            saved.vr != e.vr || saved.digest != e.digest || saved.parent != e.parent) return {};
+        return saved.bytes;
+    }
+    if (header && !db.Write(k, e, true)) return {};
+    e.bytes = sign();
+    if (e.bytes.empty()) return {};
+    if (header) {
+        if (!IsStrictLowSEcdsaSignature(e.bytes) || !e.staker.Verify(e.digest, e.bytes)) return {};
+    } else if (final) {
+        const auto f = PosDecode<PosFinalSig>(e.bytes);
+        if (f.height != e.height || f.epoch != e.epoch || f.block != e.block || f.parent != e.parent) return {};
+    } else if (e.kind == PosSignKind::GEN0_NOMINATE) {
+        const auto n = PosDecode<PosNominationStub>(e.bytes);
+        if (n.height != e.height || n.block != e.block || n.parent != e.parent || n.round != e.round || n.vr != e.vr) return {};
+    } else if (revote) {
+        auto matches = [&](const PosRevote& v) {
+            return v.height == e.height && v.scope == e.scope && v.block == e.block && v.gen == e.gen &&
+                v.round == e.round && v.root == e.root;
+        };
+        if (e.kind == PosSignKind::REVOTE_NOMINATE) {
+            const auto n = PosDecode<PosRevoteNomination>(e.bytes);
+            if (!matches(n) || n.vr != e.vr) return {};
+        } else if (!matches(PosDecode<PosRevoteVote>(e.bytes))) return {};
+    } else {
+        auto v = PosDecode<PosVote>(e.bytes);
+        if (v.height != e.height || v.parent != e.parent || v.round != e.round || v.block != e.block) return {};
+    }
+    CDBBatch batch(db);
+    batch.Write(k, e);
+    if (final) {
+        auto competition = std::make_pair(e.height, e.scope);
+        batch.Write(std::make_pair(uint8_t{'S'}, std::make_pair(competition, std::make_pair(e.block, e.staker))), e.bytes);
+    }
+    if (!db.WriteBatch(batch, true)) return {};
+    return e.bytes;
 }

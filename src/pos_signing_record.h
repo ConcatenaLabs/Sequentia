@@ -109,6 +109,12 @@ enum class PosSignKind : uint8_t {
     PREVOTE = 9,         //!< a prevote: height, parent, round, block (and the block's anchor, for retention)
     PRECOMMIT = 10,      //!< a precommit: height, parent, round, block, anchor
     ESCAPE_SIG = 11,     //!< an escape signature: height, parent, block, anchor
+    FINAL_SIG = 13,
+    GEN0_NOMINATE = 14,
+    REVOTE_NOMINATE = 15,
+    REVOTE_PREVOTE = 16,
+    REVOTE_PRECOMMIT = 17,
+    CERT_HDR_SIGN = 18,
     STORED_PROPOSAL = 12, //!< a leader's stored proposal on one anchor: height, parent, anchor, block
 };
 
@@ -717,4 +723,38 @@ size_t PosSigningPendingHeightSeqSizeForTesting();
 void PosSigningSetCertSyncHookForTesting(std::function<bool(FILE*)> hook);
 void PosSigningSetBeforeRecordHookForTesting(std::function<void(const PosSigningEntry&)> hook);
 
+class CDBWrapper;
+class CBlockIndex;
+class CChain;
+
+/** The finality journal is independent of the expiring share locks. */
+struct PosFinalityEntry {
+    PosSignKind kind{PosSignKind::FINAL_SIG};
+    CPubKey staker;
+    uint32_t height{0}, epoch{0}, gen{0}, round{0};
+    uint256 parent, scope, block, root, digest;
+    int32_t vr{-1};
+    std::vector<unsigned char> bytes;
+    SERIALIZE_METHODS(PosFinalityEntry, obj) {
+        uint8_t type = uint8_t(obj.kind);
+        READWRITE(type);
+        SER_READ(obj, obj.kind = PosSignKind(type));
+        READWRITE(obj.staker, obj.height, obj.epoch, obj.gen, obj.round,
+                  obj.parent, obj.scope, obj.block, obj.root, obj.digest, obj.vr, obj.bytes);
+    }
+};
+
+class PosFinalityJournal {
+    CDBWrapper& db;
+public:
+    explicit PosFinalityJournal(CDBWrapper& d) : db(d) {}
+    using History = std::function<const CBlockIndex*(const uint256&)>;
+    using Incomparable = std::function<bool(const CBlockIndex&, const CBlockIndex&)>;
+    using Sign = std::function<std::vector<unsigned char>()>;
+    std::vector<PosFinalityEntry> Finals(const CPubKey& id) const;
+    /** Return persisted bytes only after sync. A crash after reservation
+     * consumes that slot even if no signed bytes survive. */
+    std::optional<std::vector<unsigned char>> Record(PosFinalityEntry entry, const CChain& active,
+        const History& history, const Incomparable& incomparable, const Sign& sign);
+};
 #endif // BITCOIN_POS_SIGNING_RECORD_H

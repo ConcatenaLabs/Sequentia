@@ -48,6 +48,7 @@ class CBlockTreeDB;
 class CChainParams;
 class CTxMemPool;
 class ChainstateManager;
+struct PosFinalityStores;
 struct ChainTxData;
 struct DisconnectedBlockTransactions;
 struct PrecomputedTransactionData;
@@ -1342,6 +1343,8 @@ public:
     //! A single BlockManager instance is shared across each constructed
     //! chainstate to avoid duplicating block metadata.
     node::BlockManager m_blockman;
+    std::shared_ptr<PosFinalityStores> m_pos_stores GUARDED_BY(cs_main);
+    PosFinalityStores& FinalityStores() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /**
      * In order to efficiently track invalidity of headers, we keep the set of

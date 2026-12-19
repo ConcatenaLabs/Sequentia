@@ -936,6 +936,13 @@ preserve stake and increment the epoch. Optional `SEQFIN` and `SEQEV`
 outputs archive an ancestor proof and up to 32 pairs of conflicting votes.
 Verification uses the block's own ancestry and retained parent committees.
 
+The genesis-scoped finality database keeps verified proofs, evidence and
+certificate variants. The finality journal synchronizes a leader reservation
+before signing and the exact signed bytes before release. A pending
+reservation blocks another signature across restarts. A finality obligation
+uses the compressed staking identity and survives rotation of its BLS key.
+The legacy signing path stops at activation.
+
 ## 4b. Minimum block spacing
 
 The chain's cadence is a **consensus rule**, not a convention of the producer

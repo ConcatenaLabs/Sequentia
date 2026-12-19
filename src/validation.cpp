@@ -39,6 +39,7 @@
 #include <musig.h>
 #include <pos.h>
 #include <pos_finality_consensus.h>
+#include <pos_finality_store.h>
 #include <pos_cert_service.h>
 #include <pos_signing_record.h>
 #include <vrf.h>
@@ -5293,6 +5294,17 @@ int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& 
     return seats;
 }
 
+PosFinalityStores& ChainstateManager::FinalityStores()
+{
+    AssertLockHeld(cs_main);
+    if (!m_pos_stores) {
+        auto genesis = Params().GetConsensus().hashGenesisBlock;
+        m_pos_stores = std::make_shared<PosFinalityStores>(
+            gArgs.GetDataDirNet() / fs::PathFromString("posfinality-" + genesis.GetHex()), genesis);
+    }
+    return *m_pos_stores;
+}
+
 int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
                               const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form,
                               PosRoundCommitteeRecord* committee_out)
@@ -7220,6 +7232,19 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         PosArchives archives;
         if (!PosValidateArchives(block, blockundo, pindex->pprev, consensusParams.hashGenesisBlock, archives, state)) return false;
         if (!scratch_undo) {
+            auto& stores = m_chainman.FinalityStores();
+            if (archives.proof && !stores.final.Put(*archives.proof)) return AbortNode(state, "Failed to store final proof");
+            for (const auto& e : archives.records) {
+                if (!stores.evidence.Put(e, true)) return AbortNode(state, "Failed to pin archived evidence");
+            }
+            // Cold validity alone cannot establish live carry or P3. Keep the
+            // initial certificate available separately for live admission.
+            if (!archives.escape) {
+                auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+                PosRoundCertMsg msg{block.block_height, block.hashPrevBlock, block.GetHash(), *cert, block.proof.pos_witness};
+                if (!stores.db.Write(std::make_pair(uint8_t{'O'}, msg.block), PosEncode(msg), true))
+                    return AbortNode(state, "Failed to store initial certificate");
+            }
             pindex->nStatus |= BLOCK_POS_ARCHIVES;
             if (archives.escape) pindex->nStatus |= BLOCK_POS_ESCAPE;
             pindex->finality_epoch = pindex->pprev->finality_epoch + archives.escape;
@@ -9339,6 +9364,11 @@ bool CChainState::DisconnectTip(BlockValidationState& state, DisconnectedBlockTr
         }
     }
 
+    if (g_con_pos && PosFinalityActiveAt(pindexDelete->nHeight)) {
+        for (const auto& pair : pindexDelete->pos_archived_pairs) {
+            if (!m_chainman.FinalityStores().evidence.Unpin(pair)) return AbortNode(state, "Failed to unpin evidence");
+        }
+    }
     m_chain.SetTip(pindexDelete->pprev);
     if (this == &m_chainman.ActiveChainstate()) {
         const CBlockIndex* new_tip = pindexDelete->pprev;
