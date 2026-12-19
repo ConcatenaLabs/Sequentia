@@ -528,6 +528,66 @@ BOOST_AUTO_TEST_CASE(activated_committee_cache_bound)
     BOOST_CHECK_EQUAL(PosRoundCommitteesCount(),1U);
 }
 
+BOOST_AUTO_TEST_CASE(journal_parent_slots_and_anchor_release)
+{
+    CDBWrapper db(gArgs.GetDataDirNet() / "anchors",1<<20);
+    PosFinalityJournal journal(db);
+    CChain active;
+    active.SetTip(&index[2]);
+    unsigned lookups = 0;
+    auto history = [&](const uint256& hash) -> const CBlockIndex* {
+        ++lookups;
+        for (const auto& i : index) if (i.GetBlockHash() == hash) return &i;
+        return nullptr;
+    };
+    PosFinalityEntry e;
+    e.height = 1;
+    e.parent = e.scope = hashes[0];
+    e.block = hashes[1];
+    e.staker = signer.GetPubKey();
+    using Standing = PosFinalityJournal::Standing;
+    auto record = [&](Standing status, PosAnchorRelation relation) {
+        return journal.Record(e,active,history,[&](const auto&,const auto&){return std::make_pair(status,relation);},[&]{
+            PosFinalSig f;
+            f.height = e.height;
+            f.parent = e.parent;
+            f.block = e.block;
+            f.sig = Share(BlsDomain::FINAL,PosFinalSigDigest(genesis,e.height,0,e.block));
+            return PosEncode(f);
+        });
+    };
+    BOOST_REQUIRE(record(Standing::STANDING,PosAnchorRelation::COMPARABLE));
+    lookups = 0;
+    BOOST_REQUIRE(record(Standing::UNDECIDED,PosAnchorRelation::UNKNOWN));
+    BOOST_CHECK_EQUAL(lookups,1U);
+    index[3].pprev = &index[0];
+    index[3].nHeight = 1;
+    e.block = hashes[3];
+    BOOST_CHECK(!record(Standing::UNDECIDED,PosAnchorRelation::INCOMPARABLE));
+    BOOST_CHECK(!record(Standing::REPLACED,PosAnchorRelation::COMPARABLE));
+    BOOST_CHECK(!record(Standing::REPLACED,PosAnchorRelation::UNKNOWN));
+    BOOST_CHECK(record(Standing::REPLACED,PosAnchorRelation::INCOMPARABLE));
+
+    CKey leader;
+    leader.MakeNewKey(true);
+    e.staker = leader.GetPubKey();
+    e.kind = PosSignKind::GEN0_NOMINATE;
+    e.round = 1;
+    e.height = 2;
+    e.epoch = 1;
+    index[4].nHeight = 2;
+    for (int i : {1,3}) {
+        index[i].nStatus |= BLOCK_POS_ESCAPE;
+        index[i].finality_epoch = index[i+1].finality_epoch = 1;
+        e.parent = hashes[i];
+        e.block = hashes[i+1];
+        BOOST_CHECK(journal.Record(e,active,history,{},[&]{
+            return PosEncode(PosNominationStub{2,e.parent,1,e.block,-1,PosBytes(81),
+                Sign(PosNominateDigest(genesis,2,e.parent,1,e.block,-1))});
+        }));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(malformed_signing_output)
 {
     CDBWrapper db(gArgs.GetDataDirNet() / "bad-output",1<<20);

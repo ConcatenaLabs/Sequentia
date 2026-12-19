@@ -4135,11 +4135,39 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     if (!candidate || !candidate->pprev || candidate->nHeight != int(e.height) ||
         candidate->pprev->GetBlockHash() != e.parent || PosScopeParent(candidate->pprev)->GetBlockHash() != e.scope ||
         candidate->finality_epoch != e.epoch || IsEscapeBlock(candidate)) return {};
-    for (const auto& prior : Finals(e.staker)) {
+    // All active obligations through the last signed ancestor are comparable
+    // by transitivity. Rebuild after a reorg or a write by another journal.
+    const auto revision_key = std::make_pair(uint8_t{'V'}, e.staker);
+    uint64_t revision{0};
+    if (!db.Read(revision_key, revision) && db.Exists(revision_key)) return {};
+    auto it = obligations.find(e.staker);
+    auto covers = [&](const Obligations& index) {
+        if (index.active.empty()) return true;
+        const auto& [height, hash] = *index.active.rbegin();
+        const auto* last = active[height];
+        return last && last->GetBlockHash() == hash && candidate->GetAncestor(height) == last;
+    };
+    if (it == obligations.end() || it->second.revision != revision || !covers(it->second)) {
+        Obligations index;
+        index.revision = revision;
+        for (const auto& prior : Finals(e.staker)) {
+            const auto* held = history(prior.block);
+            if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return {};
+            if (active.Contains(held) && candidate->GetAncestor(held->nHeight) == held) {
+                index.active.emplace(prior.height, prior.block);
+            } else {
+                index.rivals.push_back(prior);
+            }
+        }
+        it = obligations.insert_or_assign(e.staker, std::move(index)).first;
+    }
+    auto& index = it->second;
+    for (const auto& prior : index.rivals) {
         const auto* held = history(prior.block);
         if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return {};
         if (candidate->GetAncestor(held->nHeight) == held || held->GetAncestor(candidate->nHeight) == candidate) continue;
-        if (incomparable && incomparable(*held, *candidate)) continue;
+        if (incomparable && held->m_anchor_hash != candidate->m_anchor_hash &&
+            incomparable(*held, *candidate) == AnchorVerdict{Standing::REPLACED, PosAnchorRelation::INCOMPARABLE}) continue;
         bool released = false;
         for (auto p = candidate->pprev; p && p->finality_epoch > prior.epoch; p = p->pprev) {
             if (IsEscapeBlock(p) && active.Contains(p) && held->nHeight >= p->nHeight &&
@@ -4160,7 +4188,7 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     CHashWriter hw(SER_DISK, 0);
     hw << uint8_t(e.kind) << e.height;
     if (final) hw << e.epoch << e.block;
-    else hw << e.scope << e.gen << e.round;
+    else hw << (e.kind == PosSignKind::GEN0_NOMINATE ? e.parent : e.scope) << e.gen << e.round;
     const auto k = std::make_pair(std::make_pair(uint8_t(final ? 'L' : 'Z'), e.staker), hw.GetHash());
     if (db.Exists(k)) {
         PosFinalityEntry saved;
@@ -4171,33 +4199,44 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     if (header && !db.Write(k, e, true)) return {};
     e.bytes = sign();
     if (e.bytes.empty()) return {};
-    if (header) {
-        if (!IsStrictLowSEcdsaSignature(e.bytes) || !e.staker.Verify(e.digest, e.bytes)) return {};
-    } else if (final) {
-        const auto f = PosDecode<PosFinalSig>(e.bytes);
-        if (f.height != e.height || f.epoch != e.epoch || f.block != e.block || f.parent != e.parent) return {};
-    } else if (e.kind == PosSignKind::GEN0_NOMINATE) {
-        const auto n = PosDecode<PosNominationStub>(e.bytes);
-        if (n.height != e.height || n.block != e.block || n.parent != e.parent || n.round != e.round || n.vr != e.vr) return {};
-    } else if (revote) {
-        auto matches = [&](const PosRevote& v) {
-            return v.height == e.height && v.scope == e.scope && v.block == e.block && v.gen == e.gen &&
-                v.round == e.round && v.root == e.root;
-        };
-        if (e.kind == PosSignKind::REVOTE_NOMINATE) {
-            const auto n = PosDecode<PosRevoteNomination>(e.bytes);
-            if (!matches(n) || n.vr != e.vr) return {};
-        } else if (!matches(PosDecode<PosRevoteVote>(e.bytes))) return {};
-    } else {
-        auto v = PosDecode<PosVote>(e.bytes);
-        if (v.height != e.height || v.parent != e.parent || v.round != e.round || v.block != e.block) return {};
+    try {
+        if (header) {
+            if (!IsStrictLowSEcdsaSignature(e.bytes) || !e.staker.Verify(e.digest, e.bytes)) return {};
+        } else if (final) {
+            const auto f = PosDecode<PosFinalSig>(e.bytes);
+            if (f.height != e.height || f.epoch != e.epoch || f.block != e.block || f.parent != e.parent) return {};
+        } else if (e.kind == PosSignKind::GEN0_NOMINATE) {
+            const auto n = PosDecode<PosNominationStub>(e.bytes);
+            if (n.height != e.height || n.block != e.block || n.parent != e.parent || n.round != e.round || n.vr != e.vr) return {};
+        } else if (revote) {
+            auto matches = [&](const PosRevote& v) {
+                return v.height == e.height && v.scope == e.scope && v.block == e.block && v.gen == e.gen &&
+                    v.round == e.round && v.root == e.root;
+            };
+            if (e.kind == PosSignKind::REVOTE_NOMINATE) {
+                const auto n = PosDecode<PosRevoteNomination>(e.bytes);
+                if (!matches(n) || n.vr != e.vr) return {};
+            } else if (!matches(PosDecode<PosRevoteVote>(e.bytes))) return {};
+        } else {
+            auto v = PosDecode<PosVote>(e.bytes);
+            if (v.height != e.height || v.parent != e.parent || v.round != e.round || v.block != e.block) return {};
+        }
+    } catch (const std::ios_base::failure&) {
+        return {};
     }
     CDBBatch batch(db);
     batch.Write(k, e);
     if (final) {
+        if (revision == UINT64_MAX) return {};
+        batch.Write(revision_key, revision + 1);
         auto competition = std::make_pair(e.height, e.scope);
         batch.Write(std::make_pair(uint8_t{'S'}, std::make_pair(competition, std::make_pair(e.block, e.staker))), e.bytes);
     }
     if (!db.WriteBatch(batch, true)) return {};
+    if (final) {
+        if (active.Contains(candidate)) index.active[e.height] = e.block;
+        else index.rivals.push_back(e);
+        ++index.revision;
+    }
     return e.bytes;
 }

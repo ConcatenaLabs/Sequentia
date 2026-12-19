@@ -941,6 +941,10 @@ certificate variants. The finality journal synchronizes a leader reservation
 before signing and the exact signed bytes before release. A pending
 reservation blocks another signature across restarts. A finality obligation
 uses the compressed staking identity and survives rotation of its BLS key.
+A generation-zero nomination uses the actual parent. Votes share the scope
+across escape parents. An anchor releases a finality obligation for a rival
+only when Bitcoin has replaced the held anchor and neither anchor equals or
+descends from the other. An undecided verdict leaves the obligation in force.
 The legacy signing path stops at activation.
 
 ## 4b. Minimum block spacing

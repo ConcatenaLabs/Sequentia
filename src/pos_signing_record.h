@@ -83,6 +83,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -746,10 +747,20 @@ struct PosFinalityEntry {
 
 class PosFinalityJournal {
     CDBWrapper& db;
+    struct Obligations {
+        uint64_t revision{0};
+        std::map<uint32_t, uint256> active;
+        std::vector<PosFinalityEntry> rivals;
+    };
+    std::map<CPubKey, Obligations> obligations;
 public:
     explicit PosFinalityJournal(CDBWrapper& d) : db(d) {}
     using History = std::function<const CBlockIndex*(const uint256&)>;
-    using Incomparable = std::function<bool(const CBlockIndex&, const CBlockIndex&)>;
+    // Only a confirmed replacement of the held anchor AND proof of strict
+    // incomparability release a rival. Unknown headers remain undecided.
+    enum class Standing { STANDING, REPLACED, UNDECIDED };
+    using AnchorVerdict = std::pair<Standing, PosAnchorRelation>;
+    using Incomparable = std::function<AnchorVerdict(const CBlockIndex&, const CBlockIndex&)>;
     using Sign = std::function<std::vector<unsigned char>()>;
     std::vector<PosFinalityEntry> Finals(const CPubKey& id) const;
     /** Return persisted bytes only after sync. A crash after reservation
