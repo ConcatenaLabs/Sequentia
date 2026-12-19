@@ -49,7 +49,7 @@ bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
     if (!cert || !PosVerifyFinalCertificate(header, &parent, *cert, *committee, genesis, valve))
         return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-finality-cert");
     if (cert->form == PosRoundCertForm::ESCAPE) {
-        switch (CheckEscapingStallMtpGap(parent.m_anchor_hash, header.m_anchor_hash, parent.nHeight + 1)) {
+        switch (CheckEscapingStallMtpGap(parent.m_anchor_hash, header.m_anchor_hash, parent.nHeight + 1, /*record_unverified=*/false)) {
         case EscapeStallTimeVerdict::ALLOWED: break;
         case EscapeStallTimeVerdict::UNKNOWN:
             return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-escape-stall-unverifiable");
@@ -305,10 +305,18 @@ bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlo
         if (!c) return state.Error("missing evidence committee, reindex required");
         if (!ValidateSeqEvRecord(e, h, parent, *c, genesis)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqev");
     }
-    if (!just_check || !block.proof.solution.empty()) {
-        const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
-        if (!cert || result.escape != (cert->form == PosRoundCertForm::ESCAPE))
-            return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-archive-form");
+    if (just_check) {
+        const auto& solution = block.proof.solution;
+        if (solution.empty()) return true;
+        // A proposal can carry a single canonical staging signature.
+        auto pc = solution.begin();
+        opcodetype op;
+        PosBytes signature;
+        if (solution.GetOp(pc, op, signature) && pc == solution.end() &&
+            IsStrictLowSEcdsaSignature(signature) && solution == (CScript{} << signature)) return true;
     }
+    const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+    if (!cert || result.escape != (cert->form == PosRoundCertForm::ESCAPE))
+        return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-archive-form");
     return true;
 }

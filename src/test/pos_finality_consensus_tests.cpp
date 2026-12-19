@@ -857,6 +857,8 @@ BOOST_AUTO_TEST_CASE(template_and_rival_archive_context)
     Coinbase({'S','E','Q','E','S','C'});
     BlockValidationState ok;
     BOOST_REQUIRE(PosValidateArchives(block,undo,&index[0],genesis,a,ok,true));
+    block.proof.solution = CScript{} << Sign(block.GetHash());
+    BOOST_REQUIRE(PosValidateArchives(block,undo,&index[0],genesis,a,ok,true));
     a.records.push_back(Evidence(1));
     PosSetArchiveMetadata(index[1],a);
     BOOST_REQUIRE(PosScopeParent(&index[1]) == &index[0]);
@@ -912,6 +914,15 @@ BOOST_AUTO_TEST_CASE(activation_and_archive_rejections)
     const PosBytes escape{'S','E','Q','E','S','C'};
     Coinbase(escape);
     reject(BlockValidationResult::BLOCK_MUTATED);
+    for (bool trailing : {false,true}) {
+        CMutableTransaction tx(*block.vtx.front());
+        auto& script = tx.vout.front().scriptPubKey;
+        if (trailing) script << OP_0;
+        else script.insert(script.begin()+1,OP_PUSHDATA1);
+        block.vtx = {MakeTransactionRef(tx)};
+        reject(BlockValidationResult::BLOCK_CONSENSUS);
+        Coinbase(escape);
+    }
     Coinbase(escape,2);
     reject(BlockValidationResult::BLOCK_CONSENSUS);
     Coinbase(escape,1,1);

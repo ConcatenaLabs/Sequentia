@@ -72,7 +72,7 @@ class ChainstateManager;
 bool PosAdmitVerifiedUpgrade(ChainstateManager& chainman, const CBlockHeader& header,
                              const PosRevoteCertSideIndex::Weight& non_excluded,
                              const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness,
-               const std::set<CPubKey>& carry, const PosActiveCompetition& active);
+                             const std::set<CPubKey>& carry, const PosActiveCompetition& active);
 
 class PosEvidenceAndConflictStore {
     CDBWrapper& db;

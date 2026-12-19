@@ -935,6 +935,20 @@ A zero-value coinbase output tagged `SEQESC` fixes escape status. Escapes
 preserve stake and increment the epoch. Optional `SEQFIN` and `SEQEV`
 outputs archive an ancestor proof and up to 32 pairs of conflicting votes.
 Verification uses the block's own ancestry and retained parent committees.
+The flat committee cache holds up to 1,440 parents. Each activated connection
+also stores the committee by parent hash in the genesis-scoped database, so
+an older proof remains verifiable after the cache entry expires.
+
+Once a walk includes activated headers, the response fits 144 headers and
+100 KiB. If a parent lacks verification context the receiver tracks a body
+download and resumes from the connected block. A failed certificate with
+known context counts against both address and subnet limits.
+
+An active archive pins the representative for a staker and height. Startup
+reconciles pins with the persisted chain. Without a pin the lowest admitted
+evidence identifier wins, with one replacement per sender per ten seconds.
+Each pagination handle freezes its projection for five minutes. After expiry
+the caller starts again from the zero cursor.
 
 The genesis-scoped finality database keeps verified proofs, evidence and
 certificate variants. The finality journal synchronizes a leader reservation
