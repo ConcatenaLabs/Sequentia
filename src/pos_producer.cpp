@@ -1066,7 +1066,7 @@ void PosProducer::ThreadLoop()
         try {
             sleep_ms = Step();
         } catch (const std::runtime_error& e) {
-            if (!g_pos_finality_height) throw;
+            if (!g_pos_finality_height || !WITH_LOCK(cs_main, return PosFinalityActiveAt(m_chainman.ActiveHeight()+1))) throw;
             LogPrintf("PoS: suspending production: %s\n", e.what());
         }
         // SEQUENTIA: the wait is cut into slices, so that a body request whose
@@ -1992,7 +1992,7 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     // (height, parent, anchor): back on an anchor it already proposed on, its
     // daemon having returned there, it sends the stored one again.
     const bool round_height = PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height);
-    if (round_height) {
+    if (round_height && !PosFinalityActiveAt(height)) {
         std::shared_ptr<const CBlock> stored;
         {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
@@ -2806,6 +2806,9 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
             block->proof.pos_witness = msg->witness;
             if (m_chainman.ProcessNewBlock(m_chainparams,block,true,nullptr)) {
                 m_round_assembled.insert(b);
+                if (m_connman && WITH_LOCK(cs_main, return !m_chainman.ActiveChain().Contains(
+                        m_chainman.m_blockman.LookupBlockIndex(b))))
+                    PosRelayOrdinaryCertificate(*m_connman,*msg);
             }
             return;
         }

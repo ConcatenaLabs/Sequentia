@@ -921,11 +921,12 @@ bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v,
         auto rank = [&](const PosAssembly& a) -> std::optional<Rank> {
             const auto& q = a.value;
             const auto* block = history(q.block);
-            if (!block || !block->pprev) return {};
+            const auto* actual = block ? block->pprev : (!q.gen ? history(a.parent) : nullptr);
+            if (!actual || actual->nHeight+1 != int(q.height) || PosScopeParent(actual)->GetBlockHash() != q.scope) return {};
             PosCompetition key{q.height,q.scope};
             auto it = scopes.find(key);
             if (it == scopes.end()) {
-                auto scope = key == s.key ? s : Scope(*block->pprev);
+                auto scope = key == s.key ? s : Scope(*actual);
                 it = scopes.emplace(key,std::make_pair(scope,Decision(scope))).first;
             }
             const auto& [scope,d] = it->second;
@@ -939,6 +940,7 @@ bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v,
         };
         PosAssembly incoming;
         incoming.value = v;
+        incoming.parent = b->pprev->GetBlockHash();
         incoming.shares.emplace(v.member,v.sig);
         if (own) incoming.own.insert(v.member);
         auto priority = rank(incoming);
@@ -963,6 +965,7 @@ bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v,
     }
     auto& a = collections[choice];
     a.value = v;
+    a.parent = b->pprev->GetBlockHash();
     a.shares.emplace(v.member,v.sig);
     if (own) a.own.insert(v.member);
     PosBytes bits;

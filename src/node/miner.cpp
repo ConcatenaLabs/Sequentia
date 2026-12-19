@@ -387,6 +387,14 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
             m_early.push_back(std::move(e));
         }
     }
+    CMutableTransaction archives;
+    if (g_con_pos && PosFinalityActiveAt(nHeight)) {
+        PosAddArchives(m_chainstate.m_chainman,*pindexPrev,archives);
+        for (const auto& output : archives.vout)
+            nBlockWeight += WITNESS_SCALE_FACTOR * ::GetSerializeSize(output,PROTOCOL_VERSION);
+        // Allow the output count to cross a CompactSize boundary.
+        if (!archives.vout.empty()) nBlockWeight += 4 * WITNESS_SCALE_FACTOR;
+    }
     if (!m_coinbase_only) {
         if (SupervisionActive(nHeight)) {
             addSupervisionSubmissions();
@@ -436,9 +444,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         pblocktemplate->vTxFees[index] = -feeAmount;
         index++;
     }
-    if (g_con_pos && PosFinalityActiveAt(nHeight)) {
-        PosAddArchives(m_chainstate.m_chainman, *pindexPrev, coinbaseTx);
-    }
+    for (auto& output : archives.vout) coinbaseTx.vout.push_back(std::move(output));
     // Non-consensus commitment output before finishing coinbase transaction
     if (commit_scripts && !commit_scripts->empty()) {
         for (auto commit_script: *commit_scripts) {
@@ -1189,10 +1195,10 @@ std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager& manager, const CBlo
     b->block_height = h;
     b->nTime = std::max({GetAdjustedTime(),parent.GetMedianTimePast()+1,node::PosEarliestBlockTime(consensus,&parent)});
     b->proof.challenge = BuildPosBlsChallenge(key.GetPubKey());
-    AnchorAtBestTipScope at_tip(true);
-    if (!GetAnchorForNewBlock(parent.m_anchor_height,parent.m_anchor_hash,b->m_anchor_height,b->m_anchor_hash) ||
-        !PosEscapingStallAllowed(parent.m_anchor_height,b->m_anchor_height) ||
-        CheckEscapingStallMtpGap(parent.m_anchor_hash,b->m_anchor_hash,h,false) != EscapeStallTimeVerdict::ALLOWED) return {};
+    const auto tip = MainchainValidatedTip();
+    if (!tip || tip->first < 0 || !PosEscapingStallAllowed(parent.m_anchor_height,tip->first)) return {};
+    b->m_anchor_height = tip->first;
+    b->m_anchor_hash = tip->second;
     CMutableTransaction tx;
     tx.vin.resize(1);
     tx.vin[0].prevout.SetNull();

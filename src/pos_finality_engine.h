@@ -65,6 +65,7 @@ struct PosRevoteClock {
 
 struct PosAssembly {
     PosRevote value;
+    uint256 parent;
     std::map<uint16_t, PosBytes> shares;
     std::set<uint16_t> own;
     std::optional<int64_t> quorum;

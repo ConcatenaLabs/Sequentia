@@ -245,6 +245,8 @@ AnchorStanding PosCachedAnchor(ChainstateManager& manager,const PosAnchorRef& re
 {
     auto& cache = AnchorCache(manager.FinalityStores());
     if (!cache.bitcoin) return AnchorStanding::Unknown;
+    if (int64_t{ref.first} == cache.bitcoin->first && ref.second == cache.bitcoin->second)
+        return AnchorStanding::Standing;
     auto it = cache.anchors.find(ref);
     if (it != cache.anchors.end()) return it->second.status;
     if (cache.pending.size() < 4096) cache.pending.insert(ref);

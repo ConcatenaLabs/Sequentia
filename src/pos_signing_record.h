@@ -767,7 +767,7 @@ public:
     Obligations* Authorize(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Incomparable&);
 public:
     bool Proposal(const CPubKey& id, CBlock& block, const CChain&, const History&, const Incomparable&, const Sign& sign);
-    bool SaveEscape(const CPubKey& id, const CBlock& block);
+    bool SaveEscape(const CPubKey& id, CBlock& block);
     /** Return persisted bytes only after sync. A crash after reservation
      * consumes that slot even if no signed bytes survive. */
     std::optional<std::vector<unsigned char>> Record(PosFinalityEntry entry, const CChain& active,

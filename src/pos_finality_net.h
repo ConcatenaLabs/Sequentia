@@ -26,5 +26,6 @@ std::optional<PosBytes> PosOrdinarySign(ChainstateManager&, const CBlock&, PosFi
                                         const PosFinalityJournal::Sign&);
 std::optional<PosRoundCertMsg> PosOrdinaryAssemble(ChainstateManager&, const CBlock&, uint32_t,
     const std::vector<PosVote>&, const std::vector<CKey>&);
+void PosRelayOrdinaryCertificate(CConnman&,const PosRoundCertMsg&);
 void PosRelayConnectedCertificate(ChainstateManager&, CConnman&, const CBlock&);
 #endif

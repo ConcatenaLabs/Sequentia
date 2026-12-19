@@ -4279,7 +4279,7 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain
     const History& history, const Incomparable& incomparable, const Sign& sign)
 {
     std::lock_guard<std::mutex> guard(g_gate_mutex);
-    const auto* parent = active.Tip();
+    auto* parent = active.Tip();
     if (!PosFinalityActiveAt(block.block_height) || !parent || parent->GetBlockHash() != block.hashPrevBlock ||
         parent->nHeight+1 != int(block.block_height)) return false;
     auto allowed = [&](const CBlock& body) {
@@ -4313,15 +4313,20 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain
     return db.Write(k,block,true);
 }
 
-bool PosFinalityJournal::SaveEscape(const CPubKey& id, const CBlock& block)
+bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
 {
     std::lock_guard<std::mutex> guard(g_gate_mutex);
+    auto k = std::make_pair(uint8_t{'i'},std::make_pair(id,block.hashPrevBlock));
+    const bool retry = db.Exists(k);
+    if (retry) {
+        CBlock saved;
+        if (!db.Read(k,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height)
+            throw dbwrapper_error("invalid saved escape");
+        block = std::move(saved);
+    }
     PosArchives archives;
     const auto cert = ParsePosRoundCertSolution(block.proof.solution,true);
     if (!PosFinalityActiveAt(block.block_height) || !PosReadArchives(block,archives) || !archives.escape ||
         !cert || cert->form != PosRoundCertForm::ESCAPE || !id.Verify(block.GetHash(),cert->leader_sig)) return false;
-    auto k = std::make_pair(uint8_t{'i'},std::make_pair(id,block.hashPrevBlock));
-    CBlock saved;
-    if (db.Exists(k)) return db.Read(k,saved) && saved.GetHash() == block.GetHash();
-    return db.Write(k,block,true);
+    return retry || db.Write(k,block,true);
 }

@@ -77,7 +77,10 @@ struct Walk {
     std::set<PosIdentity> seen;
     std::map<uint32_t,size_t> counts;
     std::map<PosCompetition,std::map<std::pair<uint32_t,uint256>,PosConflictProof>> pending;
-    std::set<uint256> fetching;
+    std::set<uint256> fetching, roots;
+    std::set<std::pair<uint256,uint16_t>> signatures;
+    std::deque<PosEvidenceRecord> evidence;
+    std::deque<std::pair<uint256,PosFinalSig>> shares;
     int64_t deadline{0}, batch{0}, retry{0}, started{0};
     unsigned pages{0};
     bool done{false};
@@ -95,18 +98,25 @@ struct Walk {
 size_t Required()
 {
     if (!PosRoundTestSignerAllowed(Params().NetworkIDString())) return 2;
-    return std::clamp<size_t>(gArgs.GetArgs("-connect").size()+gArgs.GetArgs("-addnode").size(),1,2);
+    std::set<std::string> configured;
+    for (const auto* option : {"-connect","-addnode"}) {
+        for (const auto& addr : gArgs.GetArgs(option)) if (!addr.empty() && addr != "0") configured.insert(addr);
+    }
+    return std::clamp<size_t>(configured.size(),1,2);
 }
 
 template<typename Page,typename Cursor,typename KeyFn>
 void Continuity(const Page& page,const Cursor& cursor,KeyFn key)
 {
+    if (page.more_available && (page.rows.empty() || !(key(page.rows.back()) < page.next)))
+        throw std::ios_base::failure("non-advancing cursor");
     if (cursor != Cursor{} && (page.rows.empty() || key(page.rows.front()) != cursor))
-        throw std::runtime_error("mismatched first key");
+        throw std::ios_base::failure("mismatched first key");
 }
 
 struct Connection {
     Walk walk;
+    CNetAddr ip;
     bool reserved{false};
     Server<PosEvSync> ev;
     // A targeted dependency request must not displace the open range.
@@ -214,7 +224,7 @@ struct PosFinalityNetwork {
             it = peer.headers.emplace(block,Connection::Pending{now+10000,{}}).first;
         }
         auto& items = it->second.items;
-        if (items.size() < 6) items.emplace_back(cmd,PosBytes(data.begin(),data.end()));
+        if (!cmd.empty() && items.size() < 6) items.emplace_back(cmd,PosBytes(data.begin(),data.end()));
         return true;
     }
 
@@ -578,14 +588,18 @@ struct PosFinalityNetwork {
     bool healthy{true};
     bool Enough() const
     {
-        size_t count = 0;
-        for (const auto& [id,peer] : peers) if (peer.walk.done) ++count;
-        return count >= Required();
+        std::set<CNetAddr> addresses;
+        for (const auto& [id,peer] : peers) if (peer.walk.done) addresses.insert(peer.ip);
+        return addresses.size() >= Required();
     }
 
+    bool restore_pending{false};
+    uint256 restored_tip;
     void Restore()
     {
-        stores.startup_synced = false;
+        restore_pending = false;
+        restored_tip = chain.Tip() ? chain.Tip()->GetBlockHash() : uint256{};
+        signed_blocks.reset();
         std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
         for (it->Seek(uint8_t{'L'});it->Valid();it->Next()) {
             uint8_t tag;
@@ -595,6 +609,13 @@ struct PosFinalityNetwork {
             if (!it->GetKey(k) || !it->GetValue(entry) || entry.staker != k.second || entry.kind != PosSignKind::FINAL_SIG)
                 throw dbwrapper_error("invalid finality journal");
             auto f = PosDecode<PosFinalSig>(entry.bytes);
+            if (f.height != entry.height || f.block != entry.block || f.parent != entry.parent || f.epoch != entry.epoch)
+                throw dbwrapper_error("inconsistent finality obligation");
+            if (uint64_t(f.height)+16 < pruned) continue;
+            if (!Block(f.block) || !Block(f.parent) || !PosRoundCommitteeOf(f.parent)) {
+                restore_pending = true;
+                continue;
+            }
             if (!engine.CheckFinal(f,&entry.staker) || f.block != entry.block || f.parent != entry.parent ||
                 entry.scope != PosScopeParent(Block(f.parent))->GetBlockHash())
                 throw dbwrapper_error("invalid local finality signature");
@@ -638,7 +659,7 @@ struct PosFinalityNetwork {
 
     bool Ready()
     {
-        if (!healthy || !stores.startup_synced || !Enough() || manager.ActiveChainstate().IsInitialBlockDownload() ||
+        if (!healthy || !deferred.empty() || !stores.startup_synced || !Enough() || manager.ActiveChainstate().IsInitialBlockDownload() ||
             !PosFinalityActiveAt(chain.Height()+1) || !PosSigningRecordDamage().empty() ||
             !PosFinalityPreflight(g_pos_finality_height,StakeRegistry::GetInstance(),chain.Height())) return false;
         Prepare();
@@ -710,6 +731,55 @@ struct PosFinalityNetwork {
         }
     }
 
+    bool Waiting(Connection& peer,const PosEvidenceRecord& e,int64_t now,Output& out)
+    {
+        if (auto saved = stores.evidence.Get(e.Identity()); saved && !(e.Id() < saved->Id())) return false;
+        auto missing = [&](const uint256& block) { return Missing(peer,block,{}, {},now,out); };
+        if (e.type == 4) {
+            for (const auto* raw : {&e.first,&e.second}) {
+                auto f = PosDecode<PosFinalSig>(*raw);
+                if (missing(f.block) || missing(f.parent) || !PosRoundCommitteeOf(f.parent)) return true;
+            }
+            return deferred.count(e.Id());
+        }
+        if (Detached(e)) {
+            auto it = peer.pairs.find(e.Id());
+            return it == peer.pairs.end() || missing(it->second.first.block) || missing(it->second.second.block);
+        }
+        if (e.type <= 2 && e.first.size() == 170 && missing(PosDecode<PosVote>(e.second).parent)) return true;
+        const auto parent = EvidenceParent(e,{});
+        return !parent.IsNull() && (missing(parent) || !PosRoundCommitteeOf(parent));
+    }
+
+    bool Drain(Connection& peer,const std::string& ip,int64_t now,Output& out)
+    {
+        auto& w = peer.walk;
+        while (!w.evidence.empty()) {
+            auto& e = w.evidence.front();
+            if (Waiting(peer,e,now,out)) return false;
+            if (!Evidence(peer,e,ip,now,out,true)) {
+                if (deferred.count(e.Id())) return false;
+                throw std::ios_base::failure("invalid evidence");
+            }
+            w.evidence.pop_front();
+        }
+        while (!w.shares.empty()) {
+            const auto& [scope,f] = w.shares.front();
+            if (Missing(peer,f.block,{}, {},now,out) || !PosRoundCommitteeOf(f.parent)) return false;
+            if (Scope(f.height,f.parent).key.second != scope) throw std::ios_base::failure("invalid signature scope");
+            if (Signature(f,out,ip,now) != Result::VERIFIED) return false;
+            w.shares.pop_front();
+        }
+        while (!w.pending.empty()) {
+            const auto key = w.pending.begin()->first;
+            Resolve(peer,key,ip,now,out);
+            if (w.pending.count(key)) return !w.tasks.empty() && std::holds_alternative<GetPosConfMsg>(w.tasks.front()) &&
+                !std::get<GetPosConfMsg>(w.tasks.front()).target.IsNull();
+        }
+        if (w.tasks.empty()) w.done = true;
+        return true;
+    }
+
     void Resolve(Connection& peer, const PosCompetition& key, const std::string& ip,int64_t now,Output& out)
     {
         auto& w = peer.walk;
@@ -717,9 +787,9 @@ struct PosFinalityNetwork {
         while (!pending.empty()) {
             auto& proof = pending.begin()->second;
             for (const auto& x : proof.citations) {
+                if (Missing(peer,x.block,{}, {},now,out) || !PosRoundCommitteeOf(x.parent)) return;
                 if (!x.cert.gen || stores.db.Exists(Key('D',x.cert.root))) continue;
-                if (w.fetching.size() >= 256 || !w.fetching.insert(x.cert.root).second)
-                    throw std::runtime_error("unresolved conflict dependency");
+                if (w.fetching.size() >= 256 || !w.fetching.insert(x.cert.root).second) return;
                 GetPosConfMsg dep;
                 dep.height = key.first;
                 dep.scope = key.second;
@@ -727,7 +797,8 @@ struct PosFinalityNetwork {
                 w.tasks.emplace_front(dep);
                 return;
             }
-            if (!Conflict(peer,proof,ip,now,out)) throw std::runtime_error("invalid conflict proof");
+            for (const auto& e : proof.records) if (Waiting(peer,e,now,out)) return;
+            if (!Conflict(peer,proof,ip,now,out)) return;
             pending.erase(pending.begin());
         }
         w.pending.erase(key);
@@ -739,7 +810,10 @@ struct PosFinalityNetwork {
         auto& w = peer.walk;
         if (w.done || !w.deadline || w.tasks.empty()) return Result::DROP;
         if (now >= w.deadline || now-w.started >= 300000 || chain.Tip()->GetBlockHash() != w.tip)
-            throw std::runtime_error("stale startup page");
+        {
+            w.Fail(now);
+            return Result::DROP;
+        }
         w.deadline = 0;
         auto& task = w.tasks.front();
         if (auto r = std::get_if<GetPosEvMsg>(&task); r && cmd == POSEVSYNC) {
@@ -747,14 +821,15 @@ struct PosFinalityNetwork {
             Continuity(page,std::make_pair(r->cursor_height,r->cursor_id),[](const auto& e){return e.Key();});
             for (const auto& e : page.rows) {
                 if (e.height < r->from || e.height > r->to || !w.seen.insert(e.Identity()).second)
-                    throw std::runtime_error("invalid evidence projection");
+                    throw std::ios_base::failure("invalid evidence projection");
                 auto s = Scope(e.height);
                 const auto& ids = s.committee.identities;
-                if (++w.counts[e.height] > ids.size() || std::find(ids.begin(),ids.end(),e.staker) == ids.end() ||
-                    !Evidence(peer,e,ip,now,out,true)) throw std::runtime_error("invalid evidence");
+                if (++w.counts[e.height] > ids.size() || std::find(ids.begin(),ids.end(),e.staker) == ids.end())
+                    throw std::ios_base::failure("invalid evidence");
+                w.evidence.push_back(e);
             }
             if (page.more_available) {
-                if (page.next.first > r->to) throw std::runtime_error("invalid evidence cursor");
+                if (page.next.first > r->to) throw std::ios_base::failure("invalid evidence cursor");
                 std::tie(r->cursor_height,r->cursor_id) = page.next;
             } else {
                 w.tasks.pop_front();
@@ -765,28 +840,28 @@ struct PosFinalityNetwork {
             auto page = PosDecode<PosConfSync>(data,genesis);
             Continuity(page,std::make_pair(r->cursor_gen,r->cursor_root),[&](const auto& p){return p.Key(genesis);});
             PosCompetition key{r->height,r->scope};
-            if (!r->target.IsNull() && (page.rows.size() != 1 || page.more_available))
-                throw std::runtime_error("missing requested conflict");
+            if (!r->target.IsNull() && (page.rows.size() > 1 || page.more_available))
+                throw std::ios_base::failure("invalid requested conflict");
             for (const auto& p : page.rows) {
                 auto id = p.Key(genesis);
                 if (key != PosCompetition{p.height,p.scope} || p.gen < r->min_gen ||
-                    (!r->target.IsNull() && r->target != id.second) || !w.pending[key].emplace(id,p).second)
-                    throw std::runtime_error("invalid conflict projection");
+                    (!r->target.IsNull() && r->target != id.second) || !w.roots.insert(id.second).second || !w.pending[key].emplace(id,p).second)
+                    throw std::ios_base::failure("invalid conflict projection");
             }
             if (page.more_available) std::tie(r->cursor_gen,r->cursor_root) = page.next;
             else w.tasks.pop_front();
-            Resolve(peer,key,ip,now,out);
         } else if (auto r = std::get_if<GetPosFSigsMsg>(&task); r && cmd == POSFSIGSYNC) {
             auto page = PosDecode<PosFSigSync>(data);
             Continuity(page,std::make_pair(r->cursor_block,r->start_member),[](const auto& f){return std::make_pair(f.block,f.member);});
             for (const auto& f : page.rows) {
-                if (f.height != r->height || Scope(f.height,f.parent).key.second != r->scope ||
-                    Signature(f,out,ip,now) != Result::VERIFIED) throw std::runtime_error("invalid signature projection");
+                if (f.height != r->height || !w.signatures.emplace(f.block,f.member).second)
+                    throw std::ios_base::failure("invalid signature projection");
+                w.shares.emplace_back(r->scope,f);
             }
             if (page.more_available) std::tie(r->cursor_block,r->start_member) = page.next;
             else w.tasks.pop_front();
-        } else throw std::runtime_error("unexpected finality page");
-        if (w.tasks.empty() && w.pending.empty()) w.done = true;
+        } else throw std::ios_base::failure("unexpected finality page");
+        Drain(peer,ip,now,out);
         return Result::VERIFIED;
     }
 
@@ -798,7 +873,9 @@ struct PosFinalityNetwork {
             return;
         }
         Prepare();
+        if (restore_pending && restored_tip != chain.Tip()->GetBlockHash()) Restore();
         auto& peer = peers[node.GetId()];
+        peer.ip = node.addr;
         peer.reserved = known || !node.IsInboundConn();
         auto& budget = peer.reserved ? reserved_failures : failures;
         const auto ip = node.addr.ToStringIP(), subnet = HexStr(node.addr.GetGroup({}));
@@ -828,7 +905,10 @@ struct PosFinalityNetwork {
             if (next == deferred.end()) next = deferred.begin();
             retried = next->first;
             auto item = deferred.extract(next);
-            Evidence(peer,item.mapped().first,item.mapped().second,now,out,false);
+            try {
+                Evidence(peer,item.mapped().first,item.mapped().second,now,out,false);
+            } catch (const dbwrapper_error&) { throw; }
+              catch (const std::runtime_error&) { deferred.insert(std::move(item)); }
         }
         if (node.IsInboundConn() || node.IsFeelerConn() || node.IsAddrFetchConn()) return;
         auto& w = peer.walk;
@@ -856,7 +936,21 @@ struct PosFinalityNetwork {
             return;
         }
         if (w.deadline || now < w.retry) return;
-        if (w.tasks.empty() || w.tip != chain.Tip()->GetBlockHash() || now-w.started >= 300000) Start(w,now);
+        if (!budget.Allow(ip,subnet,now)) return;
+        if (!w.started || w.tip != chain.Tip()->GetBlockHash() || now-w.started >= 300000) Start(w,now);
+        else {
+            try {
+                if (!Drain(peer,ip,now,out) || w.done) return;
+            } catch (const PosBadSignature&) {
+                w.Fail(now);
+                node.fDisconnect = true;
+                throw;
+            } catch (const std::ios_base::failure&) {
+                w.Fail(now);
+                node.fDisconnect = true;
+                return;
+            }
+        }
         if (now-w.batch >= 10000) { w.batch = now; w.pages = 0; }
         if (w.pages >= 256) return;
         auto& task = w.tasks.front();
@@ -886,7 +980,12 @@ struct PosFinalityNetwork {
         if (cmd == POSCONFSYNC || cmd == POSEVSYNC || cmd == POSFSIGSYNC) {
             try {
                 return Page(peer,cmd,data,ip,now,out);
-            } catch (const std::exception&) {
+            } catch (const PosBadSignature&) {
+                peer.walk.Fail(now);
+                node.fDisconnect = true;
+                throw;
+            } catch (const std::ios_base::failure&) {
+                node.fDisconnect = true;
                 peer.walk.Fail(now);
                 throw;
             }
@@ -990,6 +1089,7 @@ bool PosRestoreFinality(ChainstateManager& manager)
 {
     AssertLockHeld(cs_main);
     try {
+        manager.FinalityStores().startup_synced = false;
         Network(manager).Restore();
         return true;
     } catch (const std::exception& e) {
@@ -1119,16 +1219,36 @@ bool EligibleProposal(PosFinalityNetwork& net,const CBlock& b)
 }
 } // namespace
 
-bool PosCanPropose(ChainstateManager& manager,const CBlockIndex& tip)
+static void SigningFailure(ChainstateManager& manager,const dbwrapper_error& error)
+{
+    LOCK(cs_main);
+    if (manager.m_pos_stores) {
+        manager.m_pos_stores->startup_synced = false;
+        if (manager.m_pos_stores->network) manager.m_pos_stores->network->healthy = false;
+    }
+    LogPrintf("PoS: signing storage unavailable: %s\n",error.what());
+}
+
+void PosRelayOrdinaryCertificate(CConnman& conn,const PosRoundCertMsg& msg)
+{
+    Output out;
+    out.flood.emplace_back(POSRNDCERT,PosEncode(msg));
+    out.Send(conn,nullptr);
+}
+
+bool PosCanPropose(ChainstateManager& manager,const CBlockIndex& tip) try
 {
     LOCK(cs_main);
     auto& net = Network(manager);
     if (!net.Ready() || net.chain.Tip() != &tip) return false;
     auto d = net.engine.Decision(net.engine.Scope(tip));
     return d.conflict < 0 && !d.Winner();
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
+    return {};
 }
 
-bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key)
+bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
 {
     LOCK(cs_main);
     auto& net = Network(manager);
@@ -1139,10 +1259,13 @@ bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key)
         if (!key.Sign(b.GetHash(),sig)) sig.clear();
         return sig;
     });
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
+    return {};
 }
 
 PosLockState PosOrdinaryLocks(ChainstateManager& manager,const CPubKey& id,const CBlockIndex& tip,
-                              uint32_t round,bool& prevoted,bool& precommitted)
+                              uint32_t round,bool& prevoted,bool& precommitted) try
 {
     LOCK(cs_main);
     PosLockState state;
@@ -1170,10 +1293,13 @@ PosLockState PosOrdinaryLocks(ChainstateManager& manager,const CPubKey& id,const
             standing == AnchorStanding::Stale ? PosAnchorStanding::GONE : PosAnchorStanding::UNDECIDED);
     }
     return state;
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
+    throw;
 }
 
 std::optional<PosBytes> PosOrdinarySign(ChainstateManager& manager,const CBlock& b,PosFinalityEntry request,
-                                        const PosFinalityJournal::Sign& sign)
+                                        const PosFinalityJournal::Sign& sign) try
 {
     LOCK(cs_main);
     auto& net = Network(manager);
@@ -1187,10 +1313,13 @@ std::optional<PosBytes> PosOrdinarySign(ChainstateManager& manager,const CBlock&
     return PosFinalityJournal(net.stores.db).Record(e,net.chain,[&](const auto& h){
         return h == e.block ? &proposal.index : net.Block(h);
     },net.relate,sign);
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
+    return {};
 }
 
 std::optional<PosRoundCertMsg> PosOrdinaryAssemble(ChainstateManager& manager,const CBlock& b,uint32_t round,
-    const std::vector<PosVote>& votes,const std::vector<CKey>& keys)
+    const std::vector<PosVote>& votes,const std::vector<CKey>& keys) try
 {
     LOCK(cs_main);
     auto& net = Network(manager);
@@ -1229,6 +1358,9 @@ std::optional<PosRoundCertMsg> PosOrdinaryAssemble(ChainstateManager& manager,co
         });
         if (cert) return cert;
     }
+    return {};
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
     return {};
 }
 
@@ -1374,11 +1506,26 @@ void DriveRevote(PosFinalityNetwork& net,const PosLiveScope& s,const PosDecision
 }
 } // namespace
 
-bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vector<CKey>& keys)
+bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vector<CKey>& keys) try
 {
     if (!conn) return false;
     Output out;
     std::shared_ptr<CBlock> escape;
+    // Check the MTP gap without holding the chain lock. A changed parent
+    // or Bitcoin tip discards this observation.
+    const auto sampled = MainchainValidatedTip();
+    const CBlockIndex* checked{nullptr};
+    if (sampled) {
+        LOCK(cs_main);
+        auto& net = Network(manager);
+        if (!net.Ready()) return false;
+        auto& fork = PosCurrentFork(manager,{},nullptr,true);
+        checked = net.chain.Tip();
+        while (checked && PosFinalityActiveAt(checked->nHeight) && !IsEscapeBlock(checked) &&
+               !fork.IsBlockPosFinal(*checked,net.chain)) checked = checked->pprev;
+    }
+    const bool gap_ready = checked && int64_t{sampled->first}-checked->m_anchor_height >= 3 &&
+        CheckEscapingStallMtpGap(checked->m_anchor_hash,sampled->second,checked->nHeight+1,false) == EscapeStallTimeVerdict::ALLOWED;
     {
         LOCK(cs_main);
         auto& net = Network(manager);
@@ -1394,7 +1541,9 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
         if (net.pruned != uint32_t(last)) {
             net.engine.Prune(last);
             net.signed_blocks.reset();
+            const bool rollback = uint32_t(last) < net.pruned;
             net.pruned = last;
+            if (rollback) net.Restore();
             while (!net.notified.empty() && uint64_t(net.notified.begin()->first.first)+16 < net.pruned)
                 net.notified.erase(net.notified.begin());
             while (!net.rounds.empty() && uint64_t(std::get<0>(net.rounds.begin()->first).first)+16 < net.pruned)
@@ -1448,10 +1597,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
             auto p = chain.Tip();
             while (p && PosFinalityActiveAt(p->nHeight) && !IsEscapeBlock(p) && !view.final(*p)) p = p->pprev;
             if (!p) break;
-            int64_t gap = -1;
-            if (int64_t{btc->first}-p->m_anchor_height >= 3 &&
-                CheckEscapingStallMtpGap(p->m_anchor_hash,btc->second,p->nHeight+1,false) == EscapeStallTimeVerdict::ALLOWED)
-                gap = g_pos_escape_stall_mtp_gap;
+            const int64_t gap = gap_ready && checked == p && btc == sampled ? g_pos_escape_stall_mtp_gap : -1;
             if (net.engine.EscapeParent(id,btc->first,gap,view) != p) continue;
             const auto s = net.engine.Scope(*p);
             const auto& ids = s.committee.identities;
@@ -1470,6 +1616,8 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
             body->proof.solution = EncodePosRoundCertSolution(cert);
             if (!PosVerifyFinalCertificate(*body,p,cert,s.committee,net.genesis,true) ||
                 !PosFinalityJournal(net.stores.db).SaveEscape(id,*body)) continue;
+            auto saved = ParsePosRoundCertSolution(body->proof.solution,true);
+            if (!saved || !PosVerifyFinalCertificate(*body,p,*saved,s.committee,net.genesis,true)) continue;
             escape = std::move(body);
             break;
         }
@@ -1485,4 +1633,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
         if (!manager.ActiveChainstate().ActivateBestChain(state)) return false;
     }
     return true;
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
+    return {};
 }
