@@ -2594,6 +2594,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     for (auto it = m_escape_answer.begin(); it != m_escape_answer.end();) it = it->first.first < height ? m_escape_answer.erase(it) : std::next(it);
     for (auto it = m_escape_entry.begin(); it != m_escape_entry.end();) it = it->first.first < height ? m_escape_entry.erase(it) : std::next(it);
     for (auto it = m_escape_logged.begin(); it != m_escape_logged.end();) it = it->first.first < height ? m_escape_logged.erase(it) : std::next(it);
+    for (auto it = m_escape_assembled.begin(); it != m_escape_assembled.end();) it = it->second.first < height ? m_escape_assembled.erase(it) : std::next(it);
     const std::optional<int64_t> entered = e.EnteredMs();
     if (!m_escape_entry.count(hp) || m_escape_entry.at(hp) != entered.value_or(0)) {
         // An entry counts afresh; what was signed before binds through the record.
@@ -2723,7 +2724,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
         const std::optional<PosRoundCert> cert = PosRoundAssembleEscape(*view, e.Votes(0, PosVoteKind::VALVE), b, leader_sig);
         if (!cert) return;
         auto it = m_escape_assembled.find(b);
-        if (it != m_escape_assembled.end() && it->second >= cert->seats) return;
+        if (it != m_escape_assembled.end() && it->second.first == height && it->second.second >= cert->seats) return;
         if (auto t = m_round_assembly_tried.find(b); t != m_round_assembly_tried.end() && now - t->second < 2000) return;
         auto final_block = std::make_shared<CBlock>(*body);
         final_block->proof.solution = BuildPosRoundCertSolution(*cert, committee.members.size());
@@ -2732,9 +2733,11 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
                              : SubmitAssembled(final_block, height, -1, (size_t)PosBitfieldPopcount(cert->bitfield),
                                                cert->seats, /*carries_quorum=*/false);
         if (ok) {
-            m_escape_assembled[b] = cert->seats;
+            if (m_escape_assembled.size() > 1000 && !m_escape_assembled.count(b)) m_escape_assembled.clear();
+            m_escape_assembled[b] = {height, cert->seats};
             LogPrint(BCLog::VALIDATION, "PoS rounds: escape certificate of %s at height %d, %d seat(s)\n", b.GetHex(), height, cert->seats);
         } else {
+            if (m_round_assembly_tried.size() > 1000) m_round_assembly_tried.clear();
             m_round_assembly_tried[b] = now;
         }
     };

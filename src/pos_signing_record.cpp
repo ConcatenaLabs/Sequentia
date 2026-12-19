@@ -502,17 +502,44 @@ bool PastWindow(const WindowRef& ref, int32_t anchor_height, int height)
 void PruneHeld(uint64_t ref) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
     std::set<uint256> live;
+    std::set<uint256> live_escape;
+    std::set<uint256> live_precommit;
     for (const Stored& s : g_entries) {
-        if (!s.dropped && s.entry.Locks()) live.insert(s.entry.block_hash);
+        if (s.dropped || !s.entry.Locks()) continue;
+        if (s.entry.kind == (uint8_t)PosSignKind::SHARE && PosRoundCertsApply(g_genesis, s.entry.height)) continue;
+        live.insert(s.entry.block_hash);
+        if (s.entry.kind == (uint8_t)PosSignKind::ESCAPE_SIG) live_escape.insert(s.entry.block_hash);
+        if (s.entry.kind == (uint8_t)PosSignKind::PRECOMMIT) live_precommit.insert(s.entry.block_hash);
     }
     for (auto h = g_held.begin(); h != g_held.end();) {
         for (auto b = h->second.begin(); b != h->second.end();) {
             Held& held = b->second;
             held.signed_here = live.count(b->first) > 0;
+            held.escape_signed = live_escape.count(b->first) > 0;
+            held.precommitted = live_precommit.count(b->first) > 0;
             const bool keep = held.signed_here || (held.certified && !PastWindow(ref, held.anchor_height, held.height));
             b = keep ? std::next(b) : h->second.erase(b);
         }
         h = h->second.empty() ? g_held.erase(h) : std::next(h);
+    }
+}
+
+void PruneHighRoundLocked(int tip_height) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    g_high_round.clear();
+    for (const Stored& s : g_entries) {
+        if (s.dropped) continue;
+        if (PosSigningKindHasRound(s.entry.kind)) {
+            NoteRound(s.entry.height, s.entry.parent_hash, s.entry.round);
+        }
+    }
+    const uint64_t tip_h = (uint64_t)std::max(0, tip_height);
+    for (const PosSigningDamage& d : g_damage) {
+        if (!d.header_trusted || !d.round) continue;
+        const uint64_t dmg_h = (uint64_t)std::max(0, d.height);
+        if (g_hold.active || tip_h <= dmg_h + POS_SIGNING_RECORD_WINDOW) {
+            NoteRound(d.height, d.parent, *d.round);
+        }
     }
 }
 
@@ -3634,10 +3661,13 @@ void PosSigningRecordIndexWritten(int tip_height, uint32_t tip_anchor_height, co
             if (e.kind == (uint8_t)PosSignKind::UNREADABLE) continue;
             // Dropped only where something else answers for it: the index
             // just written carries its block with a verified full certificate
-            // AND poscerts.dat has already durably committed it, or it is past
-            // the window.
+            // AND poscerts.dat has already durably committed it (for legacy
+            // non-round entries whose queries do not depend on possigned.dat),
+            // or it is past the window. Round-bound entries stay until past the
+            // window so recorded-vote, lock-state, round-floor, and second-arm
+            // queries survive certification, compaction, and restart.
             bool drop = false;
-            if (e.height >= 0 && index_certifies(e.block_hash) &&
+            if (!PosSigningRoundKind(e.kind) && e.height >= 0 && index_certifies(e.block_hash) &&
                 g_persisted_cert_hashes.count(e.block_hash) > 0) {
                 const auto at = g_held.find(e.height);
                 if (at != g_held.end()) {
@@ -3652,6 +3682,7 @@ void PosSigningRecordIndexWritten(int tip_height, uint32_t tip_anchor_height, co
             ++dropped;
         }
         PruneHeld(ref);
+        PruneHighRoundLocked(tip_height);
         PruneCertsLocked(ref);
         if (dropped > 0) {
             LogPrint(BCLog::VALIDATION, "Signing record: %u entr%s dropped after the block index write\n",

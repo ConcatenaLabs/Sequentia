@@ -4307,4 +4307,77 @@ BOOST_AUTO_TEST_CASE(round_gate_parts_mark_a_withheld_vote)
     BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 150, Hash32(0x51), 1, Hash32(0x61)));
 }
 
+BOOST_AUTO_TEST_CASE(round_entries_survive_certification_index_flush_compaction_and_high_round_prunes_past_window)
+{
+    AnchoredChain anchored;
+    Fresh();
+    std::string error;
+    const int64_t round_ms = PosSigningRoundMs();
+
+    // Append legacy SHARE entries at heights 100..107 that will become certified & droppable so
+    // PosSigningRecordIndexWritten exceeds 2 * g_dropped_bytes > g_file_bytes and forces RewriteLocked compaction!
+    for (int i = 0; i < 8; ++i) {
+        BOOST_REQUIRE(PosSigningRecordAppend(Anchored(PosSignKind::SHARE, 100 + i, (uint8_t)(0x10 + i), 0xa0, 500)));
+        Certify((uint8_t)(0x10 + i), 100 + i, 0xa0, 500, PosCertRoute::CONNECTED);
+    }
+
+    // Record round-bound votes + a withheld mark at height 160 on parent 0x51, block 0x61, anchor 510 (0xa1).
+    const PosSigningEntry pv2 = RoundVote(PosSignKind::PREVOTE, 160, 0x51, 0x61, 0xa1, 510, 2);
+    const PosSigningEntry pc4 = RoundVote(PosSignKind::PRECOMMIT, 160, 0x51, 0x61, 0xa1, 510, 4);
+    const PosSigningEntry pv5_withheld = RoundVote(PosSignKind::PREVOTE, 160, 0x51, 0x61, 0xa1, 510, 5);
+    BOOST_REQUIRE(PosSigningRecordAppend(pv2));
+    BOOST_REQUIRE(PosSigningRecordAppend(pc4));
+    BOOST_REQUIRE(PosSigningRecordAppend(pv5_withheld));
+    BOOST_REQUIRE(PosSigningRecordWithheld(pv5_withheld));
+
+    // Certify block 0x61, flush poscerts.dat, and run PosSigningRecordIndexWritten (triggering forced compaction!).
+    Certify(0x61, 160, 0xa1, 510, PosCertRoute::CONNECTED, Hash32(0x51));
+    PosSigningFlushCertsForTesting();
+    BOOST_REQUIRE(PosSigningIsCertPersistedForTesting(Hash32(0x61)));
+    PosSigningRecordIndexWritten(/*tip_height=*/160, /*tip_anchor_height=*/510, [](const uint256&) { return true; });
+
+    // Confirm legacy height 100..107 SHARE entries were dropped and compacted out of possigned.dat,
+    // while ALL height-160 round entries + withheld mark survived compaction!
+    auto check_round_durability = [&]() {
+        for (const PosSigningEntry& e : PosSigningRecordEntries()) {
+            BOOST_CHECK(e.height >= 160);
+        }
+        BOOST_CHECK(PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, CPubKey(), 160, Hash32(0x51), 2));
+        BOOST_CHECK(PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 160, Hash32(0x51), 4));
+        BOOST_CHECK(PosSigningRoundRecorded((uint8_t)PosSignKind::PREVOTE, CPubKey(), 160, Hash32(0x51), 5));
+        BOOST_CHECK(PosSigningRoundWithheld((uint8_t)PosSignKind::PREVOTE, CPubKey(), 160, Hash32(0x51), 5, Hash32(0x61)));
+
+        const PosLockState lock_st = PosSigningRoundLockState(CPubKey(), 160, Hash32(0x51));
+        BOOST_REQUIRE_EQUAL(lock_st.precommits.size(), 1u);
+        BOOST_CHECK(lock_st.precommits[0].block == Hash32(0x61));
+        BOOST_CHECK_EQUAL(lock_st.precommits[0].round, 4u);
+
+        const std::optional<uint32_t> hr = PosSigningHighestRound(160, Hash32(0x51));
+        BOOST_REQUIRE(hr.has_value());
+        BOOST_CHECK_EQUAL(*hr, 5u);
+
+        // Parent change at height 160 to sibling parent 0x62: second-arm lookup MUST still report signed block 0x61!
+        const std::optional<PosBoundBlock> arm = PosSigningRoundArmBound(160, Hash32(0x62), 510, Hash32(0xa1), 10000 + 2 * round_ms);
+        BOOST_REQUIRE(arm.has_value());
+        BOOST_CHECK(arm->hash == Hash32(0x61));
+    };
+
+    check_round_durability();
+    BOOST_REQUIRE(Reload(error));
+    check_round_durability();
+
+    // Now append a fresh round vote at height 310 (anchor 510 + POS_SIGNING_RECORD_WINDOW + 1) and advance
+    // the window past height 160's anchor 510: obsolete g_high_round[(160, 0x51)] MUST be pruned while
+    // in-window (310, 0x99) stays intact!
+    const uint32_t far_anchor = 510 + POS_SIGNING_RECORD_WINDOW + 1;
+    BOOST_REQUIRE(PosSigningRecordAppend(RoundVote(PosSignKind::PREVOTE, 310, 0x99, 0x9a, 0xa9, far_anchor, 7)));
+    PosSigningRecordIndexWritten(/*tip_height=*/310, /*tip_anchor_height=*/far_anchor, [](const uint256&) { return false; });
+
+    BOOST_CHECK(!PosSigningHighestRound(160, Hash32(0x51)).has_value());
+    BOOST_CHECK(!PosSigningRoundRecorded((uint8_t)PosSignKind::PRECOMMIT, CPubKey(), 160, Hash32(0x51), 4));
+    const std::optional<uint32_t> fresh_hr = PosSigningHighestRound(310, Hash32(0x99));
+    BOOST_REQUIRE(fresh_hr.has_value());
+    BOOST_CHECK_EQUAL(*fresh_hr, 7u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

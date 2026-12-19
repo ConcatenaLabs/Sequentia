@@ -231,6 +231,7 @@ public:
     std::optional<PosRoundSchedule::Position> ActingPosition() const;
     /** Note that the member acted (prevoted or precommitted) in `round`. */
     void NoteActed(uint32_t round);
+    void NoteActed(uint32_t height, const uint256& parent, uint32_t round);
     /** When the engine attached the working parent (wall ms): the member's entry
      *  into the height (a new tip, a restart). */
     std::optional<int64_t> EnteredMs() const;

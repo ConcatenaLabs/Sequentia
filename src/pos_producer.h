@@ -330,7 +330,7 @@ private:
     //! vote, escape-sign or lead at the tip's child.
     bool RoundArmHolds(const CBlockIndex* tip, int64_t now_ms);
     std::map<std::pair<int, uint256>, uint64_t> m_escape_resume; //!< (h, p) -> round the rounds resume at, once withdrawn (past the top: never)
-    std::map<uint256, int> m_escape_assembled;                   //!< block -> seats of the escape certificate assembled here
+    std::map<uint256, std::pair<int, int>> m_escape_assembled;   //!< block -> {height, seats} of the escape certificate assembled here
     std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here
     std::tuple<int, uint32_t, int> m_round_logged{-1, 0, 0}; //!< the last (height, round, step) logged
     //! Record a proposal as a round candidate (resetting on a new height). The

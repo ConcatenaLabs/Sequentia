@@ -41,11 +41,11 @@ bool PosRoundSignRecordSend(const PosRoundVoteSink& sink)
     if (!sig) return false;
     if (sink.still_due && !sink.still_due()) return false; // not due after the check: dropped before it binds
     if (!sink.record()) return false; // durable first: a vote never leaves unrecorded
+    if (sink.acted && PosRoundVoteKindHasRound(sink.kind)) sink.acted();
     if ((sink.still_due && !sink.still_due()) || !sink.send(*sig)) {
         if (sink.withhold) sink.withhold(); // recorded, not sent: safe, and marked so
         return false;
     }
-    if (sink.acted && PosRoundVoteKindHasRound(sink.kind)) sink.acted();
     return true;
 }
 

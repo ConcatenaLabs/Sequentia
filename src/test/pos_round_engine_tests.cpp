@@ -2175,4 +2175,82 @@ BOOST_AUTO_TEST_CASE(round_own_escape_after_the_tip_moved)
     BOOST_CHECK_EQUAL(o.env.sent.size(), sent);
 }
 
+BOOST_AUTO_TEST_CASE(withheld_recorded_vote_advances_live_round_floor_before_and_after_restart)
+{
+    Fixture f;
+    FakeEnv env;
+    PosRoundEnv::Parent p;
+    p.hash = f.parent;
+    p.height = f.height - 1;
+    p.origin_ms = 1000000;
+    p.window_ms = 6750;
+    env.tip = p;
+    env.committees[f.parent] = f.committee;
+
+    PosRoundEngine live_engine(env);
+    live_engine.FollowTip();
+    const std::optional<PosRoundSchedule> sched_opt = live_engine.Schedule();
+    BOOST_REQUIRE(sched_opt.has_value());
+    const PosRoundSchedule sched = *sched_opt;
+
+    // Move wall clock into round 3's PREVOTE step and cast an own round-3 PREVOTE whose second still_due
+    // check turns false right after durable recording (withholding transmission!).
+    int64_t sink_clock = sched.PrevoteStartMs(3) + 50;
+    env.now = sink_clock;
+    BOOST_REQUIRE(live_engine.Position().has_value());
+    BOOST_REQUIRE_EQUAL(live_engine.Position()->round, 3u);
+
+    PosVote v3 = f.Vote(PosVoteKind::PREVOTE, 3, H(0x81), 3);
+    v3.sig.clear();
+    std::vector<std::string> trace;
+    int clock_reads = 0;
+    PosRoundOwnVoteParts parts;
+    parts.allowed = [&] { trace.push_back("check"); return true; };
+    parts.sign = [&] {
+        trace.push_back("sign");
+        return std::optional<std::vector<unsigned char>>{f.Vote(v3.kind, v3.round, v3.block, v3.member).sig};
+    };
+    parts.record = [&] {
+        trace.push_back("record");
+        auto& rec = env.recorded[{v3.height, v3.parent}];
+        rec = std::max(rec, v3.round);
+        return true;
+    };
+    parts.withhold = [&] { trace.push_back("withheld"); };
+    parts.clock = [&] {
+        // First still_due read (before record): inside round 3 PREVOTE; second read (after record): past edge -> withheld!
+        return (++clock_reads == 1) ? sink_clock : sched.PrecommitStartMs(3) + 10;
+    };
+
+    const PosRoundVoteSink sink = PosRoundOwnVoteSink(live_engine, sched, v3, 3, 7, std::move(parts));
+    BOOST_CHECK(!PosRoundSignRecordSend(sink));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "record", "withheld"}));
+    BOOST_CHECK(live_engine.Votes(3, PosVoteKind::PREVOTE).empty());
+    BOOST_CHECK(env.sent.empty());
+
+    // Live round floor MUST already be 3 immediately after durable record, even though transmission was withheld!
+    BOOST_REQUIRE(live_engine.HighestActed().has_value());
+    BOOST_CHECK_EQUAL(*live_engine.HighestActed(), 3u);
+
+    // Backward wall-clock adjustment to round 1: BOTH live engine and a restarted engine reading the same
+    // durable record MUST refuse to act in round 1 (ActingPosition() == std::nullopt)!
+    env.now = sched.PrevoteStartMs(1) + 50;
+    BOOST_REQUIRE(live_engine.Position().has_value());
+    BOOST_CHECK_EQUAL(live_engine.Position()->round, 1u);
+    BOOST_CHECK(!live_engine.ActingPosition().has_value());
+
+    PosRoundEngine restarted_engine(env);
+    restarted_engine.FollowTip();
+    BOOST_REQUIRE(restarted_engine.HighestActed().has_value());
+    BOOST_CHECK_EQUAL(*restarted_engine.HighestActed(), 3u);
+    BOOST_CHECK(!restarted_engine.ActingPosition().has_value());
+
+    // Once wall clock returns to round 3, both live and restarted engines resume acting at round 3.
+    env.now = sched.PrevoteStartMs(3) + 100;
+    BOOST_REQUIRE(live_engine.ActingPosition().has_value());
+    BOOST_CHECK_EQUAL(live_engine.ActingPosition()->round, 3u);
+    BOOST_REQUIRE(restarted_engine.ActingPosition().has_value());
+    BOOST_CHECK_EQUAL(restarted_engine.ActingPosition()->round, 3u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

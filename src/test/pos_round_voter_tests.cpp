@@ -377,11 +377,11 @@ BOOST_AUTO_TEST_CASE(voter_sink_checks_again_before_sending)
     trace.clear();
     due = {true, false};
     BOOST_CHECK(!PosRoundSignRecordSend(sink));
-    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "due?", "withheld"})); // recorded, not sent
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "acted", "due?", "withheld"})); // recorded, not sent
     trace.clear();
     due = {true, true};
     BOOST_CHECK(PosRoundSignRecordSend(sink));
-    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "due?", "send", "acted"}));
+    BOOST_CHECK(trace == (std::vector<std::string>{"check", "sign", "due?", "record", "acted", "due?", "send"}));
     trace.clear();
     sink.kind = PosVoteKind::VALVE;
     due = {true, true};

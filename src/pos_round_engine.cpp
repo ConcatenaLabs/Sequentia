@@ -72,6 +72,13 @@ void PosRoundEngine::NoteActed(uint32_t round)
     if (!m_highest_acted || round > *m_highest_acted) m_highest_acted = round;
 }
 
+void PosRoundEngine::NoteActed(uint32_t height, const uint256& parent, uint32_t round)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_parent || m_parent->height + 1 != height || m_parent->hash != parent) return;
+    if (!m_highest_acted || round > *m_highest_acted) m_highest_acted = round;
+}
+
 std::optional<int64_t> PosRoundEngine::EnteredMs() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -300,7 +307,9 @@ PosRoundVoteSink PosRoundOwnVoteSink(PosRoundEngine& engine, const PosRoundSched
     };
     // §4: rounds never go back below a recorded prevote or precommit; an
     // escape signature has no round (KR188 H9; the sink calls it by kind).
-    sink.acted = [&engine, round] { engine.NoteActed(round); };
+    const uint32_t vote_height = vote.height;
+    const uint256 vote_parent = vote.parent;
+    sink.acted = [&engine, vote_height, vote_parent, round] { engine.NoteActed(vote_height, vote_parent, round); };
     return sink;
 }
 
