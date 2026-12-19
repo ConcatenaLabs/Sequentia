@@ -466,3 +466,12 @@ PosSnapshot<PosFSigSync> PosEvidenceAndConflictStore::Snapshot(const GetPosFSigs
     });
     return out;
 }
+
+void PosFinalProofStore::ForEach(const std::function<void(const PosFinalProof&)>& visit) const
+{
+    Scan<uint256,PosBytes>(db,'F',[&](const auto& hash,const auto& raw) {
+        auto proof = PosDecode<PosFinalProof>(raw);
+        if (proof.block != hash) throw dbwrapper_error("incorrect proof index");
+        visit(proof);
+    });
+}

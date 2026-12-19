@@ -104,7 +104,6 @@ class PosFinalityEngine {
     std::map<Slot, std::pair<uint256, PosMemberBits>> signatures;
     std::map<uint256, PosRevotePolka> polkas;
     bool Admit(const PosLiveScope&, const PosRoundCertMsg&);
-    void Recount(uint32_t height);
     bool CheckFinal(const PosFinalSig&, const CPubKey* = nullptr) const;
     bool CheckCitation(const PosLiveScope&, const PosCitation&) const;
     bool Justified(const PosLiveScope&, uint32_t gen, uint32_t round, const uint256& root) const;
@@ -124,6 +123,7 @@ public:
     bool Certificate(const PosLiveScope&, const PosRoundCertMsg&);
     bool Signature(const PosFinalSig&);
     bool Polka(const PosLiveScope&, const PosRevotePolka&);
+    void Recount(uint32_t height);
     void Prune(uint32_t final_height);
     void Resynced(int64_t now);
     bool MayVote(const PosLiveScope&, const CPubKey&, uint32_t gen, uint32_t round, int64_t now);

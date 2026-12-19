@@ -19,6 +19,7 @@ class PosFinalProofStore {
 public:
     explicit PosFinalProofStore(CDBWrapper& d) : db(d) {}
     bool Put(const PosFinalProof& proof);
+    void ForEach(const std::function<void(const PosFinalProof&)>& visit) const;
     std::optional<PosFinalProof> Get(const uint256& hash) const;
     bool Prune(uint32_t tip, const std::function<bool(const PosFinalProof&)>& active_or_standing_or_conflict);
 };

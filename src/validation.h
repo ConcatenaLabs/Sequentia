@@ -1190,6 +1190,8 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     void DiscardBlockData(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void DiscardBlocksData(const std::vector<CBlockIndex*>& blocks) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     friend class PosRivalVerifier;
+    bool CheckFinalityBranch(CBlockIndex* tip) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    CBlockIndex* FinalityCandidate() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** SEQUENTIA: does the immediate-finality gate refuse to ACTIVATE this
