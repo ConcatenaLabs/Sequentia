@@ -341,8 +341,15 @@ BOOST_AUTO_TEST_CASE(ranking_pending_signatures_and_proofs)
     auto proof = stores.final.Get(f.block);
     BOOST_REQUIRE(proof);
     BOOST_CHECK(PosVerifyFinalProof(*proof,x,s.committee,genesis));
-    engine.Prune(50);
+    const auto header = std::make_pair(uint8_t{'j'},std::make_pair(std::make_pair(s.key,keys[0].GetPubKey()),PosCoordinate{}));
+    BOOST_REQUIRE(stores.db.Write(header,PosEncode(Cert(x))));
+    engine.Prune(17);
+    BOOST_CHECK(stores.db.Exists(header));
     BOOST_CHECK_EQUAL(engine.Decision(s).candidates.at(f.block).signatures,3);
+    engine.Prune(18);
+    BOOST_CHECK(!stores.db.Exists(header));
+    BOOST_CHECK_EQUAL(engine.Decision(s).candidates.at(f.block).signatures,0);
+    BOOST_CHECK(stores.final.Get(f.block));
 }
 
 BOOST_AUTO_TEST_CASE(strict_ancestors_continuous_wait_and_journal)
@@ -789,6 +796,47 @@ BOOST_AUTO_TEST_CASE(shortest_equal_identity_citation)
     const auto best = std::min(PosCitationBytes(other),PosCitationBytes(shorter));
     BOOST_CHECK_EQUAL(admit(other),best != PosCitationBytes(shorter));
     BOOST_CHECK(PosCitationBytes(*engine.Preferred(s)) == best);
+}
+
+BOOST_AUTO_TEST_CASE(escape_when_winner_cannot_start_wait)
+{
+    auto s = engine.Scope(*base);
+    const auto id = keys[0].GetPubKey();
+    BOOST_REQUIRE(engine.Certificate(s,Cert(x)));
+    BOOST_CHECK(!engine.EscapeParent(id,3,600,view));
+    view.now = 240000;
+    BOOST_CHECK(!engine.EscapeParent(id,3,600,view));
+    view.standing = [&](const auto& b){return &b != x;};
+    BOOST_CHECK(engine.EscapeParent(id,3,600,view) == base);
+    view.now += 15000;
+    view.standing = [](const auto&){return true;};
+    BOOST_CHECK(!engine.EscapeParent(id,3,600,view));
+    chain.SetTip(y);
+    BOOST_CHECK(engine.EscapeParent(id,3,600,view) == base);
+}
+
+BOOST_AUTO_TEST_CASE(report_failed_authentication_only)
+{
+    auto s = engine.Scope(*base);
+    auto m = Cert(x);
+    auto carry = s;
+    carry.carry.insert(keys[0].GetPubKey());
+    BOOST_CHECK(engine.VerifyLeader(carry,m,{true}));
+    BOOST_CHECK(!engine.VerifyCertificate(carry,m,{true}));
+    m.cert.leader_sig = Sign(1,uint256{7});
+    BOOST_CHECK_THROW(engine.VerifyLeader(s,m,{true}),PosBadSignature);
+    auto f = Final(x,0);
+    f.sig[1] ^= 1;
+    BOOST_CHECK_THROW(engine.CheckFinal(f,nullptr,{true}),PosBadSignature);
+    auto pair = Pair(4,1,0,PosEncode(f),PosEncode(Final(y,0)));
+    BOOST_CHECK_THROW(engine.Evidence(s,pair,{}, {},{},0,false,{true}),PosBadSignature);
+    f.member = 10;
+    BOOST_CHECK(!engine.CheckFinal(f,nullptr,{true}));
+    BOOST_REQUIRE(engine.Certificate(s,Cert(x)));
+    BOOST_REQUIRE(engine.Certificate(s,Cert(y)));
+    auto proof = *engine.Preferred(s);
+    proof.citations[0].cert.leader_sig = Sign(0,uint256{9});
+    BOOST_CHECK_THROW(engine.VerifyCitations(s,proof,{true}),PosBadSignature);
 }
 
 BOOST_AUTO_TEST_CASE(continuous_winner_wait)
@@ -1391,6 +1439,12 @@ BOOST_AUTO_TEST_CASE(revote_signed_round)
         return result;
     };
     auto prevotes = votes(n,false), pcs = votes(n,true);
+    auto excluded = s;
+    excluded.excluded.insert(keys[0].GetPubKey());
+    BOOST_CHECK(!engine.VerifyVote(excluded,prevotes[0],false,{true}));
+    BOOST_CHECK(!engine.VerifyVote(excluded,pcs[0],true,{true}));
+    BOOST_CHECK(engine.VerifyVote(s,prevotes[0],false,{true}));
+    BOOST_CHECK_THROW(engine.VerifyVote(s,pcs[0],false,{true}),PosBadSignature);
     entry.staker = keys[0].GetPubKey();
     entry.kind = PosSignKind::REVOTE_PREVOTE;
     view.now = clock.schedule.PrevoteStartMs(round)+1;

@@ -49,12 +49,12 @@ template<typename Page> struct Server {
     template<typename Request,typename Factory>
     Page Serve(const Request& request, const decltype(next)& cursor, int64_t now, bool reserved, Factory create)
     {
-        if (now-start >= 10000) { start = now; pages = starts = 0; }
+        if (now-start >= PosEvidenceSnapshotPacing::WINDOW_MS) { start = now; pages = starts = 0; }
         if (++pages > 256) throw std::runtime_error("page quota");
         if (cursor == decltype(next){}) {
             // A range walk needs two evidence projections and up to
             // sixteen independent per-scope conflict and signature walks.
-            if (++starts > (reserved ? 256U : std::is_same_v<Page,PosEvSync> ? 2U : 16U))
+            if (++starts > (reserved ? 256U : std::is_same_v<Page,PosEvSync> ? PosEvidenceSnapshotPacing::MAX_STARTS : 16U))
                 throw std::runtime_error("snapshot rate");
             snapshot.reset();
             snapshot.emplace(create());
@@ -97,12 +97,8 @@ struct Walk {
 
 size_t Required()
 {
-    if (!PosRoundTestSignerAllowed(Params().NetworkIDString())) return 2;
-    std::set<std::string> configured;
-    for (const auto* option : {"-connect","-addnode"}) {
-        for (const auto& addr : gArgs.GetArgs(option)) if (!addr.empty() && addr != "0") configured.insert(addr);
-    }
-    return std::clamp<size_t>(configured.size(),1,2);
+    return PosSyncTarget(PosRoundTestSignerAllowed(Params().NetworkIDString()),
+                         gArgs.GetArgs("-connect"),gArgs.GetArgs("-addnode"));
 }
 
 template<typename Page,typename Cursor,typename KeyFn>
@@ -116,6 +112,8 @@ void Continuity(const Page& page,const Cursor& cursor,KeyFn key)
 
 struct Connection {
     Walk walk;
+    // Retain request pacing across a change of the local chain tip.
+    PosEvidenceSnapshotPacing evidence_requests;
     CNetAddr ip;
     bool reserved{false};
     Server<PosEvSync> ev;
@@ -140,6 +138,21 @@ struct Ballots {
     std::vector<PosRevoteVote> prevotes, precommits;
 };
 } // namespace
+
+size_t PosSyncTarget(bool custom,const std::vector<std::string>& connections,const std::vector<std::string>& added)
+{
+    if (!custom) return 2;
+    std::set<std::string> configured;
+    for (const auto* options : {&connections,&added}) {
+        for (const auto& addr : *options) if (!addr.empty() && addr != "0") configured.insert(addr);
+    }
+    return std::clamp<size_t>(configured.size(),1,2);
+}
+
+bool PosSyncQuorum(size_t target,const std::vector<CNetAddr>& completed)
+{
+    return std::set<CNetAddr>(completed.begin(),completed.end()).size() >= target;
+}
 
 bool PosFinalityCommand(const std::string& cmd)
 {
@@ -545,7 +558,7 @@ struct PosFinalityNetwork {
         if (!polka) {
             if (!clock.running) return Result::DROP;
             const uint64_t current = clock.schedule.At(now).round;
-            if (uint64_t(v.round)+1 < current || v.round > current+8) return Result::DROP;
+            if (!PosAcceptIndividualRound(v.round,current)) return Result::DROP;
             for (const auto& [k,box] : rounds) {
                 if (std::get<0>(k) != s.key || std::get<1>(k) != v.gen || std::get<2>(k) != v.round) continue;
                 if (nomination && box.nomination) return Result::DROP;
@@ -588,9 +601,9 @@ struct PosFinalityNetwork {
     bool healthy{true};
     bool Enough() const
     {
-        std::set<CNetAddr> addresses;
-        for (const auto& [id,peer] : peers) if (peer.walk.done) addresses.insert(peer.ip);
-        return addresses.size() >= Required();
+        std::vector<CNetAddr> addresses;
+        for (const auto& [id,peer] : peers) if (peer.walk.done) addresses.push_back(peer.ip);
+        return PosSyncQuorum(Required(),addresses);
     }
 
     bool restore_pending{false};
@@ -659,7 +672,7 @@ struct PosFinalityNetwork {
 
     bool Ready()
     {
-        if (!healthy || !deferred.empty() || !stores.startup_synced || !Enough() || manager.ActiveChainstate().IsInitialBlockDownload() ||
+        if (!healthy || !stores.startup_synced || !Enough() || manager.ActiveChainstate().IsInitialBlockDownload() ||
             !PosFinalityActiveAt(chain.Height()+1) || !PosSigningRecordDamage().empty() ||
             !PosFinalityPreflight(g_pos_finality_height,StakeRegistry::GetInstance(),chain.Height())) return false;
         Prepare();
@@ -768,6 +781,14 @@ struct PosFinalityNetwork {
             if (Missing(peer,f.block,{}, {},now,out) || !PosRoundCommitteeOf(f.parent)) return false;
             if (Scope(f.height,f.parent).key.second != scope) throw std::ios_base::failure("invalid signature scope");
             if (Signature(f,out,ip,now) != Result::VERIFIED) return false;
+            // A verified share can itself establish a pending evidence dependency.
+            // Wait for adjudication of evidence involving this share before
+            // completing the walk, independently of unrelated live evidence.
+            const auto raw = PosEncode(f);
+            if (std::any_of(deferred.begin(),deferred.end(),[&](const auto& item) {
+                const auto& record = item.second.first;
+                return record.first == raw || record.second == raw;
+            })) return false;
             w.shares.pop_front();
         }
         while (!w.pending.empty()) {
@@ -954,6 +975,9 @@ struct PosFinalityNetwork {
         if (now-w.batch >= 10000) { w.batch = now; w.pages = 0; }
         if (w.pages >= 256) return;
         auto& task = w.tasks.front();
+        if (auto* request = std::get_if<GetPosEvMsg>(&task); request &&
+            request->cursor_height == 0 && request->cursor_id.IsNull() &&
+            !peer.evidence_requests.Start(now)) return;
         std::visit([&](auto& request) {
             using T = std::decay_t<decltype(request)>;
             const auto* command = std::is_same_v<T,GetPosEvMsg> ? GETPOSEV :
@@ -961,7 +985,7 @@ struct PosFinalityNetwork {
             out.direct.emplace_back(command,PosEncode(request));
         },task);
         ++w.pages;
-        w.deadline = now+5000;
+        w.deadline = now+POS_SYNC_PAGE_TIMEOUT_MS;
     }
 
     Result Receive(CNode& node, const std::string& cmd, Span<const unsigned char> data, bool known, Output& out)
@@ -1130,6 +1154,14 @@ PosNetworkResult PosSyncFinality(ChainstateManager& manager,CConnman& conn,CNode
             LogPrintf("PoS: cannot reconcile evidence: %s\n",state.ToString());
     }
     return result;
+}
+
+uint64_t PosArchiveWeight(const CMutableTransaction& archives)
+{
+    // Allow the output count to cross a CompactSize boundary.
+    uint64_t bytes = archives.vout.empty() ? 0 : 4;
+    for (const auto& output : archives.vout) bytes += ::GetSerializeSize(output,PROTOCOL_VERSION);
+    return bytes * WITNESS_SCALE_FACTOR;
 }
 
 void PosAddArchives(ChainstateManager& manager,const CBlockIndex& parent,CMutableTransaction& tx)

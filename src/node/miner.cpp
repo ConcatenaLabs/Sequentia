@@ -390,10 +390,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     CMutableTransaction archives;
     if (g_con_pos && PosFinalityActiveAt(nHeight)) {
         PosAddArchives(m_chainstate.m_chainman,*pindexPrev,archives);
-        for (const auto& output : archives.vout)
-            nBlockWeight += WITNESS_SCALE_FACTOR * ::GetSerializeSize(output,PROTOCOL_VERSION);
-        // Allow the output count to cross a CompactSize boundary.
-        if (!archives.vout.empty()) nBlockWeight += 4 * WITNESS_SCALE_FACTOR;
+        nBlockWeight += PosArchiveWeight(archives);
     }
     if (!m_coinbase_only) {
         if (SupervisionActive(nHeight)) {

@@ -52,13 +52,13 @@ class FinalityNetwork:
         self.mesh()
 
     def args(self, i):
-        return self.common + [f"-bind=127.0.0.{i}:{p2p_port(i)}", "-listen=1"]
+        return self.common + [f"-bind=127.0.0.1:{p2p_port(i)}", "-listen=1"]
 
     def mesh(self):
         for i, node in enumerate(self.members, 1):
             for j in range(1, len(self.members)+1):
                 if j != i:
-                    node.addnode(f"127.0.0.{j}:{p2p_port(j)}", "onetry")
+                    node.addnode(f"127.0.0.1:{p2p_port(j)}", "onetry")
         self.wait_until(lambda: all(sum(not p["inbound"] for p in n.getpeerinfo()) >= len(self.members)-1
                                     for n in self.members), timeout=15)
 
@@ -70,7 +70,14 @@ class FinalityNetwork:
             sent, received = peer["bytessent_per_msg"], peer["bytesrecv_per_msg"]
             return not peer["inbound"] and all(sent.get(cmd) for cmd in ("getposev", "getposconf", "getposfsigs")) and all(
                 received.get(cmd) for cmd in ("posevsync", "posconfsync", "posfsigsync"))
-        self.wait_until(lambda: all(any(finished(p) for p in n.getpeerinfo()) for n in self.members), timeout=10)
+        def synced(node):
+            configured = {a.split("=", 1)[1] for a in self.args(node.index)
+                          if a.startswith(("-connect=", "-addnode=")) and a.split("=", 1)[1] not in ("0", "")}
+            required = max(1, min(2, len(configured)))
+            addresses = {p["addr"].rsplit(":", 1)[0] for p in node.getpeerinfo() if finished(p)}
+            # The status field is present only once the first activated block connects.
+            return len(addresses) >= required and node.getposfinality().get("peers_synced", node.getblockcount() < 2)
+        self.wait_until(lambda: all(synced(n) for n in self.members), timeout=15)
 
     def produce(self):
         for i, node in enumerate(self.members):

@@ -954,7 +954,8 @@ An active archive pins the representative for a staker and height. Startup
 reconciles pins with the persisted chain. Without a pin the lowest admitted
 evidence identifier wins, with one replacement per sender per ten seconds.
 Each pagination handle freezes its projection for five minutes. After expiry
-the caller starts again from the zero cursor.
+the caller starts again from the zero cursor. Evidence range requests are
+paced across tip changes to respect the peer's snapshot creation window.
 
 The genesis-scoped finality database keeps verified proofs, evidence and
 certificate variants. The finality journal synchronizes a leader reservation
@@ -970,7 +971,10 @@ its own journal against committee history and restores missing local shares.
 After initial download, outbound connections walk evidence, conflict proofs
 and signatures in order. A page must answer the outstanding request on the
 same connection within five seconds. Public networks require two completed
-outbound peers. A private network with one configured peer requires one.
+outbound peers with distinct network addresses. A private network with one
+configured peer requires one. A walk completes after its pending dependencies
+resolve, including evidence derived from its finality shares. Live evidence
+continues to be adjudicated independently.
 Losing the required peers suspends signing.
 
 ## 4b. Minimum block spacing

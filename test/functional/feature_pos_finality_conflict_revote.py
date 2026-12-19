@@ -8,6 +8,8 @@ from io import BytesIO
 import time
 
 from feature_pos_round_messages import raw_message
+from test_framework.address import base58_to_byte
+from test_framework.key import ECKey
 from test_framework.authproxy import JSONRPCException
 from test_framework.messages import deser_string, hash256, ser_string, sha256
 from test_framework.p2p import MESSAGEMAP, P2PInterface
@@ -57,14 +59,14 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
 
     def mesh(self):
         for i, j in ((1, 2), (2, 1), (3, 4), (4, 3)):
-            self.nodes[i].addnode(f"127.0.0.{j}:{p2p_port(j)}", "onetry")
+            self.nodes[i].addnode(f"127.0.0.1:{p2p_port(j)}", "onetry")
         self.wait_until(lambda: all(len(n.getpeerinfo()) == 2 for n in self.members))
         for name in (b"headers block cmpctblock posproposal poscmpctprop getposprop poscert getposcert "
                      b"posprevote posprecommit posnominate getposround posround getposmsgs posrndcert "
                      b"posconfprf posrevnom posrevprev posrevprec posrevpolka posfinalsig posfinproof "
                      b"posevidence poshdrpair getposhdrs").split():
             MESSAGEMAP[name] = raw_message(name)
-        self.witnesses = [self.nodes[i].add_p2p_connection(Witness(), dstaddr=f"127.0.0.{i}") for i in (1, 3)]
+        self.witnesses = [self.nodes[i].add_p2p_connection(Witness(), dstaddr="127.0.0.1") for i in (1, 3)]
 
     def committee(self, node, h):
         anchor = wire(node.getblockheader(node.getblockhash(h-1))["anchorhash"])
@@ -159,6 +161,39 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         acked = a.getblockheader(winner)
         assert acked["finalityconflict"] and acked["finalityconflict_acked"]
         assert not acked["unresolvedconflict"]
+
+        # Only final signatures cross from right to left. A separate
+        # connection on the other member observes the synthesized X1(d).
+        monitor = left[1].add_p2p_connection(Witness())
+        for _, share in other.events[b"posfinalsig"]:
+            if share[8:40] == wire(rival):
+                peer.send_message(raw_message(b"posfinalsig")(share))
+        self.wait_until(lambda: any(e[:5] == b"\x04"+le(2) for _, e in monitor.events[b"posevidence"]), timeout=10)
+
+        # On the isolated right branch there is still just one certificate.
+        # Present two signed nominations in one slot, then enough double
+        # precommits to void that certificate without supplying its rival.
+        observer = right[1].add_p2p_connection(Witness())
+        nomination = peer.events[b"posrevnom"][0][1]
+        assert_equal(nomination[:4], le(2))
+        leader = self.committee(b, 2)[int.from_bytes(nomination[112:114], "little")]
+        key = ECKey()
+        key.set(base58_to_byte(next(k for k, pub in self.stakers if bytes.fromhex(pub) == leader))[0][:32], True)
+        alternate = nomination[:44] + wire(rival) + nomination[76:114]
+        assert alternate != nomination[:114]
+        digest = sha256(b"SEQ/REVOTE_NOMINATE/1" + wire(b.getblockhash(0)) + alternate[:112])
+        first, second = sorted((nomination, alternate + ser_string(key.sign_ecdsa(digest))), key=hash256)
+        pair = b"\x05" + le(2) + leader + ser_string(first) + ser_string(second)
+        other.send_message(raw_message(b"posevidence")(pair))
+        self.wait_until(lambda: any(e == pair for _, e in observer.events[b"posevidence"]), timeout=10)
+        for slot in peer.votes().keys() & other.votes().keys():
+            staker = self.committee(b, 2)[int.from_bytes(slot, "little")]
+            if staker == leader:
+                continue
+            first, second = sorted((peer.votes()[slot], other.votes()[slot]), key=hash256)
+            pair = b"\x01" + le(2) + staker + ser_string(first) + ser_string(second)
+            other.send_message(raw_message(b"posevidence")(pair))
+        self.wait_until(lambda: any(p[:5] == b"\x01"+le(2) for _, p in observer.events[b"posconfprf"]), timeout=10)
 
 
 if __name__ == "__main__":

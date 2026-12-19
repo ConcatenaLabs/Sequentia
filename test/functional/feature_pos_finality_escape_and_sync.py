@@ -11,10 +11,18 @@ class EscapeAndSync(FinalityNetwork, BitcoinTestFramework):
     cold = True
 
     def set_test_params(self):
-        self.configure()
+        self.configure(7)
+
+    def mesh(self):
+        self.stalled = self.members[4:]
+        self.members = self.members[:4]
+        super().mesh()
+        for i, j in ((5, 6), (6, 5)):
+            self.nodes[i].addnode(f"127.0.0.1:{p2p_port(j)}", "onetry")
 
     def run_test(self):
-        a, b, producer, observer, cold = self.nodes[1:]
+        a, b, producer, observer = self.members
+        cold = self.nodes[7]
         keys = [k for k, _ in self.stakers]
         for node, group in zip((a, b, producer), (keys[1:3], keys[3:], keys[:1])):
             assert node.startposproducer(group)["producing"]
@@ -27,9 +35,22 @@ class EscapeAndSync(FinalityNetwork, BitcoinTestFramework):
         status = producer.getblockheader(original)
         assert_equal(status["posstatus"], "certified")
         assert_equal(status["finalityepoch"], 0)
+        # The second partition has the same parent and no certification
+        # quorum. Only the first partition has an outgoing finality stall.
+        parent = producer.getblock(producer.getblockhash(1), 0)
+        for node in self.stalled:
+            node.submitblock(parent)
+        self.wait_until(lambda: all(n.getblockcount() == 1 for n in self.stalled))
+        assert self.stalled[0].startposproducer(keys[:1])["producing"]
         self.advance(4)
         self.log.info("Waiting for the 240 second finality stall with one signer")
         self.wait_until(lambda: all(n.getblockhash(2) != original for n in self.members), timeout=300)
+        self.wait_until(lambda: all(n.getblockcount() >= 2 for n in self.stalled), timeout=300)
+        for node in self.stalled:
+            assert self.archived(node, 2, b"SEQESC")
+            assert_equal(node.getblockheader(node.getblockhash(2))["finalityepoch"], 1)
+        self.stop_node(5)
+        self.stop_node(6)
         for node in self.members:
             escape = node.getblockheader(node.getblockhash(2))
             assert self.archived(node, 2, b"SEQESC")
@@ -40,13 +61,16 @@ class EscapeAndSync(FinalityNetwork, BitcoinTestFramework):
         self.log.info("Escape replaced the lower epoch, restoring quorum")
         assert producer.startposproducer(keys[1:3])["producing"]
         assert observer.startposproducer(keys[3:])["producing"]
-        for height in (4, 40, 80, 120, 164):
-            self.wait_final(height, timeout=320)
-            self.log.info("Final through height %d", height)
+        # Bound each certification and finality transition independently.
+        # Later-round assembly can vary the total time for a long interval.
+        for height in range(4, 165):
+            self.wait_final(height, timeout=120)
+            if height in (4, 40, 80, 120, 164):
+                self.log.info("Final through height %d", height)
         self.stop_node(3)
-        self.start_node(5, extra_args=self.args(5))
+        self.start_node(7, extra_args=self.args(7))
         assert_equal(cold.getblockcount(), 0)
-        cold.addnode(f"127.0.0.4:{p2p_port(4)}", "onetry")
+        cold.addnode(f"127.0.0.1:{p2p_port(4)}", "onetry")
         self.members = [observer, cold]
         self.wait_final(163, timeout=120)
         assert cold.getblockheader(cold.getblockhash(2))["proofheight"] > 2
@@ -61,7 +85,7 @@ class EscapeAndSync(FinalityNetwork, BitcoinTestFramework):
         self.start_node(3, extra_args=self.args(3))
         assert not producer.getposfinality()["peers_synced"]
         for i, j in ((3, 4), (4, 3)):
-            self.nodes[i].addnode(f"127.0.0.{j}:{p2p_port(j)}", "onetry")
+            self.nodes[i].addnode(f"127.0.0.1:{p2p_port(j)}", "onetry")
         self.members.append(producer)
         self.wait_until(lambda: all(n.getposfinality()["peers_synced"] for n in self.members), timeout=45)
         self.wait_walks()

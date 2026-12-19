@@ -318,6 +318,7 @@ BASE_SCRIPTS = [
     'feature_pos_finality_escape_and_sync.py',
     'feature_pos_finality_conflict_revote.py',
     'feature_pos_finality_happy_path.py',
+    'feature_pos_finality_reindex.py',
     'feature_pos_round_cert_forms.py',
     'feature_pos_round_messages.py',
     'feature_pos_round_engine.py',

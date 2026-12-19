@@ -9,6 +9,7 @@
 #include <netmessagemaker.h>
 #include <node/blockstorage.h>
 #include <pos_finality_consensus.h>
+#include <pos_finality_net.h>
 #include <pos_finality_store.h>
 #include <pos_round_nominate.h>
 #include <pos_signing_record.h>
@@ -610,6 +611,180 @@ BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
     BOOST_CHECK_EQUAL(journal.Finals(e.staker).size(),2U);
     BOOST_CHECK_EQUAL(calls,0);
 }
+BOOST_AUTO_TEST_CASE(outbound_identity_and_round_bounds)
+{
+    CNetAddr a,b;
+    a.SetInternal("first");
+    b.SetInternal("second");
+    BOOST_CHECK_EQUAL(PosSyncTarget(true,{"0",""},{"one"}),1U);
+    BOOST_CHECK_EQUAL(PosSyncTarget(true,{"one"},{"two"}),2U);
+    BOOST_CHECK_EQUAL(PosSyncTarget(false,{},{}),2U);
+    BOOST_CHECK(!PosSyncQuorum(2,{a,a}));
+    BOOST_CHECK(PosSyncQuorum(2,{a,b}));
+    BOOST_CHECK(!PosSyncQuorum(1,{}));
+    BOOST_CHECK(!PosAcceptIndividualRound(2,4));
+    BOOST_CHECK(PosAcceptIndividualRound(3,4));
+    BOOST_CHECK(PosAcceptIndividualRound(12,4));
+    BOOST_CHECK(!PosAcceptIndividualRound(13,4));
+    BOOST_CHECK(PosAcceptIndividualRound(UINT32_MAX,UINT32_MAX));
+    BOOST_CHECK(!PosAcceptIndividualRound(0,UINT32_MAX));
+}
+
+BOOST_AUTO_TEST_CASE(evidence_snapshot_request_pacing)
+{
+    PosEvidenceSnapshotPacing budget;
+    BOOST_CHECK(budget.Start(1000));
+    BOOST_CHECK(budget.Start(2000));
+    BOOST_CHECK(!budget.Start(3000));
+    BOOST_CHECK(!budget.Start(15999));
+    BOOST_CHECK(budget.Start(16000));
+    BOOST_CHECK(!budget.Start(16999));
+    BOOST_CHECK(budget.Start(17000));
+}
+
+BOOST_FIXTURE_TEST_CASE(archive_weight_at_capacity, RegTestingSetup)
+{
+    LOCK(cs_main);
+    auto& manager = *m_node.chainman;
+    auto* parent = manager.ActiveChain().Tip();
+    const int activation = g_pos_finality_height;
+    g_pos_finality_height = 1;
+    const auto genesis = Params().GetConsensus().hashGenesisBlock;
+    PosRoundCommitteeRecord c;
+    c.parent = parent->GetBlockHash();
+    c.height = 1;
+    c.quorum = 17;
+    auto& store = manager.FinalityStores().evidence;
+    for (uint16_t i = 0; i < 32; ++i) {
+        CKey key;
+        key.MakeNewKey(true);
+        PosBytes material(32,i+1);
+        c.seats.push_back(1);
+        c.identities.push_back(key.GetPubKey());
+        c.bls.push_back(BlsDerivePubKey(material).value());
+        PosVote v{PosVoteKind::PRECOMMIT,1,c.parent,0,uint256{1},i,{}};
+        v.sig = BlsSignIn(v.Domain(),material,v.Digest(genesis)).value();
+        PosEvidenceRecord e{1,1,key.GetPubKey(),PosEncode(v),{}};
+        v.block = uint256{2};
+        v.sig = BlsSignIn(v.Domain(),material,v.Digest(genesis)).value();
+        e.second = PosEncode(v);
+        if (Hash(e.second) < Hash(e.first)) std::swap(e.first,e.second);
+        BOOST_CHECK(store.Put(e));
+    }
+    PosRecordRoundCommittee(c);
+    CMutableTransaction archives;
+    BOOST_CHECK_EQUAL(PosArchiveWeight(archives),0U);
+    PosAddArchives(manager,*parent,archives);
+    g_pos_finality_height = activation;
+    PosRoundCommitteesResetForTesting();
+    BOOST_REQUIRE_EQUAL(archives.vout.size(),1U);
+    const auto weight = PosArchiveWeight(archives);
+    BOOST_CHECK_GT(weight,40000U);
+    const uint64_t selected = MAX_BLOCK_WEIGHT - weight - 4000;
+    BOOST_CHECK_LE(selected+4000+4*GetSerializeSize(archives.vout.front(),PROTOCOL_VERSION),MAX_BLOCK_WEIGHT);
+    BOOST_CHECK_THROW(store.Snapshot(GetPosEvMsg{1,1},[](const auto&){return true;},1024),std::runtime_error);
+}
+
+BOOST_FIXTURE_TEST_CASE(network_finality_equivocation, RegTestingSetup)
+{
+    auto& manager = *m_node.chainman;
+    struct Restore {
+        bool pos{g_con_pos}, heights{g_con_blockheightinheader}, sign{g_signed_blocks};
+        bool anchors{g_con_bitcoin_anchor}, validate{g_validate_anchor};
+        int activation{g_pos_finality_height};
+        ~Restore()
+        {
+            g_con_pos = pos;
+            g_con_blockheightinheader = heights;
+            g_signed_blocks = sign;
+            g_pos_finality_height = activation;
+            g_con_bitcoin_anchor = anchors;
+            g_validate_anchor = validate;
+            PosRoundCommitteesResetForTesting();
+            SetMainchainValidatedTipForTesting({},-1,{});
+        }
+    } restore;
+    g_con_pos = g_con_blockheightinheader = g_signed_blocks = g_con_bitcoin_anchor = g_validate_anchor = true;
+    g_pos_finality_height = 1;
+    SetMainchainValidatedTipForTesting(uint256{42},12,uint256{42});
+    const auto genesis = Params().GetConsensus().hashGenesisBlock;
+    CKey leader;
+    leader.MakeNewKey(true);
+    const auto id = leader.GetPubKey();
+    const PosBytes material(32,1);
+    PosRoundCommitteeRecord c;
+    c.parent = WITH_LOCK(cs_main,return manager.ActiveChain().Tip()->GetBlockHash());
+    c.height = 1;
+    c.quorum = 2;
+    c.has_leader_weights = true;
+    c.leader_weights[id] = 1;
+    c.seats = {1,1};
+    CKey other;
+    other.MakeNewKey(true);
+    c.identities = {id,other.GetPubKey()};
+    c.bls = {BlsDerivePubKey(material).value(),BlsDerivePubKey(PosBytes(32,2)).value()};
+    PosRecordRoundCommittee(c);
+    CNode peer{41,NODE_NETWORK,nullptr,CAddress{},0,0,CAddress{},"",ConnectionType::INBOUND,false};
+    auto receive = [&](const auto& f) {
+        auto data = PosEncode(f);
+        return PosReceiveFinality(manager,*m_node.connman,peer,NetMsgType::POSFINALSIG,data,false);
+    };
+    auto make = [&](int nonce) {
+        LOCK(cs_main);
+        CBlockHeader header;
+        header.nVersion = 0x20000000;
+        header.block_height = 1;
+        header.nTime = 100+nonce;
+        header.m_anchor_height = 12;
+        header.m_anchor_hash = uint256{42};
+        header.proof.challenge = BuildPosBlsChallenge(id);
+        header.hashPrevBlock = c.parent;
+        auto* b = manager.m_blockman.AddToBlockIndex(header);
+        b->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+        PosFinalSig f;
+        f.block = b->GetBlockHash();
+        f.height = 1;
+        f.parent = c.parent;
+        f.sig = BlsSignIn(BlsDomain::FINAL,material,PosFinalSigDigest(genesis,1,0,f.block)).value();
+        return f;
+    };
+    auto a = make(1), b = make(2);
+    BOOST_REQUIRE(receive(a) == PosNetworkResult::VERIFIED);
+    BOOST_REQUIRE(receive(b) == PosNetworkResult::VERIFIED);
+    {
+        LOCK(cs_main);
+        auto& stores = manager.FinalityStores();
+        auto e = stores.evidence.Get({id,1});
+        BOOST_REQUIRE(e);
+        BOOST_CHECK_EQUAL(int(e->type),4);
+        BOOST_CHECK(Hash(e->first)<Hash(e->second));
+        PosFinalityEngine engine(stores,genesis,[&](const auto& h){return manager.m_blockman.LookupBlockIndex(h);},
+                                 manager.ActiveChain());
+        auto s = engine.Scope(*manager.ActiveChain().Tip());
+        BOOST_CHECK(s.excluded.count(id));
+        for (auto& f : {a,b})
+            BOOST_REQUIRE(stores.db.Write(std::make_pair(uint8_t{'A'},std::make_pair(s.key,std::make_pair(uint32_t{0},f.block))),uint32_t{1}));
+        auto decision = engine.Decision(s);
+        BOOST_CHECK_EQUAL(decision.candidates.at(a.block).signatures,0);
+        BOOST_CHECK_EQUAL(decision.candidates.at(b.block).signatures,0);
+        PosFinalityEntry obligation;
+        obligation.staker = id;
+        obligation.height = 1;
+        obligation.parent = obligation.scope = c.parent;
+        obligation.block = uint256{5};
+        a.block = obligation.block;
+        a.sig = BlsSignIn(BlsDomain::FINAL,material,PosFinalSigDigest(genesis,1,0,a.block)).value();
+        obligation.bytes = PosEncode(a);
+        BOOST_REQUIRE(stores.db.Write(std::make_pair(std::make_pair(uint8_t{'L'},id),uint256{1}),obligation));
+        BOOST_CHECK(PosRestoreFinality(manager));
+        BOOST_CHECK_EQUAL(PosFinalityJournal(stores.db).Finals(id).size(),1U);
+    }
+    auto forged = make(3);
+    forged.sig.back() ^= 1;
+    for (int i = 0; i < 10; ++i) BOOST_CHECK(receive(forged) == PosNetworkResult::BAD_SIGNATURE);
+    BOOST_CHECK(receive(forged) == PosNetworkResult::DROP);
+}
+
 BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
 {
     auto& manager = *m_node.chainman;
@@ -655,6 +830,9 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
     deliver(make.Make(NetMsgType::VERACK));
     BOOST_REQUIRE(peer.fSuccessfullyConnected);
     g_con_pos = g_pos_vrf = g_pos_public_committee = g_pos_bls = g_con_blockheightinheader = g_signed_blocks = true;
+    g_pos_finality_height = 2;
+    BOOST_CHECK_NO_THROW(deliver(make.Make(NetMsgType::GETPOSHDRS,uint8_t{0})));
+    BOOST_CHECK(!peer.fDisconnect);
     g_pos_finality_height = 1;
     g_pos_committee_size = 4;
     CKey leader;
@@ -1028,6 +1206,24 @@ BOOST_AUTO_TEST_CASE(activated_committee_cache_bound)
     BOOST_CHECK_EQUAL(PosRoundCommitteesCount(),1440U);
 }
 
+BOOST_AUTO_TEST_CASE(escape_retry_restores_exact_body)
+{
+    CDBWrapper db(gArgs.GetDataDirNet() / "escape",1<<20);
+    Coinbase({'S','E','Q','E','S','C'});
+    auto q = Ordinary(hashes[0],block.GetHash());
+    q.form = PosRoundCertForm::ESCAPE;
+    q.leader_sig = Sign(block.GetHash());
+    q.agg_sig = Share(BlsDomain::VALVE,PosValveDigest(genesis,block.GetHash()));
+    block.proof.solution = EncodePosRoundCertSolution(q);
+    const auto saved = block.GetHash();
+    BOOST_REQUIRE(PosFinalityJournal(db).SaveEscape(signer.GetPubKey(),block));
+    ++block.nTime;
+    block.proof.solution.clear();
+    BOOST_REQUIRE(PosFinalityJournal(db).SaveEscape(signer.GetPubKey(),block));
+    BOOST_CHECK(block.GetHash() == saved);
+    BOOST_CHECK(block.proof.solution == EncodePosRoundCertSolution(q));
+}
+
 BOOST_AUTO_TEST_CASE(journal_parent_slots_and_anchor_release)
 {
     CDBWrapper db(gArgs.GetDataDirNet() / "anchors",1<<20);
@@ -1060,6 +1256,31 @@ BOOST_AUTO_TEST_CASE(journal_parent_slots_and_anchor_release)
     lookups = 0;
     BOOST_REQUIRE(record(Standing::UNDECIDED,PosAnchorRelation::UNKNOWN));
     BOOST_CHECK_EQUAL(lookups,1U);
+    active.SetTip(&index[0]);
+    block.m_anchor_hash = hashes[4];
+    unsigned signatures = 0;
+    auto propose = [&](Standing status,PosAnchorRelation relation) {
+        return journal.Proposal(e.staker,block,active,history,
+            [&](const auto&,const auto&){return std::make_pair(status,relation);},
+            [&]{++signatures; return Sign(block.GetHash());});
+    };
+    BOOST_CHECK(!propose(Standing::REPLACED,PosAnchorRelation::COMPARABLE));
+    BOOST_CHECK(!propose(Standing::STANDING,PosAnchorRelation::INCOMPARABLE));
+    BOOST_REQUIRE(propose(Standing::REPLACED,PosAnchorRelation::INCOMPARABLE));
+    BOOST_CHECK(!propose(Standing::UNDECIDED,PosAnchorRelation::UNKNOWN));
+    BOOST_CHECK(!propose(Standing::REPLACED,PosAnchorRelation::COMPARABLE));
+    BOOST_CHECK_EQUAL(signatures,1U);
+    index[4].pprev = &index[0];
+    index[4].nHeight = 1;
+    index[4].finality_epoch = 1;
+    index[4].nStatus |= BLOCK_POS_ESCAPE;
+    active.SetTip(&index[4]);
+    block.hashPrevBlock = hashes[4];
+    block.block_height = 2;
+    BOOST_CHECK(propose(Standing::STANDING,PosAnchorRelation::COMPARABLE));
+    active.SetTip(&index[2]);
+    index[4].pprev = &index[3];
+    index[4].nStatus &= ~BLOCK_POS_ESCAPE;
     index[3].pprev = &index[0];
     index[3].nHeight = 1;
     e.block = hashes[3];
