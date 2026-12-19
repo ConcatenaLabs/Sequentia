@@ -43,6 +43,42 @@ struct PosLiveScope {
     int Leader(const uint256& genesis, uint32_t gen, uint32_t round) const;
 };
 
+extern int g_pos_finality_wait, g_pos_revote_wait;
+using PosPredicate = std::function<bool(const CBlockIndex&)>;
+struct PosLock {
+    uint256 block;
+    PosCoordinate slot;
+};
+struct PosTransition {
+    std::optional<uint256> winner, binding, nomination;
+    std::optional<PosLock> lock, replacement, justification;
+    bool leader{false}, ancestor_ok{true}, backing{true}, released{false}, conflict{true};
+    std::optional<uint256> Choose();
+};
+
+struct PosRevoteClock {
+    int64_t generation{-1}, start{0};
+    PosRoundSchedule schedule;
+    bool running{false};
+    bool Start(int64_t conflict, int64_t now, const PosRoundSchedule& ordinary, uint32_t cited);
+    bool Jump(int64_t now, uint32_t peer, bool nomination, bool polka, int seats, int threshold);
+};
+
+struct PosAssembly {
+    PosRevote value;
+    std::map<uint16_t, PosBytes> shares;
+    std::set<uint16_t> own;
+    std::optional<int64_t> quorum;
+    bool Ready(int64_t now, int seats, int eligible, int threshold);
+};
+
+struct PosSigningView {
+    int64_t now; // monotonic milliseconds
+    bool enabled;
+    PosPredicate final, standing;
+    PosFinalityJournal::Incomparable anchors;
+};
+
 /** Serialized by cs_main. History supplies validated blocks and their ancestry.
  * Missing links, committees and P3 dependencies must be fetched before retrying. */
 class PosFinalityEngine {
@@ -52,6 +88,18 @@ class PosFinalityEngine {
     PosCommitteeLookup lookup;
     const CChain& active;
     PosFinalityJournal journal;
+    struct Wait {
+        uint256 block;
+        uint32_t gen;
+        int64_t since;
+    };
+    std::map<PosCompetition, Wait> waits;
+    std::optional<std::pair<uint256,int64_t>> stall;
+    std::map<PosCompetition, PosRevoteClock> clocks;
+    using HoldKey = std::pair<std::pair<PosCompetition,CPubKey>,std::pair<PosCoordinate,uint256>>;
+    std::map<HoldKey,int64_t> holds;
+    std::map<uint256,PosAssembly> collections;
+    bool synced{false};
     using Slot = std::pair<uint32_t, uint256>;
     std::map<Slot, std::pair<uint256, PosMemberBits>> signatures;
     std::map<uint256, PosRevotePolka> polkas;
@@ -77,6 +125,21 @@ public:
     bool Signature(const PosFinalSig&);
     bool Polka(const PosLiveScope&, const PosRevotePolka&);
     void Prune(uint32_t final_height);
+    void Resynced(int64_t now);
+    bool MayVote(const PosLiveScope&, const CPubKey&, uint32_t gen, uint32_t round, int64_t now);
+    bool Waited(const CBlockIndex&, const PosDecision&, const PosSigningView&);
+    std::optional<PosBytes> FinalSign(const CBlockIndex&, uint16_t member, const PosSigningView&,
+                                      const PosFinalityJournal::Sign&);
+    const CBlockIndex* EscapeParent(const CPubKey&, int64_t btc_height, int64_t mtp_gap, const PosSigningView&);
+    bool Precommit(const PosLiveScope&, const PosRevoteVote&, int64_t now, bool own);
+    std::optional<PosRoundCertMsg> Assemble(const PosRevote&, const CPubKey&, const PosBytes& witness,
+        const PosSigningView&, const std::function<PosBytes(const uint256&)>&);
+    std::optional<PosConflictProof> Preferred(const PosLiveScope&) const;
+    std::optional<PosRevotePolka> Prior(const PosLiveScope&, const PosRevote&) const;
+    bool Nomination(const PosLiveScope&, const PosRevoteNomination&) const;
+    PosRevoteClock& Clock(const PosLiveScope&, int64_t now, const PosRoundSchedule&);
+    std::optional<PosBytes> Act(const PosLiveScope&, PosFinalityEntry, PosTransition,
+        const std::optional<PosRevoteNomination>&, const PosSigningView&, const PosFinalityJournal::Sign&);
 };
 
 #endif
