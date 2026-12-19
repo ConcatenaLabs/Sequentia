@@ -78,10 +78,15 @@ struct PosSigningView {
     PosFinalityJournal::Incomparable anchors;
 };
 
+enum class PosEvidenceResult { Accepted, Deferred, Rejected };
+
 /** Serialized by cs_main. History supplies validated blocks and their ancestry.
  * Missing links, committees and P3 dependencies must be fetched before retrying. */
 class PosFinalityEngine {
+    friend struct PosFinalityTestAccess;
     PosFinalityStores& stores;
+    uint32_t finalized{0};
+    static constexpr size_t MAX_COLLECTIONS{16 * 8};
     const uint256 genesis;
     PosHistory history;
     PosCommitteeLookup lookup;
@@ -118,7 +123,7 @@ public:
           active(current), journal(data.db) {}
     PosLiveScope Scope(const CBlockIndex& parent) const;
     PosDecision Decision(const PosLiveScope&) const;
-    bool Evidence(const PosLiveScope&, const PosEvidenceRecord&, const PosFinalityJournal::Incomparable&,
+    PosEvidenceResult Evidence(const PosLiveScope&, const PosEvidenceRecord&, const PosFinalityJournal::Incomparable&,
                   const std::optional<PosHeaderPair>& = {}, const std::string& peer = {}, int64_t now = 0);
     bool Conflict(const PosLiveScope&, const PosConflictProof&);
     bool Certificate(const PosLiveScope&, const PosRoundCertMsg&);

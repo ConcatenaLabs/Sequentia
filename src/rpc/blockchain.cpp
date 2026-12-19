@@ -1113,6 +1113,41 @@ static RPCHelpMan ackposfinalityconflict()
         }};
 }
 
+static std::vector<RPCResult> WithFinalityHelp(std::vector<RPCResult> fields)
+{
+    using T = RPCResult::Type;
+    const std::vector<RPCResult> activated{
+        {T::BOOL,"poscertified",/*optional=*/true,"Legacy certificate flag, false after activation"},
+        {T::BOOL,"posfinal",/*optional=*/true,"An active proof covers this block with every anchor standing"},
+        {T::NUM,"anchordepth",/*optional=*/true,"Minimum Bitcoin confirmations through the proving block, or -1"},
+        {T::NUM,"proofheight",/*optional=*/true,"Height of the selected proving block, or -1"},
+        {T::STR,"anchorstatus",/*optional=*/true,"Standing path (standing), replaced, or undecided"},
+        {T::NUM,"finalityepoch",/*optional=*/true,"Number of escapes through this block"},
+        {T::NUM,"blocks_since_epoch_change",/*optional=*/true,"Distance from the latest escape, or -1"},
+        {T::BOOL,"recent_epoch_change",/*optional=*/true,"Within six Bitcoin heights of an escape or its progress is unknown"},
+        {T::BOOL,"finalityconflict",/*optional=*/true,"Incomparable standing proofs exist"},
+        {T::STR,"current_conflict_id",/*optional=*/true,"Digest of divergent branch roots, empty without conflict"},
+        {T::BOOL,"finalityconflict_acked",/*optional=*/true,"The operator acknowledged this conflict"},
+        {T::STR,"finalityconflict_acked_id",/*optional=*/true,"Persisted acknowledgement digest, or empty"},
+        {T::BOOL,"unresolvedconflict",/*optional=*/true,"An unacknowledged surviving proof conflicts with this block"},
+        {T::STR,"posstatus",/*optional=*/true,"conflict, final, certified, or unverified"},
+        {T::ARR,"conflictproofs",/*optional=*/true,"Conflicting standing proofs",{
+            {T::OBJ,"","",{
+                {T::NUM,"height","Proved height"},
+                {T::STR_HEX,"hash","Proved block hash"},
+                {T::NUM,"epoch","Proof epoch"},
+                {T::BOOL,"disqualified_by_sec6_3","Excluded by deep reorganization protection"},
+            }},
+        }},
+        {T::BOOL,"escapestall",/*optional=*/true,"Unfinalized escape tip or finality progress timeout"},
+        {T::BOOL,"peers_synced",/*optional=*/true,"Outbound peer, initial download and finality sync requirements met"},
+        {T::BOOL,"chain_operational",/*optional=*/true,"Standing path, synced peers, trusted clock and no stall"},
+        {T::BOOL,"healthy_chain",/*optional=*/true,"Operational with no standing conflict"},
+    };
+    for (const auto& field : activated) fields.push_back(field);
+    return fields;
+}
+
 static RPCHelpMan getblockheader()
 {
     return RPCHelpMan{"getblockheader",
@@ -1125,7 +1160,7 @@ static RPCHelpMan getblockheader()
                 {
                     RPCResult{"for verbose = true",
                         RPCResult::Type::OBJ, "", "",
-                        {
+                        WithFinalityHelp({
                             {RPCResult::Type::STR_HEX, "hash", "the block hash (same as provided)"},
                             {RPCResult::Type::NUM, "confirmations", "The number of confirmations, or -1 if the block is not on the main chain"},
                             {RPCResult::Type::NUM, "height", "The block height or index"},
@@ -1160,7 +1195,7 @@ static RPCHelpMan getblockheader()
                             }},
                             {RPCResult::Type::STR_HEX, "previousblockhash", /*optional=*/true, "The hash of the previous block (if available)"},
                             {RPCResult::Type::STR_HEX, "nextblockhash", /*optional=*/true, "The hash of the next block (if available)"},
-                        }},
+                        })},
                     RPCResult{"for verbose=false",
                         RPCResult::Type::STR_HEX, "", "A string that is serialized, hex-encoded data for block 'hash'"},
                 },
@@ -1254,7 +1289,7 @@ static RPCHelpMan getblock()
                 RPCResult::Type::STR_HEX, "", "A string that is serialized, hex-encoded data for block 'hash'"},
                     RPCResult{"for verbosity = 1",
                 RPCResult::Type::OBJ, "", "",
-                {
+                WithFinalityHelp({
                     {RPCResult::Type::STR_HEX, "hash", "the block hash (same as provided)"},
                     {RPCResult::Type::NUM, "confirmations", "The number of confirmations, or -1 if the block is not on the main chain"},
                     {RPCResult::Type::NUM, "size", "The block size"},
@@ -1294,10 +1329,10 @@ static RPCHelpMan getblock()
                     }},
                     {RPCResult::Type::STR_HEX, "previousblockhash", /*optional=*/true, "The hash of the previous block (if available)"},
                     {RPCResult::Type::STR_HEX, "nextblockhash", /*optional=*/true, "The hash of the next block (if available)"},
-                }},
+                })},
                     RPCResult{"for verbosity = 2",
                 RPCResult::Type::OBJ, "", "",
-                {
+                WithFinalityHelp({
                     {RPCResult::Type::ELISION, "", "Same output as verbosity = 1"},
                     {RPCResult::Type::ARR, "tx", "",
                     {
@@ -1307,10 +1342,10 @@ static RPCHelpMan getblock()
                             {RPCResult::Type::NUM, "fee", "The transaction fee in " + CURRENCY_UNIT + ", omitted if block undo data is not available"},
                         }},
                     }},
-                }},
+                })},
                     RPCResult{"for verbosity = 3",
                 RPCResult::Type::OBJ, "", "",
-                {
+                WithFinalityHelp({
                     {RPCResult::Type::ELISION, "", "Same output as verbosity = 2"},
                     {RPCResult::Type::ARR, "tx", "",
                     {
@@ -1338,7 +1373,7 @@ static RPCHelpMan getblock()
                             }},
                         }},
                     }},
-                }},
+                })},
         },
                 RPCExamples{
                     HelpExampleCli("getblock", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\"")
@@ -4820,7 +4855,7 @@ static RPCHelpMan getposfinality()
         "quorum-certified block becomes final after -posfinalitydelayms on the active chain, and not while a\n"
         "competing quorum certificate at its height awaits its block (at most -posfinalityholdms).\n",
         {},
-        RPCResult{RPCResult::Type::OBJ, "", "", {
+        RPCResult{RPCResult::Type::OBJ, "", "", WithFinalityHelp({
             {RPCResult::Type::NUM, "finalized_height", "height of the immediately-finalized block, or -1"},
             {RPCResult::Type::STR_HEX, "finalized_hash", /*optional=*/true, "its hash"},
             {RPCResult::Type::NUM, "window_ms", /*optional=*/true, "the observation window (-posfinalitydelayms)"},
@@ -4831,7 +4866,7 @@ static RPCHelpMan getposfinality()
                     {RPCResult::Type::STR_HEX, "hash", "the competing block"},
                 }},
             }},
-        }},
+        })},
         RPCExamples{HelpExampleCli("getposfinality", "")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {

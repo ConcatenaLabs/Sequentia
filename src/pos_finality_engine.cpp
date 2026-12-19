@@ -1,6 +1,7 @@
 // Distributed under the MIT software license, see COPYING.
 #include <pos_finality_engine.h>
 
+#include <anchor.h>
 #include <hash.h>
 #include <pos_round_nominate.h>
 #include <vrf.h>
@@ -218,11 +219,11 @@ bool PosFinalityEngine::CheckFinal(const PosFinalSig& f, const CPubKey* id) cons
             PosFinalSigDigest(genesis,f.height,f.epoch,f.block),f.sig);
 }
 
-bool PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEvidenceRecord& e,
+PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEvidenceRecord& e,
     const PosFinalityJournal::Incomparable& relate, const std::optional<PosHeaderPair>& pair,
     const std::string& peer, int64_t now)
 {
-    if (e.height != s.key.first) return false;
+    if (e.height != s.key.first) return PosEvidenceResult::Rejected;
     const auto& c = s.committee;
     auto parent = [&](const uint256& hash) {
         auto p = history(hash);
@@ -241,27 +242,31 @@ bool PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEvidenceRecord&
                 if (raw->size() == 170) {
                     auto v = PosDecode<PosVote>(*raw);
                     v.kind = pc ? PosVoteKind::PRECOMMIT : PosVoteKind::PREVOTE;
-                    if (!parent(v.parent) || !verify(v,v.Domain(),v.Digest(genesis))) return false;
+                    if (!parent(v.parent) || !verify(v,v.Domain(),v.Digest(genesis))) return PosEvidenceResult::Rejected;
                 } else {
                     auto v = PosDecode<PosRevoteVote>(*raw);
                     auto digest = pc ? PosRevotePrecommitDigest : PosRevotePrevoteDigest;
                     if (v.scope != s.key.second || !verify(v,pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
-                        digest(genesis,v.height,v.scope,v.gen,v.round,v.block,v.root))) return false;
+                        digest(genesis,v.height,v.scope,v.gen,v.round,v.block,v.root))) return PosEvidenceResult::Rejected;
                 }
             }
         } else if (e.type == 4) {
             auto a = PosDecode<PosFinalSig>(e.first);
             auto b = PosDecode<PosFinalSig>(e.second);
-            if (!relate || !CheckFinal(a,&e.staker) || !CheckFinal(b,&e.staker)) return false;
+            if (!CheckFinal(a,&e.staker) || !CheckFinal(b,&e.staker)) return PosEvidenceResult::Rejected;
             auto x = history(a.block), y = history(b.block);
             if (x->GetAncestor(y->nHeight) == y || y->GetAncestor(x->nHeight) == x ||
-                PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return false;
-            for (auto verdict : {relate(*x,*y),relate(*y,*x)}) {
+                PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return PosEvidenceResult::Rejected;
+            if (!relate) return PosEvidenceResult::Deferred;
+            const auto forward = relate(*x,*y), reverse = relate(*y,*x);
+            for (auto verdict : {forward,reverse}) {
                 if (verdict.first == PosFinalityJournal::Standing::UNDECIDED ||
-                    verdict.second != PosAnchorRelation::COMPARABLE) return false;
+                    verdict.second == PosAnchorRelation::UNKNOWN) return PosEvidenceResult::Deferred;
             }
+            if (forward.second != PosAnchorRelation::COMPARABLE || reverse.second != PosAnchorRelation::COMPARABLE)
+                return PosEvidenceResult::Rejected;
         } else if (e.first.size() <= 104) {
-            if (!pair || pair->ev_id != e.Id()) return false;
+            if (!pair || pair->ev_id != e.Id()) return PosEvidenceResult::Rejected;
             PosEncode(*pair);
             const auto g = pair->gen, r = pair->round;
             auto header = [&](const PosBytes& raw, const PosHeaderTail& t) {
@@ -281,7 +286,7 @@ bool PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEvidenceRecord&
                                       : PosQuorumCertHdrDigest(genesis,e.height,t.parent,r,t.block,t.bits,t.sig);
                 return digest == stub.digest && e.staker.Verify(digest,stub.sig);
             };
-            if (!header(e.first,pair->first) || !header(e.second,pair->second)) return false;
+            if (!header(e.first,pair->first) || !header(e.second,pair->second)) return PosEvidenceResult::Rejected;
         } else {
             bool ordinary = false, revote = false;
             try {
@@ -302,12 +307,12 @@ bool PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEvidenceRecord&
                 revote = a.gen == b.gen && a.round == b.round && (a.block != b.block || a.vr != b.vr || a.root != b.root) &&
                          valid(a) && valid(b);
             } catch (const std::ios_base::failure&) {}
-            if (ordinary == revote) return false;
+            if (ordinary == revote) return PosEvidenceResult::Rejected;
         }
-    } catch (const std::ios_base::failure&) { return false; }
-    if (!stores.evidence.Put(e,false,peer,now,pair)) return false;
+    } catch (const std::ios_base::failure&) { return PosEvidenceResult::Rejected; }
+    if (!stores.evidence.Put(e,false,peer,now,pair)) return PosEvidenceResult::Rejected;
     Recount(e.height);
-    return true;
+    return PosEvidenceResult::Accepted;
 }
 
 bool PosFinalityEngine::Justified(const PosLiveScope& s, uint32_t gen, uint32_t round, const uint256& root) const
@@ -421,6 +426,16 @@ void PosFinalityEngine::Recount(uint32_t height)
 
 void PosFinalityEngine::Prune(uint32_t final_height)
 {
+    finalized = final_height;
+    auto prune = [final_height](auto& pool, auto height) {
+        for (auto it = pool.begin(); it != pool.end();) {
+            if (uint64_t(height(*it))+16 < final_height) it = pool.erase(it);
+            else ++it;
+        }
+    };
+    prune(collections,[](const auto& row){return row.second.value.height;});
+    prune(waits,[](const auto& row){return row.first.first;});
+    prune(clocks,[](const auto& row){return row.first.first;});
     for (auto it = signatures.begin(); it != signatures.end();) {
         if (uint64_t(it->first.first)+16 < final_height) it = signatures.erase(it);
         else ++it;
@@ -446,8 +461,13 @@ bool PosFinalityEngine::KeepSignature(const PosLiveScope& s, const PosFinalSig& 
             }
         }
         if (!heights.count(f.height) && heights.size() >= 16) {
-            if (f.height < *heights.begin()) return false;
-            while (!signatures.empty() && signatures.begin()->first.first == *heights.begin()) signatures.erase(signatures.begin());
+            // Keep the earliest unfinalized heights. Finalized entries
+            // yield first, then the furthest speculative height.
+            if (f.height <= finalized) return false;
+            const auto victim = *heights.begin() <= finalized ? *heights.begin() : *heights.rbegin();
+            if (victim > finalized && f.height > victim) return false;
+            auto it = signatures.lower_bound({victim,{}});
+            while (it != signatures.end() && it->first.first == victim) it = signatures.erase(it);
         }
         auto rank = [&](const Slot& k) {
             auto* b = history(k.second);
@@ -518,50 +538,72 @@ bool PosFinalityEngine::CompleteProof(const PosLiveScope& s, const PosFinalSig& 
 
 bool PosFinalityEngine::KeepPolka(const PosLiveScope& s, const PosRevotePolka& p)
 {
-    const auto id = Hash(PosEncode(p));
+    const auto bytes = PosEncode(p);
+    const auto id = Hash(bytes);
     if (polkas.count(id)) return false;
-    std::set<uint32_t> heights, rounds;
-    std::set<uint256> scopes;
-    std::vector<uint256> same;
+    auto parent = [&](const PosRevotePolka& q) {
+        const auto* b = history(q.block);
+        return b ? b->pprev : nullptr;
+    };
+    const auto* actual = parent(p);
+    if (!actual) return false;
+    // Resolve scores lazily, once per scope, only when a bucket overflows.
+    std::map<PosCompetition,PosDecision> decisions;
+    auto score = [&](const PosRevotePolka& q) {
+        PosCompetition key{q.height,q.scope};
+        auto it = decisions.find(key);
+        if (it == decisions.end())
+            it = decisions.emplace(key,Decision(key == s.key ? s : Scope(*parent(q)))).first;
+        auto current = active[int(q.height)-1];
+        const bool live = current && PosScopeParent(current)->GetBlockHash() == q.scope;
+        return std::make_tuple(live,q.gen,it->second.candidates[q.block].signatures,q.round);
+    };
+    auto lower = [&](const auto& x,const auto& y) {
+        const auto a = score(x), b = score(y);
+        return a < b || (a == b && y.block < x.block);
+    };
+    using Bucket = std::vector<uint256>;
+    std::map<uint32_t,Bucket> heights, rounds;
+    std::map<uint256,Bucket> parents;
+    Bucket same, remove;
     for (const auto& [hash,q] : polkas) {
-        heights.insert(q.height);
+        auto prev = parent(q);
+        if (!prev) {
+            remove.push_back(hash);
+            continue;
+        }
+        heights[q.height].push_back(hash);
         if (p.height != q.height) continue;
-        scopes.insert(q.scope);
-        if (p.scope != q.scope) continue;
-        rounds.insert(q.round);
+        parents[prev->GetBlockHash()].push_back(hash);
+        if (actual != prev) continue;
+        rounds[q.round].push_back(hash);
         if (p.round == q.round) same.push_back(hash);
     }
-    auto evict = [&](auto predicate) {
-        for (auto it = polkas.begin(); it != polkas.end();) {
-            if (predicate(it->second)) it = polkas.erase(it);
-            else ++it;
+    auto less_id = [&](const auto& a,const auto& b) { return lower(polkas.at(a),polkas.at(b)); };
+    auto admit = [&](const auto& buckets,const auto& key,size_t limit) {
+        if (buckets.count(key) || buckets.size() < limit) return true;
+        const Bucket* victim = nullptr;
+        uint256 lowest;
+        for (const auto& row : buckets) {
+            const auto top = *std::max_element(row.second.begin(),row.second.end(),less_id);
+            if (!victim || less_id(top,lowest)) {
+                lowest = top;
+                victim = &row.second;
+            }
         }
+        if (!lower(polkas.at(lowest),p)) return false;
+        remove.insert(remove.end(),victim->begin(),victim->end());
+        return true;
     };
-    if (!heights.count(p.height) && heights.size() == 16) {
-        if (p.height < *heights.begin()) return false;
-        evict([&](const auto& q){return q.height == *heights.begin();});
-    }
-    if (!scopes.count(p.scope) && scopes.size() == 4) {
-        if (*scopes.rbegin() < p.scope) return false;
-        evict([&](const auto& q){return q.height == p.height && q.scope == *scopes.rbegin();});
-    }
-    if (!rounds.count(p.round) && rounds.size() == 8) {
-        if (p.round < *rounds.begin()) return false;
-        evict([&](const auto& q){return q.height == p.height && q.scope == p.scope && q.round == *rounds.begin();});
-    }
-    if (same.size() == 4) {
-        auto d = Decision(s);
-        auto lower = [&](const auto& x,const auto& y) {
-            auto a = std::make_pair(x.gen,d.candidates[x.block].signatures);
-            auto b = std::make_pair(y.gen,d.candidates[y.block].signatures);
-            return a < b || (a == b && y.block < x.block);
-        };
-        auto worst = *std::min_element(same.begin(),same.end(),[&](const auto& a,const auto& b){
-            return lower(polkas.at(a),polkas.at(b));
-        });
+    // Durable votes outlive hot eviction, including the Tier-1b winner.
+    if (!stores.db.Write(Key('p',std::make_pair(s.key,id)),bytes,true)) return false;
+    if (!admit(heights,p.height,16) || !admit(parents,actual->GetBlockHash(),4) || !admit(rounds,p.round,8)) return false;
+    if (same.size() >= 4) {
+        const auto worst = *std::min_element(same.begin(),same.end(),less_id);
         if (!lower(polkas.at(worst),p)) return false;
-        polkas.erase(worst);
+        remove.push_back(worst);
     }
+    for (const auto& hash : remove) polkas.erase(hash);
     polkas.emplace(id,p);
     return true;
 }
@@ -574,9 +616,7 @@ bool PosFinalityEngine::Polka(const PosLiveScope& s, const PosRevotePolka& p)
         p.signers.count != s.committee.seats.size() || s.Live(p.signers.bits) < s.committee.quorum ||
         !Aggregate(s,p.signers.bits,BlsDomain::REVOTE_PREVOTE,
             PosRevotePrevoteDigest(genesis,p.height,p.scope,p.gen,p.round,p.block,p.root),p.sig)) return false;
-    if (!KeepPolka(s,p)) return false;
-    const auto bytes = PosEncode(p);
-    return stores.db.Write(Key('p',std::make_pair(s.key,Hash(bytes))),bytes,true);
+    return KeepPolka(s,p);
 }
 
 int g_pos_finality_wait{15}, g_pos_revote_wait{15};
@@ -668,7 +708,7 @@ bool PosFinalityEngine::MayVote(const PosLiveScope& s, const CPubKey& id, uint32
                 it = holds.erase(it);
                 continue;
             }
-            if (round > k.second.first.second) return false;
+            if (PosCoordinate{gen,round} > k.second.first) return false;
         }
         ++it;
     }
@@ -684,7 +724,11 @@ bool PosFinalityEngine::Waited(const CBlockIndex& b, const PosDecision& d, const
     if (!b.pprev || !PosFinalityActiveAt(b.nHeight)) return false;
     const PosCompetition key{b.nHeight,PosScopeParent(b.pprev)->GetBlockHash()};
     const auto hash = b.GetBlockHash();
-    auto fail = [&] { waits.erase(key); return false; };
+    auto fail = [&] {
+        auto it = waits.find(key);
+        if (it != waits.end() && it->second.block == hash) waits.erase(it);
+        return false;
+    };
     if (!synced || !view.enabled || !active.Contains(&b) || !view.standing(b) || !d.Certified(hash) ||
         d.Winner() != hash || IsEscapeBlock(&b) || view.final(b)) return fail();
     for (auto p = b.pprev; p && PosFinalityActiveAt(p->nHeight); p = p->pprev) {
@@ -741,7 +785,7 @@ const CBlockIndex* PosFinalityEngine::EscapeParent(const CPubKey& id, int64_t bt
     while (p && PosFinalityActiveAt(p->nHeight) && !IsEscapeBlock(p) && !view.final(*p)) p = p->pprev;
     if (!p || p->nHeight < g_pos_finality_height-1 || !view.standing(*p)) return nullptr;
     if (!stall || stall->first != p->GetBlockHash()) stall = {p->GetBlockHash(),view.now};
-    if (view.now-stall->second < 240000 || btc_height-p->m_anchor_height < 3 || mtp_gap < 600) return nullptr;
+    if (view.now-stall->second < 240000 || btc_height-p->m_anchor_height < 3 || mtp_gap < g_pos_escape_stall_mtp_gap) return nullptr;
     const auto s = Scope(*p);
     if (s.excluded.count(id) || std::find(s.committee.identities.begin(),s.committee.identities.end(),id) ==
         s.committee.identities.end()) return nullptr;
@@ -749,7 +793,7 @@ const CBlockIndex* PosFinalityEngine::EscapeParent(const CPubKey& id, int64_t bt
     const auto w = d.Winner();
     if (w && d.Certified(*w)) {
         const auto it = waits.find(s.key);
-        if (it != waits.end() && it->second.block == *w &&
+        if (it == waits.end() || it->second.block != *w || it->second.gen != d.candidates.at(*w).cert->first ||
             view.now-it->second.since < int64_t{1000}*g_pos_finality_wait) return nullptr;
     }
     return p;
@@ -773,7 +817,9 @@ bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v,
                               : PosPrecommitDigest(genesis,v.height,b->pprev->GetBlockHash(),v.round,v.block);
     if (!BlsVerifyIn(v.gen ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::PRECOMMIT,
         s.committee.bls[v.member],digest,v.sig)) return false;
-    auto& a = collections[Choice(v)];
+    const auto choice = Choice(v);
+    if (!collections.count(choice) && collections.size() >= MAX_COLLECTIONS) return false;
+    auto& a = collections[choice];
     a.value = v;
     a.shares.emplace(v.member,v.sig);
     if (own) a.own.insert(v.member);
@@ -864,7 +910,9 @@ std::optional<PosConflictProof> PosFinalityEngine::Preferred(const PosLiveScope&
     PosConfSync page;
     std::optional<PosConflictProof> best;
     auto order = [](const auto& p) {
-        return std::make_tuple(p.type,p.citations.front().Key(),p.citations.back().Key(),PosEncode(p));
+        auto bytes = PosCitationBytes(p);
+        const auto size = bytes.size();
+        return std::make_tuple(p.type,p.citations.front().Key(),p.citations.back().Key(),size,std::move(bytes));
     };
     do {
         page = snapshot.Read(page.next);
@@ -891,7 +939,7 @@ std::optional<PosRevotePolka> PosFinalityEngine::Prior(const PosLiveScope& s, co
     std::optional<PosRevotePolka> best;
     Each<uint256,PosBytes>(stores.db,Key('p',s.key),[&](const auto&,const auto& raw) {
         auto p = PosDecode<PosRevotePolka>(raw);
-        if (p.block == v.block && p.gen == v.gen && p.round < v.round &&
+        if (p.block == v.block && p.gen == v.gen && p.root == v.root && p.round < v.round &&
             s.Live(p.signers.bits) >= s.committee.quorum && (!best || best->round < p.round)) best = p;
     });
     if (best && best->round > INT32_MAX) return {};

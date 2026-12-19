@@ -368,7 +368,11 @@ bool PosEvidenceAndConflictStore::Admit(CDBBatch& batch, const PosConflictProof&
     const auto raw = PosEncode(p);
     if (p.type == PosColdConflict::VOID_PROOF && !ValidateVoidRefs(p, committee, carry)) return false;
     const auto root = p.Key(genesis).second;
-    if (proofs.count(root)) return false;
+    const auto prior = Load<PosConflictProof>(db,Key('D',root));
+    if (prior) {
+        const auto a = PosCitationBytes(p), b = PosCitationBytes(*prior);
+        if (a.size() > b.size() || (a.size() == b.size() && !(a < b))) return false;
+    }
     std::map<uint256, PosEvidenceRecord> pinned;
     for (const auto& ref : p.refs) {
         PosIdentity pair;
@@ -382,7 +386,10 @@ bool PosEvidenceAndConflictStore::Admit(CDBBatch& batch, const PosConflictProof&
     auto local = [&](const auto& row) { return row.second.height == p.height && row.second.scope == p.scope; };
     const bool full = std::count_if(stage.begin(), stage.end(), local) >= 4;
     std::vector<uint256> removed;
-    if (full || stage.size() >= 32) {
+    if (stage.count(root)) {
+        removed = stage.at(root).refs;
+        stage.erase(root);
+    } else if (full || stage.size() >= 32) {
         auto victim = stage.end();
         auto rank = [&](const auto& c) { return std::make_tuple(active({c.height,c.scope}), c.gen, c.height); };
         for (auto it = stage.begin(); it != stage.end(); ++it) {

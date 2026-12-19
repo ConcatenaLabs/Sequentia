@@ -156,6 +156,7 @@ template<typename T, std::enable_if_t<!std::is_same_v<T, PosConfSync>, int> = 0>
 PosBytes PosEncode(const T& value) { return PosEncode(value, {}); }
 template<typename T, std::enable_if_t<!std::is_same_v<T, PosConfSync>, int> = 0>
 T PosDecode(Span<const unsigned char> bytes) { return PosDecode<T>(bytes, {}); }
+PosBytes PosCitationBytes(const PosColdConflict& proof);
 bool PosCheckColdStructure(const PosRoundCert& cert, PosColdConflict* out = nullptr);
 
 #endif

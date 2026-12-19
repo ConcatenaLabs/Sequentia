@@ -150,6 +150,7 @@ class Codec {
     }
 public:
     Codec(CDataStream& s, bool read, const uint256& chain) : stream(s), reading(read), genesis(chain) {}
+    void LiveCitations(PosColdConflict& p) { Citations(p,true); }
     void Wire(PosFinalSig& v)
     {
         Fields(v.height, v.epoch, v.block, v.parent);
@@ -348,6 +349,14 @@ public:
 
 template<typename T> struct Limits;
 } // namespace
+
+PosBytes PosCitationBytes(const PosColdConflict& proof)
+{
+    CDataStream s(SER_NETWORK, PROTOCOL_VERSION);
+    auto copy = proof;
+    Codec(s,false,{}).LiveCitations(copy);
+    return {UCharCast(s.data()), UCharCast(s.data()) + s.size()};
+}
 
 template<typename T>
 PosBytes PosEncode(const T& value, const uint256& genesis)

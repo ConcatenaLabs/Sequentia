@@ -32,8 +32,20 @@ bool PosHeaderFailures::Allow(const std::string& address, const std::string& sub
 void PosHeaderFailures::Failed(const std::string& address, const std::string& subnet, int64_t now)
 {
     if (!Allow(address, subnet, now)) return;
-    for (const auto& key : {"ip/" + address, "net/" + subnet}) {
-        if (windows.size() < 4096 || windows.count(key)) windows[key].push_back(now);
+    const auto ip = "ip/" + address, net = "net/" + subnet;
+    for (const auto& key : {ip,net}) {
+        if (windows.size() >= 4096 && !windows.count(key)) {
+            auto victim = windows.end();
+            for (auto it = windows.begin(); it != windows.end(); ++it) {
+                if (it->first == ip || it->first == net || it->second.size() >= 10) continue;
+                if (victim == windows.end() ||
+                    std::make_pair(it->second.size(),it->second.back()) <
+                    std::make_pair(victim->second.size(),victim->second.back())) victim = it;
+            }
+            if (victim == windows.end()) continue;
+            windows.erase(victim);
+        }
+        windows[key].push_back(now);
     }
 }
 
