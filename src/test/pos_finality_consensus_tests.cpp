@@ -5,6 +5,9 @@
 #include <consensus/validation.h>
 #include <hash.h>
 #include <key.h>
+#include <net_processing.h>
+#include <netmessagemaker.h>
+#include <node/blockstorage.h>
 #include <pos_finality_consensus.h>
 #include <pos_finality_store.h>
 #include <pos_round_nominate.h>
@@ -607,6 +610,134 @@ BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
     BOOST_CHECK_EQUAL(journal.Finals(e.staker).size(),2U);
     BOOST_CHECK_EQUAL(calls,0);
 }
+BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
+{
+    auto& manager = *m_node.chainman;
+    auto& peers = *m_node.peerman;
+    auto* genesis_index = WITH_LOCK(cs_main, return manager.ActiveChain().Tip());
+    CNode peer{23,NODE_NETWORK,nullptr,CAddress{},0,0,CAddress{},"",ConnectionType::OUTBOUND_FULL_RELAY,false};
+    peer.m_permissionFlags = NetPermissionFlags::Download;
+    peers.InitializeNode(&peer);
+    struct Restore {
+        ChainstateManager& manager;
+        PeerManager& peers;
+        CNode& peer;
+        CBlockIndex* original;
+        decltype(CaptureMessage) capture{CaptureMessage};
+        bool pos{g_con_pos}, vrf{g_pos_vrf}, public_committee{g_pos_public_committee}, bls{g_pos_bls};
+        bool heights{g_con_blockheightinheader}, signed_blocks{g_signed_blocks};
+        int activation{g_pos_finality_height};
+        ~Restore()
+        {
+            CaptureMessage = capture;
+            gArgs.ForceSetArg("-capturemessages","0");
+            peers.FinalizeNode(peer);
+            LOCK(cs_main);
+            manager.ActiveChainstate().m_chain.SetTip(original);
+            g_con_pos = pos;
+            g_pos_vrf = vrf;
+            g_pos_public_committee = public_committee;
+            g_pos_bls = bls;
+            g_con_blockheightinheader = heights;
+            g_signed_blocks = signed_blocks;
+            g_pos_finality_height = activation;
+        }
+    } restore{manager,peers,peer,genesis_index};
+    const CNetMsgMaker make(PROTOCOL_VERSION);
+    auto deliver = [&](const auto& msg) {
+        CDataStream data(msg.data,SER_NETWORK,PROTOCOL_VERSION);
+        std::atomic<bool> interrupt{false};
+        peers.ProcessMessage(peer,msg.m_type,data,std::chrono::microseconds{0},interrupt);
+    };
+    const uint64_t services = NODE_NETWORK | NODE_WITNESS;
+    deliver(make.Make(NetMsgType::VERSION,PROTOCOL_VERSION,services,GetTime(),services,CService{}));
+    deliver(make.Make(NetMsgType::VERACK));
+    BOOST_REQUIRE(peer.fSuccessfullyConnected);
+    g_con_pos = g_pos_vrf = g_pos_public_committee = g_pos_bls = g_con_blockheightinheader = g_signed_blocks = true;
+    g_pos_finality_height = 1;
+    CKey leader;
+    leader.MakeNewKey(true);
+    PosRoundCert cert;
+    cert.bitfield = {1};
+    cert.agg_sig.resize(96);
+    cert.seats = 1;
+    BOOST_REQUIRE(leader.Sign(uint256::ONE,cert.leader_sig));
+    std::vector<CBlock> headers;
+    uint256 prev = genesis_index->GetBlockHash();
+    for (int h = 1; h <= 720; ++h) {
+        auto& b = headers.emplace_back();
+        b.nVersion = 0x20000000;
+        b.hashPrevBlock = prev;
+        b.nTime = genesis_index->nTime + 60*h;
+        b.block_height = h;
+        b.proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
+        b.proof.solution = EncodePosRoundCertSolution(cert);
+        prev = b.GetHash();
+    }
+    std::vector<CInv> requests;
+    std::vector<uint256> locators;
+    std::vector<CBlock> response;
+    gArgs.ForceSetArg("-capturemessages","1");
+    CaptureMessage = [&](const CAddress&, const std::string& command, Span<const unsigned char> bytes, bool incoming) {
+        if (incoming) return;
+        CDataStream data(bytes,SER_NETWORK,PROTOCOL_VERSION);
+        if (command == NetMsgType::GETDATA) data >> requests;
+        if (command == NetMsgType::GETHEADERS) {
+            CBlockLocator locator;
+            data >> locator;
+            if (!locator.IsNull()) locators.push_back(locator.vHave.front());
+        }
+        if (command == NetMsgType::HEADERS) data >> response;
+    };
+    auto send = [&] {
+        LOCK(peer.cs_sendProcessing);
+        peers.SendMessages(&peer);
+    };
+    deliver(make.Make(NetMsgType::HEADERS,std::vector<CBlock>(headers.begin(),headers.begin()+200)));
+    send();
+    CNodeStateStats stats;
+    BOOST_REQUIRE(peers.GetNodeStateStats(peer.GetId(),stats));
+    BOOST_REQUIRE_EQUAL(stats.vHeightInFlight.size(),1U);
+    BOOST_CHECK_EQUAL(stats.vHeightInFlight.front(),1);
+    BOOST_REQUIRE_EQUAL(requests.size(),1U);
+    BOOST_CHECK(requests.front().hash == headers.front().GetHash());
+    // Supply the connected index without running a producer.
+    {
+        LOCK(cs_main);
+        auto* first = manager.m_blockman.AddToBlockIndex(headers.front());
+        first->RaiseValidity(BLOCK_VALID_SCRIPTS);
+        manager.ActiveChainstate().m_chain.SetTip(first);
+    }
+    locators.clear();
+    send();
+    BOOST_REQUIRE(!locators.empty());
+    BOOST_CHECK(locators.back() == headers.front().GetHash());
+    {
+        LOCK(cs_main);
+        CBlockIndex* last = nullptr;
+        for (const auto& h : headers) last = manager.m_blockman.AddToBlockIndex(h);
+        manager.ActiveChainstate().m_chain.SetTip(last);
+    }
+    g_pos_finality_height = 201;
+    prev = genesis_index->GetBlockHash();
+    int height = 0;
+    while (height < 720) {
+        response.clear();
+        deliver(make.Make(NetMsgType::GETHEADERS,CBlockLocator({prev}),uint256{}));
+        BOOST_REQUIRE(!response.empty());
+        if (!height) BOOST_CHECK_EQUAL(response.size(),200U);
+        else {
+            BOOST_CHECK_LE(response.size(),144U);
+            BOOST_CHECK_LE(GetSerializeSize(response,PROTOCOL_VERSION),100U*1024);
+        }
+        BOOST_CHECK(response.front().hashPrevBlock == prev);
+        height += response.size();
+        prev = response.back().GetHash();
+        BOOST_REQUIRE_EQUAL(response.back().block_height,uint32_t(height));
+    }
+    BOOST_CHECK_EQUAL(height,720);
+}
+
 BOOST_AUTO_TEST_CASE(header_walk_and_failure_windows)
 {
     for (const int activation_height : {1, 145, 201, 512}) {
