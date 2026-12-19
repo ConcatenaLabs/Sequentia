@@ -1450,10 +1450,11 @@ bool PosRoundCertsApply(const uint256& genesis, int height);
  *  sequentia or main. */
 bool PosRoundTestSignerAllowed(const std::string& network);
 
-/** The two certificate forms from the round-certificate height. */
+/** Round-bound certificate forms. Revotes require finality activation. */
 enum class PosRoundCertForm : uint8_t {
     QUORUM, //!< Q seats' precommits of one round: certified for fork choice and finality
-    ESCAPE, //!< escape signatures on a valve-eligible block: uncertified, as a below-quorum block
+    REVOTE_QUORUM = 0x52,
+    ESCAPE = 1, //!< escape signatures on a valve-eligible block: uncertified, as a below-quorum block
 };
 
 /** The escape form's marker: the one-byte push "V" where the quorum form has its round. */
@@ -1462,7 +1463,8 @@ static constexpr unsigned char POS_ESCAPE_CERT_MARKER = 0x56;
 /** A decoded round-bound certificate, carried in the block's proof solution:
  *      quorum: <leader_sig> <round(4, uint32 LE)> <agg_sig(96)> <bitfield> <seat total>
  *      escape: <leader_sig> <0x56>                <agg_sig(96)> <bitfield> <seat total>
- *  exactly five minimal pushes and nothing after them. The bitfield is the
+ *  Revotes replace the round with 0x52, round, generation and root.
+ *  A block revote also carries a sixth push containing its cold citations. The bitfield is the
  *  bitfield certificate's (bit i: committee member i signed, LSB-first), and a
  *  member's bit counts every seat it holds. */
 struct PosRoundCert {
@@ -1472,6 +1474,9 @@ struct PosRoundCert {
     std::vector<unsigned char> agg_sig;    //!< 96-byte BLS aggregate of the signers' precommits or escape signatures
     std::vector<unsigned char> bitfield;
     int seats{0};                          //!< the seats the signers hold together
+    uint32_t gen{0};
+    uint256 root;
+    std::vector<unsigned char> seqcp; //!< Push 6 including tag, absent from citations
 };
 
 /** The empty signer bitfield of a committee of `members`: exactly
@@ -1494,7 +1499,7 @@ CScript EncodePosRoundCertSolution(const PosRoundCert& cert);
  *  second a four-byte round or the one byte POS_ESCAPE_CERT_MARKER, a 96-byte
  *  aggregate, a non-empty bitfield within the committee cap, and a seat total
  *  from 1 to the committee cap as a minimal script number. */
-std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution);
+std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution, bool finality = false, bool citation = false);
 
 /** The committee a round-bound certificate is checked against: each member's
  *  registered BLS key (empty when it has none) and its seats, in bitfield order. */

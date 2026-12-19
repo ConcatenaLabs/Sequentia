@@ -236,6 +236,7 @@ BITCOIN_CORE_H = \
   policy/rbf.h \
   policy/settings.h \
   policy/value.h \
+  pos_finality_types.h \
   pos.h \
   pos_cert_service.h \
   pos_producer.h \
@@ -682,6 +683,7 @@ libbitcoin_common_a_SOURCES = \
   exchangerates.cpp \
   bls.cpp \
   musig.cpp \
+  pos_finality_types.cpp \
   pos.cpp \
   vrf.cpp \
   common/bloom.cpp \

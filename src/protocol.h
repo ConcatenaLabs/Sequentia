@@ -321,6 +321,23 @@ extern const char* POSVALVESIG;
 extern const char* GETPOSROUND;
 extern const char* POSROUND;
 extern const char* GETPOSMSGS;
+extern const char* POSFINALSIG;
+extern const char* POSFINPROOF;
+extern const char* POSREVNOM;
+extern const char* POSREVPREV;
+extern const char* POSREVPREC;
+extern const char* POSREVPOLKA;
+extern const char* POSCONFPRF;
+extern const char* POSCONFSYNC;
+extern const char* POSRNDCERT;
+extern const char* POSEVIDENCE;
+extern const char* GETPOSEV;
+extern const char* POSEVSYNC;
+extern const char* GETPOSCONF;
+extern const char* GETPOSFSIGS;
+extern const char* POSFSIGSYNC;
+extern const char* GETPOSHDRS;
+extern const char* POSHDRPAIR;
 }; // namespace NetMsgType
 
 /* Get a vector of all valid message types (see above) */

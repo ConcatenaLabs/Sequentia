@@ -1306,6 +1306,12 @@ CScript EncodePosRoundCertSolution(const PosRoundCert& cert)
     PushMinimal(s, cert.leader_sig);
     if (cert.form == PosRoundCertForm::ESCAPE) {
         s << std::vector<unsigned char>{POS_ESCAPE_CERT_MARKER};
+    } else if (cert.form == PosRoundCertForm::REVOTE_QUORUM) {
+        std::vector<unsigned char> marker(41, 0x52);
+        WriteLE32(marker.data() + 1, cert.round);
+        WriteLE32(marker.data() + 5, cert.gen);
+        std::copy(cert.root.begin(), cert.root.end(), marker.begin() + 9);
+        s << marker;
     } else {
         std::vector<unsigned char> round(4);
         WriteLE32(round.data(), cert.round);
@@ -1314,11 +1320,14 @@ CScript EncodePosRoundCertSolution(const PosRoundCert& cert)
     s << cert.agg_sig;
     PushMinimal(s, cert.bitfield);
     s << (int64_t)cert.seats;
+    if (!cert.seqcp.empty()) s << cert.seqcp;
     return s;
 }
 
-std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution)
+std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution, bool finality, bool citation)
 {
+    if (finality && solution.size() > (citation ? 400 : 1424)) return std::nullopt;
+    size_t first_five{0};
     std::vector<std::pair<opcodetype, std::vector<unsigned char>>> pushes;
     CScript::const_iterator pc = solution.begin();
     while (pc != solution.end()) {
@@ -1329,10 +1338,11 @@ std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution)
         // shortest encoding of what it pushes.
         if (opcode > OP_16 || opcode == OP_RESERVED) return std::nullopt;
         if (opcode <= OP_PUSHDATA4 && !CheckMinimalPush(data, opcode)) return std::nullopt;
-        if (pushes.size() == 5) return std::nullopt; // a sixth push, or anything trailing
+        if (pushes.size() == 4) first_five = pc - solution.begin();
+        if (pushes.size() >= (finality && !citation ? 6U : 5U)) return std::nullopt;
         pushes.emplace_back(opcode, std::move(data));
     }
-    if (pushes.size() != 5) return std::nullopt;
+    if (pushes.size() < 5 || (finality && first_five > 400)) return std::nullopt;
     PosRoundCert cert;
     // Minimal pushes put a single byte from 1 to 16 as OP_1..OP_16 and 0x81 as
     // OP_1NEGATE, so a one-byte bitfield comes as an opcode: read every field as
@@ -1341,15 +1351,29 @@ std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution)
     for (auto& [op, data] : pushes) data = PushedBytes(op, data);
     if (pushes[0].second.empty()) return std::nullopt;
     cert.leader_sig = pushes[0].second;
+    if (finality && (cert.leader_sig.size() > 71 || !IsStrictLowSEcdsaSignature(cert.leader_sig))) return std::nullopt;
     const auto& mark = pushes[1];
     if (mark.first == 4 && mark.second.size() == 4) {
         cert.form = PosRoundCertForm::QUORUM;
         cert.round = ReadLE32(mark.second.data());
     } else if (mark.first == 1 && mark.second.size() == 1 && mark.second[0] == POS_ESCAPE_CERT_MARKER) {
+        if (citation) return std::nullopt;
         cert.form = PosRoundCertForm::ESCAPE;
+    } else if (finality && mark.second.size() == 41 && mark.second[0] == 0x52) {
+        cert.form = PosRoundCertForm::REVOTE_QUORUM;
+        cert.round = ReadLE32(mark.second.data() + 1);
+        cert.gen = ReadLE32(mark.second.data() + 5);
+        if (!cert.gen) return std::nullopt;
+        std::copy(mark.second.begin() + 9, mark.second.end(), cert.root.begin());
+        if (!citation) {
+            if (pushes.size() != 6 || solution.size() - first_five > 1024) return std::nullopt;
+            cert.seqcp = pushes[5].second;
+            if (cert.seqcp.size() < 10 || memcmp(cert.seqcp.data(), "SEQCP", 5)) return std::nullopt;
+        }
     } else {
         return std::nullopt;
     }
+    if (pushes.size() == 6 && cert.seqcp.empty()) return std::nullopt;
     if (pushes[2].second.size() != BLS_SIG_SIZE) return std::nullopt;
     cert.agg_sig = pushes[2].second;
     if (pushes[3].second.empty()) return std::nullopt;
