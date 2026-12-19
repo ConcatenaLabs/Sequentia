@@ -108,7 +108,7 @@ class PosFinalityEngine {
     std::map<Slot, std::pair<uint256, PosMemberBits>> signatures;
     std::map<uint256, PosRevotePolka> polkas;
     bool Admit(const PosLiveScope&, const PosRoundCertMsg&);
-    bool CheckFinal(const PosFinalSig&, const CPubKey* = nullptr) const;
+
     bool CheckCitation(const PosLiveScope&, const PosCitation&) const;
     bool Justified(const PosLiveScope&, uint32_t gen, uint32_t round, const uint256& root) const;
     PosConflictProof Void(const PosLiveScope&, const PosRoundCertMsg&) const;
@@ -124,10 +124,14 @@ public:
     PosLiveScope Scope(const CBlockIndex& parent) const;
     PosDecision Decision(const PosLiveScope&) const;
     PosEvidenceResult Evidence(const PosLiveScope&, const PosEvidenceRecord&, const PosFinalityJournal::Incomparable&,
-                  const std::optional<PosHeaderPair>& = {}, const std::string& peer = {}, int64_t now = 0);
+                  const std::optional<PosHeaderPair>& = {}, const std::string& peer = {}, int64_t now = 0, bool verify_only = false);
     bool Conflict(const PosLiveScope&, const PosConflictProof&);
     bool Certificate(const PosLiveScope&, const PosRoundCertMsg&);
+    bool CheckFinal(const PosFinalSig&, const CPubKey* = nullptr) const;
     bool Signature(const PosFinalSig&);
+    bool VerifyConflict(const PosLiveScope&, const PosConflictProof&) const;
+    bool VerifyVote(const PosLiveScope&, const PosRevoteVote&, bool precommit) const;
+    bool VerifyCertificate(const PosLiveScope&, const PosRoundCertMsg&) const;
     bool Polka(const PosLiveScope&, const PosRevotePolka&);
     void Recount(uint32_t height);
     void Prune(uint32_t final_height);

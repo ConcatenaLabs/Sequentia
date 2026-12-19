@@ -939,6 +939,12 @@ The flat committee cache holds up to 1,440 parents. Each activated connection
 also stores the committee by parent hash in the genesis-scoped database, so
 an older proof remains verifiable after the cache entry expires.
 
+At activation, peers use `getposhdrs` with up to 16 locator hashes.
+The reply uses the standard `headers` envelope. Activated certificate
+updates travel as `posrndcert` with live justification via `posconfprf`.
+The original block stays unchanged. A quorum of verified `posfinalsig`
+shares produces a standalone `posfinproof` and triggers fork selection.
+
 Once a walk includes activated headers, the response fits 144 headers and
 100 KiB. If a parent lacks verification context the receiver tracks a body
 download and resumes from the connected block. A failed certificate with

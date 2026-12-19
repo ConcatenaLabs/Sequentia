@@ -228,7 +228,7 @@ bool PosFinalityEngine::CheckFinal(const PosFinalSig& f, const CPubKey* id) cons
 
 PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEvidenceRecord& e,
     const PosFinalityJournal::Incomparable& relate, const std::optional<PosHeaderPair>& pair,
-    const std::string& peer, int64_t now)
+    const std::string& peer, int64_t now, bool verify_only)
 {
     if (e.height != s.key.first) return PosEvidenceResult::Rejected;
     const auto& c = s.committee;
@@ -317,6 +317,7 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
             if (ordinary == revote) return PosEvidenceResult::Rejected;
         }
     } catch (const std::ios_base::failure&) { return PosEvidenceResult::Rejected; }
+    if (verify_only) return PosEvidenceResult::Accepted;
     if (!stores.evidence.Put(e,false,peer,now,pair)) return PosEvidenceResult::Rejected;
     Recount(e.height);
     return PosEvidenceResult::Accepted;
@@ -353,7 +354,7 @@ bool PosFinalityEngine::CheckCitation(const PosLiveScope& s, const PosCitation& 
         PosRevotePrecommitDigest(genesis,h,s.key.second,q.gen,q.round,x.block,q.root),q.agg_sig);
 }
 
-bool PosFinalityEngine::Conflict(const PosLiveScope& s, const PosConflictProof& p)
+bool PosFinalityEngine::VerifyConflict(const PosLiveScope& s, const PosConflictProof& p) const
 {
     if (PosCompetition{p.height,p.scope} != s.key) return false;
     try { PosEncode(p); } catch (const std::ios_base::failure&) { return false; }
@@ -361,6 +362,12 @@ bool PosFinalityEngine::Conflict(const PosLiveScope& s, const PosConflictProof& 
     if (p.type == PosColdConflict::VOID_PROOF &&
         (s.Live(p.citations.front().cert.bitfield) >= s.committee.quorum ||
          !stores.evidence.ValidateVoidRefs(p,s.committee,s.carry))) return false;
+    return true;
+}
+
+bool PosFinalityEngine::Conflict(const PosLiveScope& s, const PosConflictProof& p)
+{
+    if (!VerifyConflict(s,p)) return false;
     // Each citation's dependencies have already been admitted in increasing generation order.
     return stores.evidence.Admit(p,[&](const auto& k){return k == s.key;},s.committee,s.carry);
 }
@@ -392,7 +399,7 @@ PosConflictProof PosFinalityEngine::Void(const PosLiveScope& s, const PosRoundCe
     return p;
 }
 
-bool PosFinalityEngine::Certificate(const PosLiveScope& s, const PosRoundCertMsg& msg)
+bool PosFinalityEngine::VerifyCertificate(const PosLiveScope& s, const PosRoundCertMsg& msg) const
 {
     if (msg.height != s.key.first || msg.cert.form == PosRoundCertForm::ESCAPE) return false;
     try { PosEncode(msg); } catch (const std::ios_base::failure&) { return false; }
@@ -405,6 +412,12 @@ bool PosFinalityEngine::Certificate(const PosLiveScope& s, const PosRoundCertMsg
         if (!PosVerifyFinalCertificate(header,b->pprev,msg.cert,
             Scope(*b->pprev).committee,genesis,false)) return false;
     }
+    return true;
+}
+
+bool PosFinalityEngine::Certificate(const PosLiveScope& s, const PosRoundCertMsg& msg)
+{
+    if (!VerifyCertificate(s,msg)) return false;
     const bool admitted = Admit(s,msg);
     if (admitted && s.Live(msg.cert.bitfield) >= s.committee.quorum) ReleaseHolds(s.key,msg.block);
     return admitted;
@@ -1208,4 +1221,15 @@ bool PosFinalityEngine::CatchUp(const PosLiveScope& s, int64_t now, const PosRev
     PosBytes bits;
     Matching(genesis,s,v,votes,precommits,bits);
     return clock.Jump(now,v.round,nominated,polka,s.Live(bits),s.total-s.committee.quorum+1);
+}
+
+bool PosFinalityEngine::VerifyVote(const PosLiveScope& s, const PosRevoteVote& v, bool pc) const
+{
+    auto* b = history(v.block);
+    if (!b || !b->pprev || !Linked(b,s,b->pprev->GetBlockHash()) || !v.gen ||
+        PosCompetition{v.height,v.scope} != s.key || v.member >= s.committee.seats.size() ||
+        !Justified(s,v.gen,v.round,v.root)) return false;
+    const auto digest = pc ? PosRevotePrecommitDigest : PosRevotePrevoteDigest;
+    return BlsVerifyIn(pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
+        s.committee.bls[v.member],digest(genesis,v.height,v.scope,v.gen,v.round,v.block,v.root),v.sig);
 }

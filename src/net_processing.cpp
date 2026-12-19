@@ -20,6 +20,7 @@
 #include <netmessagemaker.h>
 #include <pos_cert_service.h>
 #include <pos_finality_consensus.h>
+#include <pos_finality_net.h>
 #include <pos_producer.h>
 #include <pos_round_engine.h>
 #include <pos_signing_record.h>
@@ -56,6 +57,21 @@ using node::ReadRawBlockFromDisk;
 using node::fImporting;
 using node::fPruneMode;
 using node::fReindex;
+
+/** Retain the common genesis fallback when shortening a deep locator. */
+static CSerializedNetMsg HeaderRequest(const CNetMsgMaker& maker, const CChain& chain,
+                                        const CBlockIndex* start, const uint256& stop = {})
+{
+    auto locator = chain.GetLocator(start);
+    if (g_con_pos && start && PosFinalityActiveAt(int64_t{start->nHeight} + 1)) {
+        if (locator.vHave.size() > 16) {
+            locator.vHave[15] = locator.vHave.back();
+            locator.vHave.resize(16);
+        }
+        return maker.Make(NetMsgType::GETPOSHDRS, locator, stop);
+    }
+    return maker.Make(NetMsgType::GETHEADERS, locator, stop);
+}
 
 /** How long to cache transactions in mapRelay for normal relay */
 static constexpr auto RELAY_TX_CACHE_TIME = 15min;
@@ -1361,6 +1377,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     // SEQUENTIA: a peer that leaves is no source of proposal bodies or pending certificates any more.
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->ForgetProposalPeer(nodeid);
     PosCertificateService::GetInstance().NotifyPeerDisconnected(nodeid);
+    if (g_con_pos && g_pos_finality_height) PosForgetFinality(m_chainman, nodeid);
     // SEQUENTIA: its unchecked entries in the early set yield first from now on.
     BtcPayEarlyNoteSource(nodeid, /*connected=*/false);
     int misbehavior{0};
@@ -2527,7 +2544,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         //   nUnconnectingHeaders gets reset back to 0.
         if (!m_chainman.m_blockman.LookupBlockIndex(headers[0].hashPrevBlock) && nCount < MAX_BLOCKS_TO_ANNOUNCE) {
             nodestate->nUnconnectingHeaders++;
-            m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexBestHeader), uint256()));
+            m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexBestHeader, uint256()));
             LogPrint(BCLog::NET, "received header %s: missing prev block %s, sending getheaders (%d) to end (peer=%d, nUnconnectingHeaders=%d)\n",
                     headers[0].GetHash().ToString(),
                     headers[0].hashPrevBlock.ToString(),
@@ -2638,7 +2655,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                 // from there instead.
                 LogPrint(BCLog::NET, "more getheaders (%d) to end to peer=%d (startheight:%d)\n",
                                     pindexLast->nHeight, pfrom.GetId(), peer.m_starting_height);
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexLast), uint256()));
+                m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexLast, uint256()));
             }
         }
 
@@ -3662,7 +3679,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         if (best_block != nullptr) {
-            m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexBestHeader), *best_block));
+            m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexBestHeader, *best_block));
             LogPrint(BCLog::NET, "getheaders (%d) %s to peer=%d\n", pindexBestHeader->nHeight, best_block->ToString(), pfrom.GetId());
         }
 
@@ -3811,10 +3828,18 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
-    if (msg_type == NetMsgType::GETHEADERS) {
+    const bool pos_headers = msg_type == NetMsgType::GETPOSHDRS;
+    if (pos_headers || msg_type == NetMsgType::GETHEADERS) {
         CBlockLocator locator;
         uint256 hashStop;
-        vRecv >> locator >> hashStop;
+        if (pos_headers) {
+            if (!g_con_pos || !g_pos_finality_height) return;
+            auto request = PosDecode<GetPosHdrsMsg>(MakeUCharSpan(vRecv));
+            locator.vHave = std::move(request.locator);
+            hashStop = request.stop;
+        } else {
+            vRecv >> locator >> hashStop;
+        }
 
         if (locator.vHave.size() > MAX_LOCATOR_SZ) {
             LogPrint(BCLog::NET, "getheaders locator size %lld > %d, disconnect peer=%d\n", locator.vHave.size(), MAX_LOCATOR_SZ, pfrom.GetId());
@@ -3823,6 +3848,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         LOCK(cs_main);
+        if (pos_headers && !PosFinalityActiveAt(int64_t{m_chainman.ActiveHeight()} + 1)) return;
         if (m_chainman.ActiveChainstate().IsInitialBlockDownload() && !pfrom.HasPermission(NetPermissionFlags::Download)) {
             LogPrint(BCLog::NET, "Ignoring getheaders from peer=%d because node is in initial block download\n", pfrom.GetId());
             return;
@@ -3867,7 +3893,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             } else {
                 vHeaders.push_back(pindex->GetBlockHeader());
             }
-            if (!budget.Append(g_con_pos && PosFinalityActiveAt(pindex->nHeight),
+            if (!budget.Append(pos_headers || (g_con_pos && PosFinalityActiveAt(pindex->nHeight)),
                                GetSerializeSize(vHeaders.back(), pfrom.GetCommonVersion()))) {
                 vHeaders.pop_back();
                 break;
@@ -4175,7 +4201,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (!m_chainman.m_blockman.LookupBlockIndex(cmpctblock.header.hashPrevBlock)) {
             // Doesn't connect (or is genesis), instead of DoSing in AcceptBlockHeader, request deeper headers
             if (!m_chainman.ActiveChainstate().IsInitialBlockDownload())
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexBestHeader), uint256()));
+                m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexBestHeader, uint256()));
             return;
         }
 
@@ -5083,6 +5109,20 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
+    if (g_con_pos && g_pos_finality_height && PosFinalityCommand(msg_type)) {
+        const bool known = PosKnownCommitteeAddress(pfrom);
+        auto result = PosReceiveFinality(m_chainman, m_connman, pfrom, msg_type, MakeUCharSpan(vRecv), known);
+        if (result == PosNetworkResult::BAD_SIGNATURE) {
+            if (known) {
+                PosDemoteCommitteeAddress(pfrom);
+                Misbehaving(pfrom.GetId(), 10, "invalid finality signature");
+            } else {
+                pfrom.fDisconnect = true;
+            }
+        }
+        return;
+    }
+
     if (msg_type == NetMsgType::GETPOSCERT) {
         // Unified GETPOSCERT serving for both producers and non-producers from
         // PosCertificateService::m_verified_certs with block-index fallback.
@@ -5691,7 +5731,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 if (pindexStart->pprev)
                     pindexStart = pindexStart->pprev;
                 LogPrint(BCLog::NET, "initial getheaders (%d) to peer=%d (startheight:%d)\n", pindexStart->nHeight, pto->GetId(), peer->m_starting_height);
-                m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexStart), uint256()));
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexStart, uint256()));
             }
         }
 
@@ -5709,7 +5749,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 const CBlockIndex* pindexStart = pindexBestHeader;
                 if (pindexStart->pprev) pindexStart = pindexStart->pprev;
                 LogPrint(BCLog::NET, "getheaders (%d) to peer=%d for blocks left aside on their anchor\n", pindexStart->nHeight, pto->GetId());
-                m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexStart), uint256()));
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexStart, uint256()));
             }
         }
 
@@ -6168,8 +6208,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 state.pos_parent = nullptr;
             } else if (child && PosHeaderParentReady(*child)) {
                 UpdateBlockAvailability(pto->GetId(), state.pos_body);
-                m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS,
-                    m_chainman.ActiveChain().GetLocator(child), uint256()));
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), child, uint256()));
                 state.pos_parent = nullptr;
             } else if (PosHeaderParentReady(*state.pos_parent) &&
                        (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
