@@ -636,6 +636,8 @@ void BtcPayEarlyReadBitcoin(ChainstateManager& chainman) LOCKS_EXCLUDED(cs_main)
  *  early set is empty (and waking the attach thread when claims are waiting). */
 void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const uint256& top,
                                  const uint256& old_tip, bool extension) LOCKS_EXCLUDED(cs_main);
+void BtcPayEarlyNoteUnclassifiedTipMove(const uint256& old_tip, bool extension);
+std::optional<uint256> BtcPayEarlySnapshotHashAtForTesting(uint32_t height);
 struct BtcPayEarlyInfo {
     uint256 txid, wtxid, target_hash;
     uint32_t target_height{0};

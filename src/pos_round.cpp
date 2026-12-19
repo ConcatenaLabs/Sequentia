@@ -531,8 +531,8 @@ void PosCommitteeAddressBook::Note(const std::string& addr, int64_t now_s)
 
 int64_t PosRoundSchedule::StepUs(uint32_t r) const
 {
-    // s(0)·(5/4)^r, exact in 128 bits until the cap, which it reaches by round 18
-    // at s(0) = 2.36 s (and by round 41 even at 1 ms).
+    // s(0)·(5/4)^r, exact in 128 bits until the cap, which it reaches by round 12
+    // at s(0) = 2.36 s (and by round 47 even at 1 ms).
     __int128 num = step0_us;
     __int128 den = 1;
     for (uint32_t i = 0; i < r; ++i) {
@@ -606,19 +606,19 @@ PosRoundSchedule::Position PosRoundSchedule::At(int64_t now_ms) const
         step_start = start + propose + s;
         step_end = start + propose + 2 * s;
     }
-    p.step_start_ms = origin_ms + step_start / 1000;
+    p.step_start_ms = origin_ms + (step_start + 999) / 1000;
     p.step_end_ms = origin_ms + (step_end + 999) / 1000;
     return p;
 }
 
 int64_t PosRoundSchedule::PrevoteStartMs(uint32_t r) const
 {
-    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r))) / 1000;
+    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r)) + 999) / 1000;
 }
 
 int64_t PosRoundSchedule::PrecommitStartMs(uint32_t r) const
 {
-    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r)) + StepUs(r)) / 1000;
+    return origin_ms + (StartUs(r) + (r == 0 ? window_us : 2 * StepUs(r)) + StepUs(r) + 999) / 1000;
 }
 
 int64_t PosRoundSchedule::EndMs(uint32_t r) const
@@ -628,7 +628,7 @@ int64_t PosRoundSchedule::EndMs(uint32_t r) const
 
 int64_t PosRoundSchedule::NominateAtMs(uint32_t r) const
 {
-    return origin_ms + (StartUs(r) + StepUs(r)) / 1000;
+    return origin_ms + (StartUs(r) + StepUs(r) + 999) / 1000;
 }
 
 bool PosRoundSchedule::NominationCounts(uint32_t r, int64_t received_ms) const

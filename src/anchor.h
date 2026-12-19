@@ -233,6 +233,10 @@ int MainchainKnownHeight();
 /** The parent chain's tip as the anchor watcher last saw it (null before its
  *  first poll): what a judgement made against Bitcoin's view is keyed by. */
 uint256 MainchainLastTip();
+/** The parent chain's current tip height and hash when the height was
+ *  affirmatively observed for that exact current tip hash (zero RPCs). */
+std::optional<std::pair<int, uint256>> MainchainValidatedTip();
+void SetMainchainValidatedTipForTesting(const uint256& best_tip, int validated_height, const uint256& validated_height_hash);
 /** SEQUENTIA: when the anchor watcher sent the poll its parent daemon last
  *  answered (wall ms; 0: none since start-up). MainchainLastTip is that
  *  answer's tip. An answer counts as a reading made after a moment only if its

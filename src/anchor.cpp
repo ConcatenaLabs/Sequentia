@@ -108,8 +108,10 @@ int g_pos_finalized_height GUARDED_BY(g_anchor_mutex) = -1;
 uint256 g_pos_finalized_hash GUARDED_BY(g_anchor_mutex);
 //! Last parent-chain block already scanned for checkpoints.
 uint256 g_last_checkpoint_scan_tip GUARDED_BY(g_anchor_mutex);
-//! Last known parent-chain tip height (for finality updates on quiet ticks).
+//! Last known parent-chain tip height (for finality updates on quiet ticks),
+//! paired with the exact tip hash that height was observed for.
 int g_last_btc_tip_height GUARDED_BY(g_anchor_mutex) = -1;
+uint256 g_last_btc_tip_height_hash GUARDED_BY(g_anchor_mutex);
 //! Buried, parent-canonical checkpoints whose block is NOT on our active
 //! chain even though our chain has reached the claimed height — the signature
 //! of being on the losing side of a long-range fork (or of a bogus
@@ -634,6 +636,24 @@ MainchainAnswer MainchainLastAnswer()
 {
     LOCK(g_anchor_mutex);
     return MainchainAnswer{g_last_mainchain_answer_ms, g_last_mainchain_arrived_ms};
+}
+
+std::optional<std::pair<int, uint256>> MainchainValidatedTip()
+{
+    LOCK(g_anchor_mutex);
+    if (g_last_btc_tip_height < 0 || g_last_btc_tip_height_hash.IsNull() ||
+        g_last_btc_tip_height_hash != g_last_mainchain_tip) {
+        return std::nullopt;
+    }
+    return std::make_pair(g_last_btc_tip_height, g_last_btc_tip_height_hash);
+}
+
+void SetMainchainValidatedTipForTesting(const uint256& best_tip, int validated_height, const uint256& validated_height_hash)
+{
+    LOCK(g_anchor_mutex);
+    g_last_mainchain_tip = best_tip;
+    g_last_btc_tip_height = validated_height;
+    g_last_btc_tip_height_hash = validated_height_hash;
 }
 
 int MainchainKnownHeight()
@@ -2284,30 +2304,40 @@ void AnchorWatchTask(ChainstateManager& chainman)
     // finality/conflicts on *every* tick — our own chain may have changed
     // (e.g. new blocks, a peer-fed fork) even when the parent has not.
     if (g_con_pos) {
-        if (tip_changed) {
+        const bool need_scan = tip_changed || WITH_LOCK(g_anchor_mutex, return g_last_btc_tip_height_hash != best);
+        if (need_scan) {
             ScanNewMainchainBlocks(chainman, best);
         } else {
-            int last_height;
+            int last_height = -1;
             {
                 LOCK(g_anchor_mutex);
-                last_height = g_last_btc_tip_height;
+                if (g_last_btc_tip_height_hash == best) {
+                    last_height = g_last_btc_tip_height;
+                }
             }
             if (last_height >= 0) UpdatePosFinality(chainman, last_height);
         }
     }
-    if (tip_changed) {
-        int observed_tip_height = -1;
-        if (have_reading) {
-            const auto active_it = reading.find(best);
-            if (active_it != reading.end()) observed_tip_height = active_it->second.height;
-        }
-        if (observed_tip_height < 0 && g_con_pos) {
+    int observed_tip_height = -1;
+    if (have_reading) {
+        const auto active_it = reading.find(best);
+        if (active_it != reading.end() && active_it->second.height >= 0) {
+            observed_tip_height = active_it->second.height;
             LOCK(g_anchor_mutex);
+            g_last_btc_tip_height = observed_tip_height;
+            g_last_btc_tip_height_hash = best;
+        }
+    }
+    if (observed_tip_height < 0) {
+        LOCK(g_anchor_mutex);
+        if (g_last_btc_tip_height_hash == best) {
             observed_tip_height = g_last_btc_tip_height;
         }
-        if (observed_tip_height >= 0) {
-            BtcPayEarlyNoteMainchainTip(chainman, observed_tip_height, best, old_tip, extension);
-        }
+    }
+    if (observed_tip_height >= 0) {
+        BtcPayEarlyNoteMainchainTip(chainman, observed_tip_height, best, tip_changed ? old_tip : best, !tip_changed || extension);
+    } else if (tip_changed) {
+        BtcPayEarlyNoteUnclassifiedTipMove(old_tip, extension);
     }
     // 1) Reconsider blocks we invalidated earlier whose anchors are canonical
     //    again (the parent chain reorganized back — a reorg-of-reorg, common on
@@ -3192,6 +3222,7 @@ void ScanNewMainchainBlocks(ChainstateManager& chainman, const uint256& new_tip)
         // cost of being wrong in the other direction is merely rescanning.
         if (outcome == WindowScan::Complete) g_last_checkpoint_scan_tip = new_tip;
         g_last_btc_tip_height = tip_height;
+        g_last_btc_tip_height_hash = new_tip;
     }
     if (outcome == WindowScan::Complete) SavePosCheckpointState();
     UpdatePosFinality(chainman, tip_height);

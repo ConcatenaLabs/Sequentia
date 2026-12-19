@@ -101,7 +101,8 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
                 "disconnected_sources_yield", "next_announcer_after_a_full_share", "reoffer_after_the_share_shrinks",
                 "follower_reoffered_by_another_peer",
                 "cached_scripts_decide_nothing", "template_right_without_the_script_cache",
-                "bad_amounts_refused_at_the_hold", "template_stands_behind_bad_amounts"]
+                "bad_amounts_refused_at_the_hold", "template_stands_behind_bad_amounts",
+                "post_activation_stationary_bitcoin_tip_peer_relay"]
             for name in cases:
                 self.step(name)
                 getattr(self, name)()
@@ -423,6 +424,40 @@ class BtcPaymentFirstBlockTest(BtcPaymentProofTest):
         assert_raises_rpc_error(-26, None, self.nodes[1].sendrawtransaction, claim.serialize().hex())
         assert_equal(self.early(1)["count"], 0)
         self.clear()
+
+    def post_activation_stationary_bitcoin_tip_peer_relay(self):
+        """Right after Sequentia crosses btc_payment_height while Bitcoin's tip remains stationary, a peer-offered
+        early claim is verified at zero extra RPC cost from the anchor watcher's validated tip and relayed."""
+        b2 = self.nodes[2]
+        lk, = self.locks(1)
+        act_height = b2.getblockcount() + 2
+        self.restart_buyer(["-con_btc_payment_height=%d" % act_height])
+        self.disconnect_nodes(2, 0)
+        # Mine one Sequentia block on node 0 anchored BEFORE the new Bitcoin payment block.
+        pre_blk = self.mine(1)[0]
+        pre_blk_hex = self.nodes[0].getblock(pre_blk, 0)
+        # Now mine the Bitcoin payment block while node 2 is still below activation (tip + 1 < act_height),
+        # and let node 2's anchor watcher observe that stationary Bitcoin tip prior to activation.
+        (claim,), bh, h = self.early_claims([lk], [5000])
+        assert self.anchor_of(pre_blk) < h
+        time.sleep(2.5)
+        assert_equal(self.early(2)["bitcoin_view"], -1)
+        # Connect pre_blk on node 2 so tip + 1 == act_height (rule activates!) with NO new Bitcoin blocks mined.
+        assert_equal(b2.submitblock(pre_blk_hex), None)
+        assert_equal(b2.getblockcount() + 1, act_height)
+        self.connect_nodes(2, 0)
+        peer = b2.add_p2p_connection(QuietPeer())
+        peer.send_message(msg_tx(claim))
+        peer.sync_with_ping()
+        c2 = self.wait_held(2, claim.hash, verified=True)
+        assert_equal((c2["target_height"], c2["target_hash"]), (h, bh))
+        self.wait_held(0, claim.hash, verified=True)
+        blk = self.mine(1)[0]
+        assert claim.hash in self.nodes[0].getblock(blk)["tx"]
+        peer.peer_disconnect()
+        self.restart_buyer()
+        self.clear()
+        self.results.append((self.current, "peer early claim verified and relayed across activation at stationary Bitcoin height %d" % h))
 
     # ------------------------------------------------------- round 2 cases
     def wide_claim(self, lock, record, vout, fee, extra):

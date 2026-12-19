@@ -2959,6 +2959,7 @@ static int g_btcpay_btc_snapshot_count GUARDED_BY(g_btcpay_early_mutex) = -1;
 static uint256 g_btcpay_btc_snapshot_tip GUARDED_BY(g_btcpay_early_mutex);
 static uint32_t g_btcpay_btc_snapshot_floor GUARDED_BY(g_btcpay_early_mutex) = 0; //!< the tip's anchor when read
 static bool g_btcpay_btc_snapshot_complete GUARDED_BY(g_btcpay_early_mutex) = false; //!< true when [from..count] is filled
+static uint64_t g_btcpay_btc_snapshot_gen GUARDED_BY(g_btcpay_early_mutex) = 0; //!< monotonic snapshot publication generation
 std::atomic<bool> g_btcpay_attach_wake{false};
 static std::atomic<bool> g_btcpay_early_enabled{false};
 static std::atomic<size_t> g_btcpay_early_size{0};
@@ -3367,8 +3368,13 @@ void BtcPayEarlyReadBitcoin(ChainstateManager& chainman)
     {
         LOCK(cs_main);
         const CBlockIndex* tip = chainman.ActiveChain().Tip();
-        if (!tip) return;
+        if (!tip || !chainman.ActiveChainstate().m_params.GetConsensus().BtcPaymentActiveAt(tip->nHeight + 1)) return;
         tip_anchor = tip->m_anchor_height;
+    }
+    uint64_t read_gen = 0;
+    {
+        LOCK(g_btcpay_early_mutex);
+        read_gen = g_btcpay_btc_snapshot_gen;
     }
     int count = -1;
     uint256 top;
@@ -3377,6 +3383,7 @@ void BtcPayEarlyReadBitcoin(ChainstateManager& chainman)
         LOCK(g_btcpay_early_mutex);
         if (count == g_btcpay_btc_snapshot_count && top == g_btcpay_btc_snapshot_tip &&
             tip_anchor == g_btcpay_btc_snapshot_floor && g_btcpay_btc_snapshot_complete) return;
+        read_gen = g_btcpay_btc_snapshot_gen;
     }
     std::map<uint32_t, uint256> snap;
     const int from = std::max<int>((int)tip_anchor + 1, count - BTCPAY_EARLY_BTC_DEPTH + 1);
@@ -3389,13 +3396,52 @@ void BtcPayEarlyReadBitcoin(ChainstateManager& chainman)
         }
         snap.emplace((uint32_t)h, hash);
     }
+    // When multiple heights were read across separate RPC calls, confirm the
+    // parent daemon's tip height and top hash did not move mid-read so the
+    // published window never mixes hashes from two different branches.
+    if (from < count) {
+        int end_count = -1;
+        uint256 end_top;
+        if (!GetMainchainBlockCount(end_count) || end_count != count ||
+            !GetMainchainBlockHashAt(count, end_top) || end_top != top) {
+            return;
+        }
+    }
+    uint32_t cur_tip_anchor = tip_anchor;
+    {
+        LOCK(cs_main);
+        const CBlockIndex* tip = chainman.ActiveChain().Tip();
+        if (!tip || !chainman.ActiveChainstate().m_params.GetConsensus().BtcPaymentActiveAt(tip->nHeight + 1)) return;
+        cur_tip_anchor = tip->m_anchor_height;
+    }
     LOCK(g_btcpay_early_mutex);
+    if (g_btcpay_btc_snapshot_gen != read_gen &&
+        (g_btcpay_btc_snapshot_count != count || g_btcpay_btc_snapshot_tip != top ||
+         (g_btcpay_btc_snapshot_complete && g_btcpay_btc_snapshot_floor <= cur_tip_anchor))) {
+        return;
+    }
+    const int cur_from = std::max<int>((int)cur_tip_anchor + 1, count - BTCPAY_EARLY_BTC_DEPTH + 1);
+    for (auto it = snap.begin(); it != snap.end();) {
+        if ((int)it->first < cur_from || (int)it->first > count) {
+            it = snap.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    bool complete = true;
+    for (int h = cur_from; h <= count; ++h) {
+        if (!snap.count((uint32_t)h)) {
+            complete = false;
+            break;
+        }
+    }
     g_btcpay_early_no_room.clear(); // what was refused for room may be checked now
     g_btcpay_btc_snapshot = std::move(snap);
     g_btcpay_btc_snapshot_count = count;
     g_btcpay_btc_snapshot_tip = top;
-    g_btcpay_btc_snapshot_floor = tip_anchor;
-    g_btcpay_btc_snapshot_complete = true;
+    g_btcpay_btc_snapshot_floor = cur_tip_anchor;
+    g_btcpay_btc_snapshot_complete = complete;
+    ++g_btcpay_btc_snapshot_gen;
 }
 
 void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const uint256& top,
@@ -3453,6 +3499,39 @@ void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const u
     g_btcpay_btc_snapshot_tip = top;
     g_btcpay_btc_snapshot_floor = tip_anchor;
     g_btcpay_btc_snapshot_complete = complete;
+    ++g_btcpay_btc_snapshot_gen;
+}
+
+void BtcPayEarlyNoteUnclassifiedTipMove(const uint256& old_tip, bool extension)
+{
+    if (g_btcpay_early_size.load() > 0) {
+        g_btcpay_attach_wake = true;
+        return;
+    }
+    LOCK(g_btcpay_early_mutex);
+    if (!g_btcpay_early.empty()) {
+        g_btcpay_attach_wake = true;
+        return;
+    }
+    if (g_btcpay_btc_snapshot_count < 0) return;
+    if (extension && !old_tip.IsNull() && old_tip == g_btcpay_btc_snapshot_tip) {
+        g_btcpay_btc_snapshot_complete = false;
+    } else {
+        g_btcpay_btc_snapshot.clear();
+        g_btcpay_btc_snapshot_count = -1;
+        g_btcpay_btc_snapshot_tip.SetNull();
+        g_btcpay_btc_snapshot_complete = false;
+    }
+    g_btcpay_early_no_room.clear();
+    ++g_btcpay_btc_snapshot_gen;
+}
+
+std::optional<uint256> BtcPayEarlySnapshotHashAtForTesting(uint32_t height)
+{
+    LOCK(g_btcpay_early_mutex);
+    const auto it = g_btcpay_btc_snapshot.find(height);
+    if (it == g_btcpay_btc_snapshot.end()) return std::nullopt;
+    return it->second;
 }
 
 //! What admitting `ptx` (a claim whose proofs end at `target`, `verified` when
@@ -3580,10 +3659,61 @@ BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& ptx,
     if (!target) return BtcPayEarlyOutcome::NOT_EARLY;
     const uint256 txid = ptx->GetHash();
     if (max_fee_value > 0 && BtcPayFeeValue(*ptx) > max_fee_value) return BtcPayEarlyOutcome::FEE_TOO_HIGH;
+    const std::optional<std::pair<int, uint256>> validated_watcher_tip = MainchainValidatedTip();
+    const auto sync_snapshot_for_tip = [&]() EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex) {
+        // Seed at zero RPC cost from the anchor watcher's validated (height, hash)
+        // when crossing activation or starting with a stationary Bitcoin tip.
+        if (g_btcpay_btc_snapshot_count < 0 && validated_watcher_tip &&
+            validated_watcher_tip->first >= 0 && !validated_watcher_tip->second.IsNull()) {
+            const int vcount = validated_watcher_tip->first;
+            const uint256& vtop = validated_watcher_tip->second;
+            const int from = std::max<int>((int)tip->m_anchor_height + 1, vcount - BTCPAY_EARLY_BTC_DEPTH + 1);
+            g_btcpay_btc_snapshot.clear();
+            if (vcount >= from) g_btcpay_btc_snapshot[(uint32_t)vcount] = vtop;
+            bool complete = true;
+            for (int h = from; h <= vcount; ++h) {
+                if (!g_btcpay_btc_snapshot.count((uint32_t)h)) {
+                    complete = false;
+                    break;
+                }
+            }
+            g_btcpay_early_no_room.clear();
+            g_btcpay_btc_snapshot_count = vcount;
+            g_btcpay_btc_snapshot_tip = vtop;
+            g_btcpay_btc_snapshot_floor = tip->m_anchor_height;
+            g_btcpay_btc_snapshot_complete = complete;
+            ++g_btcpay_btc_snapshot_gen;
+            return;
+        }
+        // Reconcile the cached floor if Sequentia connected or rolled back to a
+        // different anchor height while Bitcoin's tip remained stationary.
+        if (g_btcpay_btc_snapshot_count >= 0 && tip->m_anchor_height != g_btcpay_btc_snapshot_floor) {
+            const int from = std::max<int>((int)tip->m_anchor_height + 1,
+                                           g_btcpay_btc_snapshot_count - BTCPAY_EARLY_BTC_DEPTH + 1);
+            for (auto it = g_btcpay_btc_snapshot.begin(); it != g_btcpay_btc_snapshot.end();) {
+                if ((int)it->first < from || (int)it->first > g_btcpay_btc_snapshot_count) {
+                    it = g_btcpay_btc_snapshot.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            bool complete = true;
+            for (int h = from; h <= g_btcpay_btc_snapshot_count; ++h) {
+                if (!g_btcpay_btc_snapshot.count((uint32_t)h)) {
+                    complete = false;
+                    break;
+                }
+            }
+            g_btcpay_btc_snapshot_floor = tip->m_anchor_height;
+            g_btcpay_btc_snapshot_complete = complete;
+            ++g_btcpay_btc_snapshot_gen;
+        }
+    };
     // Whether its Bitcoin block is checked, and what admitting it would change:
     // decided again under the lock after the test (the tick may have checked a
     // held variant, or the room may have moved, in between).
     const auto checked_now = [&](bool& verified) EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex) {
+        sync_snapshot_for_tip();
         const auto s = g_btcpay_btc_snapshot.find(target->first);
         if (s != g_btcpay_btc_snapshot.end() && s->second != target->second) {
             LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its proof ends at %s, not this node's Bitcoin block at height %u\n",
@@ -3592,15 +3722,17 @@ BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& ptx,
         }
         verified = s != g_btcpay_btc_snapshot.end();
         // Not in the snapshot: held, unchecked, only when it is the block just
-        // after the daemon's tip as last read (the daemon has moved since), in
-        // the unchecked share of its source and for BTCPAY_EARLY_UNVERIFIED_SECONDS
-        // at most. A target deeper than the snapshot cannot be the next block's
-        // anchor: producers anchor at Bitcoin's tip.
+        // after the daemon's tip as last read (the daemon has moved since), an
+        // unfilled height inside the snapshot window (or within the window
+        // before any Bitcoin tip reading has completed), in the unchecked share
+        // of its source and for BTCPAY_EARLY_UNVERIFIED_SECONDS at most.
         const bool missing_in_window = !g_btcpay_btc_snapshot_complete && g_btcpay_btc_snapshot_count >= 0 &&
                                        target->first <= (uint32_t)g_btcpay_btc_snapshot_count &&
                                        (int)target->first >= std::max<int>((int)tip->m_anchor_height + 1,
                                                                            g_btcpay_btc_snapshot_count - BTCPAY_EARLY_BTC_DEPTH + 1);
-        if (!verified && !missing_in_window &&
+        const bool unseeded_in_window = g_btcpay_btc_snapshot_count < 0 &&
+                                        target->first <= tip->m_anchor_height + (uint32_t)BTCPAY_EARLY_BTC_DEPTH;
+        if (!verified && !missing_in_window && !unseeded_in_window &&
             (g_btcpay_btc_snapshot_count < 0 || target->first != (uint32_t)g_btcpay_btc_snapshot_count + 1)) {
             LogPrint(BCLog::MEMPOOL, "BtcPayment: %s not held early: its proof ends at height %u, which this node's Bitcoin view (to %d) cannot check\n",
                      txid.ToString(), target->first, g_btcpay_btc_snapshot_count);
@@ -3963,7 +4095,9 @@ static void BtcPayEarlyTick(ChainstateManager& chainman)
             while (!g_btcpay_early.empty()) BtcPayEarlyRemove(g_btcpay_early.begin()->first, "the rule is not active");
             g_btcpay_btc_snapshot.clear();
             g_btcpay_btc_snapshot_count = -1;
+            g_btcpay_btc_snapshot_tip.SetNull();
             g_btcpay_btc_snapshot_complete = false;
+            ++g_btcpay_btc_snapshot_gen;
             return;
         }
     }

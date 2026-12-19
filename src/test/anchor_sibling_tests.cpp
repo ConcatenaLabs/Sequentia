@@ -16,8 +16,18 @@
 #include <anchor.h>
 #include <arith_uint256.h>
 #include <chain.h>
+#include <chainparams.h>
+#include <hash.h>
+#include <policy/policy.h>
 #include <pos.h>
+#include <primitives/bitcoin/block.h>
+#include <primitives/bitcoin/transaction.h>
 #include <primitives/block.h>
+#include <random.h>
+#include <script/btcpayment.h>
+#include <script/standard.h>
+#include <streams.h>
+#include <util/strencodings.h>
 #include <validation.h>
 
 #include <test/util/setup_common.h>
@@ -305,6 +315,244 @@ BOOST_AUTO_TEST_CASE(steady_state_root_does_not_walk_the_index)
         // that only a walk can fail.
         if (length == 100000) BOOST_CHECK_MESSAGE(guard * 20 < reference,
                                                   "the guard costs " << guard << " us against the walk's " << reference);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(btcpay_early_post_activation_and_rollback_snapshot_lifecycle)
+{
+    ChainstateManager& chainman = *m_node.chainman;
+    CChainState& cs = chainman.ActiveChainstate();
+    Consensus::Params& mutable_consensus = const_cast<Consensus::Params&>(cs.m_params.GetConsensus());
+    const int saved_btcpay_h = mutable_consensus.btc_payment_height;
+    const uint256 saved_btcpay_gen = mutable_consensus.btc_payment_chain_genesis;
+    const bool saved_require_std = fRequireStandard;
+    const CAsset saved_policy_asset = ::policyAsset;
+    mutable_consensus.btc_payment_height = 2;
+    mutable_consensus.btc_payment_chain_genesis.SetNull();
+    fRequireStandard = false;
+    ::policyAsset = mutable_consensus.pegged_asset;
+    const CAsset& asset = mutable_consensus.pegged_asset;
+
+    auto set_tip_and_coins = [&](CBlockIndex* new_tip) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        cs.m_chain.SetTip(new_tip);
+        cs.CoinsTip().SetBestBlock(new_tip->GetBlockHash());
+    };
+
+    CBlockIndex* orig_tip = nullptr;
+    uint32_t orig_anchor_h = 0;
+    CBlockIndex* active_h1 = nullptr;
+    {
+        LOCK(cs_main);
+        orig_tip = cs.m_chain.Tip();
+        BOOST_REQUIRE(orig_tip != nullptr);
+        orig_anchor_h = orig_tip->m_anchor_height;
+        orig_tip->m_anchor_height = 100;
+        active_h1 = new CBlockIndex();
+        const uint256 h1_hash = InsecureRand256();
+        auto [it, inserted] = chainman.m_blockman.m_block_index.emplace(h1_hash, active_h1);
+        BOOST_REQUIRE(inserted);
+        active_h1->phashBlock = &it->first;
+        active_h1->pprev = orig_tip;
+        active_h1->nHeight = 1;
+        active_h1->nTime = orig_tip->nTime + 60;
+        active_h1->m_anchor_height = 100;
+        active_h1->m_anchor_hash = orig_tip->m_anchor_hash;
+        active_h1->BuildSkip();
+    }
+
+    std::vector<COutPoint> added_coins;
+    struct RestoreAll {
+        ChainstateManager* cm;
+        CChainState* chainstate;
+        Consensus::Params* cons;
+        int orig_btcpay_h;
+        uint256 orig_btcpay_gen;
+        bool orig_std;
+        CAsset orig_asset;
+        CBlockIndex* orig;
+        uint32_t orig_anc;
+        CBlockIndex* h1;
+        uint256 h1_hash;
+        std::vector<COutPoint>* coins;
+        ~RestoreAll()
+        {
+            SetMainchainValidatedTipForTesting(uint256(), -1, uint256());
+            {
+                LOCK(cs_main);
+                for (const COutPoint& op : *coins) {
+                    Coin spent;
+                    chainstate->CoinsTip().SpendCoin(op, &spent);
+                }
+                orig->m_anchor_height = orig_anc;
+                chainstate->m_chain.SetTip(orig);
+                chainstate->CoinsTip().SetBestBlock(orig->GetBlockHash());
+                cm->m_blockman.m_block_index.erase(h1_hash);
+                delete h1;
+            }
+            BtcPaymentReattachTick(*cm); // resets early set while below activation height (0 + 1 < 2)
+            cons->btc_payment_height = orig_btcpay_h;
+            cons->btc_payment_chain_genesis = orig_btcpay_gen;
+            fRequireStandard = orig_std;
+            ::policyAsset = orig_asset;
+        }
+    } restore_all{&chainman, &cs, &mutable_consensus, saved_btcpay_h, saved_btcpay_gen,
+                  saved_require_std, saved_policy_asset, orig_tip, orig_anchor_h,
+                  active_h1, active_h1->GetBlockHash(), &added_coins};
+
+    const CScript leaf_script = CScript() << OP_INSPECTBTCPAYMENT << OP_2DROP << OP_TRUE;
+    const XOnlyPubKey internal_key{ParseHex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")};
+    TaprootBuilder tr_builder;
+    tr_builder.Add(0, leaf_script, TAPROOT_LEAF_TAPSCRIPT);
+    tr_builder.Finalize(internal_key);
+    const CScript tr_spk = GetScriptForDestination(tr_builder.GetOutput());
+    const auto spend_data = tr_builder.GetSpendData();
+    const std::vector<unsigned char> control_block = *spend_data.scripts.at({leaf_script, TAPROOT_LEAF_TAPSCRIPT}).begin();
+
+    auto make_early_claim_for_height = [&](uint32_t target_btc_height,
+                                           uint32_t coin_anchor_height,
+                                           uint32_t nonce,
+                                           uint256& target_btc_hash_out) -> CTransactionRef {
+        Sidechain::Bitcoin::CMutableTransaction btc_mtx;
+        btc_mtx.nVersion = 2;
+        btc_mtx.vin.emplace_back(Sidechain::Bitcoin::COutPoint(InsecureRand256(), 0));
+        btc_mtx.vout.emplace_back(10000, CScript() << OP_TRUE);
+        CDataStream ss_pay(SER_NETWORK, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS);
+        ss_pay << btc_mtx;
+        const std::vector<unsigned char> pay_stripped(UCharCast(ss_pay.data()), UCharCast(ss_pay.data() + ss_pay.size()));
+
+        const std::vector<unsigned char> fake_cb{'c', 'b', '0', '1'};
+        uint256 cb_sha256;
+        CSHA256().Write(fake_cb.data(), fake_cb.size()).Finalize(cb_sha256.begin());
+        const uint256 leaf0 = Hash(fake_cb);
+        const uint256 leaf1 = Hash(pay_stripped);
+        const std::vector<uint256> leaves{leaf0, leaf1};
+
+        Sidechain::Bitcoin::CBlockHeader btc_hdr;
+        btc_hdr.nVersion = 0x20000000;
+        btc_hdr.hashPrevBlock = InsecureRand256();
+        btc_hdr.hashMerkleRoot = Hash(leaf0, leaf1);
+        btc_hdr.nTime = 1700000000 + nonce;
+        btc_hdr.nBits = 0x207fffff;
+        btc_hdr.nNonce = nonce;
+        target_btc_hash_out = btc_hdr.GetHash();
+
+        const std::vector<unsigned char> rec = BtcPayment::BuildPaymentRecord(
+            target_btc_height,
+            coin_anchor_height,
+            btc_hdr,
+            cb_sha256,
+            /*index=*/1,
+            BtcPayment::MerkleBranch(leaves, 1),
+            BtcPayment::MerkleBranch(leaves, 0),
+            /*links=*/{},
+            pay_stripped);
+
+        const COutPoint prevout(InsecureRand256(), 0);
+        {
+            LOCK(cs_main);
+            cs.CoinsTip().AddCoin(prevout, Coin(CTxOut(asset, 100000, tr_spk), /*nHeightIn=*/0, /*fCoinBaseIn=*/false), false);
+        }
+        added_coins.push_back(prevout);
+
+        CMutableTransaction claim;
+        claim.nVersion = 2;
+        claim.vin.emplace_back(prevout);
+        claim.vout.emplace_back(asset, 80000, tr_spk);
+        claim.vout.emplace_back(asset, 10000, CScript());
+        claim.witness.vtxinwit.resize(1);
+        claim.witness.vtxinwit[0].scriptWitness.stack = {
+            std::vector<unsigned char>(leaf_script.begin(), leaf_script.end()),
+            control_block,
+        };
+        claim.witness.vtxinwit[0].m_pegin_witness.stack = {rec};
+        return MakeTransactionRef(std::move(claim));
+    };
+
+    // Enable early set while below activation (genesis height 0 -> next_height 1 < 2): view stays -1.
+    BtcPaymentReattachTick(chainman);
+    uint256 hash_101;
+    CTransactionRef claim_101 = make_early_claim_for_height(/*target_btc_height=*/101, /*coin_anchor_height=*/100, /*nonce=*/1, hash_101);
+    BtcPayEarlyNoteMainchainTip(chainman, /*count=*/101, hash_101, uint256(), /*extension=*/false);
+    BOOST_REQUIRE_EQUAL(BtcPayEarlyUsage().bitcoin_view, -1);
+
+    // Move Sequentia active tip to height 1 (next_height = 2 >= 2, rule activates!) with stationary Bitcoin tip.
+    {
+        LOCK(cs_main);
+        set_tip_and_coins(active_h1);
+    }
+
+    // 1a. Unseeded startup / -validateanchor=0 (MainchainValidatedTip() == std::nullopt, snapshot_count == -1):
+    // an in-window peer-offered early claim MUST be admitted as HELD_UNVERIFIED and wake btcpayattach!
+    SetMainchainValidatedTipForTesting(uint256(), -1, uint256());
+    g_btcpay_attach_wake = false;
+    {
+        LOCK(cs_main);
+        const BtcPayEarlyOutcome out_unseeded = BtcPayEarlyOffer(cs, claim_101, /*max_fee_value=*/0, /*source=*/6);
+        BOOST_CHECK(out_unseeded == BtcPayEarlyOutcome::HELD_UNVERIFIED);
+    }
+    BOOST_CHECK(g_btcpay_attach_wake.load());
+
+    // Reset early set via pre-activation tick, then test 1b: watcher observed (101, hash_101) BEFORE activation
+    // and Bitcoin tip remained stationary across activation -> MainchainValidatedTip() seeds at 0 RPCs and admits as HELD!
+    {
+        LOCK(cs_main);
+        set_tip_and_coins(orig_tip);
+    }
+    BtcPaymentReattachTick(chainman);
+    {
+        LOCK(cs_main);
+        set_tip_and_coins(active_h1);
+    }
+    SetMainchainValidatedTipForTesting(hash_101, /*validated_height=*/101, hash_101);
+    BOOST_REQUIRE(MainchainValidatedTip().has_value());
+    {
+        LOCK(cs_main);
+        const BtcPayEarlyOutcome out_seeded = BtcPayEarlyOffer(cs, claim_101, /*max_fee_value=*/0, /*source=*/7);
+        BOOST_CHECK(out_seeded == BtcPayEarlyOutcome::HELD);
+    }
+    BOOST_CHECK_EQUAL(BtcPayEarlyUsage().bitcoin_view, 101);
+    BOOST_CHECK(BtcPayEarlySnapshotHashAtForTesting(101) == hash_101);
+
+    // 2. Failed watcher height lookup on a new best tip (g_last_mainchain_tip moved to hash_102 while
+    // getblockheader failed so g_last_btc_tip_height == 101 still belongs to hash_101):
+    // MainchainValidatedTip() MUST return std::nullopt (never pairing 101 with hash_102!), and an
+    // unclassified non-extension tip move MUST clear the stale snapshot without corrupting height 101!
+    {
+        LOCK(cs_main);
+        set_tip_and_coins(orig_tip);
+    }
+    BtcPaymentReattachTick(chainman);
+    {
+        LOCK(cs_main);
+        set_tip_and_coins(active_h1);
+    }
+    BtcPayEarlyNoteMainchainTip(chainman, /*count=*/101, hash_101, uint256(), /*extension=*/false);
+    BOOST_REQUIRE(BtcPayEarlySnapshotHashAtForTesting(101) == hash_101);
+    const uint256 hash_102 = InsecureRand256();
+    SetMainchainValidatedTipForTesting(hash_102, /*validated_height=*/101, hash_101);
+    BOOST_CHECK(!MainchainValidatedTip().has_value());
+    BtcPayEarlyNoteUnclassifiedTipMove(hash_101, /*extension=*/false);
+    BOOST_CHECK_EQUAL(BtcPayEarlyUsage().bitcoin_view, -1);
+    BOOST_CHECK(!BtcPayEarlySnapshotHashAtForTesting(101).has_value());
+    SetMainchainValidatedTipForTesting(uint256(), -1, uint256());
+
+    // 3. Sequentia anchor-floor rollback (tip->m_anchor_height drops from 105 to 103 while Bitcoin tip
+    // remains stationary at 105): offering a peer claim for height 104 MUST reconcile floor and hold it!
+    {
+        LOCK(cs_main);
+        active_h1->m_anchor_height = 105;
+    }
+    const uint256 hash_105 = InsecureRand256();
+    BtcPayEarlyNoteMainchainTip(chainman, /*count=*/105, hash_105, uint256(), /*extension=*/false);
+    BOOST_REQUIRE_EQUAL(BtcPayEarlyUsage().bitcoin_view, 105);
+
+    uint256 hash_104;
+    CTransactionRef claim_104 = make_early_claim_for_height(/*target_btc_height=*/104, /*coin_anchor_height=*/100, /*nonce=*/2, hash_104);
+    {
+        LOCK(cs_main);
+        active_h1->m_anchor_height = 103;
+        const BtcPayEarlyOutcome out2 = BtcPayEarlyOffer(cs, claim_104, /*max_fee_value=*/0, /*source=*/8);
+        BOOST_CHECK(out2 == BtcPayEarlyOutcome::HELD_UNVERIFIED);
     }
 }
 

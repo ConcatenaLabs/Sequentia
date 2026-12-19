@@ -1921,9 +1921,9 @@ BOOST_AUTO_TEST_CASE(round_escape_stop_from_entry)
     // member joins rounds 10 and 11, though the condition was seen in round 9.
     BOOST_CHECK(s.At(1000000 + 301470).round == 9u);
     BOOST_CHECK(stop(1001470, 1001470 + 300000, 9u) == O(12u));
-    // A restart in the middle of capped round 12 (from 513.750 s; its edge,
+    // A restart in the middle of capped round 12 (from 513.751 s; its edge,
     // the propose midpoint, 30 s in), the daemon answering at once.
-    BOOST_CHECK_EQUAL(s.NominateAtMs(12), 1000000 + 513750 + 30000);
+    BOOST_CHECK_EQUAL(s.NominateAtMs(12), 1000000 + 513751 + 30000);
     BOOST_CHECK(stop(1000000 + 513751 + 9000, 1000000 + 513751 + 10000, 12u) == O(14u));
     BOOST_CHECK(stop(1000000 + 513751 + 39000, 1000000 + 513751 + 40000, 12u) == O(15u));
 }
@@ -2251,6 +2251,63 @@ BOOST_AUTO_TEST_CASE(withheld_recorded_vote_advances_live_round_floor_before_and
     BOOST_CHECK_EQUAL(live_engine.ActingPosition()->round, 3u);
     BOOST_REQUIRE(restarted_engine.ActingPosition().has_value());
     BOOST_CHECK_EQUAL(restarted_engine.ActingPosition()->round, 3u);
+}
+
+BOOST_AUTO_TEST_CASE(round_schedule_fractional_ms_ceiling_boundaries_and_cap_rounds)
+{
+    using St = PosRoundSchedule::Step;
+
+    // 1. Default s(0) = 2.36 s reaches the 30 s step cap at round 12; s(0) = 1 ms reaches it at round 47.
+    PosRoundSchedule s_def;
+    s_def.origin_ms = 1000000;
+    s_def.window_us = 6750000;
+    s_def.step0_us = 2360000;
+    BOOST_CHECK_LT(s_def.StepUs(11), PosRoundSchedule::STEP_CAP_US);
+    BOOST_CHECK_EQUAL(s_def.StepUs(12), PosRoundSchedule::STEP_CAP_US);
+
+    PosRoundSchedule s_1ms;
+    s_1ms.origin_ms = 1000000;
+    s_1ms.window_us = 6750000;
+    s_1ms.step0_us = 1000;
+    BOOST_CHECK_LT(s_1ms.StepUs(46), PosRoundSchedule::STEP_CAP_US);
+    BOOST_CHECK_EQUAL(s_1ms.StepUs(47), PosRoundSchedule::STEP_CAP_US);
+
+    // 2. Across rounds 0..20 (including fractional-millisecond transitions such as round 2..12 where
+    // PrevoteStartUs(12) = 573,750,300 us -> first PREVOTE ms = origin_ms + 573,751), every step start
+    // helper MUST use ceiling rounding consistent with At() and EndMs().
+    for (const PosRoundSchedule& s : {s_def, s_1ms}) {
+        for (uint32_t r = 0; r <= 20; ++r) {
+            const int64_t pv_ms = s.PrevoteStartMs(r);
+            const int64_t pc_ms = s.PrecommitStartMs(r);
+            const int64_t end_ms = s.EndMs(r);
+
+            const PosRoundSchedule::Position before_pv = s.At(pv_ms - 1);
+            const PosRoundSchedule::Position at_pv = s.At(pv_ms);
+            BOOST_CHECK_EQUAL(before_pv.round, r);
+            BOOST_CHECK(before_pv.step == St::PROPOSE);
+            BOOST_CHECK_EQUAL(before_pv.step_end_ms, pv_ms);
+            BOOST_CHECK_EQUAL(at_pv.round, r);
+            BOOST_CHECK(at_pv.step == St::PREVOTE);
+            BOOST_CHECK_EQUAL(at_pv.step_start_ms, pv_ms);
+
+            const PosRoundSchedule::Position before_pc = s.At(pc_ms - 1);
+            const PosRoundSchedule::Position at_pc = s.At(pc_ms);
+            BOOST_CHECK_EQUAL(before_pc.round, r);
+            BOOST_CHECK(before_pc.step == St::PREVOTE);
+            BOOST_CHECK_EQUAL(before_pc.step_end_ms, pc_ms);
+            BOOST_CHECK_EQUAL(at_pc.round, r);
+            BOOST_CHECK(at_pc.step == St::PRECOMMIT);
+            BOOST_CHECK_EQUAL(at_pc.step_start_ms, pc_ms);
+            BOOST_CHECK_EQUAL(at_pc.step_end_ms, end_ms);
+
+            const PosRoundSchedule::Position at_next = s.At(end_ms);
+            BOOST_CHECK_EQUAL(at_next.round, r + 1);
+            BOOST_CHECK(at_next.step == St::PROPOSE);
+            BOOST_CHECK_EQUAL(at_next.step_start_ms, end_ms);
+        }
+    }
+    // Round 12 fractional microsecond offset: 573,750,300 us -> 1000000 + 573751 ms.
+    BOOST_CHECK_EQUAL(s_def.PrevoteStartMs(12), 1000000 + 573751);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
