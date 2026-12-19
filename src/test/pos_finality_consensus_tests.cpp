@@ -1022,6 +1022,19 @@ BOOST_FIXTURE_TEST_CASE(duplicate_connected_certificate_exposes_leader, Finality
     BOOST_CHECK_EQUAL(int(record->type),5);
 }
 
+BOOST_FIXTURE_TEST_CASE(duplicate_connected_certificate_trimmed_does_not_abort, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto* b = Add(Header(base));
+    const auto a = Cert(*b);
+    BOOST_REQUIRE(Engine().Certificate(Engine().Scope(*base),a));
+    b->set_stored();
+    BOOST_REQUIRE(b->trim());
+    BOOST_REQUIRE(b->trimmed());
+    BOOST_CHECK(Receive(lock,NetMsgType::POSRNDCERT,PosEncode(a)) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(!peer.fDisconnect);
+}
+
 BOOST_FIXTURE_TEST_CASE(retained_final_signature_defers_until_anchor_known, FinalityNetworkSetup)
 {
     WAIT_LOCK(cs_main,lock);

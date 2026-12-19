@@ -565,7 +565,9 @@ struct PosFinalityNetwork {
             leader = CPubKey(m.witness.begin(),m.witness.begin()+33);
             vrf.assign(m.witness.begin()+33,m.witness.end());
         } else {
-            auto parts = ParsePosBlockChallenge(Block(m.block)->get_proof().challenge);
+            auto* b = Block(m.block);
+            if (!b || b->trimmed()) return;
+            auto parts = ParsePosBlockChallenge(b->get_proof().challenge);
             if (!parts) return;
             leader = parts->leader;
         }
