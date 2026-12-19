@@ -6,6 +6,7 @@
 #include <node/blockstorage.h>
 #include <util/system.h>
 #include <validation.h>
+#include <variant>
 
 namespace {
 using namespace NetMsgType;
@@ -55,7 +56,39 @@ template<typename Page> struct Server {
     }
 };
 
+using Request = std::variant<GetPosEvMsg,GetPosConfMsg,GetPosFSigsMsg>;
+struct Walk {
+    uint256 tip;
+    std::deque<Request> tasks;
+    std::set<PosIdentity> seen;
+    std::map<uint32_t,size_t> counts;
+    std::map<PosCompetition,std::map<std::pair<uint32_t,uint256>,PosConflictProof>> pending;
+    std::set<uint256> fetching;
+    int64_t deadline{0}, batch{0}, retry{0}, started{0};
+    unsigned pages{0};
+    bool done{false};
+    void Fail(int64_t now)
+    {
+        *this = Walk{};
+        retry = now+5000;
+    }
+};
+
+size_t Required()
+{
+    if (!PosRoundTestSignerAllowed(Params().NetworkIDString())) return 2;
+    return std::clamp<size_t>(gArgs.GetArgs("-connect").size()+gArgs.GetArgs("-addnode").size(),1,2);
+}
+
+template<typename Page,typename Cursor,typename KeyFn>
+void Continuity(const Page& page,const Cursor& cursor,KeyFn key)
+{
+    if (cursor != Cursor{} && (page.rows.empty() || key(page.rows.front()) != cursor))
+        throw std::runtime_error("mismatched first key");
+}
+
 struct Connection {
+    Walk walk;
     Server<PosEvSync> ev;
     Server<PosConfSync> conf;
     Server<PosFSigSync> sig;
@@ -356,6 +389,203 @@ struct PosFinalityNetwork {
         return Result::VERIFIED;
     }
 
+    bool healthy{true};
+    bool Enough() const
+    {
+        size_t count = 0;
+        for (const auto& [id,peer] : peers) if (peer.walk.done) ++count;
+        return count >= Required();
+    }
+
+    void Restore()
+    {
+        stores.startup_synced = false;
+        std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
+        for (it->Seek(uint8_t{'L'});it->Valid();it->Next()) {
+            uint8_t tag;
+            if (!it->GetKey(tag) || tag != 'L') break;
+            std::pair<uint8_t,CPubKey> k;
+            PosFinalityEntry entry;
+            if (!it->GetKey(k) || !it->GetValue(entry) || entry.staker != k.second || entry.kind != PosSignKind::FINAL_SIG)
+                throw dbwrapper_error("invalid finality journal");
+            auto f = PosDecode<PosFinalSig>(entry.bytes);
+            if (!engine.CheckFinal(f,&entry.staker) || f.block != entry.block || f.parent != entry.parent ||
+                entry.scope != PosScopeParent(Block(f.parent))->GetBlockHash())
+                throw dbwrapper_error("invalid local finality signature");
+            auto index = Key('S',std::make_pair(PosCompetition{f.height,entry.scope},std::make_pair(f.block,entry.staker)));
+            PosBytes saved;
+            if (stores.db.Exists(index)) {
+                if (!stores.db.Read(index,saved) || saved != entry.bytes) throw dbwrapper_error("inconsistent signature index");
+            } else if (!stores.evidence.AddSignature(entry.scope,entry.staker,f)) {
+                throw dbwrapper_error("cannot restore signature");
+            }
+        }
+    }
+
+    void Start(Walk& w,int64_t now)
+    {
+        w = Walk{};
+        w.started = now;
+        w.tip = chain.Tip()->GetBlockHash();
+        const int end = chain.Height()+1;
+        for (int h = std::max(g_pos_finality_height,chain.Height()-g_pos_exclusion_heights); h <= end;) {
+            GetPosEvMsg request;
+            request.from = h;
+            request.to = std::min(h+99,end);
+            w.tasks.emplace_back(request);
+            h = request.to+1;
+        }
+        auto& view = PosCurrentFork(manager);
+        std::set<PosCompetition> scopes;
+        for (int h = end; h >= g_pos_finality_height; --h) {
+            auto* p = chain[h-1];
+            if (h < end && view.IsBlockPosFinal(*chain[h],chain)) break;
+            scopes.emplace(h,PosScopeParent(p)->GetBlockHash());
+        }
+        std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
+        for (it->Seek(uint8_t{'G'});it->Valid();it->Next()) {
+            std::pair<uint8_t,PosCompetition> k;
+            if (!it->GetKey(k) || k.first != 'G') break;
+            auto [h,scope] = k.second;
+            if (h <= uint32_t(end) && PosFinalityActiveAt(h) &&
+                PosScopeParent(chain[h-1])->GetBlockHash() == scope && engine.Decision(Scope(h)).Unresolved())
+                scopes.insert(k.second);
+        }
+        for (const auto& k : scopes) {
+            GetPosConfMsg request;
+            request.height = k.first;
+            request.scope = k.second;
+            w.tasks.emplace_back(request);
+        }
+        for (const auto& k : scopes) {
+            GetPosFSigsMsg request;
+            request.height = k.first;
+            request.scope = k.second;
+            w.tasks.emplace_back(request);
+        }
+    }
+
+    void Resolve(Connection& peer, const PosCompetition& key, const std::string& ip,int64_t now,Output& out)
+    {
+        auto& w = peer.walk;
+        auto& pending = w.pending[key];
+        while (!pending.empty()) {
+            auto& proof = pending.begin()->second;
+            for (const auto& x : proof.citations) {
+                if (!x.cert.gen || stores.db.Exists(Key('D',x.cert.root))) continue;
+                if (w.fetching.size() >= 256 || !w.fetching.insert(x.cert.root).second)
+                    throw std::runtime_error("unresolved conflict dependency");
+                GetPosConfMsg dep;
+                dep.height = key.first;
+                dep.scope = key.second;
+                dep.target = x.cert.root;
+                w.tasks.emplace_front(dep);
+                return;
+            }
+            if (!Conflict(peer,proof,ip,now,out)) throw std::runtime_error("invalid conflict proof");
+            pending.erase(pending.begin());
+        }
+        w.pending.erase(key);
+    }
+
+    Result Page(Connection& peer,const std::string& cmd,Span<const unsigned char> data,
+                const std::string& ip,int64_t now,Output& out)
+    {
+        auto& w = peer.walk;
+        if (w.done || !w.deadline || w.tasks.empty()) return Result::DROP;
+        if (now >= w.deadline || chain.Tip()->GetBlockHash() != w.tip)
+            throw std::runtime_error("stale startup page");
+        w.deadline = 0;
+        auto& task = w.tasks.front();
+        if (auto r = std::get_if<GetPosEvMsg>(&task); r && cmd == POSEVSYNC) {
+            auto page = PosDecode<PosEvSync>(data);
+            Continuity(page,std::make_pair(r->cursor_height,r->cursor_id),[](const auto& e){return e.Key();});
+            for (const auto& e : page.rows) {
+                if (e.height < r->from || e.height > r->to || !w.seen.insert(e.Identity()).second)
+                    throw std::runtime_error("invalid evidence projection");
+                auto s = Scope(e.height);
+                const auto& ids = s.committee.identities;
+                if (++w.counts[e.height] > ids.size() || std::find(ids.begin(),ids.end(),e.staker) == ids.end() ||
+                    !Evidence(peer,e,ip,now,out,true)) throw std::runtime_error("invalid evidence");
+            }
+            if (page.more_available) {
+                if (page.next.first > r->to) throw std::runtime_error("invalid evidence cursor");
+                std::tie(r->cursor_height,r->cursor_id) = page.next;
+            } else {
+                w.tasks.pop_front();
+                w.seen.clear();
+                w.counts.clear();
+            }
+        } else if (auto r = std::get_if<GetPosConfMsg>(&task); r && cmd == POSCONFSYNC) {
+            auto page = PosDecode<PosConfSync>(data,genesis);
+            Continuity(page,std::make_pair(r->cursor_gen,r->cursor_root),[&](const auto& p){return p.Key(genesis);});
+            PosCompetition key{r->height,r->scope};
+            if (!r->target.IsNull() && (page.rows.size() != 1 || page.more_available))
+                throw std::runtime_error("missing requested conflict");
+            for (const auto& p : page.rows) {
+                auto id = p.Key(genesis);
+                if (key != PosCompetition{p.height,p.scope} || p.gen < r->min_gen ||
+                    (!r->target.IsNull() && r->target != id.second) || !w.pending[key].emplace(id,p).second)
+                    throw std::runtime_error("invalid conflict projection");
+            }
+            if (page.more_available) std::tie(r->cursor_gen,r->cursor_root) = page.next;
+            else w.tasks.pop_front();
+            Resolve(peer,key,ip,now,out);
+        } else if (auto r = std::get_if<GetPosFSigsMsg>(&task); r && cmd == POSFSIGSYNC) {
+            auto page = PosDecode<PosFSigSync>(data);
+            Continuity(page,std::make_pair(r->cursor_block,r->start_member),[](const auto& f){return std::make_pair(f.block,f.member);});
+            for (const auto& f : page.rows) {
+                if (f.height != r->height || Scope(f.height,f.parent).key.second != r->scope ||
+                    Signature(f,out) != Result::VERIFIED) throw std::runtime_error("invalid signature projection");
+            }
+            if (page.more_available) std::tie(r->cursor_block,r->start_member) = page.next;
+            else w.tasks.pop_front();
+        } else throw std::runtime_error("unexpected finality page");
+        if (w.tasks.empty() && w.pending.empty()) w.done = true;
+        return Result::VERIFIED;
+    }
+
+    void Tick(CNode& node, int64_t now, Output& out)
+    {
+        if (!healthy || manager.ActiveChainstate().IsInitialBlockDownload() || !PosFinalityActiveAt(chain.Height()+1)) {
+            stores.startup_synced = false;
+            peers.clear();
+            return;
+        }
+        auto& peer = peers[node.GetId()];
+        if (!deferred.empty() && now-last_retry >= 1000) {
+            last_retry = now;
+            auto item = deferred.extract(deferred.begin());
+            Evidence(peer,item.mapped().first,item.mapped().second,now,out,false);
+        }
+        if (node.IsInboundConn() || node.IsFeelerConn() || node.IsAddrFetchConn()) return;
+        auto& w = peer.walk;
+        if (w.done) {
+            if (!stores.startup_synced && w.tip != chain.Tip()->GetBlockHash()) w = Walk{};
+            else {
+                if (!stores.startup_synced && Enough()) {
+                    for (auto& [id,p] : peers) if (p.walk.done && p.walk.tip != w.tip) p.walk = Walk{};
+                    if (Enough()) engine.Resynced(now);
+                }
+                return;
+            }
+        }
+        if (w.deadline && now >= w.deadline) w.Fail(now);
+        if (w.deadline || now < w.retry) return;
+        if (w.tasks.empty() || w.tip != chain.Tip()->GetBlockHash() || now-w.started >= 300000) Start(w,now);
+        if (now-w.batch >= 10000) { w.batch = now; w.pages = 0; }
+        if (w.pages >= 256) return;
+        auto& task = w.tasks.front();
+        std::visit([&](auto& request) {
+            using T = std::decay_t<decltype(request)>;
+            const auto* command = std::is_same_v<T,GetPosEvMsg> ? GETPOSEV :
+                std::is_same_v<T,GetPosConfMsg> ? GETPOSCONF : GETPOSFSIGS;
+            out.direct.emplace_back(command,PosEncode(request));
+        },task);
+        ++w.pages;
+        w.deadline = now+5000;
+    }
+
     Result Receive(CNode& node, const std::string& cmd, Span<const unsigned char> data, bool known, Output& out)
     {
         auto& peer = peers[node.GetId()];
@@ -366,7 +596,14 @@ struct PosFinalityNetwork {
             Serve(peer,cmd,data,now,out);
             return Result::DROP;
         }
-        if (cmd == POSCONFSYNC || cmd == POSEVSYNC || cmd == POSFSIGSYNC) return Result::DROP;
+        if (cmd == POSCONFSYNC || cmd == POSEVSYNC || cmd == POSFSIGSYNC) {
+            try {
+                return Page(peer,cmd,data,ip,now,out);
+            } catch (const std::exception&) {
+                peer.walk.Fail(now);
+                throw;
+            }
+        }
         if (cmd == POSHDRPAIR) {
             auto p = PosDecode<PosHeaderPair>(data);
             if (peer.pairs.size() >= 64) peer.pairs.erase(peer.pairs.begin());
@@ -406,8 +643,11 @@ static PosFinalityNetwork& Network(ChainstateManager& manager) EXCLUSIVE_LOCKS_R
 void PosForgetFinality(ChainstateManager& manager,NodeId id)
 {
     LOCK(cs_main);
-    if (manager.m_pos_stores && manager.m_pos_stores->network)
-        manager.m_pos_stores->network->peers.erase(id);
+    if (manager.m_pos_stores && manager.m_pos_stores->network) {
+        auto& net = *manager.m_pos_stores->network;
+        net.peers.erase(id);
+        if (!net.Enough()) net.stores.startup_synced = false;
+    }
 }
 
 PosNetworkResult PosReceiveFinality(ChainstateManager& manager,CConnman& conn,CNode& node,
@@ -424,7 +664,10 @@ PosNetworkResult PosReceiveFinality(ChainstateManager& manager,CConnman& conn,CN
             if (result == Result::BAD_SIGNATURE)
                 net.failures.Failed(node.addr.ToStringIP(),HexStr(node.addr.GetGroup({})),PosSigningSteadyMs());
         } catch (const dbwrapper_error& e) {
-            if (manager.m_pos_stores) manager.m_pos_stores->startup_synced = false;
+            if (manager.m_pos_stores) {
+                manager.m_pos_stores->startup_synced = false;
+                if (manager.m_pos_stores->network) manager.m_pos_stores->network->healthy = false;
+            }
             LogPrintf("PoS: finality storage failure: %s\n",e.what());
         } catch (const std::runtime_error& e) {
             LogPrint(BCLog::NET,"PoS: dropped %s: %s\n",cmd,e.what());
@@ -438,4 +681,42 @@ PosNetworkResult PosReceiveFinality(ChainstateManager& manager,CConnman& conn,CN
             LogPrintf("PoS: cannot reconcile proof state: %s\n",state.ToString());
     }
     return result;
+}
+
+bool PosRestoreFinality(ChainstateManager& manager)
+{
+    AssertLockHeld(cs_main);
+    try {
+        Network(manager).Restore();
+        return true;
+    } catch (const std::exception& e) {
+        LogPrintf("PoS: cannot restore finality records: %s\n",e.what());
+        return false;
+    }
+}
+
+void PosSyncFinality(ChainstateManager& manager,CConnman& conn,CNode& node)
+{
+    Output out;
+    {
+        LOCK(cs_main);
+        if (!manager.m_pos_stores || !manager.m_pos_stores->network) return;
+        auto& net = *manager.m_pos_stores->network;
+        try {
+            net.Tick(node,PosSigningSteadyMs(),out);
+        } catch (const dbwrapper_error& e) {
+            net.healthy = net.stores.startup_synced = false;
+            LogPrintf("PoS: finality state unavailable: %s\n",e.what());
+        } catch (const std::runtime_error& e) {
+            net.peers[node.GetId()].walk.Fail(PosSigningSteadyMs());
+            LogPrint(BCLog::NET,"PoS: sync interrupted: %s\n",e.what());
+        }
+        if (out.reconcile) PosInvalidateFork(net.stores);
+    }
+    out.Send(conn,&node);
+    if (out.reconcile) {
+        BlockValidationState state;
+        if (!manager.ActiveChainstate().ActivateBestChain(state))
+            LogPrintf("PoS: cannot reconcile evidence: %s\n",state.ToString());
+    }
 }

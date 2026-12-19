@@ -5670,6 +5670,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     if (!pto->fSuccessfullyConnected || pto->fDisconnect)
         return true;
 
+    if (g_con_pos && g_pos_finality_height) PosSyncFinality(m_chainman, m_connman, *pto);
+
     // SEQUENTIA: the round engine's periodic work (at most once per its tick),
     // and the verdicts of this peer's votes that waited for verification.
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) {

@@ -965,7 +965,13 @@ A generation-zero nomination uses the actual parent. Votes share the scope
 across escape parents. An anchor releases a finality obligation for a rival
 only when Bitcoin has replaced the held anchor and neither anchor equals or
 descends from the other. An undecided verdict leaves the obligation in force.
-The legacy signing path stops at activation.
+The legacy signing path stops at activation. At startup the node verifies
+its own journal against committee history and restores missing local shares.
+After initial download, outbound connections walk evidence, conflict proofs
+and signatures in order. A page must answer the outstanding request on the
+same connection within five seconds. Public networks require two completed
+outbound peers. A private network with one configured peer requires one.
+Losing the required peers suspends signing.
 
 ## 4b. Minimum block spacing
 
