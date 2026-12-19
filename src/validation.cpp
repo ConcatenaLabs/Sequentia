@@ -8251,6 +8251,7 @@ class PosRivalVerifier
 {
     static constexpr int64_t RESCAN_SECONDS{5};
     static constexpr int64_t OVER_MEMORY_BACKOFF_SECONDS{300};
+    static constexpr size_t MAX_OVER_MEMORY_BACKOFFS{256};
 
     struct ScratchScope {
         ScratchScope(StakeRegistry& stake, SupervisionRegistry& supervision)
@@ -8290,6 +8291,10 @@ class PosRivalVerifier
     const CBlockIndex* m_verified{nullptr};
     std::vector<std::pair<const CBlockIndex*, FlatFilePos>> m_verified_path;
     int64_t m_next_scan{0};
+    int m_unreadable_active_height{-1};
+    int64_t m_unreadable_backoff_until{0};
+    std::string m_unreadable_why;
+    std::map<uint256, int64_t> m_over_memory_backoff_until;
     bool m_rival_seen{false};
     std::string m_why;
     uint64_t m_unload_gen{0};
@@ -8297,6 +8302,62 @@ class PosRivalVerifier
     static int64_t SteadySeconds()
     {
         return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    static uint256 BranchRootHash(const CBlockIndex* walk_tip, const CBlockIndex* fork)
+    {
+        if (!walk_tip || !fork || walk_tip->nHeight <= fork->nHeight) return uint256();
+        const CBlockIndex* const root = walk_tip->GetAncestor(fork->nHeight + 1);
+        return root ? root->GetBlockHash() : uint256();
+    }
+    void RecordBranchOverMemoryBackoff(const CBlockIndex* walk_tip, const CBlockIndex* fork, int64_t until_s)
+    {
+        const uint256 root_hash = BranchRootHash(walk_tip, fork);
+        if (root_hash.IsNull()) return;
+        if (m_over_memory_backoff_until.size() >= MAX_OVER_MEMORY_BACKOFFS &&
+            !m_over_memory_backoff_until.count(root_hash)) {
+            auto oldest = std::min_element(
+                m_over_memory_backoff_until.begin(), m_over_memory_backoff_until.end(),
+                [](const auto& a, const auto& b) { return a.second < b.second; });
+            m_over_memory_backoff_until.erase(oldest);
+        }
+        m_over_memory_backoff_until[root_hash] = until_s;
+    }
+    bool IsOverScratchMemoryCap(const CChainState& chainstate) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        const size_t base_mem = m_base ? m_base->DynamicMemoryUsage() : 0;
+        const size_t view_mem = m_view ? m_view->DynamicMemoryUsage() : 0;
+        return base_mem + view_mem > chainstate.m_coinstip_cache_size_bytes;
+    }
+    bool IsolateOverMemoryBranch(const CChainState& chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        m_why = "the walk needs more memory than the coins cache (-dbcache) allows";
+        const int64_t backoff_until = SteadySeconds() + OVER_MEMORY_BACKOFF_SECONDS;
+        if (!m_queue.empty()) {
+            RecordBranchOverMemoryBackoff(m_queue.front().tip, m_queue.front().fork, backoff_until);
+        }
+        const size_t base_mem = m_base ? m_base->DynamicMemoryUsage() : 0;
+        if (!m_view && m_base_at) {
+            const int over_h = m_base_at->nHeight;
+            DropWalk();
+            m_base.reset();
+            m_base_at = nullptr;
+            m_queue.erase(
+                std::remove_if(m_queue.begin(), m_queue.end(), [&](const Branch& br) {
+                    if (!br.fork || br.fork->nHeight <= over_h) {
+                        RecordBranchOverMemoryBackoff(br.tip, br.fork, backoff_until);
+                        return true;
+                    }
+                    return false;
+                }),
+                m_queue.end());
+            return !m_queue.empty();
+        }
+        NextBranch();
+        if (base_mem > chainstate.m_coinstip_cache_size_bytes) {
+            m_base.reset();
+            m_base_at = nullptr;
+        }
+        return !m_queue.empty();
     }
     void DropWalk()
     {
@@ -8352,6 +8413,12 @@ class PosRivalVerifier
             announced.emplace_back(ChainstateManager::PosRivalPeerTracker::LOCAL_SOURCE, local_tip);
         }
 
+        const int64_t now_s = SteadySeconds();
+        for (auto bit = m_over_memory_backoff_until.begin(); bit != m_over_memory_backoff_until.end();) {
+            if (now_s >= bit->second) bit = m_over_memory_backoff_until.erase(bit);
+            else ++bit;
+        }
+
         std::map<CBlockIndex*, size_t> by_tip;
         for (const auto& [source_id, raw_tip] : announced) {
             if (!raw_tip || raw_tip->nHeight < required_height) continue;
@@ -8380,10 +8447,25 @@ class PosRivalVerifier
                 walk_tip = raw_tip->GetAncestor(lo);
             }
             if (!walk_tip) continue;
+            const CBlockIndex* const fork = chainstate.m_chain.FindFork(walk_tip);
+            if (!fork) continue;
+            if (m_unreadable_active_height >= 0 && now_s < m_unreadable_backoff_until &&
+                fork->nHeight < m_unreadable_active_height) {
+                if (m_why.empty()) m_why = m_unreadable_why;
+                continue;
+            }
+            const uint256 root_hash = BranchRootHash(walk_tip, fork);
+            if (!root_hash.IsNull()) {
+                const auto bit = m_over_memory_backoff_until.find(root_hash);
+                if (bit != m_over_memory_backoff_until.end() && now_s < bit->second) {
+                    if (m_why.empty()) m_why = "the walk needs more memory than the coins cache (-dbcache) allows";
+                    continue;
+                }
+            }
 
             auto [it, inserted] = by_tip.emplace(walk_tip, m_queue.size());
             if (inserted) {
-                m_queue.push_back({walk_tip, chainstate.m_chain.FindFork(walk_tip), {source_id}});
+                m_queue.push_back({walk_tip, fork, {source_id}});
             } else {
                 auto& anns = m_queue[it->second].announcers;
                 if (std::find(anns.begin(), anns.end(), source_id) == anns.end()) {
@@ -8545,6 +8627,10 @@ class PosRivalVerifier
             return nullptr;
         }
         m_validated_in_pass.insert(p);
+        if (IsOverScratchMemoryCap(chainstate)) {
+            (void)IsolateOverMemoryBranch(chainstate);
+            return nullptr;
+        }
         // Out-ranking the tip as well, by fork choice's own comparator: the
         // release then moves the node at once.
         const int signers = PosCertificateMembers(block, p->nHeight);
@@ -8586,6 +8672,10 @@ class PosRivalVerifier
             m_verified = nullptr;
             m_verified_path.clear();
             m_next_scan = 0;
+            m_unreadable_active_height = -1;
+            m_unreadable_backoff_until = 0;
+            m_unreadable_why.clear();
+            m_over_memory_backoff_until.clear();
         }
         if (m_verified) {
             // Still the evidence only while every block under it still stands.
@@ -8604,6 +8694,9 @@ class PosRivalVerifier
         if (m_active_tip != chainstate.m_chain.Tip()) {
             DropPass();
             m_active_tip = chainstate.m_chain.Tip();
+            m_unreadable_active_height = -1;
+            m_unreadable_backoff_until = 0;
+            m_unreadable_why.clear();
         }
         while (!m_queue.empty()) {
             auto& anns = m_queue.front().announcers;
@@ -8626,26 +8719,43 @@ class PosRivalVerifier
             Scan(chainman, chainstate, final_height, final_hash, required_height);
             return !m_queue.empty();
         }
-        if ((m_base ? m_base->DynamicMemoryUsage() : 0) + (m_view ? m_view->DynamicMemoryUsage() : 0) > chainstate.m_coinstip_cache_size_bytes) {
-            m_why = "the walk needs more memory than the coins cache (-dbcache) allows";
-            m_next_scan = SteadySeconds() + OVER_MEMORY_BACKOFF_SECONDS;
-            DropPass();
-            return false;
+        if (IsOverScratchMemoryCap(chainstate)) {
+            return IsolateOverMemoryBranch(chainstate);
         }
         if (!m_view) {
             const CBlockIndex* const target_fork = m_queue.front().fork;
             if (!target_fork || !chainstate.m_chain.Contains(target_fork)) {
-                DropPass();
-                return false;
+                if (m_active_tip != chainstate.m_chain.Tip()) {
+                    DropPass();
+                    return false;
+                }
+                NextBranch();
+                return !m_queue.empty();
             }
             if (!m_base || !m_base_at || m_base_at->nHeight < target_fork->nHeight ||
                 m_base_at->GetAncestor(target_fork->nHeight) != target_fork) {
                 InitBaseFromTip(chainstate);
+                if (IsOverScratchMemoryCap(chainstate)) {
+                    return IsolateOverMemoryBranch(chainstate);
+                }
             }
             if (m_base_at != target_fork) {
                 if (LowerBase(chainstate, consensus)) return true;
-                DropPass();
-                return false;
+                const int failed_active_h = m_base_at ? m_base_at->nHeight : 0;
+                if (failed_active_h > 0) {
+                    m_unreadable_active_height = std::max(m_unreadable_active_height, failed_active_h);
+                    m_unreadable_backoff_until = SteadySeconds() + RESCAN_SECONDS;
+                    m_unreadable_why = m_why;
+                }
+                DropWalk();
+                m_base.reset();
+                m_base_at = nullptr;
+                m_queue.erase(
+                    std::remove_if(m_queue.begin(), m_queue.end(), [&](const Branch& br) {
+                        return !br.fork || br.fork->nHeight < failed_active_h;
+                    }),
+                    m_queue.end());
+                return !m_queue.empty();
             }
             m_view = std::make_unique<CCoinsViewCache>(m_base.get());
             m_stake = std::make_unique<StakeRegistry>();
@@ -8668,7 +8778,7 @@ class PosRivalVerifier
             out.path = m_verified_path;
             return false;
         }
-        return true;
+        return !m_queue.empty();
     }
 
 public:
@@ -8681,6 +8791,10 @@ public:
         m_verified = nullptr;
         m_verified_path.clear();
         m_next_scan = 0;
+        m_unreadable_active_height = -1;
+        m_unreadable_backoff_until = 0;
+        m_unreadable_why.clear();
+        m_over_memory_backoff_until.clear();
         m_rival_seen = false;
         m_why.clear();
         m_unload_gen = g_pos_rival_unload_gen.load(std::memory_order_acquire);

@@ -1509,4 +1509,116 @@ BOOST_AUTO_TEST_CASE(failed_inbound_admission_under_occupied_reserve_rolls_back_
     }
 }
 
+BOOST_AUTO_TEST_CASE(deep_branch_undo_or_memory_failure_does_not_starve_shallower_rival)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    CChainState& chainstate = chainman.ActiveChainstate();
+
+    const uint256 deep_fork = ConnectActiveChain(1);    // height 1
+    const uint256 mid_hash = ConnectActiveChain(1);     // height 2
+    const uint256 shallow_fork = ConnectActiveChain(1); // height 3
+    const uint256 final_hash = ConnectActiveChain(1);   // height 4 (finalized point)
+
+    // Priority outbound peer 10 announces a deep branch (fork height 1 -> height 5) with 80 outputs in its last block
+    // so connecting that deep branch consumes substantially more scratch coins-cache memory than a 2-block branch.
+    WITH_LOCK(::cs_main, chainman.PosNotePeerOutbound(/*peer_id=*/10, /*is_outbound=*/true));
+    std::vector<CBlockIndex*> deep_branch =
+        BuildAndStoreBranch(/*peer_id=*/10, deep_fork, /*len=*/3, /*valid_blocks=*/true);
+    {
+        auto heavy_tmpl = BlockAssembler(chainstate, *m_node.mempool, Params())
+                              .CreateNewBlock(CScript{} << (++m_nonce_tag) << OP_TRUE);
+        auto heavy_blk = std::make_shared<CBlock>(heavy_tmpl->block);
+        heavy_blk->hashPrevBlock = deep_branch.back()->GetBlockHash();
+        heavy_blk->nTime = ++m_time_cursor;
+        const CBlockIndex* prev_idx = deep_branch.back();
+        CMutableTransaction cb(*heavy_blk->vtx[0]);
+        cb.vout.resize(82);
+        cb.witness.vtxoutwit.resize(82);
+        const CAmount each = cb.vout[0].nValue.GetAmount() / 81;
+        cb.vout[0].nValue = 0;
+        for (size_t k = 1; k < 82; ++k) {
+            cb.vout[k].scriptPubKey = P2WSH_OP_TRUE;
+            cb.vout[k].nValue = each;
+        }
+        cb.witness.vtxinwit.resize(1);
+        cb.witness.vtxinwit[0].scriptWitness.SetNull();
+        cb.vin[0].scriptSig = CScript{} << (prev_idx->nHeight + 1) << (++m_nonce_tag) << OP_0;
+        heavy_blk->vtx[0] = MakeTransactionRef(std::move(cb));
+        GenerateCoinbaseCommitment(*heavy_blk, prev_idx, Params().GetConsensus());
+        heavy_blk->hashMerkleRoot = BlockMerkleRoot(*heavy_blk);
+        while (!CheckProofOfWork(heavy_blk->GetHash(), heavy_blk->nBits, Params().GetConsensus())) {
+            ++heavy_blk->nNonce;
+        }
+        BlockValidationState hs;
+        BOOST_REQUIRE(chainman.ProcessNewBlockHeaders({heavy_blk->GetBlockHeader()}, hs, Params()));
+        deep_branch.push_back(StoreFromPeer(/*peer_id=*/10, heavy_blk, /*expect_stored=*/true));
+    }
+
+    // Inbound peer 1 announces an independently reachable shallower branch (fork height 3 -> height 5).
+    const std::vector<CBlockIndex*> shallow_branch =
+        BuildAndStoreBranch(/*peer_id=*/1, shallow_fork, /*len=*/2, /*valid_blocks=*/true);
+
+    // 1. Missing historical undo data on active block at height 2 (needed ONLY for deep_fork at height 1,
+    // NOT for shallow_fork at height 3!): LowerBase failure on height 2 MUST NOT drop shallow_branch!
+    {
+        CBlockIndex* mid_idx = WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(mid_hash));
+        BOOST_REQUIRE(mid_idx != nullptr);
+        uint32_t saved_status = 0;
+        unsigned int saved_undo_pos = 0;
+        {
+            LOCK(::cs_main);
+            saved_status = mid_idx->nStatus;
+            saved_undo_pos = mid_idx->nUndoPos;
+            mid_idx->nStatus &= ~BLOCK_HAVE_UNDO;
+            mid_idx->nUndoPos = 0;
+        }
+        struct RestoreUndo {
+            CBlockIndex* idx;
+            uint32_t st;
+            unsigned int upos;
+            ~RestoreUndo()
+            {
+                LOCK(::cs_main);
+                idx->nStatus = st;
+                idx->nUndoPos = upos;
+            }
+        } restore_undo{mid_idx, saved_status, saved_undo_pos};
+
+        PosResetRivalVerifierForTesting();
+        const PosRivalVerdict v_undo =
+            PosVerifyRivalBranches(chainman, /*final_height=*/4, final_hash, /*required_height=*/5, /*budget_ms=*/1000);
+        BOOST_REQUIRE(v_undo.certified != nullptr);
+        BOOST_CHECK_EQUAL(v_undo.certified->GetBlockHash(), shallow_branch.back()->GetBlockHash());
+    }
+
+    // 2. Scratch-memory cap exceeded on deep priority branch (m_coinstip_cache_size_bytes sized so unwinding 1 block +
+    // connecting 2 light blocks fits easily, while unwinding 3 blocks + connecting the 82-output deep block exceeds cap):
+    // deep_branch over-memory failure MUST NOT impose a global DropPass/backoff that starves shallow_branch!
+    {
+        const size_t saved_cache_cap = WITH_LOCK(::cs_main, return chainstate.m_coinstip_cache_size_bytes);
+        struct RestoreCap {
+            CChainState* cs;
+            size_t cap;
+            ~RestoreCap()
+            {
+                LOCK(::cs_main);
+                cs->m_coinstip_cache_size_bytes = cap;
+            }
+        } restore_cap{&chainstate, saved_cache_cap};
+
+        {
+            LOCK(::cs_main);
+            chainstate.m_coinstip_cache_size_bytes = 3000;
+        }
+        PosResetRivalVerifierForTesting();
+        PosRivalVerdict v_mem =
+            PosVerifyRivalBranches(chainman, /*final_height=*/4, final_hash, /*required_height=*/5, /*budget_ms=*/1000);
+        if (!v_mem.certified) {
+            v_mem = PosVerifyRivalBranches(chainman, /*final_height=*/4, final_hash, /*required_height=*/5, /*budget_ms=*/1000);
+        }
+        BOOST_REQUIRE(v_mem.certified != nullptr);
+        BOOST_CHECK_EQUAL(v_mem.certified->GetBlockHash(), shallow_branch.back()->GetBlockHash());
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
