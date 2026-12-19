@@ -97,11 +97,15 @@ public:
 
 struct PosFinalityStores {
     CDBWrapper db;
+    bool PutCommittee(const PosRoundCommitteeRecord& record);
+    std::optional<PosRoundCommitteeRecord> Committee(const uint256& parent) const;
     PosFinalProofStore final;
     PosRevoteCertSideIndex certs;
     PosEvidenceAndConflictStore evidence;
     PosFinalityStores(const fs::path& dir, const uint256& genesis)
         : db(dir, 4 << 20), final(db), certs(db, genesis), evidence(db, genesis) {}
 };
+
+void PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores);
 
 #endif

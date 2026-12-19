@@ -247,12 +247,22 @@ BOOST_AUTO_TEST_CASE(escape_bijection_and_archives)
     PosRoundCommitteeRecord c;
     block.proof.solution = EncodePosRoundCertSolution(Ordinary(hashes[0],block.GetHash()));
     BOOST_REQUIRE_EQUAL(Verify(&c),1);
+    const auto path = gArgs.GetDataDirNet() / "history";
+    {
+        PosFinalityStores initial(path,genesis);
+        BOOST_REQUIRE(initial.PutCommittee(c));
+    }
+    auto stores = std::make_shared<PosFinalityStores>(path,genesis);
+    PosUseCommitteeHistory(stores);
     PosRecordRoundCommittee(c);
     BOOST_REQUIRE(PosRoundCommitteesFlush(2000, nullptr));
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(),0U);
     PosRoundCommitteesResetForTesting();
     auto restored = PosRoundCommitteeOf(hashes[0]);
     BOOST_REQUIRE(restored);
     BOOST_CHECK(restored->identities == c.identities);
+    BOOST_CHECK(restored->leader_weights == c.leader_weights);
+    BOOST_CHECK(restored->bls == c.bls);
     auto e = Evidence(1);
     BOOST_CHECK(ValidateSeqEvRecord(e,1,&index[0],c,genesis));
     BOOST_CHECK(!ValidateSeqEvRecord(e,102,&index[0],c,genesis));
@@ -563,6 +573,16 @@ BOOST_AUTO_TEST_CASE(activated_committee_cache_bound)
     PosRecordRoundCommittee(c);
     BOOST_REQUIRE(PosRoundCommitteesFlush(-1,nullptr));
     BOOST_CHECK_EQUAL(PosRoundCommitteesCount(),1U);
+    for (int i = 0; i < 1450; ++i) {
+        CHashWriter hash(SER_GETHASH,0);
+        hash << i;
+        c.parent = hash.GetHash();
+        PosRecordRoundCommittee(c);
+    }
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(),1440U);
+    BOOST_REQUIRE(PosRoundCommitteesFlush(-1,nullptr));
+    PosRoundCommitteesResetForTesting();
+    BOOST_CHECK_EQUAL(PosRoundCommitteesCount(),1440U);
 }
 
 BOOST_AUTO_TEST_CASE(journal_parent_slots_and_anchor_release)

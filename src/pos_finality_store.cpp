@@ -44,6 +44,39 @@ bool Known(const std::vector<uint256>& known, const uint256& hash)
 }
 } // namespace
 
+namespace {
+// The flat file carries these fields in separate extensions. A history
+// record must be self-contained, including the election parameters.
+struct CommitteeRow {
+    PosRoundCommitteeRecord record;
+    SERIALIZE_METHODS(CommitteeRow, obj) {
+        READWRITE(obj.record, obj.record.identities, obj.record.leader_weights, obj.record.has_leader_weights,
+                  obj.record.election_config_fingerprint, obj.record.has_election_config_fingerprint);
+    }
+};
+} // namespace
+
+bool PosFinalityStores::PutCommittee(const PosRoundCommitteeRecord& record)
+{
+    const auto key = Key('K', record.parent);
+    if (const auto existing = Committee(record.parent)) {
+        if (existing->election_config_fingerprint == record.election_config_fingerprint) return true;
+    }
+    return db.Write(key, CommitteeRow{record}, true);
+}
+
+std::optional<PosRoundCommitteeRecord> PosFinalityStores::Committee(const uint256& parent) const
+{
+    CommitteeRow row;
+    const auto key = Key('K', parent);
+    if (!db.Read(key, row)) {
+        if (db.Exists(key)) throw dbwrapper_error("corrupt historical committee");
+        return {};
+    }
+    if (row.record.parent != parent) throw dbwrapper_error("incorrect historical committee parent");
+    return std::move(row.record);
+}
+
 bool PosFinalProofStore::Put(const PosFinalProof& proof)
 {
     return db.Write(Key('F', proof.block), PosEncode(proof), true);

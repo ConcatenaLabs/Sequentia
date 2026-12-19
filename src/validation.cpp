@@ -5302,6 +5302,7 @@ PosFinalityStores& ChainstateManager::FinalityStores()
         auto genesis = Params().GetConsensus().hashGenesisBlock;
         m_pos_stores = std::make_shared<PosFinalityStores>(
             gArgs.GetDataDirNet() / fs::PathFromString("posfinality-" + genesis.GetHex()), genesis);
+        PosUseCommitteeHistory(m_pos_stores);
     }
     return *m_pos_stores;
 }
@@ -5403,6 +5404,17 @@ constexpr uint8_t POS_ROUND_COMMITTEES_EXT_VERSION = 3;
 Mutex g_round_committees_mutex;
 std::optional<std::map<uint256, PosRoundCommitteeRecord>> g_round_committees GUARDED_BY(g_round_committees_mutex); //!< by parent hash
 bool g_round_committees_dirty GUARDED_BY(g_round_committees_mutex){false};
+std::weak_ptr<PosFinalityStores> g_committee_history GUARDED_BY(g_round_committees_mutex);
+std::set<std::pair<int, uint256>> g_committees_by_height GUARDED_BY(g_round_committees_mutex);
+
+void BoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
+{
+    while (g_committees_by_height.size() > POS_ROUND_COMMITTEE_KEEP) {
+        g_round_committees->erase(g_committees_by_height.begin()->second);
+        g_committees_by_height.erase(g_committees_by_height.begin());
+        g_round_committees_dirty = true;
+    }
+}
 
 fs::path RoundCommitteesPath() { return gArgs.GetDataDirNet() / "posroundcommittees.dat"; }
 
@@ -5457,6 +5469,8 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
                   fs::PathToString(RoundCommitteesPath()), e.what());
         g_round_committees->clear();
     }
+    for (const auto& [parent, c] : *g_round_committees) g_committees_by_height.emplace(c.height, parent);
+    BoundCommittees();
 }
 
 //! Written whole under a temporary name, synced, renamed into place and the
@@ -5527,6 +5541,12 @@ bool PosEscapeDeferredMatured(int64_t now)
     return g_pos_escape_deferred.compare_exchange_strong(expected, 0);
 }
 
+void PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores)
+{
+    LOCK(g_round_committees_mutex);
+    g_committee_history = stores;
+}
+
 void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
 {
     LOCK(g_round_committees_mutex);
@@ -5552,7 +5572,9 @@ void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
         }
         return;
     }
+    g_committees_by_height.emplace(stamped.height, stamped.parent);
     m.emplace(stamped.parent, std::move(stamped));
+    BoundCommittees();
     g_round_committees_dirty = true;
 }
 
@@ -5561,7 +5583,13 @@ std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent
     LOCK(g_round_committees_mutex);
     LoadRoundCommittees();
     const auto it = g_round_committees->find(parent);
-    if (it == g_round_committees->end()) return std::nullopt;
+    if (it == g_round_committees->end()) {
+        if (auto stores = g_committee_history.lock()) {
+            auto c = stores->Committee(parent);
+            if (c && c->has_election_config_fingerprint && c->election_config_fingerprint == PosElectionConfigFingerprint()) return c;
+        }
+        return std::nullopt;
+    }
     if (it->second.has_election_config_fingerprint &&
         it->second.election_config_fingerprint != PosElectionConfigFingerprint()) {
         return std::nullopt;
@@ -5582,8 +5610,8 @@ bool PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& e
         // block there is not held with the escape form (whose quorum form may
         // still come); always once 1,440 heights below the newest.
         const bool final_done = final_height >= 0 && h <= final_height && !(escape_held_at && escape_held_at(h));
-        // SEQFIN can target any activated ancestor, including after pruning.
-        if (!PosFinalityActiveAt(h) && (final_done || int64_t(h) + POS_ROUND_COMMITTEE_KEEP < top)) {
+        if (final_done || int64_t(h) + POS_ROUND_COMMITTEE_KEEP <= top) {
+            g_committees_by_height.erase({h, it->first});
             it = m.erase(it);
             g_round_committees_dirty = true;
         } else {
@@ -5608,6 +5636,7 @@ void PosRoundCommitteesResetForTesting()
 {
     LOCK(g_round_committees_mutex);
     g_round_committees.reset();
+    g_committees_by_height.clear();
     g_round_committees_dirty = false;
 }
 
@@ -5927,7 +5956,8 @@ static bool PosStakeRegistrationPopFailsNextBlock(const CTransaction& tx, int ne
  *  where the registry would be the wrong stake state. ConnectBlock runs
  *  exactly in chain order, with the registry equal to the block's parent
  *  state (ConnectTip/DisconnectTip update it in lockstep). */
-static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state, const CBlockIndex* pindexPrev, bool fJustCheck)
+static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state, const CBlockIndex* pindexPrev,
+                               bool fJustCheck, PosRoundCommitteeRecord* verified = nullptr)
 {
     if (!g_con_pos || pindexPrev == nullptr) return true;
     std::optional<PosChallengeParts> parts = ParsePosBlockChallenge(block.proof.challenge);
@@ -6198,6 +6228,7 @@ static bool CheckPosStakeRules(const CBlock& block, BlockValidationState& state,
             // certificate for a child of this parent, held or not, is judged by
             // it later (one entry per parent; saved with the block index).
             PosRecordRoundCommittee(committee);
+            if (verified && finality) *verified = std::move(committee);
             if (form == PosRoundCertForm::ESCAPE) {
                 switch (CheckEscapingStallMtpGap(pindexPrev->m_anchor_hash, block.m_anchor_hash, pindexPrev->nHeight + 1)) {
                 case EscapeStallTimeVerdict::ALLOWED: break;
@@ -6531,7 +6562,8 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     // stake registry, which here — and only here — matches the block's parent
     // state (see CheckPosStakeRules). Skipped by VerifyDB's reconnect pass,
     // which runs with the registry still at the tip.
-    if (check_pos_rules && !CheckPosStakeRules(block, state, pindex->pprev, fJustCheck)) {
+    PosRoundCommitteeRecord current;
+    if (check_pos_rules && !CheckPosStakeRules(block, state, pindex->pprev, fJustCheck, &current)) {
         return error("%s: CheckPosStakeRules: %s", __func__, state.ToString());
     }
 
@@ -7232,7 +7264,6 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         PosArchives archives;
         // A template can archive votes for its own height before any child
         // of the tip has supplied a certificate or populated the cache.
-        PosRoundCommitteeRecord current;
         if (fJustCheck) {
             const auto& registry = StakeRegistry::GetInstance();
             const auto seed = ComputePosSeed(PosScopeParent(pindex->pprev)->m_anchor_hash, pindex->nHeight);
@@ -7243,13 +7274,15 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             for (const auto& member : current.identities) current.bls.push_back(registry.GetBls(member));
         }
         if (!PosValidateArchives(block, blockundo, pindex->pprev, consensusParams.hashGenesisBlock,
-                                 archives, state, fJustCheck, fJustCheck ? &current : nullptr)) return false;
+                                 archives, state, fJustCheck, &current)) return false;
         if (fJustCheck) return true;
         // These fields depend only on committed data and the validated ancestry.
         // Rival descendants need them even when undo and UTXOs are temporary.
         PosSetArchiveMetadata(*pindex, archives);
         if (!scratch_undo) {
             auto& stores = m_chainman.FinalityStores();
+            if (current.parent != block.hashPrevBlock || !stores.PutCommittee(current))
+                return AbortNode(state, "Failed to store historical committee");
             if (archives.proof && !stores.final.Put(*archives.proof)) return AbortNode(state, "Failed to store final proof");
             for (const auto& e : archives.records) {
                 if (!stores.evidence.Put(e, true)) return AbortNode(state, "Failed to pin archived evidence");
@@ -11835,6 +11868,7 @@ bool CChainState::LoadChainTip()
         }
     }
     m_chain.SetTip(pindex);
+    if (g_con_pos && g_pos_finality_height > 0) m_chainman.FinalityStores();
     PruneBlockIndexCandidates();
 
     tip = m_chain.Tip();
