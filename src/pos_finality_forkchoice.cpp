@@ -63,6 +63,7 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
 {
     paths.clear();
     standing.clear();
+    rival_checks = 0;
     conflicting.clear();
     disqualified.clear();
     conflict_id.clear();
@@ -91,6 +92,7 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     for (auto q : ordered) {
         if (!PosFinalityActiveAt(q->nHeight) || !ChainAnchorsStand(*q)) continue;
         for (auto p : on_chain.count(q) ? off_chain : standing) {
+            ++rival_checks;
             if (!Rivals(p,q)) continue;
             const int div = LastCommonAncestor(p,q)->nHeight+1;
             for (auto branch : {p,q}) {
@@ -209,6 +211,12 @@ struct PosForkCache {
         return it == anchors.end() ? PosAnchorPath{} : it->second;
     }};
 };
+
+void PosInvalidateFork(PosFinalityStores& stores)
+{
+    // Local validity changes do not invalidate Bitcoin verdicts.
+    if (stores.fork_cache) stores.fork_cache->evaluated.reset();
+}
 
 PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches, const CBlockIndex* query)
 {

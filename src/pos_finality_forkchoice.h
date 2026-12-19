@@ -18,6 +18,7 @@ struct PosProofResult {
 using PosJudge = std::function<PosAnchorPath(const CBlockIndex&)>;
 using PosDecide = std::function<PosDecision(const CBlockIndex&)>;
 struct PosForkView {
+    size_t rival_checks{0};
     std::vector<const CBlockIndex*> standing;
     std::set<const CBlockIndex*> disqualified, conflicting;
     const CBlockIndex* best{nullptr};
@@ -35,6 +36,7 @@ struct PosForkView {
     bool Unresolved(const CBlockIndex&) const;
     CBlockIndex* Select(CBlockIndex* checkpoint, const std::vector<CBlockIndex*>&, const PosDecide&);
 };
+void PosInvalidateFork(PosFinalityStores&) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 // Borrowed under cs_main until the next fork evaluation.
 PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches = {}, const CBlockIndex* query = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 void PosNoteActivation(PosFinalityStores&, const CChain&, int64_t btc, std::chrono::steady_clock::time_point now);

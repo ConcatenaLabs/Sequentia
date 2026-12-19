@@ -10014,7 +10014,7 @@ void CChainState::ResetFinalityBranches()
 {
     m_finality_walk.reset();
     m_verified_branches.clear();
-    if (m_chainman.m_pos_stores) m_chainman.m_pos_stores->fork_cache.reset();
+    if (m_chainman.m_pos_stores) PosInvalidateFork(*m_chainman.m_pos_stores);
 }
 
 bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
@@ -10101,8 +10101,9 @@ CBlockIndex* CChainState::FinalityCandidate()
     auto& stores = m_chainman.FinalityStores();
     auto lookup = [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return m_blockman.LookupBlockIndex(hash); };
     PosFinalityEngine engine(stores,m_params.GetConsensus().hashGenesisBlock,lookup,m_chain);
-    auto* floor = const_cast<CBlockIndex*>(PosCurrentFork(m_chainman).best);
-    if (!floor) floor = checkpoint;
+    auto& initial = PosCurrentFork(m_chainman);
+    if (initial.Path(*tip).status == AnchorStanding::Unknown) return tip;
+    auto* floor = initial.best ? const_cast<CBlockIndex*>(initial.best) : checkpoint;
     if (floor->GetAncestor(checkpoint->nHeight) != checkpoint) return tip;
     if (m_pruned_floor && floor->GetAncestor(m_pruned_floor->nHeight) != m_pruned_floor) {
         ReaddBlockIndexCandidates();
@@ -10123,6 +10124,17 @@ CBlockIndex* CChainState::FinalityCandidate()
         else if (m_finality_walk->tip != floor) m_finality_walk.reset();
     }
     FinalityBudget budget;
+    // A proof may survive pruning. It cannot be reinserted on every
+    // FindMostWorkChain retry if any required body is missing or invalid.
+    for (auto p = floor; !m_chain.Contains(p); p = p->pprev) {
+        if (!p->HaveTxsDownloaded() || !p->IsValid(BLOCK_VALID_TRANSACTIONS) || !(p->nStatus & BLOCK_HAVE_DATA))
+            return tip;
+    }
+    if (floor != tip && floor->GetAncestor(tip->nHeight) == tip) {
+        // A restored proof can be several direct connections ahead.
+        // ConnectTip checks each intervening body against the live base.
+        return floor->GetAncestor(tip->nHeight+1);
+    }
     if (!CheckFinalityBranch(floor,budget)) return tip;
     std::vector<CBlockIndex*> candidates{floor};
     std::set<CBlockIndex*> included{floor};
@@ -10160,6 +10172,8 @@ CBlockIndex* CChainState::FinalityCandidate()
         }),candidates.end());
     }
     if (view.best) setBlockIndexCandidates.insert(floor);
+    // An unknown dependency cannot justify switching away from the tip.
+    for (auto b : candidates) if (view.Path(*b).status == AnchorStanding::Unknown) return tip;
     std::map<const CBlockIndex*,bool> blocked{{floor,false}};
     std::map<const CBlockIndex*,PosDecision> decisions;
     try {
@@ -10327,6 +10341,10 @@ CBlockIndex* CChainState::FindMostWorkChain()
         }
         if (!fInvalidAncestor)
             return pindexNew;
+        if (g_con_pos && PosFinalityActiveAt(pindexNew->nHeight)) {
+            ResetFinalityBranches();
+            return m_chain.Tip();
+        }
     } while(true);
 }
 
@@ -10356,6 +10374,8 @@ void CChainState::PruneBlockIndexCandidates() {
             else ++it;
         } else if (setBlockIndexCandidates.value_comp()(p,m_chain.Tip())) {
             it = setBlockIndexCandidates.erase(it);
+        } else if (g_con_pos && PosFinalityActiveAt(m_chain.Height())) {
+            ++it;
         } else break;
     }
     // Either the current tip or a successor of it we're working towards is left in setBlockIndexCandidates.
@@ -10862,18 +10882,14 @@ void CChainState::ClearBlockFailureFlags(CBlockIndex* pindex, std::vector<CBlock
             }
             m_chainman.m_failed_blocks.erase(it->second);
         }
+        // A revived descendant may never have carried its own failure flag.
+        else if (g_con_pos && PosFinalityActiveAt(it->second->nHeight) && it->second->HaveTxsDownloaded() &&
+                 it->second->IsValid(BLOCK_VALID_TRANSACTIONS) && it->second->GetAncestor(nHeight) == pindex) {
+            setBlockIndexCandidates.insert(it->second);
+        }
         it++;
     }
 
-    // A shorter activated branch can win by epoch even when its tip did
-    // not carry a failure flag of its own.
-    if (g_con_pos && g_pos_finality_height > 0) {
-        for (const auto& [hash,item] : m_blockman.m_block_index) {
-            if (PosFinalityActiveAt(item->nHeight) && item->HaveTxsDownloaded() &&
-                item->IsValid(BLOCK_VALID_TRANSACTIONS) && item->GetAncestor(nHeight) == pindex)
-                setBlockIndexCandidates.insert(item);
-        }
-    }
     // Remove the invalidity flag from all ancestors too.
     while (pindex != nullptr) {
         if (pindex->nStatus & (BLOCK_FAILED_MASK | BLOCK_FAILED_ANCHOR)) {
@@ -12431,6 +12447,7 @@ void CChainState::UnloadBlockIndex()
     nBlockSequenceId = 1;
     ResetFinalityBranches();
     m_pruned_floor = nullptr;
+    if (m_chainman.m_pos_stores) m_chainman.m_pos_stores->fork_cache.reset();
     setBlockIndexCandidates.clear();
 }
 

@@ -752,7 +752,9 @@ BOOST_AUTO_TEST_CASE(saturated_header_windows)
     BOOST_CHECK(!failures.Allow("outside","0",10));
     BOOST_CHECK(failures.Allow("outside","outside",10));
     for (int i = 0; i < 10; ++i) failures.Failed("outside","outside",20);
-    BOOST_CHECK(failures.Allow("outside","outside",21));
+    BOOST_CHECK(!failures.Allow("outside","unseen",21));
+    BOOST_CHECK(!failures.Allow("unseen","outside",21));
+    BOOST_CHECK(!failures.Allow("0","unseen",21));
     for (int i = 0; i < 10; ++i) failures.Failed("outside","outside",10020);
     BOOST_CHECK(!failures.Allow("outside","outside",10021));
 }
@@ -765,6 +767,7 @@ BOOST_AUTO_TEST_CASE(migrate_flat_committees)
     PosRecordRoundCommittee(c);
     BOOST_REQUIRE(PosRoundCommitteesFlush(-1,nullptr));
     PosRoundCommitteesResetForTesting();
+    BOOST_REQUIRE_EQUAL(PosRoundCommitteesCount(),1U);
     auto stores = std::make_shared<PosFinalityStores>(gArgs.GetDataDirNet() / "migration",genesis);
     PosUseCommitteeHistory(stores);
     BOOST_REQUIRE_EQUAL(PosRoundCommitteesCount(),1U);
