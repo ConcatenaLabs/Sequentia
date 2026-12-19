@@ -13,7 +13,7 @@ PosNetworkResult PosReceiveFinality(ChainstateManager&, CConnman&, CNode&, const
                                     Span<const unsigned char>, bool known);
 void PosForgetFinality(ChainstateManager&, NodeId);
 bool PosRestoreFinality(ChainstateManager&);
-void PosSyncFinality(ChainstateManager&, CConnman&, CNode&);
+PosNetworkResult PosSyncFinality(ChainstateManager&, CConnman&, CNode&, bool known);
 
 std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager&, const CBlockIndex&, const CKey&);
 void PosAddArchives(ChainstateManager&, const CBlockIndex&, CMutableTransaction&);

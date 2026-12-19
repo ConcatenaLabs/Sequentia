@@ -2645,6 +2645,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     //     no further blocks arriving for us to validate.
     // Unfortunately, this unusual case happens in the functional test suite.
     ChainstateManager *pchainman = node.chainman.get();
+    if (g_con_pos && g_pos_finality_height) {
+        node.reverification_scheduler->scheduleEvery([pchainman]{
+            PosRefreshAnchors(*pchainman);
+        }, std::chrono::milliseconds{200});
+    }
     node.reverification_scheduler->scheduleEvery([pchainman]{
         BlockValidationState state;
         if (!pchainman->ActiveChainstate().ActivateBestChain(state)) {

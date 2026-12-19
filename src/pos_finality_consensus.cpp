@@ -92,7 +92,7 @@ const CBlockIndex* PosAnchorParent(const CBlockIndex* p)
 
 namespace {
 bool Aggregate(const PosRoundCommitteeRecord& c, const PosBytes& bits, const PosBytes& sig,
-               BlsDomain domain, const uint256& digest, int claimed, int threshold)
+               BlsDomain domain, const uint256& digest, int claimed, int threshold, PosSignatureCheck check = {})
 {
     if (threshold <= 0 || c.bls.empty() || c.bls.size() != c.seats.size() || bits.size() != (c.bls.size()+7)/8) return false;
     std::vector<PosBytes> keys;
@@ -106,7 +106,7 @@ bool Aggregate(const PosRoundCommitteeRecord& c, const PosBytes& bits, const Pos
         seats += c.seats[i];
     }
     return seats >= threshold && (claimed < 0 || seats == claimed) &&
-        PosBitfieldPopcount(bits) == int(keys.size()) && BlsFastAggregateVerifyIn(domain, keys, digest, sig);
+        PosBitfieldPopcount(bits) == int(keys.size()) && check(BlsFastAggregateVerifyIn(domain, keys, digest, sig));
 }
 
 bool MutatesStake(const CTxOut& out)
@@ -117,7 +117,7 @@ bool MutatesStake(const CTxOut& out)
 
 bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* parent,
                                const PosRoundCert& cert, const PosRoundCommitteeRecord& c,
-                               const uint256& genesis, bool valve)
+                               const uint256& genesis, bool valve, PosSignatureCheck check)
 {
     if (!parent) return false;
     const auto* s = PosScopeParent(parent);
@@ -130,13 +130,13 @@ bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* pa
     const auto& witness = header.proof.pos_witness;
     if (witness.size() != (cert.form == PosRoundCertForm::QUORUM && cert.round ? 114U : 0U)) return false;
     if (cert.form == PosRoundCertForm::ESCAPE) {
-        return valve && parts->leader.Verify(block, cert.leader_sig) &&
-            Aggregate(c, cert.bitfield, cert.agg_sig, BlsDomain::VALVE, PosValveDigest(genesis, block), cert.seats, 1);
+        return valve && check(parts->leader.Verify(block, cert.leader_sig)) &&
+            Aggregate(c, cert.bitfield, cert.agg_sig, BlsDomain::VALVE, PosValveDigest(genesis, block), cert.seats, 1, check);
     }
     const auto& scope = s->GetBlockHash();
     auto ordinary = [&](const PosRoundCert& q, const uint256& p, const uint256& b) {
         return Aggregate(c, q.bitfield, q.agg_sig, BlsDomain::PRECOMMIT,
-                         PosPrecommitDigest(genesis, h, p, q.round, b), q.seats, c.quorum);
+                         PosPrecommitDigest(genesis, h, p, q.round, b), q.seats, c.quorum, check);
     };
     if (cert.form == PosRoundCertForm::QUORUM) {
         CPubKey leader = parts->leader;
@@ -147,11 +147,11 @@ bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* pa
             for (const auto& entry : c.leader_weights) if (PosIsEligibleStake(entry.second)) total += entry.second;
             uint256 beta;
             const auto alpha = PosRoundVrfAlpha(ComputePosSeed(s->m_anchor_hash, h), cert.round);
-            if (!total || !VrfVerify(leader, alpha, {witness.data()+33, 81}, beta) ||
+            if (!total || !check(VrfVerify(leader, alpha, {witness.data()+33, 81}, beta)) ||
                 !PosRoundProposerEligible(PosRoundProposerScore(beta, c.GetLeaderWeight(leader), total))) return false;
         }
-        return leader.Verify(PosQuorumCertHdrDigest(genesis, h, c.parent, cert.round, block, cert.bitfield, cert.agg_sig),
-                             cert.leader_sig) && ordinary(cert, c.parent, block);
+        return check(leader.Verify(PosQuorumCertHdrDigest(genesis, h, c.parent, cert.round, block, cert.bitfield, cert.agg_sig),
+                             cert.leader_sig)) && ordinary(cert, c.parent, block);
     }
     PosColdConflict proof;
     if (!PosCheckColdStructure(cert, &proof) || proof.Root(genesis, h, scope) != cert.root) return false;
@@ -165,9 +165,9 @@ bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* pa
     auto revote = [&](const PosRoundCert& q, const uint256& b) {
         const auto i = PosRevoteLeaderIndex(genesis, h, s->m_anchor_hash, q.gen, q.round, owners);
         const auto digest = PosRevoteCertHdrDigest(genesis, h, scope, q.gen, q.round, b, q.root, q.bitfield, q.agg_sig);
-        return c.identities[i].Verify(digest, q.leader_sig) &&
+        return check(c.identities[i].Verify(digest, q.leader_sig)) &&
             Aggregate(c, q.bitfield, q.agg_sig, BlsDomain::REVOTE_PRECOMMIT,
-                      PosRevotePrecommitDigest(genesis, h, scope, q.gen, q.round, b, q.root), q.seats, c.quorum);
+                      PosRevotePrecommitDigest(genesis, h, scope, q.gen, q.round, b, q.root), q.seats, c.quorum, check);
     };
     if (!revote(cert, block)) return false;
     for (const auto& citation : proof.citations) {
@@ -277,14 +277,14 @@ bool ValidateSeqEvRecord(const PosEvidenceRecord& rec, int height, const CBlockI
 }
 
 bool PosVerifyFinalProof(const PosFinalProof& proof, const CBlockIndex* target,
-                         const PosRoundCommitteeRecord& c, const uint256& genesis)
+                         const PosRoundCommitteeRecord& c, const uint256& genesis, PosSignatureCheck check)
 {
     return target && target->pprev && PosFinalityActiveAt(target->nHeight) && !IsEscapeBlock(target) &&
         int(proof.height) == target->nHeight && proof.epoch == target->finality_epoch &&
         proof.block == target->GetBlockHash() && proof.parent == target->pprev->GetBlockHash() &&
         c.height == target->nHeight && c.parent == proof.parent && proof.signers.count == c.seats.size() &&
         Aggregate(c, proof.signers.bits, proof.sig, BlsDomain::FINAL,
-                  PosFinalSigDigest(genesis, proof.height, proof.epoch, proof.block), -1, c.quorum);
+                  PosFinalSigDigest(genesis, proof.height, proof.epoch, proof.block), -1, c.quorum, check);
 }
 
 bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlockIndex* parent,

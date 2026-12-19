@@ -37,6 +37,19 @@ inline bool PosUsePlainHeaders(int64_t height, bool unknown = true)
     return g_con_pos && unknown && PosFinalityActiveAt(height);
 }
 
+// Network admission requests a distinct outcome only for a failed
+// cryptographic operation. Consensus callers retain boolean validation.
+struct PosBadSignature : std::runtime_error {
+    PosBadSignature() : std::runtime_error("invalid finality signature") {}
+};
+struct PosSignatureCheck {
+    bool report{false};
+    bool operator()(bool valid) const
+    {
+        if (!valid && report) throw PosBadSignature{};
+        return valid;
+    }
+};
 class BlockValidationState;
 bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
                          const std::optional<PosRoundCommitteeRecord>& committee, const uint256& genesis,
@@ -63,11 +76,11 @@ void PosSetArchiveMetadata(CBlockIndex& index, const PosArchives& archives);
 bool ValidateSeqEvRecord(const PosEvidenceRecord& rec, int height, const CBlockIndex* parent,
                          const PosRoundCommitteeRecord& committee, const uint256& genesis);
 bool PosVerifyFinalProof(const PosFinalProof& proof, const CBlockIndex* target,
-                         const PosRoundCommitteeRecord& committee, const uint256& genesis);
+                         const PosRoundCommitteeRecord& committee, const uint256& genesis, PosSignatureCheck = {});
 bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlockIndex* parent,
                          const uint256& genesis, PosArchives& result, BlockValidationState& state,
                          bool just_check = false, const PosRoundCommitteeRecord* current = nullptr);
 bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* parent,
                                const PosRoundCert& cert, const PosRoundCommitteeRecord& committee,
-                               const uint256& genesis, bool valve);
+                               const uint256& genesis, bool valve, PosSignatureCheck = {});
 #endif

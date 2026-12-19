@@ -206,6 +206,10 @@ struct PosForkCache {
     std::optional<std::pair<int,uint256>> bitcoin;
     uint64_t generation{0};
     std::map<Ref,PosAnchorPath> anchors;
+    std::set<Ref> pending;
+    using Relation = std::pair<Ref,Ref>;
+    std::set<Relation> requests;
+    std::map<Relation,PosAnchorRelation> relations;
     PosForkView view{[this](const CBlockIndex& b) {
         auto it = anchors.find({b.m_anchor_height,b.m_anchor_hash});
         return it == anchors.end() ? PosAnchorPath{} : it->second;
@@ -218,11 +222,8 @@ void PosInvalidateFork(PosFinalityStores& stores)
     if (stores.fork_cache) stores.fork_cache->evaluated.reset();
 }
 
-PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches, const CBlockIndex* query)
+static PosForkCache& AnchorCache(PosFinalityStores& stores)
 {
-    AssertLockHeld(cs_main);
-    auto& stores = manager.FinalityStores();
-    auto& active = manager.ActiveChain();
     if (!stores.fork_cache) stores.fork_cache = std::make_shared<PosForkCache>();
     auto& cache = *stores.fork_cache;
     uint64_t generation;
@@ -230,10 +231,94 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     if (!g_con_bitcoin_anchor || !g_validate_anchor) tip.reset();
     if (cache.bitcoin != tip || cache.generation != generation) {
         cache.anchors.clear();
+        cache.pending.clear();
+        cache.requests.clear();
+        cache.relations.clear();
         cache.evaluated.reset();
         cache.bitcoin = tip;
         cache.generation = generation;
     }
+    return cache;
+}
+
+AnchorStanding PosCachedAnchor(ChainstateManager& manager,const PosAnchorRef& ref)
+{
+    auto& cache = AnchorCache(manager.FinalityStores());
+    if (!cache.bitcoin) return AnchorStanding::Unknown;
+    auto it = cache.anchors.find(ref);
+    if (it != cache.anchors.end()) return it->second.status;
+    if (cache.pending.size() < 4096) cache.pending.insert(ref);
+    return AnchorStanding::Unknown;
+}
+
+PosFinalityJournal::AnchorVerdict PosCachedRelation(ChainstateManager& manager,const CBlockIndex& a,const CBlockIndex& b)
+{
+    using Standing = PosFinalityJournal::Standing;
+    PosAnchorRef x{a.m_anchor_height,a.m_anchor_hash}, y{b.m_anchor_height,b.m_anchor_hash};
+    auto left = PosCachedAnchor(manager,x), right = PosCachedAnchor(manager,y);
+    if (left == AnchorStanding::Unknown || right == AnchorStanding::Unknown)
+        return {Standing::UNDECIDED,PosAnchorRelation::UNKNOWN};
+    const auto status = left == AnchorStanding::Standing ? Standing::STANDING : Standing::REPLACED;
+    if (left == AnchorStanding::Standing && right == AnchorStanding::Standing)
+        return {status,PosAnchorRelation::COMPARABLE};
+    if (x.first == y.first) return {status,x == y ? PosAnchorRelation::COMPARABLE : PosAnchorRelation::INCOMPARABLE};
+    if (x < y) std::swap(x,y);
+    auto& cache = AnchorCache(manager.FinalityStores());
+    auto it = cache.relations.find({x,y});
+    if (it != cache.relations.end()) return {status,it->second};
+    if (cache.requests.size() < 512) cache.requests.emplace(x,y);
+    return {status,PosAnchorRelation::UNKNOWN};
+}
+
+void PosRefreshAnchors(ChainstateManager& manager)
+{
+    std::vector<PosAnchorRef> refs;
+    std::optional<PosForkCache::Relation> relation;
+    uint64_t generation;
+    std::optional<std::pair<int,uint256>> tip;
+    {
+        LOCK(cs_main);
+        if (!manager.m_pos_stores || !PosFinalityActiveAt(manager.ActiveHeight()+1)) return;
+        auto& cache = AnchorCache(*manager.m_pos_stores);
+        tip = cache.bitcoin;
+        generation = cache.generation;
+        if (!tip) return;
+        while (!cache.pending.empty() && refs.size() < 144) refs.push_back(cache.pending.extract(cache.pending.begin()).value());
+        if (!cache.requests.empty()) relation = cache.requests.extract(cache.requests.begin()).value();
+    }
+    if (refs.empty() && !relation) return;
+    std::vector<AnchorStanding> answers;
+    if (!refs.empty()) answers = CheckMainchainAnchorsStandingFresh(refs,1000);
+    auto result = PosAnchorRelation::UNKNOWN;
+    if (relation) {
+        const auto& [x,y] = *relation;
+        result = PosSigningAnchorRelate()(x.first,x.second,y.first,y.second);
+    }
+    LOCK(cs_main);
+    if (!manager.m_pos_stores) return;
+    auto& cache = AnchorCache(*manager.m_pos_stores);
+    if (tip != cache.bitcoin || generation != cache.generation) return;
+    if (relation && result != PosAnchorRelation::UNKNOWN) {
+        if (cache.relations.size() >= 4096) cache.relations.erase(cache.relations.begin());
+        cache.relations[*relation] = result;
+    }
+    for (size_t i = 0; i < refs.size() && i < answers.size(); ++i) {
+        const auto depth = int64_t{tip->first}+1-refs[i].first;
+        if (answers[i] == AnchorStanding::Unknown || refs[i].second.IsNull() ||
+            (answers[i] == AnchorStanding::Standing && depth <= 0)) continue;
+        cache.anchors.emplace(refs[i],PosAnchorPath{answers[i],int(std::min<int64_t>(INT_MAX,depth))});
+        cache.evaluated.reset();
+    }
+}
+
+PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches, const CBlockIndex* query,bool cached_only)
+{
+    AssertLockHeld(cs_main);
+    auto& stores = manager.FinalityStores();
+    auto& active = manager.ActiveChain();
+    auto& cache = AnchorCache(stores);
+    auto tip = cache.bitcoin;
+    const auto generation = cache.generation;
     const PosForkCache::Key key{active.Tip() ? active.Tip()->GetBlockHash() : uint256{},
                                 stores.final.revision,stores.ack_revision,PosCheckpointRevision(),g_pos_finality_height};
     auto& view = cache.view;
@@ -264,7 +349,11 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     const auto deadline = std::chrono::steady_clock::now()+std::chrono::seconds{2};
     auto it = missing.begin();
     size_t resolved = 0;
-    while (it != missing.end()) {
+    if (cached_only) for (const auto& ref : missing) {
+        if (cache.pending.size() >= 4096) break;
+        cache.pending.insert(ref);
+    }
+    while (!cached_only && it != missing.end()) {
         std::vector<Ref> refs;
         while (it != missing.end() && refs.size() < 144) refs.push_back(*it++);
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();

@@ -109,7 +109,7 @@ class PosFinalityEngine {
     std::map<uint256, PosRevotePolka> polkas;
     bool Admit(const PosLiveScope&, const PosRoundCertMsg&);
 
-    bool CheckCitation(const PosLiveScope&, const PosCitation&) const;
+    bool CheckCitation(const PosLiveScope&, const PosCitation&, PosSignatureCheck = {}) const;
     bool Justified(const PosLiveScope&, uint32_t gen, uint32_t round, const uint256& root) const;
     PosConflictProof Void(const PosLiveScope&, const PosRoundCertMsg&) const;
     bool CompleteProof(const PosLiveScope&, const PosFinalSig&);
@@ -124,16 +124,17 @@ public:
     PosLiveScope Scope(const CBlockIndex& parent) const;
     PosDecision Decision(const PosLiveScope&) const;
     PosEvidenceResult Evidence(const PosLiveScope&, const PosEvidenceRecord&, const PosFinalityJournal::Incomparable&,
-                  const std::optional<PosHeaderPair>& = {}, const std::string& peer = {}, int64_t now = 0, bool verify_only = false);
+                  const std::optional<PosHeaderPair>& = {}, const std::string& peer = {}, int64_t now = 0, bool verify_only = false, PosSignatureCheck = {});
+    bool VerifyCitations(const PosLiveScope&, const PosConflictProof&, PosSignatureCheck = {}) const;
     bool Conflict(const PosLiveScope&, const PosConflictProof&);
     bool Certificate(const PosLiveScope&, const PosRoundCertMsg&);
-    bool CheckFinal(const PosFinalSig&, const CPubKey* = nullptr) const;
+    bool CheckFinal(const PosFinalSig&, const CPubKey* = nullptr, PosSignatureCheck = {}) const;
     bool Signature(const PosFinalSig&);
     bool VerifyConflict(const PosLiveScope&, const PosConflictProof&) const;
-    bool VerifyVote(const PosLiveScope&, const PosRevoteVote&, bool precommit) const;
-    bool VerifyLeader(const PosLiveScope&, const PosRoundCertMsg&) const;
-    bool VerifyCertificate(const PosLiveScope&, const PosRoundCertMsg&) const;
-    bool Polka(const PosLiveScope&, const PosRevotePolka&);
+    bool VerifyVote(const PosLiveScope&, const PosRevoteVote&, bool precommit, PosSignatureCheck = {}) const;
+    bool VerifyLeader(const PosLiveScope&, const PosRoundCertMsg&, PosSignatureCheck = {}) const;
+    bool VerifyCertificate(const PosLiveScope&, const PosRoundCertMsg&, PosSignatureCheck = {}) const;
+    bool Polka(const PosLiveScope&, const PosRevotePolka&, PosSignatureCheck = {});
     void Recount(uint32_t height);
     void Prune(uint32_t final_height);
     void Resynced(int64_t now);
@@ -150,7 +151,13 @@ public:
         const PosSigningView&, const std::function<PosBytes(const uint256&)>&);
     std::optional<PosConflictProof> Preferred(const PosLiveScope&) const;
     std::optional<PosRevotePolka> Prior(const PosLiveScope&, const PosRevote&) const;
-    bool Nomination(const PosLiveScope&, const PosRevoteNomination&) const;
+    bool Nomination(const PosLiveScope&, const PosRevoteNomination&, PosSignatureCheck = {}) const;
+    std::optional<uint32_t> CurrentRound(const PosCompetition& key,uint32_t gen,int64_t now) const
+    {
+        auto it = clocks.find(key);
+        if (it == clocks.end() || !it->second.running || it->second.generation+1 != gen) return {};
+        return it->second.schedule.At(now).round;
+    }
     PosRevoteClock& Clock(const PosLiveScope&, int64_t now, const PosRoundSchedule&);
     std::optional<PosBytes> Act(const PosLiveScope&, PosFinalityEntry, PosTransition,
         const std::optional<PosRevoteNomination>&, const PosSigningView&, const PosFinalityJournal::Sign&);

@@ -54,14 +54,14 @@ bool Fits(const PosRoundCommitteeRecord& c, const PosExcluded& group)
     return spare >= 0;
 }
 
-bool Eligible(const PosLiveScope& s, const CPubKey& key, uint32_t round, const PosBytes& proof)
+bool Eligible(const PosLiveScope& s, const CPubKey& key, uint32_t round, const PosBytes& proof, PosSignatureCheck check = {})
 {
     if (!round || !s.committee.IsEligibleLeader(key)) return false;
     uint64_t total = 0;
     for (const auto& entry : s.committee.leader_weights) if (PosIsEligibleStake(entry.second)) total += entry.second;
     uint256 beta;
     const auto alpha = PosRoundVrfAlpha(ComputePosSeed(s.anchor, s.key.first), round);
-    return total && VrfVerify(key, alpha, proof, beta) &&
+    return total && check(VrfVerify(key, alpha, proof, beta)) &&
         PosRoundProposerEligible(PosRoundProposerScore(beta, s.committee.GetLeaderWeight(key), total));
 }
 
@@ -71,7 +71,7 @@ bool Linked(const CBlockIndex* b, const PosLiveScope& s, const uint256& parent)
         b->pprev->GetBlockHash() == parent && PosScopeParent(b->pprev)->GetBlockHash() == s.key.second;
 }
 
-bool Aggregate(const PosLiveScope& s, const PosBytes& bits, BlsDomain domain, const uint256& digest, const PosBytes& sig)
+bool Aggregate(const PosLiveScope& s, const PosBytes& bits, BlsDomain domain, const uint256& digest, const PosBytes& sig, PosSignatureCheck check = {})
 {
     std::vector<PosBytes> keys;
     for (size_t i = 0; i < s.committee.bls.size(); ++i) {
@@ -79,7 +79,7 @@ bool Aggregate(const PosLiveScope& s, const PosBytes& bits, BlsDomain domain, co
     }
     return bits.size() == (s.committee.seats.size()+7)/8 && PosBitfieldPopcount(bits) == int(keys.size()) &&
         std::set<PosBytes>(keys.begin(),keys.end()).size() == keys.size() &&
-        BlsFastAggregateVerifyIn(domain, keys, digest, sig);
+        check(BlsFastAggregateVerifyIn(domain, keys, digest, sig));
 }
 
 void Raise(std::optional<PosCoordinate>& slot, uint32_t gen, uint32_t round)
@@ -215,20 +215,20 @@ PosDecision PosFinalityEngine::Decision(const PosLiveScope& s) const
     return result;
 }
 
-bool PosFinalityEngine::CheckFinal(const PosFinalSig& f, const CPubKey* id) const
+bool PosFinalityEngine::CheckFinal(const PosFinalSig& f, const CPubKey* id, PosSignatureCheck check) const
 {
     auto b = history(f.block);
     if (!b || !b->pprev || b->pprev->GetBlockHash() != f.parent || !PosFinalityActiveAt(f.height) ||
         b->nHeight != int(f.height) || b->finality_epoch != f.epoch || IsEscapeBlock(b)) return false;
     const auto c = lookup(f.parent);
     return c && c->height == b->nHeight && f.member < c->bls.size() && f.member < c->identities.size() &&
-        (!id || c->identities[f.member] == *id) && BlsVerifyIn(BlsDomain::FINAL,c->bls[f.member],
-            PosFinalSigDigest(genesis,f.height,f.epoch,f.block),f.sig);
+        (!id || c->identities[f.member] == *id) && check(BlsVerifyIn(BlsDomain::FINAL,c->bls[f.member],
+            PosFinalSigDigest(genesis,f.height,f.epoch,f.block),f.sig));
 }
 
 PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEvidenceRecord& e,
     const PosFinalityJournal::Incomparable& relate, const std::optional<PosHeaderPair>& pair,
-    const std::string& peer, int64_t now, bool verify_only)
+    const std::string& peer, int64_t now, bool verify_only, PosSignatureCheck check)
 {
     if (e.height != s.key.first) return PosEvidenceResult::Rejected;
     const auto& c = s.committee;
@@ -238,7 +238,7 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
     };
     auto verify = [&](const auto& v, BlsDomain domain, const uint256& digest) {
         return v.member < c.identities.size() && c.identities[v.member] == e.staker &&
-            BlsVerifyIn(domain,c.bls[v.member],digest,v.sig);
+            check(BlsVerifyIn(domain,c.bls[v.member],digest,v.sig));
     };
     try {
         // The codec checks the pair grammar, hash order and shared coordinates.
@@ -260,7 +260,7 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
         } else if (e.type == 4) {
             auto a = PosDecode<PosFinalSig>(e.first);
             auto b = PosDecode<PosFinalSig>(e.second);
-            if (!CheckFinal(a,&e.staker) || !CheckFinal(b,&e.staker)) return PosEvidenceResult::Rejected;
+            if (!CheckFinal(a,&e.staker,check) || !CheckFinal(b,&e.staker,check)) return PosEvidenceResult::Rejected;
             auto x = history(a.block), y = history(b.block);
             if (x->GetAncestor(y->nHeight) == y || y->GetAncestor(x->nHeight) == x ||
                 PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return PosEvidenceResult::Rejected;
@@ -283,7 +283,7 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
                 if (g) {
                     if (c.identities[s.Leader(genesis,g,r)] != e.staker) return false;
                 } else if (r) {
-                    if (!Eligible(Scope(*b->pprev),e.staker,r,pair->vrf)) return false;
+                    if (!Eligible(Scope(*b->pprev),e.staker,r,pair->vrf,check)) return false;
                 } else {
                     if (b->trimmed()) return false;
                     auto parts = ParsePosBlockChallenge(b->get_proof().challenge);
@@ -291,16 +291,21 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
                 }
                 const auto digest = g ? PosRevoteCertHdrDigest(genesis,e.height,s.key.second,g,r,t.block,t.root,t.bits,t.sig)
                                       : PosQuorumCertHdrDigest(genesis,e.height,t.parent,r,t.block,t.bits,t.sig);
-                return digest == stub.digest && e.staker.Verify(digest,stub.sig);
+                return digest == stub.digest && check(e.staker.Verify(digest,stub.sig));
             };
             if (!header(e.first,pair->first) || !header(e.second,pair->second)) return PosEvidenceResult::Rejected;
         } else {
-            bool ordinary = false, revote = false;
+            bool ordinary = false, revote = false, failed = false;
+            auto verify_nomination = [&](const uint256& digest,const PosBytes& sig) {
+                if (e.staker.Verify(digest,sig)) return true;
+                failed = true;
+                return false;
+            };
             try {
                 auto a = PosDecode<PosNominationStub>(e.first), b = PosDecode<PosNominationStub>(e.second);
                 auto valid = [&](const auto& n) {
-                    return parent(n.parent) && n.height == e.height && Eligible(Scope(*history(n.parent)),e.staker,n.round,n.vrf) &&
-                        e.staker.Verify(PosNominateDigest(genesis,n.height,n.parent,n.round,n.block,n.vr),n.sig);
+                    return parent(n.parent) && n.height == e.height && Eligible(Scope(*history(n.parent)),e.staker,n.round,n.vrf,check) &&
+                        verify_nomination(PosNominateDigest(genesis,n.height,n.parent,n.round,n.block,n.vr),n.sig);
                 };
                 ordinary = a.parent == b.parent && a.round == b.round && (a.block != b.block || a.vr != b.vr) && valid(a) && valid(b);
             } catch (const std::ios_base::failure&) {}
@@ -308,12 +313,13 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
                 auto a = PosDecode<PosRevoteNomination>(e.first), b = PosDecode<PosRevoteNomination>(e.second);
                 auto valid = [&](const auto& n) {
                     return n.height == e.height && n.scope == s.key.second && n.member == s.Leader(genesis,n.gen,n.round) &&
-                        c.identities[n.member] == e.staker && e.staker.Verify(
+                        c.identities[n.member] == e.staker && verify_nomination(
                             PosRevoteNominateDigest(genesis,n.height,n.scope,n.gen,n.round,n.block,n.vr,n.root),n.sig);
                 };
                 revote = a.gen == b.gen && a.round == b.round && (a.block != b.block || a.vr != b.vr || a.root != b.root) &&
                          valid(a) && valid(b);
             } catch (const std::ios_base::failure&) {}
+            if (!ordinary && !revote && failed) check(false);
             if (ordinary == revote) return PosEvidenceResult::Rejected;
         }
     } catch (const std::ios_base::failure&) { return PosEvidenceResult::Rejected; }
@@ -334,7 +340,7 @@ bool PosFinalityEngine::Justified(const PosLiveScope& s, uint32_t gen, uint32_t 
             [&](const auto& x){return x.cert.round < round;});
 }
 
-bool PosFinalityEngine::CheckCitation(const PosLiveScope& s, const PosCitation& x) const
+bool PosFinalityEngine::CheckCitation(const PosLiveScope& s, const PosCitation& x, PosSignatureCheck check) const
 {
     auto b = history(x.block);
     const auto& q = x.cert;
@@ -346,19 +352,25 @@ bool PosFinalityEngine::CheckCitation(const PosLiveScope& s, const PosCitation& 
         auto header = b->GetBlockHeader();
         header.proof.pos_witness = x.witness;
         const auto c = lookup(x.parent);
-        return c && header.GetHash() == x.block && PosVerifyFinalCertificate(header,b->pprev,q,*c,genesis,false);
+        return c && header.GetHash() == x.block && PosVerifyFinalCertificate(header,b->pprev,q,*c,genesis,false,check);
     }
     const auto leader = s.Leader(genesis,q.gen,q.round);
-    return s.committee.identities[leader].Verify(PosRevoteCertHdrDigest(genesis,h,s.key.second,q.gen,q.round,
-        x.block,q.root,q.bitfield,q.agg_sig),q.leader_sig) && Aggregate(s,q.bitfield,BlsDomain::REVOTE_PRECOMMIT,
-        PosRevotePrecommitDigest(genesis,h,s.key.second,q.gen,q.round,x.block,q.root),q.agg_sig);
+    return check(s.committee.identities[leader].Verify(PosRevoteCertHdrDigest(genesis,h,s.key.second,q.gen,q.round,
+        x.block,q.root,q.bitfield,q.agg_sig),q.leader_sig)) && Aggregate(s,q.bitfield,BlsDomain::REVOTE_PRECOMMIT,
+        PosRevotePrecommitDigest(genesis,h,s.key.second,q.gen,q.round,x.block,q.root),q.agg_sig,check);
+}
+
+bool PosFinalityEngine::VerifyCitations(const PosLiveScope& s, const PosConflictProof& p, PosSignatureCheck check) const
+{
+    if (PosCompetition{p.height,p.scope} != s.key) return false;
+    try { PosEncode(p); } catch (const std::ios_base::failure&) { return false; }
+    for (const auto& x : p.citations) if (!CheckCitation(s,x,check)) return false;
+    return true;
 }
 
 bool PosFinalityEngine::VerifyConflict(const PosLiveScope& s, const PosConflictProof& p) const
 {
-    if (PosCompetition{p.height,p.scope} != s.key) return false;
-    try { PosEncode(p); } catch (const std::ios_base::failure&) { return false; }
-    for (const auto& x : p.citations) if (!CheckCitation(s,x)) return false;
+    if (!VerifyCitations(s,p)) return false;
     if (p.type == PosColdConflict::VOID_PROOF &&
         (s.Live(p.citations.front().cert.bitfield) >= s.committee.quorum ||
          !stores.evidence.ValidateVoidRefs(p,s.committee,s.carry))) return false;
@@ -399,14 +411,14 @@ PosConflictProof PosFinalityEngine::Void(const PosLiveScope& s, const PosRoundCe
     return p;
 }
 
-bool PosFinalityEngine::VerifyLeader(const PosLiveScope& s, const PosRoundCertMsg& m) const
+bool PosFinalityEngine::VerifyLeader(const PosLiveScope& s, const PosRoundCertMsg& m, PosSignatureCheck check) const
 {
     const auto* b = history(m.block);
     const auto& q = m.cert;
     if (m.height != s.key.first || !Linked(b,s,m.parent) || q.form == PosRoundCertForm::ESCAPE) return false;
-    if (q.gen) return s.committee.identities.at(s.Leader(genesis,q.gen,q.round)).Verify(
+    if (q.gen) return check(s.committee.identities.at(s.Leader(genesis,q.gen,q.round)).Verify(
         PosRevoteCertHdrDigest(genesis,m.height,s.key.second,q.gen,q.round,m.block,q.root,q.bitfield,q.agg_sig),
-        q.leader_sig);
+        q.leader_sig));
     if (b->trimmed()) return false;
     auto parts = ParsePosBlockChallenge(b->get_proof().challenge);
     if (!parts || !parts->is_bls) return false;
@@ -414,24 +426,24 @@ bool PosFinalityEngine::VerifyLeader(const PosLiveScope& s, const PosRoundCertMs
     if (q.round) {
         if (m.witness.size() != 114) return false;
         leader = CPubKey(m.witness.begin(),m.witness.begin()+33);
-        if (!Eligible(s,leader,q.round,PosBytes(m.witness.begin()+33,m.witness.end()))) return false;
+        if (!Eligible(s,leader,q.round,PosBytes(m.witness.begin()+33,m.witness.end()),check)) return false;
     }
-    return leader.Verify(PosQuorumCertHdrDigest(genesis,m.height,m.parent,q.round,m.block,q.bitfield,q.agg_sig),
-                         q.leader_sig);
+    return check(leader.Verify(PosQuorumCertHdrDigest(genesis,m.height,m.parent,q.round,m.block,q.bitfield,q.agg_sig),
+                         q.leader_sig));
 }
 
-bool PosFinalityEngine::VerifyCertificate(const PosLiveScope& s, const PosRoundCertMsg& msg) const
+bool PosFinalityEngine::VerifyCertificate(const PosLiveScope& s, const PosRoundCertMsg& msg, PosSignatureCheck check) const
 {
     if (msg.height != s.key.first || msg.cert.form == PosRoundCertForm::ESCAPE) return false;
     try { PosEncode(msg); } catch (const std::ios_base::failure&) { return false; }
-    if (!CheckCitation(s,{msg.parent,msg.block,msg.cert,msg.witness})) return false;
+    if (!CheckCitation(s,{msg.parent,msg.block,msg.cert,msg.witness},check)) return false;
     if (msg.cert.gen) {
         const auto* b = history(msg.block);
         if (b->trimmed()) return false;
         auto header = b->GetBlockHeader();
         header.proof.pos_witness.clear();
         if (!PosVerifyFinalCertificate(header,b->pprev,msg.cert,
-            Scope(*b->pprev).committee,genesis,false)) return false;
+            Scope(*b->pprev).committee,genesis,false,check)) return false;
     }
     return true;
 }
@@ -472,7 +484,15 @@ void PosFinalityEngine::Prune(uint32_t final_height)
     Each<PolkaKey,PosBytes>(stores.db,uint8_t{'p'},[&](const auto& key,const auto&) {
         if (uint64_t(key.first.first)+16 < final_height) batch.Erase(Key('p',key));
     });
-    if (batch.SizeEstimate() && !stores.db.WriteBatch(batch,true)) throw dbwrapper_error("cannot prune polkas");
+    using Signature = std::pair<PosCompetition,std::pair<uint256,CPubKey>>;
+    Each<Signature,PosBytes>(stores.db,uint8_t{'S'},[&](const auto& key,const auto&) {
+        if (uint64_t(key.first.first)+16 < final_height) batch.Erase(Key('S',key));
+    });
+    using Header = std::pair<std::pair<PosCompetition,CPubKey>,PosCoordinate>;
+    Each<Header,PosBytes>(stores.db,uint8_t{'j'},[&](const auto& key,const auto&) {
+        if (uint64_t(key.first.first.first)+16 < final_height) batch.Erase(Key('j',key));
+    });
+    if (batch.SizeEstimate() && !stores.db.WriteBatch(batch,true)) throw dbwrapper_error("cannot prune finality rows");
     finalized = final_height;
     auto prune = [final_height](auto& pool, auto height) {
         for (auto it = pool.begin(); it != pool.end();) {
@@ -681,14 +701,14 @@ bool PosFinalityEngine::KeepPolka(const PosLiveScope& s, const PosRevotePolka& p
     return true;
 }
 
-bool PosFinalityEngine::Polka(const PosLiveScope& s, const PosRevotePolka& p)
+bool PosFinalityEngine::Polka(const PosLiveScope& s, const PosRevotePolka& p, PosSignatureCheck check)
 {
     const auto* b = history(p.block);
     if (!p.gen || PosCompetition{p.height,p.scope} != s.key || !b || !b->pprev ||
         !Linked(b,s,b->pprev->GetBlockHash()) || !Justified(s,p.gen,p.round,p.root) ||
         p.signers.count != s.committee.seats.size() || s.Live(p.signers.bits) < s.committee.quorum ||
         !Aggregate(s,p.signers.bits,BlsDomain::REVOTE_PREVOTE,
-            PosRevotePrevoteDigest(genesis,p.height,p.scope,p.gen,p.round,p.block,p.root),p.sig)) return false;
+            PosRevotePrevoteDigest(genesis,p.height,p.scope,p.gen,p.round,p.block,p.root),p.sig,check)) return false;
     return KeepPolka(s,p);
 }
 
@@ -881,11 +901,16 @@ bool PosFinalityEngine::Precommit(const PosLiveScope& s, const PosRevoteVote& v,
     auto* b = history(v.block);
     if (!b || !b->pprev || !Linked(b,s,b->pprev->GetBlockHash()) || PosCompetition{v.height,v.scope} != s.key ||
         v.member >= s.committee.seats.size() || !Justified(s,v.gen,v.round,v.root)) return false;
+    const auto choice = Choice(v);
+    const auto held = collections.find(choice);
+    if (held != collections.end()) {
+        const auto it = held->second.shares.find(v.member);
+        if (it != held->second.shares.end() && (!own || held->second.own.count(v.member))) return it->second == v.sig;
+    }
     const auto digest = v.gen ? PosRevotePrecommitDigest(genesis,v.height,v.scope,v.gen,v.round,v.block,v.root)
                               : PosPrecommitDigest(genesis,v.height,b->pprev->GetBlockHash(),v.round,v.block);
     if (!BlsVerifyIn(v.gen ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::PRECOMMIT,
         s.committee.bls[v.member],digest,v.sig)) return false;
-    const auto choice = Choice(v);
     if (stores.certs.Conflict(s.key) >= v.gen || Decision(s).Certified(v.block)) {
         collections.erase(choice);
         return false;
@@ -1063,12 +1088,12 @@ std::optional<PosRevotePolka> PosFinalityEngine::Prior(const PosLiveScope& s, co
     return best;
 }
 
-bool PosFinalityEngine::Nomination(const PosLiveScope& s, const PosRevoteNomination& n) const
+bool PosFinalityEngine::Nomination(const PosLiveScope& s, const PosRevoteNomination& n, PosSignatureCheck check) const
 {
     if (!n.gen || PosCompetition{n.height,n.scope} != s.key || n.member != s.Leader(genesis,n.gen,n.round) ||
         !Justified(s,n.gen,n.round,n.root) || n.vr < -1 || !IsStrictLowSEcdsaSignature(n.sig)) return false;
     const auto& id = s.committee.identities[n.member];
-    if (s.excluded.count(id) || !id.Verify(PosRevoteNominateDigest(genesis,n.height,n.scope,n.gen,n.round,n.block,n.vr,n.root),n.sig))
+    if (s.excluded.count(id) || !check(id.Verify(PosRevoteNominateDigest(genesis,n.height,n.scope,n.gen,n.round,n.block,n.vr,n.root),n.sig)))
         return false;
     if (n.vr == -1) return true;
     if (uint32_t(n.vr) >= n.round) return false;
@@ -1247,13 +1272,13 @@ bool PosFinalityEngine::CatchUp(const PosLiveScope& s, int64_t now, const PosRev
     return clock.Jump(now,v.round,nominated,polka,s.Live(bits),s.total-s.committee.quorum+1);
 }
 
-bool PosFinalityEngine::VerifyVote(const PosLiveScope& s, const PosRevoteVote& v, bool pc) const
+bool PosFinalityEngine::VerifyVote(const PosLiveScope& s, const PosRevoteVote& v, bool pc, PosSignatureCheck check) const
 {
     auto* b = history(v.block);
     if (!b || !b->pprev || !Linked(b,s,b->pprev->GetBlockHash()) || !v.gen ||
         PosCompetition{v.height,v.scope} != s.key || v.member >= s.committee.seats.size() ||
-        !Justified(s,v.gen,v.round,v.root)) return false;
+        s.excluded.count(s.committee.identities[v.member]) || !Justified(s,v.gen,v.round,v.root)) return false;
     const auto digest = pc ? PosRevotePrecommitDigest : PosRevotePrevoteDigest;
-    return BlsVerifyIn(pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
-        s.committee.bls[v.member],digest(genesis,v.height,v.scope,v.gen,v.round,v.block,v.root),v.sig);
+    return check(BlsVerifyIn(pc ? BlsDomain::REVOTE_PRECOMMIT : BlsDomain::REVOTE_PREVOTE,
+        s.committee.bls[v.member],digest(genesis,v.height,v.scope,v.gen,v.round,v.block,v.root),v.sig));
 }

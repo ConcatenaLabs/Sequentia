@@ -51,8 +51,18 @@ class PosSnapshot {
     friend class PosEvidenceAndConflictStore;
     using Clock = std::chrono::steady_clock;
     const Clock::time_point expiry{Clock::now() + std::chrono::minutes{5}};
-    void Add(const Key& key, const typename Rows::value_type& row) { rows.emplace(key, row); }
+    void Add(const Key& key, const typename Rows::value_type& row)
+    {
+        if (Bytes() + ROW_BYTES > limit) throw std::runtime_error("snapshot capacity");
+        rows.emplace(key,row);
+    }
+    // Include tree nodes, vectors and the largest decoded payload.
+    static constexpr size_t ROW_BYTES = std::is_same_v<Page,PosEvSync> ? 1024 :
+        std::is_same_v<Page,PosConfSync> ? 65536 : 512;
+    size_t limit;
 public:
+    explicit PosSnapshot(size_t max_bytes = SIZE_MAX) : limit(max_bytes) {}
+    size_t Bytes() const { return rows.size()*ROW_BYTES; }
     // Keep this handle for all pages, including across rate-limit pauses.
     // Expiration requires a fresh walk from zero, never a terminal page.
     Page Read(const Key& cursor, Clock::time_point now = Clock::now()) const
@@ -111,9 +121,9 @@ public:
                           const std::set<CPubKey>& carry) const;
     bool AddSignature(const uint256& scope, const CPubKey& member, const PosFinalSig& sig);
     PosSnapshot<PosEvSync> Snapshot(const GetPosEvMsg& request,
-        const std::function<bool(const PosIdentity&)>& on_lineage) const;
-    PosSnapshot<PosConfSync> Snapshot(const GetPosConfMsg& request) const;
-    PosSnapshot<PosFSigSync> Snapshot(const GetPosFSigsMsg& request) const;
+        const std::function<bool(const PosIdentity&)>& on_lineage, size_t limit = SIZE_MAX) const;
+    PosSnapshot<PosConfSync> Snapshot(const GetPosConfMsg& request, size_t limit = SIZE_MAX) const;
+    PosSnapshot<PosFSigSync> Snapshot(const GetPosFSigsMsg& request, size_t limit = SIZE_MAX) const;
 };
 
 struct PosFinalityStores {

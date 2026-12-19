@@ -39,7 +39,11 @@ struct PosForkView {
 uint64_t PosCheckpointRevision();
 void PosInvalidateFork(PosFinalityStores&) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 // Borrowed under cs_main until the next fork evaluation.
-PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches = {}, const CBlockIndex* query = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlockIndex*>& branches = {}, const CBlockIndex* query = nullptr, bool cached_only = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+using PosAnchorRef = std::pair<uint32_t,uint256>;
+AnchorStanding PosCachedAnchor(ChainstateManager&,const PosAnchorRef&) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+PosFinalityJournal::AnchorVerdict PosCachedRelation(ChainstateManager&,const CBlockIndex&,const CBlockIndex&) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+void PosRefreshAnchors(ChainstateManager&);
 void PosNoteActivation(PosFinalityStores&, const CChain&, int64_t btc, std::chrono::steady_clock::time_point now);
 bool PosEscapeStall(PosFinalityStores&, const CChain&, const PosForkView&, int64_t btc, int64_t wall,
                     std::chrono::steady_clock::time_point now);

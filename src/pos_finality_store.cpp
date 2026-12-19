@@ -1,6 +1,7 @@
 // Distributed under the MIT software license, see COPYING.
 #include <pos_finality_store.h>
 #include <chain.h>
+#include <unordered_set>
 #include <hash.h>
 #include <util/time.h>
 #include <crypto/common.h>
@@ -40,10 +41,7 @@ PosCitation Cite(const PosRoundCertMsg& msg)
     c.cert.seqcp.clear();
     return c;
 }
-bool Known(const std::vector<uint256>& known, const uint256& hash)
-{
-    return std::find(known.begin(), known.end(), hash) != known.end();
-}
+using KnownSet = std::unordered_set<uint256,SaltedTxidHasher>;
 } // namespace
 
 namespace {
@@ -449,36 +447,45 @@ bool PosEvidenceAndConflictStore::AddSignature(const uint256& scope, const CPubK
 }
 
 PosSnapshot<PosEvSync> PosEvidenceAndConflictStore::Snapshot(const GetPosEvMsg& r,
-    const std::function<bool(const PosIdentity&)>& on_lineage) const
+    const std::function<bool(const PosIdentity&)>& on_lineage, size_t limit) const
 {
-    PosSnapshot<PosEvSync> out;
+    PosSnapshot<PosEvSync> out(limit);
+    const KnownSet known(r.known.begin(),r.known.end());
     if (r.to < r.from || r.to - r.from > 109) throw std::invalid_argument("evidence range");
     Scan<PosIdentity, PosBytes>(db, 'E', [&](const auto& pair, const auto&) {
         if (pair.second < r.from || pair.second > r.to || !on_lineage(pair)) return;
         const auto e = Get(pair).value();
-        if (!Known(r.known, e.Id())) out.Add(e.Key(), e);
+        if (!known.count(e.Id())) out.Add(e.Key(), e);
     });
     return out;
 }
-PosSnapshot<PosConfSync> PosEvidenceAndConflictStore::Snapshot(const GetPosConfMsg& r) const
+PosSnapshot<PosConfSync> PosEvidenceAndConflictStore::Snapshot(const GetPosConfMsg& r, size_t limit) const
 {
-    PosSnapshot<PosConfSync> out;
+    PosSnapshot<PosConfSync> out(limit);
+    const KnownSet known(r.known.begin(),r.known.end());
     Scan<uint256, PosBytes>(db, 'D', [&](const auto& root, const auto& raw) {
-        if ((!r.target.IsNull() && root != r.target) || Known(r.known, root)) return;
+        if ((!r.target.IsNull() && root != r.target) || known.count(root)) return;
         auto p = PosDecode<PosConflictProof>(raw);
         if (p.height == r.height && p.scope == r.scope && p.gen >= r.min_gen) out.Add({p.gen, root}, p);
     });
     return out;
 }
-PosSnapshot<PosFSigSync> PosEvidenceAndConflictStore::Snapshot(const GetPosFSigsMsg& r) const
+PosSnapshot<PosFSigSync> PosEvidenceAndConflictStore::Snapshot(const GetPosFSigsMsg& r, size_t limit) const
 {
-    PosSnapshot<PosFSigSync> out;
-    Scan<SignatureKey, PosBytes>(db, 'S', [&](const auto& k, const auto& raw) {
-        if (k.first != PosCompetition{r.height, r.scope} || (!r.filter.IsNull() && k.second.first != r.filter) ||
-            Known(r.known, Hash(raw))) return;
+    PosSnapshot<PosFSigSync> out(limit);
+    const KnownSet known(r.known.begin(),r.known.end());
+    const auto prefix = Key('S',PosCompetition{r.height,r.scope});
+    std::unique_ptr<CDBIterator> it(db.NewIterator());
+    for (it->Seek(prefix);it->Valid();it->Next()) {
+        std::pair<uint8_t,SignatureKey> k;
+        PosBytes raw;
+        if (!it->GetKey(k) || Key(k.first,k.second.first) != prefix) break;
+        if (!r.filter.IsNull() && k.second.second.first != r.filter) continue;
+        if (!it->GetValue(raw)) throw dbwrapper_error("corrupt signature");
+        if (known.count(Hash(raw))) continue;
         auto sig = PosDecode<PosFinalSig>(raw);
         out.Add({sig.block, sig.member}, sig);
-    });
+    }
     return out;
 }
 

@@ -3836,6 +3836,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         uint256 hashStop;
         if (pos_headers) {
             if (!g_con_pos || !g_pos_finality_height) return;
+            if (!WITH_LOCK(cs_main, return PosFinalityActiveAt(int64_t{m_chainman.ActiveHeight()}+1))) return;
             auto request = PosDecode<GetPosHdrsMsg>(MakeUCharSpan(vRecv));
             locator.vHave = std::move(request.locator);
             hashStop = request.stop;
@@ -5672,7 +5673,16 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     if (!pto->fSuccessfullyConnected || pto->fDisconnect)
         return true;
 
-    if (g_con_pos && g_pos_finality_height) PosSyncFinality(m_chainman, m_connman, *pto);
+    if (g_con_pos && g_pos_finality_height) {
+        const bool known = PosKnownCommitteeAddress(*pto);
+        if (PosSyncFinality(m_chainman,m_connman,*pto,known) == PosNetworkResult::BAD_SIGNATURE) {
+            if (known) {
+                PosDemoteCommitteeAddress(*pto);
+                Misbehaving(pto->GetId(),10,"invalid queued finality signature");
+            } else pto->fDisconnect = true;
+            return true;
+        }
+    }
 
     // SEQUENTIA: the round engine's periodic work (at most once per its tick),
     // and the verdicts of this peer's votes that waited for verification.

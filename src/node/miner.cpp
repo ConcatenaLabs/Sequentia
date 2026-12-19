@@ -251,10 +251,22 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     pblocktemplate->vTxFees.push_back(-1); // updated at end
     pblocktemplate->vTxSigOpsCost.push_back(-1); // updated at end
 
+    const CBlockIndex* anchor_parent{nullptr};
+    bool anchor_ready{false}, replaced{false};
+    if (g_con_pos && g_pos_finality_height && g_con_bitcoin_anchor) {
+        {
+            LOCK(cs_main);
+            const auto* tip = m_chainstate.m_chain.Tip();
+            if (tip && PosFinalityActiveAt(tip->nHeight+1)) anchor_parent = tip;
+        }
+        if (anchor_parent) anchor_ready = GetAnchorForNewBlock(anchor_parent->m_anchor_height,anchor_parent->m_anchor_hash,
+                                                               m_anchor_height,m_anchor_hash,&replaced);
+    }
     LOCK2(cs_main, m_mempool.cs);
     CBlockIndex* pindexPrev = m_chainstate.m_chain.Tip();
     assert(pindexPrev != nullptr);
     nHeight = pindexPrev->nHeight + 1;
+    if (g_con_pos && g_con_bitcoin_anchor && PosFinalityActiveAt(nHeight) && pindexPrev != anchor_parent) return nullptr;
 
     pblock->nVersion = g_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
     // -regtest only: allow overriding block.nVersion with
@@ -323,8 +335,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // SEQUENTIA: anchor the new block to the parent chain (Bitcoin) tip,
     // respecting -anchorminconf and never decreasing the anchor height.
     if (g_con_bitcoin_anchor) {
-        bool parent_anchor_replaced = false;
-        if (!GetAnchorForNewBlock(pindexPrev->m_anchor_height, pindexPrev->m_anchor_hash,
+        bool parent_anchor_replaced = replaced;
+        if (anchor_parent ? !anchor_ready : !GetAnchorForNewBlock(pindexPrev->m_anchor_height, pindexPrev->m_anchor_hash,
                                   m_anchor_height, m_anchor_hash, &parent_anchor_replaced)) {
             // SEQUENTIA: never build on a parent whose anchor the daemon shows
             // replaced: the anchor watcher is about to disconnect it, and every
