@@ -7228,12 +7228,26 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
     int64_t nTime4 = GetTimeMicros(); nTimeVerify += nTime4 - nTime2;
     LogPrint(BCLog::BENCH, "    - Verify %u txins: %.2fms (%.3fms/txin) [%.2fs (%.2fms/blk)]\n", nInputs - 1, MILLI * (nTime4 - nTime2), nInputs <= 1 ? 0 : MILLI * (nTime4 - nTime2) / (nInputs-1), nTimeVerify * MICRO, nTimeVerify * MILLI / nBlocksTotal);
 
-    if (fJustCheck)
-        return true;
-
     if (g_con_pos && check_pos_rules && PosFinalityActiveAt(pindex->nHeight)) {
         PosArchives archives;
-        if (!PosValidateArchives(block, blockundo, pindex->pprev, consensusParams.hashGenesisBlock, archives, state)) return false;
+        // A template can archive votes for its own height before any child
+        // of the tip has supplied a certificate or populated the cache.
+        PosRoundCommitteeRecord current;
+        if (fJustCheck) {
+            const auto& registry = StakeRegistry::GetInstance();
+            const auto seed = ComputePosSeed(PosScopeParent(pindex->pprev)->m_anchor_hash, pindex->nHeight);
+            auto seats = PosPublicCommitteeSeats(registry, seed, pindex->nHeight);
+            current.parent = block.hashPrevBlock;
+            current.height = pindex->nHeight;
+            current.identities = std::move(seats.members);
+            for (const auto& member : current.identities) current.bls.push_back(registry.GetBls(member));
+        }
+        if (!PosValidateArchives(block, blockundo, pindex->pprev, consensusParams.hashGenesisBlock,
+                                 archives, state, fJustCheck, fJustCheck ? &current : nullptr)) return false;
+        if (fJustCheck) return true;
+        // These fields depend only on committed data and the validated ancestry.
+        // Rival descendants need them even when undo and UTXOs are temporary.
+        PosSetArchiveMetadata(*pindex, archives);
         if (!scratch_undo) {
             auto& stores = m_chainman.FinalityStores();
             if (archives.proof && !stores.final.Put(*archives.proof)) return AbortNode(state, "Failed to store final proof");
@@ -7248,15 +7262,10 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
                 if (!stores.db.Write(std::make_pair(uint8_t{'O'}, msg.block), PosEncode(msg), true))
                     return AbortNode(state, "Failed to store initial certificate");
             }
-            pindex->nStatus |= BLOCK_POS_ARCHIVES;
-            if (archives.escape) pindex->nStatus |= BLOCK_POS_ESCAPE;
-            pindex->finality_epoch = pindex->pprev->finality_epoch + archives.escape;
-            pindex->pos_archived_height = archives.proof ? archives.proof->height : 0;
-            pindex->pos_archived_pairs.clear();
-            for (const auto& e : archives.records) pindex->pos_archived_pairs.push_back(e.Identity());
             m_blockman.m_dirty_blockindex.insert(pindex);
         }
     }
+    if (fJustCheck) return true;
     if (scratch_undo) {
         *scratch_undo = std::move(blockundo);
         view.SetBestBlock(pindex->GetBlockHash());

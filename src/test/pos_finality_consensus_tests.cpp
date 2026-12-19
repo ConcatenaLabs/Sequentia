@@ -235,17 +235,15 @@ BOOST_AUTO_TEST_CASE(escape_bijection_and_archives)
     PosArchives a;
     PosBytes tag{'S','E','Q','E','S','C'};
     Coinbase({'S','E','Q','C','P'});
-    BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::QUORUM,a));
+    BOOST_CHECK(!PosReadArchives(block,a));
     Coinbase(tag,0);
-    BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::ESCAPE,a));
+    BOOST_CHECK(PosReadArchives(block,a) && !a.escape);
     Coinbase(tag);
-    BOOST_CHECK(PosReadArchives(block,PosRoundCertForm::ESCAPE,a));
-    BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::QUORUM,a));
-    BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::REVOTE_QUORUM,a));
+    BOOST_CHECK(PosReadArchives(block,a) && a.escape);
     Coinbase(tag,2);
-    BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::ESCAPE,a));
+    BOOST_CHECK(!PosReadArchives(block,a));
     Coinbase(tag,1,1);
-    BOOST_CHECK(!PosReadArchives(block,PosRoundCertForm::ESCAPE,a));
+    BOOST_CHECK(!PosReadArchives(block,a));
     PosRoundCommitteeRecord c;
     block.proof.solution = EncodePosRoundCertSolution(Ordinary(hashes[0],block.GetHash()));
     BOOST_REQUIRE_EQUAL(Verify(&c),1);
@@ -269,7 +267,7 @@ BOOST_AUTO_TEST_CASE(escape_bijection_and_archives)
     BOOST_CHECK_GT(raw.size(),520U);
     raw.insert(raw.begin(),{'S','E','Q','E','V'});
     Coinbase(raw);
-    BOOST_CHECK(PosReadArchives(block,PosRoundCertForm::QUORUM,a));
+    BOOST_CHECK(PosReadArchives(block,a));
     std::reverse(records.rows.begin(),records.rows.end());
     BOOST_CHECK_THROW(PosEncode(records),std::ios_base::failure);
     records.rows[0] = e;
@@ -478,6 +476,45 @@ BOOST_AUTO_TEST_CASE(signing_slots_across_reopen)
     BOOST_CHECK_EQUAL(journal.Finals(e.staker).size(),2U);
     BOOST_CHECK_EQUAL(calls,0);
 }
+BOOST_AUTO_TEST_CASE(template_and_rival_archive_context)
+{
+    CBlockUndo undo;
+    PosArchives a;
+    Coinbase({'S','E','Q','C','P'});
+    BlockValidationState bad;
+    BOOST_CHECK(!PosValidateArchives(block,undo,&index[0],genesis,a,bad,true));
+    BOOST_CHECK(bad.GetResult() == BlockValidationResult::BLOCK_CONSENSUS);
+    Coinbase({'S','E','Q','E','S','C'});
+    BlockValidationState ok;
+    BOOST_REQUIRE(PosValidateArchives(block,undo,&index[0],genesis,a,ok,true));
+    a.records.push_back(Evidence(1));
+    PosSetArchiveMetadata(index[1],a);
+    BOOST_REQUIRE(PosScopeParent(&index[1]) == &index[0]);
+    Parent(1);
+    PosColdConflict cold{1,0,{{hashes[1],hashes[3],Ordinary(hashes[1],hashes[3]),{}}}};
+    block.proof.solution = EncodePosRoundCertSolution(Revote(cold));
+    PosRoundCommitteeRecord c;
+    BOOST_REQUIRE_EQUAL(Verify(&c),1);
+    PosSetArchiveMetadata(index[2],{});
+    BOOST_CHECK_EQUAL(index[2].finality_epoch,1U);
+    PosFinalProof f;
+    f.height = 2;
+    f.epoch = 1;
+    f.block = hashes[2];
+    f.parent = hashes[1];
+    f.signers = {1,{1}};
+    f.sig = Share(BlsDomain::FINAL,PosFinalSigDigest(genesis,2,1,f.block));
+    BOOST_CHECK(PosVerifyFinalProof(f,&index[2],c,genesis));
+    a.proof = f;
+    a.escape = false;
+    PosSetArchiveMetadata(index[3],a);
+    BOOST_CHECK_EQUAL(index[3].pos_archived_height,2U);
+    Parent(0);
+    block.proof.solution = EncodePosRoundCertSolution(Ordinary(hashes[0],block.GetHash()));
+    BOOST_REQUIRE_EQUAL(Verify(&c),1);
+    BOOST_CHECK(!ValidateSeqEvRecord(a.records.front(),2,&index[1],c,genesis));
+}
+
 BOOST_AUTO_TEST_CASE(activation_preflight)
 {
     BOOST_CHECK(!PosVerifyFinalCertificate(block,nullptr,{}, {},genesis,false));

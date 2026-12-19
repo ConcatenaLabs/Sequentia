@@ -108,7 +108,7 @@ bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* pa
     return true;
 }
 
-bool PosReadArchives(const CBlock& block, PosRoundCertForm form, PosArchives& result)
+bool PosReadArchives(const CBlock& block, PosArchives& result)
 {
     result = {};
     if (block.vtx.empty()) return false;
@@ -151,7 +151,18 @@ bool PosReadArchives(const CBlock& block, PosRoundCertForm form, PosArchives& re
     } catch (const std::ios_base::failure&) {
         return false;
     }
-    return result.escape == (form == PosRoundCertForm::ESCAPE);
+    return true;
+}
+
+void PosSetArchiveMetadata(CBlockIndex& index, const PosArchives& archives)
+{
+    index.nStatus |= BLOCK_POS_ARCHIVES;
+    if (archives.escape) index.nStatus |= BLOCK_POS_ESCAPE;
+    else index.nStatus &= ~BLOCK_POS_ESCAPE;
+    index.finality_epoch = index.pprev->finality_epoch + archives.escape;
+    index.pos_archived_height = archives.proof ? archives.proof->height : 0;
+    index.pos_archived_pairs.clear();
+    for (const auto& e : archives.records) index.pos_archived_pairs.push_back(e.Identity());
 }
 
 bool ValidateSeqEvRecord(const PosEvidenceRecord& rec, int height, const CBlockIndex* parent,
@@ -207,12 +218,12 @@ bool PosVerifyFinalProof(const PosFinalProof& proof, const CBlockIndex* target,
 }
 
 bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlockIndex* parent,
-                         const uint256& genesis, PosArchives& result, BlockValidationState& state)
+                         const uint256& genesis, PosArchives& result, BlockValidationState& state,
+                         bool just_check, const PosRoundCommitteeRecord* current)
 {
-    const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
     const int h = parent->nHeight + 1;
-    if (!cert || !PosReadArchives(block, cert->form, result)) {
-        return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-archives");
+    if (!PosReadArchives(block, result)) {
+        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-pos-archives");
     }
     if (result.escape) {
         for (const auto& tx : block.vtx) {
@@ -238,9 +249,15 @@ bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlo
     for (const auto& e : result.records) {
         if (e.height > uint32_t(h) || !PosFinalityActiveAt(e.height) || h - int(e.height) > 100)
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqev-height");
-        const auto c = PosRoundCommitteeOf(parent->GetAncestor(e.height-1)->GetBlockHash());
+        const auto c = current && e.height == uint32_t(h) ? std::make_optional(*current) :
+            PosRoundCommitteeOf(parent->GetAncestor(e.height-1)->GetBlockHash());
         if (!c) return state.Error("missing evidence committee, reindex required");
         if (!ValidateSeqEvRecord(e, h, parent, *c, genesis)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-seqev");
+    }
+    if (!just_check || !block.proof.solution.empty()) {
+        const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+        if (!cert || result.escape != (cert->form == PosRoundCertForm::ESCAPE))
+            return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-archive-form");
     }
     return true;
 }
