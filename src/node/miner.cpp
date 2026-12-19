@@ -1178,7 +1178,8 @@ void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned
 
 /** F6 can build on a final ancestor below the current tip. Use a
  * coinbase-only template so no spend depends on a discarded suffix. */
-std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager& manager, const CBlockIndex& parent, const CKey& key)
+std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager& manager, const CBlockIndex& parent, const CKey& key,
+                                         const std::pair<int,uint256>& tip)
 {
     AssertLockHeld(cs_main);
     auto b = std::make_shared<CBlock>();
@@ -1192,10 +1193,9 @@ std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager& manager, const CBlo
     b->block_height = h;
     b->nTime = std::max({GetAdjustedTime(),parent.GetMedianTimePast()+1,node::PosEarliestBlockTime(consensus,&parent)});
     b->proof.challenge = BuildPosBlsChallenge(key.GetPubKey());
-    const auto tip = MainchainValidatedTip();
-    if (!tip || tip->first < 0 || !PosEscapingStallAllowed(parent.m_anchor_height,tip->first)) return {};
-    b->m_anchor_height = tip->first;
-    b->m_anchor_hash = tip->second;
+    if (tip.first < 0 || !PosEscapingStallAllowed(parent.m_anchor_height,tip.first)) return {};
+    b->m_anchor_height = tip.first;
+    b->m_anchor_hash = tip.second;
     CMutableTransaction tx;
     tx.vin.resize(1);
     tx.vin[0].prevout.SetNull();

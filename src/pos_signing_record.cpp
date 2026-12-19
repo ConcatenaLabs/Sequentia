@@ -4316,13 +4316,24 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain
 bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
 {
     std::lock_guard<std::mutex> guard(g_gate_mutex);
-    auto k = std::make_pair(uint8_t{'i'},std::make_pair(id,block.hashPrevBlock));
+    const auto parent = std::make_pair(id,block.hashPrevBlock);
+    const auto anchor = std::make_pair(block.m_anchor_height,block.m_anchor_hash);
+    const auto k = std::make_pair(uint8_t{'i'},std::make_pair(parent,anchor));
     const bool retry = db.Exists(k);
     if (retry) {
         CBlock saved;
-        if (!db.Read(k,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height)
+        if (!db.Read(k,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height ||
+            std::make_pair(saved.m_anchor_height,saved.m_anchor_hash) != anchor)
             throw dbwrapper_error("invalid saved escape");
         block = std::move(saved);
+    } else {
+        const auto legacy = std::make_pair(uint8_t{'i'},parent);
+        if (db.Exists(legacy)) {
+            CBlock saved;
+            if (!db.Read(legacy,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height)
+                throw dbwrapper_error("invalid saved escape");
+            if (std::make_pair(saved.m_anchor_height,saved.m_anchor_hash) == anchor) block = std::move(saved);
+        }
     }
     PosArchives archives;
     const auto cert = ParsePosRoundCertSolution(block.proof.solution,true);

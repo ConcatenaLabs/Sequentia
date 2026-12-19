@@ -954,8 +954,13 @@ An active archive pins the representative for a staker and height. Startup
 reconciles pins with the persisted chain. Without a pin the lowest admitted
 evidence identifier wins, with one replacement per sender per ten seconds.
 Each pagination handle freezes its projection for five minutes. After expiry
-the caller starts again from the zero cursor. Evidence range requests are
-paced across tip changes to respect the peer's snapshot creation window.
+the caller starts again from the zero cursor. All four walks (evidence,
+conflict ranges, targeted conflict dependencies and finality signatures)
+pace snapshot starts across tip changes. Unreserved inbound peers share
+start budgets by address and subnet across connections. A non-routable
+proxy address has an aggregate allowance of eight connection windows. Non-identical
+evidence undergoes verification during both live and startup reconciliation,
+even when a preferred representative exists already.
 
 The genesis-scoped finality database keeps verified proofs, evidence and
 certificate variants. The finality journal synchronizes a leader reservation
@@ -968,13 +973,22 @@ only when Bitcoin has replaced the held anchor and neither anchor equals or
 descends from the other. An undecided verdict leaves the obligation in force.
 The legacy signing path stops at activation. At startup the node verifies
 its own journal against committee history and restores missing local shares.
+Unavailable rival blocks leave restoration pending for a periodic retry.
+A rival share awaits any anchor-dependent equivocation adjudication before
+entering the signature pool. Escape retries retain the exact signed body
+for the same parent and Bitcoin anchor.
 After initial download, outbound connections walk evidence, conflict proofs
 and signatures in order. A page must answer the outstanding request on the
 same connection within five seconds. Public networks require two completed
 outbound peers with distinct network addresses. A private network with one
 configured peer requires one. A walk completes after its pending dependencies
 resolve, including evidence derived from its finality shares. Live evidence
-continues to be adjudicated independently.
+continues to be adjudicated independently. Normal Bitcoin extensions retain
+known anchor verdicts and increase their standing depths. A discontinuity
+requires fresh verdicts on a dedicated scheduler. Incomplete anchor paths
+hold startup completion and producer finality processing. Full nodes prune
+old signature, header and polka rows as the standing active finality height
+advances.
 Losing the required peers suspends signing.
 
 ## 4b. Minimum block spacing

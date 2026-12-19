@@ -203,7 +203,7 @@ struct PosForkCache {
     using Ref = std::pair<uint32_t,uint256>;
     using Key = std::tuple<uint256,uint64_t,uint64_t,uint64_t,int>;
     std::optional<Key> evaluated;
-    std::optional<std::pair<int,uint256>> bitcoin;
+    std::optional<std::pair<int,uint256>> bitcoin, previous;
     uint64_t generation{0};
     std::map<Ref,PosAnchorPath> anchors;
     std::set<Ref> pending;
@@ -212,7 +212,7 @@ struct PosForkCache {
     std::map<Relation,PosAnchorRelation> relations;
     PosForkView view{[this](const CBlockIndex& b) {
         auto it = anchors.find({b.m_anchor_height,b.m_anchor_hash});
-        return it == anchors.end() ? PosAnchorPath{} : it->second;
+        return !bitcoin || it == anchors.end() ? PosAnchorPath{} : it->second;
     }};
 };
 
@@ -230,10 +230,28 @@ static PosForkCache& AnchorCache(PosFinalityStores& stores)
     auto tip = MainchainValidatedTip(&generation);
     if (!g_con_bitcoin_anchor || !g_validate_anchor) tip.reset();
     if (cache.bitcoin != tip || cache.generation != generation) {
-        cache.anchors.clear();
-        cache.pending.clear();
-        cache.requests.clear();
-        cache.relations.clear();
+        // The watcher advances this generation only when continuity is lost.
+        // With no validated tip, keep the cache dormant until observation
+        // completes; no verdict can be used during that interval.
+        if (cache.generation != generation || (tip && cache.previous &&
+            (tip->first < cache.previous->first ||
+             (tip->first == cache.previous->first && tip != cache.previous)))) {
+            cache.anchors.clear();
+            cache.pending.clear();
+            cache.requests.clear();
+            cache.relations.clear();
+            cache.previous.reset();
+        }
+        if (tip) {
+            if (cache.previous) {
+                const int64_t advance = int64_t{tip->first}-cache.previous->first;
+                for (auto& [ref,path] : cache.anchors) {
+                    if (path.status == AnchorStanding::Standing)
+                        path.depth = std::min<int64_t>(INT_MAX,int64_t{path.depth}+advance);
+                }
+            }
+            cache.previous = tip;
+        }
         cache.evaluated.reset();
         cache.bitcoin = tip;
         cache.generation = generation;
@@ -306,8 +324,7 @@ void PosRefreshAnchors(ChainstateManager& manager)
     }
     for (size_t i = 0; i < refs.size() && i < answers.size(); ++i) {
         const auto depth = int64_t{tip->first}+1-refs[i].first;
-        if (answers[i] == AnchorStanding::Unknown || refs[i].second.IsNull() ||
-            (answers[i] == AnchorStanding::Standing && depth <= 0)) continue;
+        if (answers[i] == AnchorStanding::Unknown || refs[i].second.IsNull() || depth <= 0) continue;
         cache.anchors.emplace(refs[i],PosAnchorPath{answers[i],int(std::min<int64_t>(INT_MAX,depth))});
         cache.evaluated.reset();
     }
@@ -326,13 +343,16 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     auto& view = cache.view;
     const bool reuse = cache.evaluated == key;
     std::vector<const CBlockIndex*> proofs;
-    if (!reuse) {
-        cache.evaluated.reset();
+    auto load_proofs = [&] {
         stores.final.ForEach([&](const auto& proof) {
             const auto* b = manager.m_blockman.LookupBlockIndex(proof.block);
             if (b && b->nHeight == int(proof.height) && b->finality_epoch == proof.epoch &&
                 b->IsValid(BLOCK_VALID_TRANSACTIONS) && !IsEscapeBlock(b)) proofs.push_back(b);
         });
+    };
+    if (!reuse) {
+        cache.evaluated.reset();
+        load_proofs();
     }
     using Ref = PosForkCache::Ref;
     std::set<Ref,std::greater<Ref>> missing;
@@ -364,15 +384,19 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
         if (answers.size() != refs.size()) break;
         for (size_t i = 0; i < refs.size(); ++i) {
             const int64_t depth = int64_t{tip->first}+1-refs[i].first;
-            if (answers[i] == AnchorStanding::Unknown || refs[i].second.IsNull() ||
-                (answers[i] == AnchorStanding::Standing && depth <= 0)) continue;
+            if (answers[i] == AnchorStanding::Unknown || refs[i].second.IsNull() || depth <= 0) continue;
             cache.anchors.emplace(refs[i],PosAnchorPath{answers[i],int(std::min<int64_t>(INT_MAX,depth))});
             ++resolved;
         }
     }
     uint64_t current;
     const bool changed = tip && (MainchainValidatedTip(&current) != tip || current != generation);
-    if (changed) cache.anchors.clear();
+    if (changed) {
+        // Reconcile the observation through the same continuity guard before
+        // publishing paths. A clean extension preserves completed verdicts.
+        AnchorCache(stores);
+        if (reuse) load_proofs();
+    }
     if (!reuse || changed) {
         view.Evaluate(std::move(proofs),GetConfiguredPosCheckpoints(),&active);
         view.acknowledged.clear();
@@ -381,7 +405,11 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
         cache.evaluated = key;
     }
     // Unknown is never a durable verdict. Retry missing dependencies on the next call.
-    if (changed || resolved != missing.size()) cache.evaluated.reset();
+    view.incomplete = cached_only && (changed || !missing.empty() ||
+        std::any_of(view.paths.begin(),view.paths.end(),[](const auto& entry) {
+            return entry.second.status == AnchorStanding::Unknown;
+        }));
+    if (changed || resolved != missing.size() || view.incomplete) cache.evaluated.reset();
     return view;
 }
 

@@ -153,6 +153,8 @@ std::map<std::pair<uint32_t, uint256>, int64_t> g_anchor_unknown GUARDED_BY(g_an
 //! the watcher dropped the caches for it would otherwise be stored as current
 //! and outlive that reorganization until the next one at or below it.
 uint64_t g_anchor_cache_generation GUARDED_BY(g_anchor_mutex){0};
+// Finality tracks continuity separately from the in-flight legacy cache guard.
+uint64_t g_finality_anchor_generation GUARDED_BY(g_anchor_mutex){0};
 constexpr int64_t ANCHOR_UNKNOWN_TTL_SECONDS = 60;
 constexpr size_t ANCHOR_UNKNOWN_MAX = 10000;
 //! Ceiling on the OK cache. It is no longer emptied every parent tip change, so
@@ -464,9 +466,10 @@ int MainchainUnchangedHeight(const uint256& old_tip, bool* extension, std::optio
 //! those strictly above `unchanged_height`. A negative value discards both
 //! caches entirely — the behaviour this file had for every tip change, now the
 //! fallback for the moves that could not be classified.
-void DropAnchorCachesAbove(int unchanged_height) EXCLUSIVE_LOCKS_REQUIRED(g_anchor_mutex)
+void DropAnchorCachesAbove(int unchanged_height, bool continuous = false) EXCLUSIVE_LOCKS_REQUIRED(g_anchor_mutex)
 {
     ++g_anchor_cache_generation;
+    if (!continuous) ++g_finality_anchor_generation;
     // The daemon may have learned any block at all: forget every "unknown".
     g_anchor_unknown.clear();
     if (unchanged_height < 0) {
@@ -644,7 +647,7 @@ MainchainAnswer MainchainLastAnswer()
 std::optional<std::pair<int, uint256>> MainchainValidatedTip(uint64_t* generation)
 {
     LOCK(g_anchor_mutex);
-    if (generation) *generation = g_anchor_cache_generation;
+    if (generation) *generation = g_finality_anchor_generation;
     if (g_last_btc_tip_height < 0 || g_last_btc_tip_height_hash.IsNull() ||
         g_last_btc_tip_height_hash != g_last_mainchain_tip) {
         return std::nullopt;
@@ -652,9 +655,10 @@ std::optional<std::pair<int, uint256>> MainchainValidatedTip(uint64_t* generatio
     return std::make_pair(g_last_btc_tip_height, g_last_btc_tip_height_hash);
 }
 
-void SetMainchainValidatedTipForTesting(const uint256& best_tip, int validated_height, const uint256& validated_height_hash)
+void SetMainchainValidatedTipForTesting(const uint256& best_tip, int validated_height, const uint256& validated_height_hash, bool continuous)
 {
     LOCK(g_anchor_mutex);
+    if (!continuous && best_tip != g_last_mainchain_tip) ++g_finality_anchor_generation;
     g_last_mainchain_tip = best_tip;
     g_last_btc_tip_height = validated_height;
     g_last_btc_tip_height_hash = validated_height_hash;
@@ -2285,8 +2289,13 @@ void AnchorWatchTask(ChainstateManager& chainman)
         std::function<void(int)> listener;
         {
             LOCK(g_anchor_mutex);
+            // MainchainUnchangedHeight confirms the old tip is still on the
+            // best chain. A new branch or an uncertain reading can invalidate
+            // earlier verdicts even when that tip remains standing.
+            const bool continuous = extension && !moved_below &&
+                g_last_btc_tip_height >= 0 && *keep_up_to >= g_last_btc_tip_height;
             g_last_mainchain_tip = best;
-            DropAnchorCachesAbove(*keep_up_to);
+            DropAnchorCachesAbove(*keep_up_to, continuous);
             listener = g_mainchain_move_listener;
         }
         // Only evidence that Bitcoin moved off something voids an escape: a

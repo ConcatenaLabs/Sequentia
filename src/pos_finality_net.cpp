@@ -113,7 +113,7 @@ void Continuity(const Page& page,const Cursor& cursor,KeyFn key)
 struct Connection {
     Walk walk;
     // Retain request pacing across a change of the local chain tip.
-    PosEvidenceSnapshotPacing evidence_requests;
+    PosEvidenceSnapshotPacing evidence_requests, conf_requests{16}, target_requests{16}, sig_requests{16};
     CNetAddr ip;
     bool reserved{false};
     Server<PosEvSync> ev;
@@ -138,6 +138,34 @@ struct Ballots {
     std::vector<PosRevoteVote> prevotes, precommits;
 };
 } // namespace
+
+bool PosSnapshotStartBudget::Start(PosSnapshotWalk walk,const std::string& address,const std::string& subnet,int64_t now,bool shared_address)
+{
+    // An inbound proxy can present multiple unrelated clients at a single
+    // non-routable address. Allow eight connection windows in that aggregate
+    // while keeping both the aggregate and each connection bounded.
+    const auto starts = walk == PosSnapshotWalk::EVIDENCE ? PosEvidenceSnapshotPacing::MAX_STARTS : 16U;
+    const auto limit = starts * (shared_address ? 8 : 1);
+    const Key ip{walk,"ip/"+address}, net{walk,"net/"+subnet};
+    auto expire = [now](auto& queue) {
+        while (!queue.empty() && now-queue.front() >= PosEvidenceSnapshotPacing::WINDOW_MS) queue.pop_front();
+    };
+    if (windows.size() >= 4095) {
+        for (auto it = windows.begin(); it != windows.end();) {
+            expire(it->second);
+            it = it->second.empty() ? windows.erase(it) : std::next(it);
+        }
+    }
+    if (windows.size()+!windows.count(ip)+!windows.count(net) > 4096) return false;
+    for (const auto& key : {ip,net}) {
+        auto it = windows.find(key);
+        if (it == windows.end()) continue;
+        expire(it->second);
+        if (it->second.size() >= limit) return false;
+    }
+    for (const auto& key : {ip,net}) windows[key].push_back(now);
+    return true;
+}
 
 size_t PosSyncTarget(bool custom,const std::vector<std::string>& connections,const std::vector<std::string>& added)
 {
@@ -178,10 +206,12 @@ struct PosFinalityNetwork {
     std::map<RoundKey,Ballots> rounds;
     std::map<uint256,std::pair<PosEvidenceRecord,std::string>> deferred;
     PosHeaderFailures failures, reserved_failures, variants;
+    PosSnapshotStartBudget snapshot_starts;
     uint256 retried;
     int64_t last_retry{0};
     std::map<PosCompetition,int64_t> notified;
     uint32_t pruned{0};
+    uint256 pruned_block;
     explicit PosFinalityNetwork(ChainstateManager& m)
         : manager(m), chain(m.ActiveChain()), stores(m.FinalityStores()), genesis(Params().GetConsensus().hashGenesisBlock),
           engine(stores,genesis,[this](const auto& h){
@@ -261,8 +291,13 @@ struct PosFinalityNetwork {
         return limit-bytes;
     }
 
-    void Serve(Connection& peer, const std::string& cmd, Span<const unsigned char> bytes, int64_t now, Output& out)
+    void Serve(Connection& peer, const std::string& cmd, Span<const unsigned char> bytes,
+               const std::string& ip,const std::string& subnet,bool shared_address,int64_t now, Output& out)
     {
+        auto start = [&](PosSnapshotWalk walk) {
+            if (!peer.reserved && !snapshot_starts.Start(walk,ip,subnet,now,shared_address))
+                throw std::runtime_error("snapshot address rate");
+        };
         if (cmd == GETPOSEV) {
             auto r = PosDecode<GetPosEvMsg>(bytes);
             if (!PosFinalityActiveAt(r.from)) return;
@@ -270,6 +305,7 @@ struct PosFinalityNetwork {
             r.cursor_height = 0;
             r.cursor_id.SetNull();
             auto page = peer.ev.Serve(r,cursor,now,peer.reserved,[&] {
+                start(PosSnapshotWalk::EVIDENCE);
                 std::map<uint32_t,PosExcluded> members;
                 return stores.evidence.Snapshot(r,[&](const PosIdentity& pair){
                     const auto h = pair.second;
@@ -295,7 +331,10 @@ struct PosFinalityNetwork {
             auto cursor = std::make_pair(r.cursor_gen,r.cursor_root);
             r.cursor_gen = 0;
             r.cursor_root.SetNull();
-            auto page = (r.target.IsNull() ? peer.conf : peer.target).Serve(r,cursor,now,peer.reserved,[&]{return stores.evidence.Snapshot(r,Capacity(peer.reserved,now));});
+            auto page = (r.target.IsNull() ? peer.conf : peer.target).Serve(r,cursor,now,peer.reserved,[&]{
+                start(r.target.IsNull() ? PosSnapshotWalk::CONFLICT : PosSnapshotWalk::TARGET);
+                return stores.evidence.Snapshot(r,Capacity(peer.reserved,now));
+            });
             out.direct.emplace_back(POSCONFSYNC,PosEncode(page,genesis));
         } else {
             auto r = PosDecode<GetPosFSigsMsg>(bytes);
@@ -303,7 +342,10 @@ struct PosFinalityNetwork {
             auto cursor = std::make_pair(r.cursor_block,r.start_member);
             r.start_member = 0;
             r.cursor_block.SetNull();
-            auto page = peer.sig.Serve(r,cursor,now,peer.reserved,[&]{return stores.evidence.Snapshot(r,Capacity(peer.reserved,now));});
+            auto page = peer.sig.Serve(r,cursor,now,peer.reserved,[&]{
+                start(PosSnapshotWalk::SIGNATURE);
+                return stores.evidence.Snapshot(r,Capacity(peer.reserved,now));
+            });
             out.direct.emplace_back(POSFSIGSYNC,PosEncode(page));
         }
     }
@@ -341,45 +383,58 @@ struct PosFinalityNetwork {
         return {};
     }
 
-    bool Evidence(Connection& peer, const PosEvidenceRecord& e, const std::string& ip, int64_t now,
+    PosEvidenceResult Evidence(Connection& peer, const PosEvidenceRecord& e, const std::string& ip, int64_t now,
                   Output& out, bool sync, uint256 actual_parent = {})
     {
-        if (auto saved = stores.evidence.Get(e.Identity()); saved && !(e.Id() < saved->Id())) {
+        const auto saved = stores.evidence.Get(e.Identity());
+        if (saved && e.Id() == saved->Id()) {
             peer.pairs.erase(e.Id());
-            return sync;
+            return PosEvidenceResult::Accepted;
         }
         std::optional<PosHeaderPair> pair;
         if (Detached(e)) {
             auto it = peer.pairs.find(e.Id());
             if (it == peer.pairs.end()) {
                 if (!sync && peer.waiting.size() < 64) peer.waiting.emplace(e.Id(),e);
-                return false;
+                return PosEvidenceResult::Rejected;
             }
             pair = it->second;
-            peer.pairs.erase(it);
+            if (!sync) peer.pairs.erase(it);
         }
         if (actual_parent.IsNull() || e.type == 4) actual_parent = EvidenceParent(e,pair);
         auto s = Scope(e.height,actual_parent);
         auto before = stores.certs.Conflict(s.key);
-        auto result = engine.Evidence(s,e,relate,pair,ip,now/1000,false,{true});
-        if (result == PosEvidenceResult::Deferred && deferred.size() < 256)
-            deferred.emplace(e.Id(),std::make_pair(e,ip));
-        if (result != PosEvidenceResult::Accepted) {
-            return sync && stores.evidence.Get(e.Identity()) &&
-                engine.Evidence(s,e,relate,pair,{},0,true) == PosEvidenceResult::Accepted;
+        const bool verify_only = sync && saved && !(e.Id() < saved->Id());
+        auto result = engine.Evidence(s,e,relate,pair,ip,now/1000,verify_only,{true});
+        if (result == PosEvidenceResult::Deferred) {
+            if (deferred.size() < 256) deferred.emplace(e.Id(),std::make_pair(e,ip));
+            return result;
         }
+        if (verify_only) return result;
+        if (result != PosEvidenceResult::Accepted) {
+            if (sync && saved) return engine.Evidence(s,e,relate,pair,{},0,true,{true});
+            return result;
+        }
+        peer.pairs.erase(e.Id());
         if (pair) out.flood.emplace_back(POSHDRPAIR,PosEncode(*pair));
         out.flood.emplace_back(POSEVIDENCE,PosEncode(e));
         Changed(Scope(e.height,actual_parent),before,now,out);
-        return true;
+        return result;
     }
 
-    bool Conflict(Connection& peer, const PosConflictProof& p, const std::string& ip, int64_t now, Output& out)
+    bool Conflict(Connection& peer, const PosConflictProof& p, const std::string& ip, int64_t now, Output& out,
+                  bool* pending = nullptr)
     {
         if (p.citations.empty() || p.gen == UINT32_MAX) return false;
         auto outer = Scope(p.height,p.citations.front().parent);
         if (!engine.VerifyCitations(outer,p,{true})) return false;
-        for (const auto& e : p.records) if (!Evidence(peer,e,ip,now,out,true,p.citations.front().parent)) return false;
+        for (const auto& e : p.records) {
+            const auto result = Evidence(peer,e,ip,now,out,true,p.citations.front().parent);
+            if (result != PosEvidenceResult::Accepted) {
+                if (pending) *pending = result == PosEvidenceResult::Deferred;
+                return false;
+            }
+        }
         auto s = Scope(p.height,p.citations.front().parent);
         auto before = stores.certs.Conflict(s.key);
         if (!engine.Conflict(s,p)) return stores.db.Exists(Key('D',p.Key(genesis).second)) && engine.VerifyConflict(s,p);
@@ -392,7 +447,7 @@ struct PosFinalityNetwork {
     // slot so committee rotation and different member indices are immaterial.
     using Slot = std::pair<PosCompetition,uint256>;
     std::optional<std::set<Slot>> signed_blocks;
-    void DetectFinal(const PosFinalSig& f,const CPubKey& id,const PosCompetition& key,
+    bool DetectFinal(const PosFinalSig& f,const CPubKey& id,const PosCompetition& key,
                      const std::string& ip,int64_t now,Output& out)
     {
         if (!signed_blocks) {
@@ -415,12 +470,13 @@ struct PosFinalityNetwork {
             PosEvidenceRecord e{4,std::max(f.height,scope.first),id,PosEncode(f),raw};
             if (Hash(e.second) < Hash(e.first)) std::swap(e.first,e.second);
             Connection local;
-            Evidence(local,e,ip,now,out,false);
+            if (Evidence(local,e,ip,now,out,false) == PosEvidenceResult::Deferred) return false;
         }
         signed_blocks->emplace(key,f.block);
+        return true;
     }
 
-    Result Signature(const PosFinalSig& f, Output& out,const std::string& ip,int64_t now)
+    Result Signature(const PosFinalSig& f, Output& out,const std::string& ip,int64_t now,bool* pending = nullptr)
     {
         auto* b = Block(f.block);
         if (!b || !b->pprev || !PosRoundCommitteeOf(f.parent)) return Result::DROP;
@@ -428,7 +484,10 @@ struct PosFinalityNetwork {
         auto s = Scope(f.height,f.parent);
         auto k = Key('S',std::make_pair(s.key,std::make_pair(f.block,s.committee.identities[f.member])));
         if (stores.db.Exists(k)) return Result::VERIFIED;
-        DetectFinal(f,s.committee.identities[f.member],s.key,ip,now,out);
+        if (!DetectFinal(f,s.committee.identities[f.member],s.key,ip,now,out)) {
+            if (pending) *pending = true;
+            return Result::DROP;
+        }
         const bool known = bool(stores.final.Get(f.block));
         if (!engine.Signature(f)) return Result::DROP;
         out.flood.emplace_back(POSFINALSIG,PosEncode(f));
@@ -556,8 +615,8 @@ struct PosFinalityNetwork {
         const bool pc = cmd == POSREVPREC;
         auto& clock = engine.Clock(s,now,OrdinarySchedule(s,now));
         if (!polka) {
-            if (!clock.running) return Result::DROP;
-            const uint64_t current = clock.schedule.At(now).round;
+            if (clock.generation != d.conflict) return Result::DROP;
+            const uint64_t current = clock.running ? clock.schedule.At(now).round : clock.initial_round;
             if (!PosAcceptIndividualRound(v.round,current)) return Result::DROP;
             for (const auto& [k,box] : rounds) {
                 if (std::get<0>(k) != s.key || std::get<1>(k) != v.gen || std::get<2>(k) != v.round) continue;
@@ -571,7 +630,10 @@ struct PosFinalityNetwork {
             if (!engine.Nomination(s,*nomination,{true})) return Result::DROP;
         } else if (polka) {
             if (!engine.Polka(s,*polka,{true})) return Result::DROP;
+            engine.CatchUp(s,now,v,{}, {},false);
             out.reconcile = true;
+            out.flood.emplace_back(cmd,PosBytes(data.begin(),data.end()));
+            return Result::VERIFIED;
         } else if (!engine.VerifyVote(s,vote,pc,{true})) return Result::DROP;
         auto* selected = Pool(v,now);
         if (!selected) return Result::DROP;
@@ -580,7 +642,7 @@ struct PosFinalityNetwork {
         if (nomination) {
             if (pool.nomination) return Result::DROP;
             pool.nomination = nomination;
-        } else if (!polka) {
+        } else {
             if (std::any_of(votes.begin(),votes.end(),[&](const auto& x){return x.member == vote.member;}))
                 return Result::DROP;
             if (pc && !engine.Precommit(s,vote,now,false)) return Result::DROP;
@@ -607,11 +669,11 @@ struct PosFinalityNetwork {
     }
 
     bool restore_pending{false};
-    uint256 restored_tip;
+    int64_t last_restore{0};
     void Restore()
     {
         restore_pending = false;
-        restored_tip = chain.Tip() ? chain.Tip()->GetBlockHash() : uint256{};
+        last_restore = PosSigningSteadyMs();
         signed_blocks.reset();
         std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
         for (it->Seek(uint8_t{'L'});it->Valid();it->Next()) {
@@ -680,10 +742,36 @@ struct PosFinalityNetwork {
         return s.committee.has_leader_weights && s.committee.has_election_config_fingerprint;
     }
 
+    bool ForkComplete(PosForkView& fork) const
+    {
+        return !fork.incomplete && (!MainchainValidatedTip() ||
+            fork.Path(*chain.Tip()).status != AnchorStanding::Unknown);
+    }
+
+    int Prune(const PosForkView& fork)
+    {
+        int last = g_pos_finality_height-1;
+        for (auto* p : fork.standing) if (chain.Contains(p)) last = std::max(last,p->nHeight);
+        const bool rollback = !pruned_block.IsNull() &&
+            (!chain[pruned] || chain[pruned]->GetBlockHash() != pruned_block || !stores.final.Get(pruned_block));
+        if (fork.incomplete || (!rollback && uint32_t(last) <= pruned)) return last;
+        engine.Prune(last);
+        signed_blocks.reset();
+        pruned = last;
+        pruned_block = last >= g_pos_finality_height ? chain[last]->GetBlockHash() : uint256{};
+        if (rollback) Restore();
+        while (!notified.empty() && uint64_t(notified.begin()->first.first)+16 < pruned)
+            notified.erase(notified.begin());
+        while (!rounds.empty() && uint64_t(std::get<0>(rounds.begin()->first).first)+16 < pruned)
+            rounds.erase(rounds.begin());
+        return last;
+    }
+
     void ResyncComplete(int64_t now)
     {
-        engine.Resynced(now);
         auto& fork = PosCurrentFork(manager,{},nullptr,true);
+        if (!ForkComplete(fork)) return;
+        engine.Resynced(now);
         PosSigningView view{now,true,
             [&](const auto& b){return fork.IsBlockPosFinal(b,chain);},
             [&](const auto& b){return fork.ChainAnchorsStand(b);},relate};
@@ -697,8 +785,10 @@ struct PosFinalityNetwork {
         }
     }
 
-    void Start(Walk& w,int64_t now)
+    bool Start(Walk& w,int64_t now)
     {
+        auto& view = PosCurrentFork(manager,{},nullptr,true);
+        if (!ForkComplete(view)) return false;
         auto count = w.pages;
         auto since = w.batch;
         w = Walk{};
@@ -714,7 +804,6 @@ struct PosFinalityNetwork {
             w.tasks.emplace_back(request);
             h = request.to+1;
         }
-        auto& view = PosCurrentFork(manager,{},nullptr,true);
         std::set<PosCompetition> scopes;
         for (int h = end; h >= g_pos_finality_height; --h) {
             auto* p = chain[h-1];
@@ -742,11 +831,12 @@ struct PosFinalityNetwork {
             request.scope = k.second;
             w.tasks.emplace_back(request);
         }
+        return true;
     }
 
     bool Waiting(Connection& peer,const PosEvidenceRecord& e,int64_t now,Output& out)
     {
-        if (auto saved = stores.evidence.Get(e.Identity()); saved && !(e.Id() < saved->Id())) return false;
+        if (auto saved = stores.evidence.Get(e.Identity()); saved && e.Id() == saved->Id()) return false;
         auto missing = [&](const uint256& block) { return Missing(peer,block,{}, {},now,out); };
         if (e.type == 4) {
             for (const auto* raw : {&e.first,&e.second}) {
@@ -770,17 +860,23 @@ struct PosFinalityNetwork {
         while (!w.evidence.empty()) {
             auto& e = w.evidence.front();
             if (Waiting(peer,e,now,out)) return false;
-            if (!Evidence(peer,e,ip,now,out,true)) {
-                if (deferred.count(e.Id())) return false;
-                throw std::ios_base::failure("invalid evidence");
-            }
+            const auto result = Evidence(peer,e,ip,now,out,true);
+            if (result == PosEvidenceResult::Deferred) return false;
+            if (result != PosEvidenceResult::Accepted) throw std::ios_base::failure("invalid evidence");
             w.evidence.pop_front();
         }
         while (!w.shares.empty()) {
             const auto& [scope,f] = w.shares.front();
-            if (Missing(peer,f.block,{}, {},now,out) || !PosRoundCommitteeOf(f.parent)) return false;
+            if (Missing(peer,f.block,{}, {},now,out)) return false;
+            const auto* b = Block(f.block);
+            if (!b->pprev || b->pprev->GetBlockHash() != f.parent || b->nHeight != int(f.height) ||
+                b->finality_epoch != f.epoch || IsEscapeBlock(b)) throw std::ios_base::failure("invalid signature");
+            if (!PosRoundCommitteeOf(f.parent)) return false;
+            if (!engine.CheckFinal(f,nullptr,{true})) throw std::ios_base::failure("invalid signature");
             if (Scope(f.height,f.parent).key.second != scope) throw std::ios_base::failure("invalid signature scope");
-            if (Signature(f,out,ip,now) != Result::VERIFIED) return false;
+            bool pending = false;
+            Signature(f,out,ip,now,&pending);
+            if (pending) return false;
             // A verified share can itself establish a pending evidence dependency.
             // Wait for adjudication of evidence involving this share before
             // completing the walk, independently of unrelated live evidence.
@@ -819,7 +915,11 @@ struct PosFinalityNetwork {
                 return;
             }
             for (const auto& e : proof.records) if (Waiting(peer,e,now,out)) return;
-            if (!Conflict(peer,proof,ip,now,out)) return;
+            bool pending_anchors = false;
+            if (!Conflict(peer,proof,ip,now,out,&pending_anchors)) {
+                if (pending_anchors) return;
+                throw std::ios_base::failure("invalid conflict proof");
+            }
             pending.erase(pending.begin());
         }
         w.pending.erase(key);
@@ -894,7 +994,9 @@ struct PosFinalityNetwork {
             return;
         }
         Prepare();
-        if (restore_pending && restored_tip != chain.Tip()->GetBlockHash()) Restore();
+        auto& fork = PosCurrentFork(manager,{},nullptr,true);
+        if (ForkComplete(fork)) Prune(fork);
+        if (restore_pending && now-last_restore >= 1000) Restore();
         auto& peer = peers[node.GetId()];
         peer.ip = node.addr;
         peer.reserved = known || !node.IsInboundConn();
@@ -958,8 +1060,9 @@ struct PosFinalityNetwork {
         }
         if (w.deadline || now < w.retry) return;
         if (!budget.Allow(ip,subnet,now)) return;
-        if (!w.started || w.tip != chain.Tip()->GetBlockHash() || now-w.started >= 300000) Start(w,now);
-        else {
+        if (!w.started || w.tip != chain.Tip()->GetBlockHash() || now-w.started >= 300000) {
+            if (!Start(w,now)) return;
+        } else {
             try {
                 if (!Drain(peer,ip,now,out) || w.done) return;
             } catch (const PosBadSignature&) {
@@ -975,9 +1078,18 @@ struct PosFinalityNetwork {
         if (now-w.batch >= 10000) { w.batch = now; w.pages = 0; }
         if (w.pages >= 256) return;
         auto& task = w.tasks.front();
-        if (auto* request = std::get_if<GetPosEvMsg>(&task); request &&
-            request->cursor_height == 0 && request->cursor_id.IsNull() &&
-            !peer.evidence_requests.Start(now)) return;
+        const bool paced = std::visit([&](const auto& request) {
+            using T = std::decay_t<decltype(request)>;
+            if constexpr (std::is_same_v<T,GetPosEvMsg>) {
+                return request.cursor_height || !request.cursor_id.IsNull() || peer.evidence_requests.Start(now);
+            } else if constexpr (std::is_same_v<T,GetPosConfMsg>) {
+                return request.cursor_gen || !request.cursor_root.IsNull() ||
+                    (request.target.IsNull() ? peer.conf_requests : peer.target_requests).Start(now);
+            } else {
+                return request.start_member || !request.cursor_block.IsNull() || peer.sig_requests.Start(now);
+            }
+        },task);
+        if (!paced) return;
         std::visit([&](auto& request) {
             using T = std::decay_t<decltype(request)>;
             const auto* command = std::is_same_v<T,GetPosEvMsg> ? GETPOSEV :
@@ -998,7 +1110,7 @@ struct PosFinalityNetwork {
         if (!budget.Allow(ip,subnet,now)) return Result::DROP;
         Prepare();
         if (cmd == GETPOSEV || cmd == GETPOSCONF || cmd == GETPOSFSIGS) {
-            Serve(peer,cmd,data,now,out);
+            Serve(peer,cmd,data,ip,subnet,!node.addr.IsRoutable(),now,out);
             return Result::DROP;
         }
         if (cmd == POSCONFSYNC || cmd == POSEVSYNC || cmd == POSFSIGSYNC) {
@@ -1037,7 +1149,7 @@ struct PosFinalityNetwork {
             return Missing(peer,p.block,cmd,data,now,out) ? Result::DROP : Proof(p,out);
         }
         if (cmd == POSEVIDENCE)
-            return Evidence(peer,PosDecode<PosEvidenceRecord>(data),ip,now,out,false) ? Result::VERIFIED : Result::DROP;
+            return Evidence(peer,PosDecode<PosEvidenceRecord>(data),ip,now,out,false) == PosEvidenceResult::Accepted ? Result::VERIFIED : Result::DROP;
         if (cmd == POSCONFPRF)
             return Conflict(peer,PosDecode<PosConflictProof>(data),ip,now,out) ? Result::VERIFIED : Result::DROP;
         if (cmd == POSRNDCERT) {
@@ -1058,6 +1170,69 @@ static PosFinalityNetwork& Network(ChainstateManager& manager) EXCLUSIVE_LOCKS_R
     auto& net = manager.FinalityStores().network;
     if (!net) net = std::make_shared<PosFinalityNetwork>(manager);
     return *net;
+}
+
+PosFinalityEngine& PosFinalityNetworkTestAccess::Engine(ChainstateManager& manager)
+{
+    return Network(manager).engine;
+}
+
+void PosFinalityNetworkTestAccess::Stage(ChainstateManager& manager,NodeId id,const Request& request,int64_t now)
+{
+    auto& net = Network(manager);
+    auto& w = net.peers[id].walk;
+    w = Walk{};
+    w.started = now;
+    w.deadline = now+POS_SYNC_PAGE_TIMEOUT_MS;
+    w.tip = net.chain.Tip()->GetBlockHash();
+    w.tasks.emplace_back(request);
+}
+
+PosFinalityNetworkTestAccess::State PosFinalityNetworkTestAccess::Inspect(ChainstateManager& manager,NodeId id)
+{
+    auto& net = Network(manager);
+    const auto& w = net.peers[id].walk;
+    return {net.deferred.size(),net.rounds.size(),w.evidence.size(),w.shares.size(),
+            net.restore_pending,bool(net.signed_blocks),net.pruned};
+}
+
+void PosFinalityNetworkTestAccess::PrimeSignatureIndex(ChainstateManager& manager)
+{
+    Network(manager).signed_blocks.emplace();
+}
+
+void PosFinalityNetworkTestAccess::FillDeferred(ChainstateManager& manager)
+{
+    auto& net = Network(manager);
+    for (uint32_t i = 1; net.deferred.size() < 256; ++i) net.deferred.try_emplace(uint256{uint8_t(i)});
+}
+
+void PosFinalityNetworkTestAccess::FillRounds(ChainstateManager& manager,const PosRevote& v)
+{
+    auto& net = Network(manager);
+    for (uint32_t i = 1; net.rounds.size() < 128; ++i) {
+        auto other = v;
+        other.block = uint256{uint8_t(i)};
+        net.rounds.try_emplace(Round(other));
+    }
+}
+
+PosRevoteClock& PosFinalityNetworkTestAccess::Clock(ChainstateManager& manager,const PosLiveScope& s,int64_t now)
+{
+    auto& net = Network(manager);
+    return net.engine.Clock(s,now,net.OrdinarySchedule(s,now));
+}
+
+bool PosFinalityNetworkTestAccess::Revote(ChainstateManager& manager,const std::string& cmd,const PosBytes& bytes,int64_t now)
+{
+    Output out;
+    return Network(manager).Revote(cmd,bytes,now,out) == Result::VERIFIED &&
+        std::find(out.flood.begin(),out.flood.end(),Packet{cmd,bytes}) != out.flood.end();
+}
+
+void PosFinalityNetworkTestAccess::ResyncComplete(ChainstateManager& manager,int64_t now)
+{
+    Network(manager).ResyncComplete(now);
 }
 
 void PosForgetFinality(ChainstateManager& manager,NodeId id)
@@ -1552,6 +1727,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
         auto& net = Network(manager);
         if (!net.Ready()) return false;
         auto& fork = PosCurrentFork(manager,{},nullptr,true);
+        if (!net.ForkComplete(fork)) return false;
         checked = net.chain.Tip();
         while (checked && PosFinalityActiveAt(checked->nHeight) && !IsEscapeBlock(checked) &&
                !fork.IsBlockPosFinal(*checked,net.chain)) checked = checked->pprev;
@@ -1564,23 +1740,12 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
         if (!net.Ready()) return false;
         auto& chain = net.chain;
         auto& fork = PosCurrentFork(manager,{},nullptr,true);
+        if (!net.ForkComplete(fork)) return false;
         const auto now = PosSigningSteadyMs();
         PosSigningView view{now,true,
             [&](const auto& b){return fork.IsBlockPosFinal(b,chain);},
             [&](const auto& b){return fork.ChainAnchorsStand(b);},net.relate};
-        int last = g_pos_finality_height-1;
-        for (auto* p : fork.standing) if (chain.Contains(p)) last = std::max(last,p->nHeight);
-        if (net.pruned != uint32_t(last)) {
-            net.engine.Prune(last);
-            net.signed_blocks.reset();
-            const bool rollback = uint32_t(last) < net.pruned;
-            net.pruned = last;
-            if (rollback) net.Restore();
-            while (!net.notified.empty() && uint64_t(net.notified.begin()->first.first)+16 < net.pruned)
-                net.notified.erase(net.notified.begin());
-            while (!net.rounds.empty() && uint64_t(std::get<0>(net.rounds.begin()->first).first)+16 < net.pruned)
-                net.rounds.erase(net.rounds.begin());
-        }
+        const int last = net.Prune(fork);
         for (int h = last+1; h <= chain.Height()+1; ++h) {
             auto s = net.Scope(h);
             auto d = net.engine.Decision(s);
@@ -1634,7 +1799,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
             const auto s = net.engine.Scope(*p);
             const auto& ids = s.committee.identities;
             const auto i = std::find(ids.begin(),ids.end(),id)-ids.begin();
-            auto body = PosEscapeTemplate(manager,*p,key);
+            auto body = PosEscapeTemplate(manager,*p,key,*btc);
             if (!body || i >= int64_t(ids.size())) continue;
             PosRoundCert cert;
             cert.form = PosRoundCertForm::ESCAPE;

@@ -282,6 +282,7 @@ void Shutdown(NodeContext& node)
     if (node.chainman && node.chainman->m_load_block.joinable()) node.chainman->m_load_block.join();
     // SEQUENTIA: the feeds' thread: a request in flight ends at once, since
     // shutdown has been requested (plainhttp.h).
+    if (node.finality_anchor_scheduler) node.finality_anchor_scheduler->stop();
     if (node.feeds_scheduler) node.feeds_scheduler->stop();
     StopFeePriceServer();
     if (node.scheduler) node.scheduler->stop();
@@ -367,6 +368,7 @@ void Shutdown(NodeContext& node)
     node.scheduler.reset();
     node.reverification_scheduler.reset();
     node.feeds_scheduler.reset();
+    node.finality_anchor_scheduler.reset();
 
     try {
         if (!fs::remove(GetPidFile(*node.args))) {
@@ -2646,7 +2648,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // Unfortunately, this unusual case happens in the functional test suite.
     ChainstateManager *pchainman = node.chainman.get();
     if (g_con_pos && g_pos_finality_height) {
-        node.feeds_scheduler->scheduleEvery([pchainman]{
+        node.finality_anchor_scheduler = std::make_unique<CScheduler>();
+        node.finality_anchor_scheduler->m_service_thread = std::thread(util::TraceThread, "finality-anchor", [&] {
+            node.finality_anchor_scheduler->serviceQueue();
+        });
+        node.finality_anchor_scheduler->scheduleEvery([pchainman]{
             PosRefreshAnchors(*pchainman);
         }, std::chrono::milliseconds{200});
     }

@@ -748,11 +748,11 @@ bool PosRevoteClock::Start(int64_t conflict, int64_t now, const PosRoundSchedule
         start = now + int64_t{1000} * g_pos_revote_wait;
         running = false;
     }
+    if (!running) initial_round = std::max(ordinary.At(start).round,cited+1);
     if (now < start) return false;
     if (!running) {
         schedule = ordinary;
-        const auto initial = std::max(ordinary.At(start).round,cited+1);
-        schedule.origin_ms = start - (schedule.StartUs(initial)+999)/1000;
+        schedule.origin_ms = start - (schedule.StartUs(initial_round)+999)/1000;
         running = true;
     }
     return true;

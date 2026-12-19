@@ -59,6 +59,7 @@ struct PosRevoteClock {
     int64_t generation{-1}, start{0};
     PosRoundSchedule schedule;
     bool running{false};
+    uint32_t initial_round{0};
     bool Start(int64_t conflict, int64_t now, const PosRoundSchedule& ordinary, uint32_t cited);
     bool Jump(int64_t now, uint32_t peer, bool nomination, bool polka, int seats, int threshold);
 };

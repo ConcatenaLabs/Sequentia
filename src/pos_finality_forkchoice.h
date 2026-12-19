@@ -18,6 +18,7 @@ struct PosProofResult {
 using PosJudge = std::function<PosAnchorPath(const CBlockIndex&)>;
 using PosDecide = std::function<PosDecision(const CBlockIndex&)>;
 struct PosForkView {
+    bool incomplete{false};
     size_t rival_checks{0};
     std::vector<const CBlockIndex*> standing;
     std::set<const CBlockIndex*> disqualified, conflicting;

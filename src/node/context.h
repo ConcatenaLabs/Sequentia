@@ -63,6 +63,7 @@ struct NodeContext {
     //! so a slow server never holds the scheduler that block connection waits
     //! on (through the validation-interface queue it drains).
     std::unique_ptr<CScheduler> feeds_scheduler;
+    std::unique_ptr<CScheduler> finality_anchor_scheduler;
     //! SEQUENTIA: dedicated thread running the Bitcoin-anchor reorg watcher
     //! (AnchorWatchTask). It must NOT run on the main scheduler: the watcher
     //! calls InvalidateBlock -> SyncWithValidationInterfaceQueue(), which blocks
