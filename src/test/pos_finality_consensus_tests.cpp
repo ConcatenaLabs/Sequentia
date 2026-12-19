@@ -684,10 +684,13 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
         if (incoming) return;
         CDataStream data(bytes,SER_NETWORK,PROTOCOL_VERSION);
         if (command == NetMsgType::GETDATA) data >> requests;
-        if (command == NetMsgType::GETHEADERS) {
-            CBlockLocator locator;
-            data >> locator;
-            if (!locator.IsNull()) locators.push_back(locator.vHave.front());
+        if (command == NetMsgType::GETPOSHDRS) {
+            BOOST_CHECK_LE(bytes.size(),560U);
+            const auto request = PosDecode<GetPosHdrsMsg>(bytes);
+            BOOST_REQUIRE(!request.locator.empty());
+            BOOST_CHECK_LE(request.locator.size(),16U);
+            BOOST_CHECK(request.stop.IsNull());
+            locators.push_back(request.locator.front());
         }
         if (command == NetMsgType::HEADERS) data >> response;
     };
@@ -728,7 +731,8 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
     int height = 0;
     while (height < 720) {
         response.clear();
-        deliver(make.Make(NetMsgType::GETHEADERS,CBlockLocator({prev}),uint256{}));
+        const auto command = height >= 200 ? NetMsgType::GETPOSHDRS : NetMsgType::GETHEADERS;
+        deliver(make.Make(command,CBlockLocator({prev}),uint256{}));
         BOOST_REQUIRE(!response.empty());
         if (!height) BOOST_CHECK_EQUAL(response.size(),200U);
         else {
