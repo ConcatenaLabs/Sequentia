@@ -220,10 +220,12 @@ uint256 PosComputeCertRulesId(const Consensus::Params& consensus)
        << (uint64_t)g_pos_min_stake
        << (int32_t)g_pos_hardening_height
        << (int32_t)consensus.pos_round_certs_height
-       << (int32_t)g_pos_round_certs_height
-       << (int32_t)consensus.pos_finality_height
-       << (int32_t)g_pos_finality_height
-       << (uint32_t)consensus.max_block_signature_size
+       << (int32_t)g_pos_round_certs_height;
+    // Preserve unscheduled committee records across restart.
+    if (consensus.pos_finality_height || g_pos_finality_height) {
+        hw << int32_t(consensus.pos_finality_height) << int32_t(g_pos_finality_height);
+    }
+    hw << (uint32_t)consensus.max_block_signature_size
        << StakeRegistry::GetCanonicalInstance().ConfigVersion();
     return hw.GetHash();
 }

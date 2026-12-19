@@ -53,6 +53,12 @@ public:
     }
 };
 
+class ChainstateManager;
+/** Caller establishes P3 and carry eligibility before side-index admission. */
+bool PosAdmitVerifiedUpgrade(ChainstateManager& chainman, const CBlockHeader& header,
+                             const PosRevoteCertSideIndex::Weight& non_excluded,
+                             const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness);
+
 class PosEvidenceAndConflictStore {
     CDBWrapper& db;
     uint256 genesis;
@@ -78,7 +84,10 @@ public:
     bool ResidentRaw(const PosIdentity& pair) const { return hot.count(pair); }
     size_t ProofCount() const { return proofs.size(); }
     std::optional<PosEvidenceRecord> Get(const PosIdentity& pair) const;
-    bool Admit(const PosConflictProof& proof, const std::function<bool(const PosCompetition&)>& active);
+    bool Admit(const PosConflictProof& proof, const std::function<bool(const PosCompetition&)>& active,
+               const PosRoundCommitteeRecord& committee, const std::set<CPubKey>& carry);
+    bool ValidateVoidRefs(const PosConflictProof& proof, const PosRoundCommitteeRecord& committee,
+                          const std::set<CPubKey>& carry) const;
     bool AddSignature(const uint256& scope, const CPubKey& member, const PosFinalSig& sig);
     PosSnapshot<PosEvSync> Snapshot(const GetPosEvMsg& request,
         const std::function<bool(const PosIdentity&)>& on_lineage) const;

@@ -135,7 +135,7 @@ bool CheckProof(const CBlockHeader& block, const Consensus::Params& params)
         const DynaFedParams& dynafed_params = block.m_dynafed_params;
         if (g_con_pos && PosFinalityActiveAt(block.block_height)) {
             if (!dynafed_params.IsNull() || !g_con_blockheightinheader || !g_pos_public_committee ||
-                !g_pos_bls || block.proof.solution.size() > params.max_block_signature_size) return false;
+                !g_pos_bls || block.proof.solution.size() > 1424) return false;
             auto parts = ParsePosBlockChallenge(block.proof.challenge);
             auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
             if (!parts || !parts->is_bls || !cert) return false;

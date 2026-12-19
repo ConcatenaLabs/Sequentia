@@ -186,13 +186,18 @@ bool PosEvidenceAndConflictStore::Put(const PosEvidenceRecord& e, bool archive, 
 {
     const auto pair = e.Identity();
     const auto old = Get(pair);
+    if (archive && db.Exists(Key('P', pair))) return old && old->Id() == e.Id();
     if (archive && e.type > 2) return false;
     if (!archive && db.Exists(Key('P', pair))) return false;
     if (!archive && old) {
         if (!(e.Id() < old->Id())) return false;
         if (peer >= 0) {
+            for (auto it = limits.begin(); it != limits.end();) {
+                if (now - it->second.first >= 10) it = limits.erase(it);
+                else ++it;
+            }
             auto& window = limits[peer];
-            if (now - window.first >= 10) window = {now, 0};
+            if (!window.second) window.first = now;
             if (window.second >= 10) return false;
             ++window.second;
         }
@@ -235,9 +240,41 @@ bool PosEvidenceAndConflictStore::Unpin(const PosIdentity& pair)
     return true;
 }
 
-bool PosEvidenceAndConflictStore::Admit(const PosConflictProof& p, const std::function<bool(const PosCompetition&)>& active)
+bool PosEvidenceAndConflictStore::ValidateVoidRefs(const PosConflictProof& p, const PosRoundCommitteeRecord& c,
+                                                        const std::set<CPubKey>& carry) const
+{
+    if (p.type != PosColdConflict::VOID_PROOF || p.citations.size() != 1 || p.refs.empty() ||
+        c.height != int(p.height) || c.identities.size() != c.seats.size() || c.quorum <= 0) return false;
+    const auto& bits = p.citations[0].cert.bitfield;
+    if (bits.size() != (c.identities.size()+7)/8) return false;
+    int total = 0, remaining = 0, smallest = MAX_POS_PUBLIC_COMMITTEE_SIZE;
+    std::map<uint256, size_t> members;
+    for (size_t i = 0; i < c.identities.size(); ++i) {
+        if (c.seats[i] < 1 || c.seats[i] > MAX_POS_PUBLIC_COMMITTEE_SIZE - total) return false;
+        total += c.seats[i];
+        const auto ref = PosEvidenceRefHash(c.identities[i], p.height);
+        if (!members.emplace(ref,i).second) return false;
+        if (PosBitfieldTest(bits, i) && !carry.count(c.identities[i])) remaining += c.seats[i];
+    }
+    if (remaining < c.quorum || int(p.refs.size()) > std::min(c.quorum, total-c.quorum+1)) return false;
+    for (size_t j = 0; j < p.refs.size(); ++j) {
+        if (j && !(p.refs[j-1] < p.refs[j])) return false;
+        const auto it = members.find(p.refs[j]);
+        if (it == members.end()) return false;
+        const auto i = it->second;
+        if (!PosBitfieldTest(bits,i) || carry.count(c.identities[i]) || !Get({c.identities[i],p.height})) return false;
+        remaining -= c.seats[i];
+        smallest = std::min(smallest, c.seats[i]);
+    }
+    // Adding back even the lightest removed signer must restore quorum.
+    return remaining < c.quorum && remaining + smallest >= c.quorum;
+}
+
+bool PosEvidenceAndConflictStore::Admit(const PosConflictProof& p, const std::function<bool(const PosCompetition&)>& active,
+                                         const PosRoundCommitteeRecord& committee, const std::set<CPubKey>& carry)
 {
     const auto raw = PosEncode(p);
+    if (p.type == PosColdConflict::VOID_PROOF && !ValidateVoidRefs(p, committee, carry)) return false;
     const auto root = p.Key(genesis).second;
     if (proofs.count(root)) return false;
     for (const auto& ref : p.refs) {

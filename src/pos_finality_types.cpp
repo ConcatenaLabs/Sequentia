@@ -207,6 +207,7 @@ public:
     }
     void Wire(PosVote& v)
     {
+        Require(v.kind == PosVoteKind::PREVOTE || v.kind == PosVoteKind::PRECOMMIT);
         Fields(v.height, v.parent, v.round, v.block);
         Member(v.member);
         Raw(v.sig, 96);
@@ -253,10 +254,11 @@ public:
     {
         v.rows.resize(Count(v.rows.size(), 32, 1));
         std::set<std::pair<CPubKey, uint32_t>> seen;
-        for (auto& e : v.rows) {
+        for (size_t i = 0; i < v.rows.size(); ++i) {
+            auto& e = v.rows[i];
             Wire(e);
             Require(e.type <= 2 && seen.insert(e.Identity()).second);
-            if (&e != v.rows.data()) Require((&e - 1)->Key() < e.Key());
+            if (i) Require(v.rows[i-1].Key() < e.Key());
         }
     }
     void Wire(PosColdConflict& p)

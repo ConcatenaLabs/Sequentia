@@ -40,6 +40,7 @@
 #include <pos.h>
 #include <pos_finality_consensus.h>
 #include <pos_finality_store.h>
+#include <chainparamsbase.h>
 #include <pos_cert_service.h>
 #include <pos_signing_record.h>
 #include <vrf.h>
@@ -5372,10 +5373,12 @@ uint256 PosElectionConfigFingerprint()
        << (uint64_t)g_pos_min_stake
        << (int32_t)g_pos_hardening_height
        << (int32_t)consensus.pos_round_certs_height
-       << (int32_t)g_pos_round_certs_height
-       << (int32_t)consensus.pos_finality_height
-       << (int32_t)g_pos_finality_height
-       << (uint32_t)consensus.max_block_signature_size
+       << (int32_t)g_pos_round_certs_height;
+    // Preserve unscheduled committee records across restart.
+    if (consensus.pos_finality_height || g_pos_finality_height) {
+        hw << int32_t(consensus.pos_finality_height) << int32_t(g_pos_finality_height);
+    }
+    hw << (uint32_t)consensus.max_block_signature_size
        << StakeRegistry::GetCanonicalInstance().ConfigFingerprint();
     return hw.GetHash();
 }
@@ -5539,7 +5542,7 @@ void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record)
     if (it != m.end()) {
         const bool stale_fp = !it->second.has_election_config_fingerprint ||
                               it->second.election_config_fingerprint != stamped.election_config_fingerprint;
-        if (stale_fp) {
+        if (stale_fp || (it->second.identities.empty() && !stamped.identities.empty())) {
             it->second = std::move(stamped);
             g_round_committees_dirty = true;
         } else if (!it->second.has_leader_weights && stamped.has_leader_weights) {
@@ -7879,6 +7882,23 @@ bool PosCertificateIsFuller(ChainstateManager& chainman, const CBlockHeader& hea
     return PosOutranksHeldCertificate(pindex, header);
 }
 
+bool PosAdmitVerifiedUpgrade(ChainstateManager& chainman, const CBlockHeader& header,
+                             const PosRevoteCertSideIndex::Weight& non_excluded,
+                             const std::function<PosConflictProof(const PosRoundCertMsg&)>& witness)
+{
+    LOCK(cs_main);
+    const auto* index = chainman.m_blockman.LookupBlockIndex(header.GetHash());
+    if (!index || !index->pprev || !PosFinalityActiveAt(index->nHeight) ||
+        !index->IsValid(BLOCK_VALID_SCRIPTS) || !(index->nStatus & BLOCK_POS_ARCHIVES) || IsEscapeBlock(index)) return false;
+    const auto cert = ParsePosRoundCertSolution(header.proof.solution, true);
+    const auto c = PosRoundCommitteeOf(header.hashPrevBlock);
+    if (!c || !cert || cert->form == PosRoundCertForm::ESCAPE ||
+        !PosVerifyFinalCertificate(header, index->pprev, *cert, *c, Params().GetConsensus().hashGenesisBlock, false)) return false;
+    const auto scope = PosScopeParent(index->pprev)->GetBlockHash();
+    PosRoundCertMsg msg{header.block_height, header.hashPrevBlock, header.GetHash(), *cert, header.proof.pos_witness};
+    return chainman.FinalityStores().certs.Admit(scope, msg, c->quorum, non_excluded, witness);
+}
+
 bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& header)
 {
     if (!g_con_pos) return false;
@@ -8812,7 +8832,9 @@ class PosRivalVerifier
         // release then moves the node at once.
         const int signers = PosCertificateMembers(block, p->nHeight);
         bool carries = (signers > 0 ? signers : (int)p->m_pos_countersigs) >= quorum;
-        if (g_pos_public_committee && PosRoundCertsAt(p->nHeight)) {
+        if (PosFinalityActiveAt(p->nHeight)) {
+            carries = false;
+        } else if (g_pos_public_committee && PosRoundCertsAt(p->nHeight)) {
             // From the round-certificate height only the quorum form carries
             // the quorum, whatever an escape form's seats: the body's, just
             // verified, or a quorum form adopted for the block since.
@@ -11795,6 +11817,13 @@ bool CChainState::LoadChainTip()
     CBlockIndex* pindex = m_blockman.LookupBlockIndex(coins_cache.GetBestBlock());
     if (!pindex) {
         return false;
+    }
+    if (g_con_pos && (g_pos_finality_height || m_params.NetworkIDString() == CBaseChainParams::SEQUENTIA ||
+                      m_params.NetworkIDString() == CBaseChainParams::TESTNET)) {
+        for (const auto& [height, expected] : GetConfiguredPosCheckpoints()) {
+            if (height <= pindex->nHeight && pindex->GetAncestor(height)->GetBlockHash() != expected)
+                return error("Configured PoS checkpoint conflicts with chainstate at height %d", height);
+        }
     }
     m_chain.SetTip(pindex);
     PruneBlockIndexCandidates();

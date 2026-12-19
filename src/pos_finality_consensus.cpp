@@ -7,7 +7,7 @@
 #include <undo.h>
 #include <vrf.h>
 
-#include <numeric>
+#include <cstring>
 
 bool IsEscapeBlock(const CBlockIndex* p)
 {
@@ -24,11 +24,12 @@ namespace {
 bool Aggregate(const PosRoundCommitteeRecord& c, const PosBytes& bits, const PosBytes& sig,
                BlsDomain domain, const uint256& digest, int claimed, int threshold)
 {
-    if (c.bls.empty() || c.bls.size() != c.seats.size() || bits.size() != (c.bls.size()+7)/8) return false;
+    if (threshold <= 0 || c.bls.empty() || c.bls.size() != c.seats.size() || bits.size() != (c.bls.size()+7)/8) return false;
     std::vector<PosBytes> keys;
     std::set<PosBytes> unique;
     int seats = 0;
     for (size_t i = 0; i < c.bls.size(); ++i) {
+        if (c.seats[i] < 1 || c.seats[i] > MAX_POS_PUBLIC_COMMITTEE_SIZE) return false;
         if (!PosBitfieldTest(bits, i)) continue;
         if (c.bls[i].size() != BLS_PK_SIZE || !unique.insert(c.bls[i]).second) return false;
         keys.push_back(c.bls[i]);
@@ -83,7 +84,12 @@ bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* pa
     }
     PosColdConflict proof;
     if (!PosCheckColdStructure(cert, &proof) || proof.Root(genesis, h, scope) != cert.root) return false;
-    PosCommitteeSeats seats{c.identities, c.seats, std::accumulate(c.seats.begin(), c.seats.end(), 0)};
+    int total = 0;
+    for (int n : c.seats) {
+        if (n < 1 || n > MAX_POS_PUBLIC_COMMITTEE_SIZE - total) return false;
+        total += n;
+    }
+    PosCommitteeSeats seats{c.identities, c.seats, total};
     const PosSeatOwners owners(seats);
     auto revote = [&](const PosRoundCert& q, const uint256& b) {
         const auto i = PosRevoteLeaderIndex(genesis, h, s->m_anchor_hash, q.gen, q.round, owners);
@@ -149,7 +155,7 @@ bool PosReadArchives(const CBlock& block, PosRoundCertForm form, PosArchives& re
 bool ValidateSeqEvRecord(const PosEvidenceRecord& rec, int height, const CBlockIndex* parent,
                          const PosRoundCommitteeRecord& c, const uint256& genesis)
 {
-    if (!parent || (rec.type != 1 && rec.type != 2) || !PosFinalityActiveAt(rec.height) ||
+    if (!parent || !rec.staker.IsCompressed() || (rec.type != 1 && rec.type != 2) || !PosFinalityActiveAt(rec.height) ||
         rec.height > uint32_t(height) || height - int(rec.height) > 100 || c.height != int(rec.height) ||
         parent->nHeight + 1 != height || !(Hash(rec.first) < Hash(rec.second))) return false;
     const auto* p = parent->GetAncestor(rec.height-1);

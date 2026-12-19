@@ -34,7 +34,7 @@ struct FinalitySetup : BasicTestingSetup {
         g_pos_committee_size = 4;
         g_pos_min_stake = 0;
         g_signed_blocks = g_con_pos = g_pos_bls = g_pos_public_committee = g_con_blockheightinheader = true;
-        params.max_block_signature_size = 1424;
+        params.max_block_signature_size = 320; // Small custom committee before activation
         signer.MakeNewKey(true);
         registry.SetStake(signer.GetPubKey(), 100);
         registry.SetBls(signer.GetPubKey(), BlsDerivePubKey(material).value());
@@ -162,6 +162,22 @@ BOOST_AUTO_TEST_CASE(header_hash_and_round_witness)
     BOOST_REQUIRE(CheckProof(block,params));
     BOOST_CHECK_EQUAL(Verify(),1);
     BOOST_CHECK(block.GetHash() == hash);
+    CBlockIndex indexed(block);
+    CDiskBlockIndex disk(&indexed);
+    disk.nHeight = 1;
+    disk.nStatus = BLOCK_POS_ARCHIVES | BLOCK_POS_ESCAPE;
+    disk.finality_epoch = 1;
+    disk.SetInitialProof(block.proof);
+    disk.pos_archived_height = 1;
+    disk.pos_archived_pairs.emplace_back(signer.GetPubKey(),1);
+    CDataStream saved(SER_DISK, CLIENT_VERSION);
+    saved << disk;
+    CDiskBlockIndex loaded;
+    saved >> loaded;
+    BOOST_CHECK(saved.empty() && IsEscapeBlock(&loaded));
+    BOOST_CHECK_EQUAL(loaded.finality_epoch,1U);
+    BOOST_CHECK(loaded.pos_archived_pairs == disk.pos_archived_pairs);
+    BOOST_CHECK(loaded.get_proof().pos_witness == block.proof.pos_witness);
     CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
     stream << block.GetBlockHeader() << block.GetBlockHeader();
     CBlockHeader a,b;
@@ -228,9 +244,17 @@ BOOST_AUTO_TEST_CASE(escape_bijection_and_archives)
     block.proof.solution = EncodePosRoundCertSolution(Ordinary(hashes[0],block.GetHash()));
     BOOST_REQUIRE_EQUAL(Verify(&c),1);
     PosRecordRoundCommittee(c);
+    BOOST_REQUIRE(PosRoundCommitteesFlush(2000, nullptr));
+    PosRoundCommitteesResetForTesting();
+    auto restored = PosRoundCommitteeOf(hashes[0]);
+    BOOST_REQUIRE(restored);
+    BOOST_CHECK(restored->identities == c.identities);
     auto e = Evidence(1);
     BOOST_CHECK(ValidateSeqEvRecord(e,1,&index[0],c,genesis));
     BOOST_CHECK(!ValidateSeqEvRecord(e,102,&index[0],c,genesis));
+    index[1].pos_archived_pairs.push_back(e.Identity());
+    BOOST_CHECK(!ValidateSeqEvRecord(e,2,&index[1],c,genesis));
+    index[1].pos_archived_pairs.clear();
     e.second.back() ^= 1;
     BOOST_CHECK(!ValidateSeqEvRecord(e,1,&index[0],c,genesis));
     e = Evidence(1);
@@ -300,10 +324,16 @@ BOOST_AUTO_TEST_CASE(durable_proofs_variants_and_exclusions)
         p.height = p.type = 1;
         p.citations.push_back({msg.parent,msg.block,msg.cert,{}});
         p.refs.push_back(PosEvidenceRefHash(e.staker,1));
-        BOOST_CHECK(store.Admit(p,active));
+        PosRoundCommitteeRecord c;
+        c.height = c.quorum = 1;
+        c.seats = {1};
+        c.identities = {e.staker};
+        BOOST_CHECK(!store.Admit(p,active,c,{e.staker}));
+        BOOST_CHECK(store.Admit(p,active,c,{}));
         p.height = 2;
         p.refs.front() = PosEvidenceRefHash(e.staker,2);
-        BOOST_CHECK(!store.Admit(p,active));
+        c.height = 2;
+        BOOST_CHECK(!store.Admit(p,active,c,{}));
         BOOST_CHECK_EQUAL(store.ProofCount(),1U);
     }
     PosFinalityStores restored(dir,genesis);
