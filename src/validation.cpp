@@ -5469,7 +5469,13 @@ void LoadRoundCommittees() EXCLUSIVE_LOCKS_REQUIRED(g_round_committees_mutex)
                   fs::PathToString(RoundCommitteesPath()), e.what());
         g_round_committees->clear();
     }
-    for (const auto& [parent, c] : *g_round_committees) g_committees_by_height.emplace(c.height, parent);
+    const auto history = g_committee_history.lock();
+    for (const auto& [parent, c] : *g_round_committees) {
+        if (history && PosFinalityActiveAt(c.height) && (parent != c.parent || !history->PutCommittee(c))) {
+            throw dbwrapper_error("failed to migrate historical committee");
+        }
+        g_committees_by_height.emplace(c.height, parent);
+    }
     BoundCommittees();
 }
 

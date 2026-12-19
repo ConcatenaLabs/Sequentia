@@ -29,6 +29,12 @@ public:
     void Failed(const std::string& address, const std::string& subnet, int64_t now);
 };
 
+bool PosHeaderParentReady(const CBlockIndex& parent);
+inline bool PosUsePlainHeaders(int64_t height, bool unknown = true)
+{
+    return g_con_pos && unknown && PosFinalityActiveAt(height);
+}
+
 class BlockValidationState;
 bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
                          const std::optional<PosRoundCommitteeRecord>& committee, const uint256& genesis,
@@ -41,9 +47,9 @@ struct PosArchives {
     std::vector<PosEvidenceRecord> records;
 };
 
-inline bool PosFinalityPreflight(int activation, const StakeRegistry& registry)
+inline bool PosFinalityPreflight(int activation, const StakeRegistry& registry, int tip = INT_MAX)
 {
-    return activation <= 0 || registry.UniqueBlsOwners();
+    return activation <= 0 || int64_t{tip} + 1 < activation || registry.UniqueBlsOwners();
 }
 
 bool IsEscapeBlock(const CBlockIndex* p);

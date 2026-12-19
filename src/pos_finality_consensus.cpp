@@ -22,27 +22,34 @@ bool PosHeaderFailures::Allow(const std::string& address, const std::string& sub
             else ++it;
         }
     }
-    size_t needed = 0;
     for (const auto& key : {"ip/" + address, "net/" + subnet}) {
         auto it = windows.find(key);
-        if (it == windows.end()) ++needed;
-        else if (!expired(it->second) && it->second.size() >= 10) return false;
+        if (it != windows.end() && !expired(it->second) && it->second.size() >= 10) return false;
     }
-    return windows.size() + needed <= 4096;
+    return true;
 }
 
 void PosHeaderFailures::Failed(const std::string& address, const std::string& subnet, int64_t now)
 {
     if (!Allow(address, subnet, now)) return;
-    windows["ip/" + address].push_back(now);
-    windows["net/" + subnet].push_back(now);
+    for (const auto& key : {"ip/" + address, "net/" + subnet}) {
+        if (windows.size() < 4096 || windows.count(key)) windows[key].push_back(now);
+    }
+}
+
+bool PosHeaderParentReady(const CBlockIndex& parent)
+{
+    if (parent.nHeight == 0) return parent.IsValid(BLOCK_VALID_TRANSACTIONS);
+    return parent.IsValid(BLOCK_VALID_SCRIPTS) ||
+        ((parent.nStatus & BLOCK_HAVE_DATA) && (parent.nStatus & BLOCK_POS_ARCHIVES) &&
+         parent.IsValid(BLOCK_VALID_TRANSACTIONS));
 }
 
 bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
                          const std::optional<PosRoundCommitteeRecord>& committee, const uint256& genesis,
                          BlockValidationState& state)
 {
-    if (!parent.IsValid(BLOCK_VALID_SCRIPTS) || !committee)
+    if (!PosHeaderParentReady(parent) || !committee)
         return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-header-needs-body");
     const auto cert = ParsePosRoundCertSolution(header.proof.solution, true);
     const bool valve = g_con_bitcoin_anchor && PosEscapingStallAllowed(parent.m_anchor_height, header.m_anchor_height);

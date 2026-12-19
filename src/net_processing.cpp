@@ -2686,6 +2686,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                 if (vGetData.size() > 0) {
                     if (!m_ignore_incoming_txs &&
                         nodestate->fSupportsDesiredCmpctVersion &&
+                        !PosUsePlainHeaders(pindexLast->nHeight) &&
                         vGetData.size() == 1 &&
                         mapBlocksInFlight.size() == 1 &&
                         pindexLast->pprev->IsValid(BLOCK_VALID_CHAIN)) {
@@ -4185,7 +4186,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         const CBlockIndex *pindex = nullptr;
         BlockValidationState state;
-        if (g_con_pos && PosFinalityActiveAt(cmpctblock.header.block_height)) {
+        if (PosUsePlainHeaders(cmpctblock.header.block_height, received_new_header)) {
             return ProcessHeadersMessage(pfrom, *peer, {cmpctblock.header}, /*via_compact_block=*/true);
         }
         if (!m_chainman.ProcessNewBlockHeaders({cmpctblock.header}, state, m_chainparams, &pindex)) {
@@ -5779,7 +5780,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 }
             }
             if (!fRevertToInv && !vHeaders.empty()) {
-                if (vHeaders.size() == 1 && state.fPreferHeaderAndIDs) {
+                const bool plain = vHeaders.size() == 1 && PosUsePlainHeaders(vHeaders.front().block_height);
+                if (vHeaders.size() == 1 && state.fPreferHeaderAndIDs && !plain) {
                     // We only send up to 1 block as header-and-ids, as otherwise
                     // probably means we're doing an initial-ish-sync or they're slow
                     LogPrint(BCLog::NET, "%s sending header-and-ids %s to peer=%d\n", __func__,
@@ -5816,7 +5818,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                         m_connman.PushMessage(pto, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, cmpctblock));
                     }
                     state.pindexBestHeaderSent = pBestIndex;
-                } else if (state.fPreferHeaders) {
+                } else if (state.fPreferHeaders || plain) {
                     if (vHeaders.size() > 1) {
                         LogPrint(BCLog::NET, "%s: %u headers, range (%s, %s), to peer=%d\n", __func__,
                                 vHeaders.size(),
@@ -6164,13 +6166,12 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
             const auto* child = m_chainman.m_blockman.LookupBlockIndex(state.pos_body);
             if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK))) {
                 state.pos_parent = nullptr;
-            } else if (child && child->IsValid(BLOCK_VALID_SCRIPTS)) {
+            } else if (child && PosHeaderParentReady(*child)) {
                 UpdateBlockAvailability(pto->GetId(), state.pos_body);
                 m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS,
                     m_chainman.ActiveChain().GetLocator(child), uint256()));
                 state.pos_parent = nullptr;
-            } else if ((state.pos_parent->IsValid(BLOCK_VALID_SCRIPTS) ||
-                        m_chainman.ActiveChain().Contains(state.pos_parent)) &&
+            } else if (PosHeaderParentReady(*state.pos_parent) &&
                        (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
                        state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
                        !IsBlockRequested(state.pos_body) &&

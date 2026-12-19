@@ -194,7 +194,9 @@ PosEvidenceAndConflictStore::PosEvidenceAndConflictStore(CDBWrapper& d, uint256 
         PosIdentity pair;
         if (!db.Read(Key('R',ref),pair) || PosEvidenceRefHash(pair.first,pair.second) != ref)
             throw dbwrapper_error("missing protected reference");
-        Touch(Get(pair).value());
+        const auto row = Get(pair);
+        if (!row) throw dbwrapper_error("missing protected evidence");
+        Touch(*row);
     }
 }
 

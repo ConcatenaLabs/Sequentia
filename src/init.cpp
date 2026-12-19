@@ -2440,8 +2440,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return InitError(_("Failed to rebuild the stake registry from the UTXO set"));
         }
         const StakeRegistry& reg = StakeRegistry::GetInstance();
-        if (!PosFinalityPreflight(chainparams.GetConsensus().pos_finality_height, reg)) {
+        const int activation = chainparams.GetConsensus().pos_finality_height;
+        if (!PosFinalityPreflight(activation, reg, stake_chainstate.m_chain.Height())) {
             return InitError(_("Cannot enable PoS finality because the loaded stake registry has duplicate BLS owners"));
+        }
+        if (activation && !reg.UniqueBlsOwners()) {
+            LogPrintf("Warning: clear duplicate BLS owners before PoS finality activation at height %d\n", activation);
         }
         LogPrintf("PoS: stake registry loaded: %u staker(s), total weight %llu\n",
                   (unsigned)reg.Size(), (unsigned long long)PosTotalWeight(reg));

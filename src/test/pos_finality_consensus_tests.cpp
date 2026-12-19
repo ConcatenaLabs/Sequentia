@@ -743,6 +743,53 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
     BOOST_CHECK_EQUAL(height,720);
 }
 
+BOOST_AUTO_TEST_CASE(saturated_header_windows)
+{
+    PosHeaderFailures failures;
+    for (int i = 0; i < 2048; ++i) failures.Failed(std::to_string(i),std::to_string(i),0);
+    for (int i = 1; i < 10; ++i) failures.Failed("0","0",i);
+    BOOST_CHECK(!failures.Allow("0","outside",10));
+    BOOST_CHECK(!failures.Allow("outside","0",10));
+    BOOST_CHECK(failures.Allow("outside","outside",10));
+    for (int i = 0; i < 10; ++i) failures.Failed("outside","outside",20);
+    BOOST_CHECK(failures.Allow("outside","outside",21));
+    for (int i = 0; i < 10; ++i) failures.Failed("outside","outside",10020);
+    BOOST_CHECK(!failures.Allow("outside","outside",10021));
+}
+
+BOOST_AUTO_TEST_CASE(migrate_flat_committees)
+{
+    PosRoundCommitteeRecord c;
+    block.proof.solution = EncodePosRoundCertSolution(Ordinary(hashes[0],block.GetHash()));
+    BOOST_REQUIRE_EQUAL(Verify(&c),1);
+    PosRecordRoundCommittee(c);
+    BOOST_REQUIRE(PosRoundCommitteesFlush(-1,nullptr));
+    PosRoundCommitteesResetForTesting();
+    auto stores = std::make_shared<PosFinalityStores>(gArgs.GetDataDirNet() / "migration",genesis);
+    PosUseCommitteeHistory(stores);
+    BOOST_REQUIRE_EQUAL(PosRoundCommitteesCount(),1U);
+    BOOST_REQUIRE(stores->Committee(c.parent));
+    BOOST_CHECK(stores->Committee(c.parent)->identities == c.identities);
+}
+
+BOOST_AUTO_TEST_CASE(missing_protected_evidence)
+{
+    PosFinalityStores stores(gArgs.GetDataDirNet() / "broken",genesis);
+    const auto e = Evidence(1);
+    BOOST_REQUIRE(stores.evidence.Put(e));
+    PosConflictProof p;
+    p.height = p.type = 1;
+    p.citations.push_back({hashes[0],hashes[1],Ordinary(hashes[0],hashes[1]),{}});
+    p.refs.push_back(PosEvidenceRefHash(e.staker,1));
+    PosRoundCommitteeRecord c;
+    c.height = c.quorum = 1;
+    c.seats = {1};
+    c.identities = {e.staker};
+    BOOST_REQUIRE(stores.evidence.Admit(p,[](const auto&){return true;},c,{}));
+    BOOST_REQUIRE(stores.db.Erase(std::make_pair(uint8_t{'E'},e.Identity())));
+    BOOST_CHECK_THROW(PosEvidenceAndConflictStore(stores.db,genesis),dbwrapper_error);
+}
+
 BOOST_AUTO_TEST_CASE(header_walk_and_failure_windows)
 {
     for (const int activation_height : {1, 145, 201, 512}) {
@@ -763,6 +810,16 @@ BOOST_AUTO_TEST_CASE(header_walk_and_failure_windows)
             }
         }
     }
+    BOOST_CHECK(PosUsePlainHeaders(1));
+    BOOST_CHECK(!PosUsePlainHeaders(1,false));
+    BOOST_CHECK(!PosUsePlainHeaders(0));
+    index[1].RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+    index[1].nStatus |= BLOCK_HAVE_DATA;
+    BOOST_CHECK(!PosHeaderParentReady(index[1]));
+    index[1].nStatus |= BLOCK_POS_ARCHIVES;
+    BOOST_CHECK(PosHeaderParentReady(index[1]));
+    index[1].nStatus |= BLOCK_FAILED_VALID;
+    BOOST_CHECK(!PosHeaderParentReady(index[1]));
     PosHeaderBudget receive;
     for (unsigned i = 0; i < 512; ++i) BOOST_CHECK_EQUAL(receive.Append(true,400),i < 144);
     PosHeaderFailures failures;
@@ -781,6 +838,8 @@ BOOST_AUTO_TEST_CASE(header_walk_and_failure_windows)
     BlockValidationState missing, valid, invalid, no_committee;
     BOOST_CHECK(!PosCheckFinalHeader(block,index[0],c,genesis,missing));
     BOOST_CHECK_EQUAL(missing.GetRejectReason(),"pos-header-needs-body");
+    index[0].RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+    BOOST_CHECK(PosCheckFinalHeader(block,index[0],c,genesis,valid));
     index[0].RaiseValidity(BLOCK_VALID_SCRIPTS);
     BOOST_CHECK(!PosCheckFinalHeader(block,index[0],{},genesis,no_committee));
     BOOST_CHECK_EQUAL(no_committee.GetRejectReason(),"pos-header-needs-body");
@@ -895,7 +954,9 @@ BOOST_AUTO_TEST_CASE(activation_preflight)
     other.MakeNewKey(true);
     registry.SetStake(other.GetPubKey(),100);
     registry.SetBls(other.GetPubKey(),registry.GetBls(signer.GetPubKey()));
-    BOOST_CHECK(!PosFinalityPreflight(17,registry));
+    BOOST_CHECK(PosFinalityPreflight(17,registry,15));
+    BOOST_CHECK(!PosFinalityPreflight(17,registry,16));
+    BOOST_CHECK(!PosFinalityPreflight(17,registry,17));
     BOOST_CHECK(PosFinalityPreflight(0,registry));
 }
 
