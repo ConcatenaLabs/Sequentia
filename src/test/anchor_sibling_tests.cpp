@@ -35,10 +35,12 @@
 
 #include <boost/test/unit_test.hpp>
 
+#ifndef WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 #include <univalue.h>
 #include <util/system.h>
 #include <util/time.h>
@@ -571,6 +573,7 @@ BOOST_AUTO_TEST_CASE(btcpay_early_post_activation_and_rollback_snapshot_lifecycl
     }
 }
 
+#ifndef WIN32
 namespace {
 class LocalMockMainchainRpc
 {
@@ -1107,6 +1110,7 @@ BOOST_AUTO_TEST_CASE(anchor_watch_incomplete_checkpoint_scan_retries_on_quiet_ti
     BOOST_CHECK_EQUAL(header_calls.load(), hdr_after_complete);
     BOOST_CHECK_EQUAL(block_calls.load(), blk_after_complete);
 }
+#endif // WIN32
 
 BOOST_AUTO_TEST_CASE(btcpay_early_classified_tip_move_with_held_claim_invalidates_snapshot)
 {
