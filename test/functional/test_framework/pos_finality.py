@@ -70,6 +70,7 @@ class FinalityNetwork:
             sent, received = peer["bytessent_per_msg"], peer["bytesrecv_per_msg"]
             return not peer["inbound"] and all(sent.get(cmd) for cmd in ("getposev", "getposconf", "getposfsigs")) and all(
                 received.get(cmd) for cmd in ("posevsync", "posconfsync", "posfsigsync"))
+
         def synced(node):
             configured = {a.split("=", 1)[1] for a in self.args(node.index)
                           if a.startswith(("-connect=", "-addnode=")) and a.split("=", 1)[1] not in ("0", "")}

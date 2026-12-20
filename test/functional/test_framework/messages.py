@@ -573,7 +573,7 @@ class CTxOutValue:
         return r
 
     def setToAmount(self, amount):
-        if type(amount) == int:
+        if type(amount) is int:
             commit = [1]*9
             for i in range(8): #8 bytes
                 commit[8-i] = ((amount >> (i*8)) & 0xff)

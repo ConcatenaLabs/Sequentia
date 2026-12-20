@@ -28,6 +28,7 @@
 #include <script/standard.h>
 #include <streams.h>
 #include <util/strencodings.h>
+#include <util/string.h>
 #include <validation.h>
 
 #include <test/util/setup_common.h>
@@ -43,12 +44,12 @@
 #include <util/time.h>
 
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -621,16 +622,18 @@ public:
 private:
     static size_t ParseContentLength(const std::string& headers)
     {
-        std::string lower = headers;
-        for (char& ch : lower) ch = (char)std::tolower((unsigned char)ch);
+        const std::string lower = ToLower(headers);
         const std::string key = "content-length:";
         const size_t pos = lower.find(key);
         if (pos == std::string::npos) return 0;
         size_t i = pos + key.size();
         while (i < lower.size() && (lower[i] == ' ' || lower[i] == '\t')) ++i;
         size_t end = i;
-        while (end < lower.size() && std::isdigit((unsigned char)lower[end])) ++end;
-        return end > i ? (size_t)std::stoull(lower.substr(i, end - i)) : 0;
+        while (end < lower.size() && IsDigit(lower[end])) ++end;
+        if (end == i) return 0;
+        uint64_t length;
+        if (!ParseUInt64(lower.substr(i, end - i), &length)) throw std::out_of_range("Content-Length");
+        return static_cast<size_t>(length);
     }
 
     UniValue DispatchOne(const UniValue& req)
@@ -697,7 +700,7 @@ private:
                 const std::string payload = out.write();
                 const std::string resp =
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
-                    std::to_string(payload.size()) + "\r\n\r\n" + payload;
+                    ToString(payload.size()) + "\r\n\r\n" + payload;
                 size_t sent = 0;
                 while (sent < resp.size()) {
                     const ssize_t w = send(conn, resp.data() + sent, resp.size() - sent, 0);
@@ -779,7 +782,7 @@ BOOST_AUTO_TEST_CASE(btcpay_early_interleaved_single_height_read_and_offer_tip_m
         return MakeRpcError(-28, "unconfigured");
     });
     gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
-    gArgs.ForceSetArg("-mainchainrpcport", std::to_string(mock_rpc.Port()));
+    gArgs.ForceSetArg("-mainchainrpcport", ToString(mock_rpc.Port()));
     gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
     gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
 
@@ -1044,7 +1047,7 @@ BOOST_AUTO_TEST_CASE(anchor_watch_incomplete_checkpoint_scan_retries_on_quiet_ti
     });
 
     gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
-    gArgs.ForceSetArg("-mainchainrpcport", std::to_string(mock_rpc.Port()));
+    gArgs.ForceSetArg("-mainchainrpcport", ToString(mock_rpc.Port()));
     gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
     gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
     gArgs.ForceSetArg("-poscheckpointscan", "1");
@@ -1061,7 +1064,7 @@ BOOST_AUTO_TEST_CASE(anchor_watch_incomplete_checkpoint_scan_retries_on_quiet_ti
             g_validate_anchor = val;
             g_con_pos = pos;
             gArgs.ForceSetArg("-mainchainrpcport", "1");
-            gArgs.ForceSetArg("-poscheckpointscan", std::to_string(DEFAULT_POS_CHECKPOINT_SCAN));
+            gArgs.ForceSetArg("-poscheckpointscan", ToString(DEFAULT_POS_CHECKPOINT_SCAN));
         }
     } restore_anchor{saved_anchor, saved_validate, saved_pos};
 

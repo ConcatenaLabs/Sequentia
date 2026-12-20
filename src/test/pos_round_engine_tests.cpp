@@ -17,6 +17,7 @@
 #include <key.h>
 
 #include <test/util/setup_common.h>
+#include <util/string.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -348,7 +349,7 @@ BOOST_AUTO_TEST_CASE(round_committee_address_book)
     // The cap: the oldest goes when nothing has expired.
     PosCommitteeAddressBook c;
     // The bound is 4,096 (written out: a case that read the constant would follow it).
-    for (size_t i = 0; i < 4096; ++i) c.Note("a" + std::to_string(i), t + (int64_t)i);
+    for (size_t i = 0; i < 4096; ++i) c.Note("a" + ToString(i), t + (int64_t)i);
     BOOST_CHECK_EQUAL(c.Size(), 4096u);
     c.Note("new", t + 5000);
     BOOST_CHECK_EQUAL(c.Size(), 4096u);

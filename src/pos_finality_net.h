@@ -88,4 +88,4 @@ std::optional<PosRoundCertMsg> PosOrdinaryAssemble(ChainstateManager&, const CBl
     const std::vector<PosVote>&, const std::vector<CKey>&);
 void PosRelayOrdinaryCertificate(CConnman&,const PosRoundCertMsg&);
 void PosRelayConnectedCertificate(ChainstateManager&, CConnman&, const CBlock&);
-#endif
+#endif // BITCOIN_POS_FINALITY_NET_H

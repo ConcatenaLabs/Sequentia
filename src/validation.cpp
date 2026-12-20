@@ -3208,7 +3208,9 @@ struct BtcPayEarlyJoin {
 static std::optional<std::vector<uint256>> BtcPayEarlyPlan(const BtcPayEarlyJoin& j)
     EXCLUSIVE_LOCKS_REQUIRED(g_btcpay_early_mutex)
 {
-    const auto [max_count, max_bytes] = j.checked ? BtcPayEarlyCaps() : BtcPayEarlyUncheckedCaps();
+    const auto caps = j.checked ? BtcPayEarlyCaps() : BtcPayEarlyUncheckedCaps();
+    const auto max_count = caps.first;
+    const auto max_bytes = caps.second;
     struct Other {
         uint256 key;
         double rank;

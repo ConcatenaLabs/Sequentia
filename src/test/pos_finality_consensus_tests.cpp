@@ -14,6 +14,7 @@
 #include <pos_round_nominate.h>
 #include <pos_signing_record.h>
 #include <test/util/setup_common.h>
+#include <util/string.h>
 #include <undo.h>
 #include <validation.h>
 #include <vrf.h>
@@ -675,7 +676,7 @@ BOOST_AUTO_TEST_CASE(snapshot_window_eviction)
 {
     PosSnapshotStartBudget server;
     for (int i = 0; i < 2048; ++i) {
-        const auto address = std::to_string(i);
+        const auto address = ToString(i);
         BOOST_REQUIRE(server.Start(PosSnapshotWalk::EVIDENCE,address,address,i));
         BOOST_REQUIRE(server.Start(PosSnapshotWalk::EVIDENCE,address,address,i));
     }
@@ -1523,7 +1524,7 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
 BOOST_AUTO_TEST_CASE(saturated_header_windows)
 {
     PosHeaderFailures failures;
-    for (int i = 0; i < 2048; ++i) failures.Failed(std::to_string(i),std::to_string(i),0);
+    for (int i = 0; i < 2048; ++i) failures.Failed(ToString(i),ToString(i),0);
     for (int i = 1; i < 10; ++i) failures.Failed("0","0",i);
     BOOST_CHECK(!failures.Allow("0","outside",10));
     BOOST_CHECK(!failures.Allow("outside","0",10));
@@ -1745,7 +1746,8 @@ BOOST_AUTO_TEST_CASE(bls_ownership_order_and_recovery)
         BOOST_CHECK(reg.GetBls(loser).empty());
         BOOST_CHECK(reg.FindBlsKeyOwner(key,owner) == loser);
         BOOST_CHECK(PosPublicCommitteeSeats(reg,genesis,17).members == std::vector<CPubKey>{owner});
-        BOOST_CHECK_EQUAL(PosPublicCommitteeSeats(reg,genesis,16).members.size(),2U);
+        // Weighted allocation can give both seats to one of the eligible stakers.
+        BOOST_CHECK_EQUAL(PosPublicCommitteeSeats(reg,genesis,16).total,2);
         BOOST_CHECK_EQUAL(PosSlotQuorumAt(reg,16),2);
         BOOST_CHECK_EQUAL(PosSlotQuorumAt(reg,17),1);
         BOOST_CHECK(reg.GetBls(loser, /*canonical=*/false) == key);

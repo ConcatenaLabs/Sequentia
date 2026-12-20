@@ -4,6 +4,7 @@
 #include <crypto/sha256.h>
 #include <node/blockstorage.h>
 #include <util/strencodings.h>
+#include <util/string.h>
 #include <validation.h>
 #include <unordered_set>
 
@@ -108,7 +109,7 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     }
     if (roots.size() < 2) return;
     std::string preimage{"SEQ/CONFLICT_SET/1"};
-    for (const auto& [height,hash] : roots) preimage += "|" + std::to_string(height) + ":" + hash;
+    for (const auto& [height,hash] : roots) preimage += "|" + ToString(height) + ":" + hash;
     unsigned char digest[CSHA256::OUTPUT_SIZE];
     CSHA256().Write(reinterpret_cast<const unsigned char*>(preimage.data()),preimage.size()).Finalize(digest);
     conflict_id = HexStr(digest);

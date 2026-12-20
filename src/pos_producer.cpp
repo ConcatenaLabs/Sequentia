@@ -28,7 +28,6 @@
 #include <protocol.h>
 #include <random.h>
 #include <script/generic.hpp>
-#include <vrf.h>
 #include <script/sign.h>
 #include <timedata.h>
 #include <txmempool.h>

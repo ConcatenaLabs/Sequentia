@@ -23,12 +23,11 @@ import itertools
 import re
 import shutil
 import os
-import time
 
 from test_framework.address import byte_to_base58
 from test_framework.key import ECKey
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
+from test_framework.util import get_auth_cookie, get_datadir_path, p2p_port, rpc_port
 
 PARENT_BLOCK_SECONDS = 600
 ROUND_MS = 1500

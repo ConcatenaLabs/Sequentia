@@ -17,7 +17,6 @@ anchored on the branch Bitcoin left.
 
 import os
 import shutil
-import time
 
 from test_framework.address import byte_to_base58
 from test_framework.key import ECKey

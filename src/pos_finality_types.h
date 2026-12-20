@@ -159,4 +159,4 @@ T PosDecode(Span<const unsigned char> bytes) { return PosDecode<T>(bytes, {}); }
 PosBytes PosCitationBytes(const PosColdConflict& proof);
 bool PosCheckColdStructure(const PosRoundCert& cert, PosColdConflict* out = nullptr);
 
-#endif
+#endif // BITCOIN_POS_FINALITY_TYPES_H

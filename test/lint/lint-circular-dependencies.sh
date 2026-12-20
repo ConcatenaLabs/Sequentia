@@ -59,7 +59,7 @@ EXPECTED_CIRCULAR_DEPENDENCIES=(
     # SEQUENTIA: the Bitcoin anchor and the proof-of-stake round machinery are
     # consensus state, so validation/chainparams read them and they read back.
     "anchor -> validation -> anchor"
-    "anchor -> validation -> chainparams -> anchor"
+    "anchor -> chainparams -> anchor"
     "policy/policy -> pos -> policy/policy"
     "chain -> validation -> pos -> chain"
     "chainparams -> pos -> script/standard -> chainparams"
@@ -76,6 +76,23 @@ EXPECTED_CIRCULAR_DEPENDENCIES=(
     "chain -> node/context -> net_processing -> node/miner -> pegins -> chain"
     "dynafed -> node/context -> net_processing -> node/miner -> pegins -> dynafed"
     "block_proof -> chain -> node/context -> net_processing -> node/miner -> pegins -> block_proof"
+    # SEQUENTIA: certificate services and finality state share the chain index,
+    # validation, the block producer, and network processing.
+    "net_processing -> pos_cert_service -> net_processing"
+    "pos_cert_service -> pos_producer -> pos_cert_service"
+    "pos_cert_service -> validation -> pos_cert_service"
+    "pos_finality_forkchoice -> validation -> pos_finality_forkchoice"
+    "pos_signing_record -> validation -> pos_signing_record"
+    "anchor -> validation -> pos_finality_consensus -> anchor"
+    "chain -> validation -> pos_finality_consensus -> chain"
+    "chain -> validation -> pos_finality_store -> chain"
+    "pos_finality_consensus -> pos_round_nominate -> pos_signing_record -> pos_finality_consensus"
+    "chain -> node/context -> net_processing -> pos_cert_service -> chain"
+    "pos_finality_consensus -> pos_round_nominate -> pos_signing_record -> validation -> pos_finality_consensus"
+    "block_proof -> chain -> node/context -> pos_producer -> pos_round_nominate -> block_proof"
+    "anchor -> chain -> node/context -> net_processing -> pos_finality_net -> pos_finality_forkchoice -> anchor"
+    "chain -> node/context -> net_processing -> pos_finality_net -> pos_finality_forkchoice -> pos_finality_engine -> chain"
+    "anchor -> chain -> node/context -> net_processing -> pos_finality_net -> pos_finality_forkchoice -> pos_finality_engine -> anchor"
 )
 
 EXIT_CODE=0

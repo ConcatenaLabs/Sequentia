@@ -183,7 +183,7 @@ class PSBTTest(BitcoinTestFramework):
         final_tx = self.nodes[0].finalizepsbt(signed_tx)['hex']
         if confidential:
             # Can't use assert_equal because there may or may not be change
-            assert(self.num_blinded_outputs(final_tx) > 0)
+            assert (self.num_blinded_outputs(final_tx) > 0)
         self.nodes[0].sendrawtransaction(final_tx)
 
         # Manually selected inputs can be locked:
@@ -421,7 +421,7 @@ class PSBTTest(BitcoinTestFramework):
         hex_tx = self.nodes[2].finalizepsbt(walletsignpsbt_out['psbt'])['hex']
         if confidential:
             # Can't use assert_equal because there may or may not be change
-            assert(self.num_blinded_outputs(hex_tx) > 0)
+            assert (self.num_blinded_outputs(hex_tx) > 0)
         self.nodes[2].sendrawtransaction(hex_tx)
 
         # check that walletprocesspsbt fails to decode a non-psbt

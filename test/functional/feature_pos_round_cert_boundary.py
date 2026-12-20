@@ -36,7 +36,7 @@ from io import BytesIO
 from test_framework.address import byte_to_base58
 from test_framework.authproxy import JSONRPCException
 from test_framework.key import ECKey
-from test_framework.messages import CBlock, msg_block, msg_headers
+from test_framework.messages import CBlock, msg_block
 from test_framework.p2p import P2PDataStore, P2PInterface
 from test_framework.script import CScript
 from test_framework.test_framework import BitcoinTestFramework

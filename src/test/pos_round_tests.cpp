@@ -24,6 +24,7 @@
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <util/strencodings.h>
+#include <util/string.h>
 #include <univalue.h>
 #include <util/settings.h>
 #include <util/system.h>
@@ -166,7 +167,7 @@ struct Committee {
     {
         std::string reason;
         const int seats = PosCheckRoundCertificate(c, rc, other ? *other : ctx, reason);
-        return seats < 0 ? reason : "ok:" + std::to_string(seats);
+        return seats < 0 ? reason : "ok:" + ToString(seats);
     }
 };
 

@@ -34,6 +34,7 @@ class HappyPath(FinalityNetwork, BitcoinTestFramework):
         async def relay(reader, writer):
             task = asyncio.current_task()
             self.relay_tasks.add(task)
+
             async def copy(source, target):
                 try:
                     while data := await source.read(65536):

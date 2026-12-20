@@ -21,7 +21,6 @@ when they propose), within consensus's two-hour limit. Eight heights.
 import time
 
 import feature_pos_round_second_certificate as sc
-from feature_pos_round_second_certificate import MEMBERS
 
 AHEAD = 150
 HEIGHTS = 8

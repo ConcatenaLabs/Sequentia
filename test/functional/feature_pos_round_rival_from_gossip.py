@@ -21,12 +21,10 @@ make a certificate goes to an observer O, with them.
     so the gossiped precommits make no certificate other than the members'; and
     the members certify within two rounds of the withholding ending.
 """
-import itertools
 import time
 
 import feature_pos_round_second_certificate as sc
 from feature_pos_round_second_certificate import MEMBERS, O, RAW, PosPeer
-from test_framework.util import assert_equal
 
 GROUP_TWO = {4, 5, 6}
 

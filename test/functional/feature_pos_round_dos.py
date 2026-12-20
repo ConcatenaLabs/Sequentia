@@ -150,10 +150,6 @@ class PosRoundDosTest(BitcoinTestFramework):
         with open(self.nodes[i].debug_log_path, encoding="utf-8") as f:
             return f.read().splitlines()
 
-    def log_lines(self, i):
-        with open(self.nodes[i].debug_log_path, encoding="utf-8") as f:
-            return f.read().splitlines()
-
     def run_test(self):
         self.log.info("All four up: rounds certify past N")
         self.wait_until(lambda: all(n.getblockcount() >= N + 2 for n in self.nodes[1:]), timeout=300)

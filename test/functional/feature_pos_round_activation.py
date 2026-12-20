@@ -17,7 +17,6 @@ reorganization and for those after it; the chain carries on past N.
 
 import os
 import shutil
-import time
 
 from test_framework.address import byte_to_base58
 from test_framework.key import ECKey
@@ -144,11 +143,14 @@ class PosRoundActivationTest(BitcoinTestFramework):
         while o < len(sol):
             c = sol[o]
             if 1 <= c <= 75:
-                items.append(sol[o + 1:o + 1 + c]); o += 1 + c
+                items.append(sol[o + 1:o + 1 + c])
+                o += 1 + c
             elif c == 0x4c:
-                items.append(sol[o + 2:o + 2 + sol[o + 1]]); o += 2 + sol[o + 1]
+                items.append(sol[o + 2:o + 2 + sol[o + 1]])
+                o += 2 + sol[o + 1]
             else:
-                items.append(bytes([c])); o += 1
+                items.append(bytes([c]))
+                o += 1
         agg = [k for k, it in enumerate(items) if len(it) == 96]
         return "legacy" if agg and agg[0] == 1 else "round" if agg and agg[0] == 2 else "?"
 

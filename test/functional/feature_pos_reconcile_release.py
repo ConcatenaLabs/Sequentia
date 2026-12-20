@@ -250,7 +250,8 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
         for name in sorted(os.listdir(blocks)):
             if not (name.startswith("blk") and name.endswith(".dat")):
                 continue
-            with open(os.path.join(blocks, name), "r+b") as fh:
+            path = os.path.join(blocks, name)
+            with open(path, "rb+") as fh:
                 data = fh.read()
                 pos = data.find(raw)
                 if pos < 0:
@@ -313,7 +314,7 @@ class PosReconcileReleaseTest(BitcoinTestFramework):
 
     # ---- the cases ----
     def run_test(self):
-        stalled, builder = self.nodes[1], self.nodes[2]
+        stalled = self.nodes[1]
         self.mine_parent(110)
         self.mint(stalled)
         self.case_floor_during_walk()

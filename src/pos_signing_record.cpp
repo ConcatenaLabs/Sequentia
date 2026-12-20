@@ -1518,8 +1518,7 @@ std::optional<std::string> CertsDamagedHoldRefuses(int height, int64_t now_ms) E
     }
     if (g_certs_damaged_hold.height < 0) {
         g_certs_damaged_hold.height = g_certs_hold_tip_noted ? (g_certs_damaged_hold.floor + 1) : height;
-        LogPrintf("Signing record: holding up to height %d (floor %d) for a damaged certificate record: signing nothing "
-                  "there until certified or %d ms with a peer pass\n",
+        LogPrintf("Signing record: holding up to height %d (floor %d) for a damaged certificate record: signing nothing there until certified or %d ms with a peer pass\n",
                   g_certs_damaged_hold.height, g_certs_damaged_hold.floor, (int)g_certs_damaged_hold.bound_ms);
     }
     if (height > g_certs_damaged_hold.height) {
@@ -3236,8 +3235,7 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
         }
         if (g_cert_records.size() >= POS_MAX_PERSISTED_CERTS) {
             if (!g_certs_fatal_error) {
-                LogPrintf("Signing record: ERROR: persisted certificate set reached capacity (%u records within window); "
-                          "refusing to drop binding certificate %s at height %d and halting producer signing\n",
+                LogPrintf("Signing record: ERROR: persisted certificate set reached capacity (%u records within window); refusing to drop binding certificate %s at height %d and halting producer signing\n",
                           (unsigned)POS_MAX_PERSISTED_CERTS, block.hash.GetHex(), block.height);
             }
             const uint8_t prev_flags = g_cert_hold_record.flags;

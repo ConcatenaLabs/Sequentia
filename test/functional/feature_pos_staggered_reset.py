@@ -576,7 +576,7 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         re-proposal arrives must neither exclude the honest leader nor mark the proposal seen."""
         self.advance_height_with_two_members()
         parent = self.nodes[0]
-        m1, m2 = self.nodes[1], self.nodes[2]
+        m1 = self.nodes[1]
         h = m1.getblockcount() + 1
         self.stop_node(1)
         self.stop_node(2)
@@ -645,7 +645,7 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         RPC is unlocked in flight must NOT be wiped by ResetRound() when the RPC finishes."""
         self.advance_height_with_two_members()
         parent = self.nodes[0]
-        m1, m2 = self.nodes[1], self.nodes[2]
+        m1 = self.nodes[1]
         h = m1.getblockcount() + 1
         self.stop_node(1)
         self.stop_node(2)
@@ -732,7 +732,7 @@ class PosStaggeredResetTest(BitcoinTestFramework):
         are ignored immediately after 1 stale RPC check without hammering parent RPC."""
         self.advance_height_with_two_members()
         parent = self.nodes[0]
-        m1, m2 = self.nodes[1], self.nodes[2]
+        m1 = self.nodes[1]
         h = m1.getblockcount() + 1
         self.stop_node(1)
         self.stop_node(2)

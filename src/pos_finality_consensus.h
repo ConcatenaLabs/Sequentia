@@ -78,4 +78,4 @@ bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlo
 bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* parent,
                                const PosRoundCert& cert, const PosRoundCommitteeRecord& committee,
                                const uint256& genesis, bool valve, PosSignatureCheck = {});
-#endif
+#endif // BITCOIN_POS_FINALITY_CONSENSUS_H

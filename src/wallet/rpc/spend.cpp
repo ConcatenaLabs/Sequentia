@@ -1449,7 +1449,9 @@ RPCHelpMan withdrawstake()
             spent_weight[s.parsed.pubkey] += (uint64_t)s.amount;
             if (!s.parsed.bls_pubkey.empty()) ++spent_regs[s.parsed.pubkey][s.fund_height];
         }
-        for (const auto& [pk, spent] : spent_regs) {
+        for (const auto& entry : spent_regs) {
+            const auto& pk = entry.first;
+            const auto& spent = entry.second;
             if (!reg.GetConfigBls(pk).empty()) continue;
             const std::vector<unsigned char> now = reg.GetBls(pk), after = reg.GetBlsWithout(pk, spent);
             if (after.empty() || after == now) continue;

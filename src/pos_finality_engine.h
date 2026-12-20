@@ -170,4 +170,4 @@ public:
         const std::optional<PosRevoteNomination>&, const PosSigningView&, const PosFinalityJournal::Sign&);
 };
 
-#endif
+#endif // BITCOIN_POS_FINALITY_ENGINE_H

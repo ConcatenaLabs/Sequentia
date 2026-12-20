@@ -48,4 +48,4 @@ void PosRefreshAnchors(ChainstateManager&);
 void PosNoteActivation(PosFinalityStores&, const CChain&, int64_t btc, std::chrono::steady_clock::time_point now);
 bool PosEscapeStall(PosFinalityStores&, const CChain&, const PosForkView&, int64_t btc, int64_t wall,
                     std::chrono::steady_clock::time_point now);
-#endif
+#endif // BITCOIN_POS_FINALITY_FORKCHOICE_H

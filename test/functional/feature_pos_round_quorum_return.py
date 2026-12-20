@@ -101,7 +101,6 @@ class PosRoundQuorumReturnTest(BitcoinTestFramework):
         self.log.info("All four stop; Bitcoin moves three blocks and 1,800 s of median time")
         for i in members:
             self.stop_node(i)
-        tip = self.nodes[1]
         self.advance_parent(3)
         # The next height's origin is the tip's stamp; past 514 s its rounds run
         # at the cap, 120 s each, the setting of a long halt.

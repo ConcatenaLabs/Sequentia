@@ -7,6 +7,7 @@
 #include <chainparamsbase.h>
 #include <consensus/params.h>
 #include <util/strencodings.h>
+#include <util/string.h>
 #include <util/system.h>
 #include <validation.h>
 
@@ -41,7 +42,7 @@ static void CheckTaprootAlwaysActive(const std::string& chain)
 //! The proof of a bitcoin payment (doc/sequentia/bitcoin-payment-proof.md 7) is
 //! active from genesis on the chains this project starts, and never on a running
 //! chain that is not ours: Bitcoin's main and signet, and the Liquid chains.
-//! The Sequentia testnet waits for a height its operators choose.
+//! The public Sequentia testnet activates at its scheduled height.
 BOOST_AUTO_TEST_CASE(btc_payment_proof_activation_is_pinned)
 {
     ArgsManager empty;
@@ -50,10 +51,16 @@ BOOST_AUTO_TEST_CASE(btc_payment_proof_activation_is_pinned)
         BOOST_CHECK_MESSAGE(params->GetConsensus().BtcPaymentActiveAt(0), chain);
     }
     for (const std::string chain : {CBaseChainParams::MAIN, CBaseChainParams::SIGNET, std::string("liquidv1"),
-                                    std::string("liquidv1test"), std::string("liquidtestnet"), CBaseChainParams::TESTNET}) {
+                                    std::string("liquidv1test"), std::string("liquidtestnet")}) {
         const auto params = CreateChainParams(empty, chain);
         BOOST_CHECK_MESSAGE(!params->GetConsensus().BtcPaymentActiveAt(1000000), chain);
     }
+    const auto testnet = CreateChainParams(empty, CBaseChainParams::TESTNET);
+    const auto& consensus = testnet->GetConsensus();
+    BOOST_CHECK_EQUAL(consensus.btc_payment_height, 265500);
+    BOOST_CHECK(consensus.btc_payment_chain_genesis == consensus.hashGenesisBlock);
+    BOOST_CHECK(!consensus.BtcPaymentActiveAt(265499));
+    BOOST_CHECK(consensus.BtcPaymentActiveAt(265500));
     SelectParams(CBaseChainParams::REGTEST);
 }
 
@@ -259,11 +266,11 @@ BOOST_AUTO_TEST_CASE(regtest_public_committee_size)
     ArgsManager args;
     for (const auto flag : {"-con_pos","-posvrf","-posbls","-pospubliccommittee"}) args.ForceSetArg(flag,"1");
     for (int size : {250,MAX_POS_PUBLIC_COMMITTEE_SIZE}) {
-        args.ForceSetArg("-poscommitteesize",std::to_string(size));
+        args.ForceSetArg("-poscommitteesize",ToString(size));
         BOOST_CHECK_NO_THROW(CreateChainParams(args,"elementsregtest"));
         BOOST_CHECK_EQUAL(g_pos_committee_size,size);
     }
-    args.ForceSetArg("-poscommitteesize",std::to_string(MAX_POS_PUBLIC_COMMITTEE_SIZE+1));
+    args.ForceSetArg("-poscommitteesize",ToString(MAX_POS_PUBLIC_COMMITTEE_SIZE+1));
     BOOST_CHECK_THROW(CreateChainParams(args,"elementsregtest"),std::runtime_error);
     SelectParams(CBaseChainParams::REGTEST);
 }

@@ -68,6 +68,7 @@ class PosAnchorRecoverySetSteadyTest(BitcoinTestFramework):
         self.start_node(0)
         parentgenesis = self.nodes[0].getblockhash(0)
         rpc_u, rpc_p = get_auth_cookie(get_datadir_path(self.options.tmpdir, 0), chain)
+
         def validator_args(i):
             return [
                 "-validatepegin=0", "-anyonecanspendaremine=1", "-signblockscript=51",

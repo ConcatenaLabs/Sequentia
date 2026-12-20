@@ -147,4 +147,4 @@ struct PosFinalityStores {
 
 bool PosUseCommitteeHistory(const std::shared_ptr<PosFinalityStores>& stores);
 
-#endif
+#endif // BITCOIN_POS_FINALITY_STORE_H
