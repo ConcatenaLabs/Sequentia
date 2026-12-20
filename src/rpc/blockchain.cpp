@@ -12,6 +12,8 @@
 #include <chainparams.h>
 #include <key_io.h>
 #include <pos.h>
+#include <pos_finality_forkchoice.h>
+#include <timedata.h>
 #include <pos_producer.h>
 #include <vrf.h>
 #include <util/settings.h>
@@ -67,6 +69,7 @@
 #include <univalue.h>
 
 #include <condition_variable>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -221,7 +224,7 @@ UniValue blockheaderToJSON(const CBlockIndex* tip, const CBlockIndex* blockindex
         LOCK(cs_main);
         blockindex = blockindex_->untrim_to(&tmpBlockIndexFull);
         if (g_con_pos) {
-            pos_certified = blockindex_->PosCarriesQuorum();
+            pos_certified = !PosFinalityActiveAt(blockindex_->nHeight) && blockindex_->PosCarriesQuorum();
             pos_certified_known = blockindex_->m_pos_cert_known;
             if (!g_pos_public_committee) {
                 pos_quorum = PosSlotQuorum(StakeRegistry::GetInstance()); // fixed by configuration
@@ -1001,6 +1004,156 @@ static RPCHelpMan getblockhash()
     };
 }
 
+void PosFinalityFields(UniValue& out, const CBlockIndex& b, const CChain& active, PosForkView& view,
+                       bool certified, bool stalled, bool synced, bool trusted)
+{
+    const auto result = view.Finality(b,active);
+    const bool final = result.proof != nullptr;
+    const auto status = result.path.status;
+    const bool conflict = !view.conflict_id.empty();
+    const bool unresolved = view.Unresolved(b);
+    const bool operational = !stalled && status == AnchorStanding::Standing && synced && trusted;
+    const CBlockIndex* escape = nullptr;
+    if (b.finality_epoch) {
+        escape = &b;
+        while (escape && !IsEscapeBlock(escape)) escape = escape->pprev;
+    }
+    const bool recent = b.finality_epoch && (!escape || view.judge(b).status == AnchorStanding::Unknown ||
+        view.judge(*escape).status == AnchorStanding::Unknown || int64_t{b.m_anchor_height}-escape->m_anchor_height < 6);
+    out.pushKV("posfinal",final);
+    out.pushKV("anchordepth",result.path.depth);
+    out.pushKV("proofheight",final ? result.proof->nHeight : -1);
+    out.pushKV("anchorstatus",status == AnchorStanding::Standing ? "standing" :
+        status == AnchorStanding::Stale ? "replaced" : "undecided");
+    out.pushKV("finalityepoch",int64_t{b.finality_epoch});
+    out.pushKV("blocks_since_epoch_change",escape ? b.nHeight-escape->nHeight : -1);
+    out.pushKV("recent_epoch_change",recent);
+    out.pushKV("finalityconflict",conflict);
+    out.pushKV("current_conflict_id",view.conflict_id);
+    out.pushKV("finalityconflict_acked",view.Acknowledged());
+    out.pushKV("finalityconflict_acked_id",view.acknowledged);
+    out.pushKV("unresolvedconflict",unresolved);
+    out.pushKV("posstatus",unresolved ? "conflict" : final ? "final" : certified ? "certified" : "unverified");
+    UniValue proofs(UniValue::VARR);
+    for (auto p : view.standing) {
+        if (!view.conflicting.count(p)) continue;
+        UniValue desc(UniValue::VOBJ);
+        desc.pushKV("height",p->nHeight);
+        desc.pushKV("hash",p->GetBlockHash().GetHex());
+        desc.pushKV("epoch",int64_t{p->finality_epoch});
+        desc.pushKV("disqualified_by_sec6_3",bool(view.disqualified.count(p)));
+        proofs.push_back(desc);
+    }
+    out.pushKV("conflictproofs",proofs);
+    out.pushKV("escapestall",stalled);
+    out.pushKV("peers_synced",synced);
+    out.pushKV("chain_operational",operational);
+    out.pushKV("healthy_chain",operational && !conflict);
+}
+
+static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, const CBlockIndex* block)
+{
+    if (!g_con_pos || (block && !PosFinalityActiveAt(block->nHeight))) return result;
+    auto& node = EnsureAnyNodeContext(request.context);
+    const auto outbound = node.connman ? node.connman->GetNodeCount(ConnectionDirection::Out) : 0;
+    const auto configured = gArgs.GetArgs("-connect").size()+gArgs.GetArgs("-addnode").size();
+    const auto required = PosRoundTestSignerAllowed(Params().NetworkIDString()) ? std::max<size_t>(1,configured) : 4;
+    const bool trusted = PosClockAgreesWithPeers(GetPeerClockOffset());
+    auto& manager = EnsureAnyChainman(request.context);
+    LOCK(cs_main);
+    auto& active = manager.ActiveChain();
+    const bool summary = !block;
+    if (!block) block = active.Tip();
+    if (!block || !PosFinalityActiveAt(block->nHeight)) return result;
+    try {
+        auto& stores = manager.FinalityStores();
+        auto& view = PosCurrentFork(manager,{},block);
+        const bool synced = stores.startup_synced && outbound >= required && !manager.ActiveChainstate().IsInitialBlockDownload();
+        const auto btc = MainchainValidatedTip();
+        const bool stalled = PosEscapeStall(stores,active,view,btc ? btc->first : -1,GetTimeSeconds(),std::chrono::steady_clock::now());
+        bool certified = false;
+        if (block->pprev && !IsEscapeBlock(block) && !view.Unresolved(*block) && !view.IsBlockPosFinal(*block,active)) {
+            PosFinalityEngine engine(stores,Params().GetConsensus().hashGenesisBlock,
+                    [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return manager.m_blockman.LookupBlockIndex(hash); },active);
+            certified = engine.Decision(engine.Scope(*block->pprev)).Certified(block->GetBlockHash());
+        }
+        if (summary) {
+            const CBlockIndex* last = nullptr;
+            for (auto p : view.standing) if (active.Contains(p) && (!last || last->nHeight < p->nHeight)) last = p;
+            result.pushKV("poscertified",false);
+            result.pushKV("finalized_height",last ? last->nHeight : -1);
+            if (last) result.pushKV("finalized_hash",last->GetBlockHash().GetHex());
+        }
+        PosFinalityFields(result,*block,active,view,certified,stalled,synced,trusted);
+    } catch (const dbwrapper_error& e) {
+        LogPrintf("PoS: finality status unavailable: %s\n",e.what());
+        PosForkView unknown([](const auto&){return PosAnchorPath{};});
+        if (summary) {
+            result.pushKV("poscertified",false);
+            result.pushKV("finalized_height",-1);
+        }
+        PosFinalityFields(result,*block,active,unknown,false,true,false,false);
+    }
+    return result;
+}
+
+static RPCHelpMan ackposfinalityconflict()
+{
+    return RPCHelpMan{"ackposfinalityconflict",
+        "Acknowledge the current standing finality conflict for every client of this node. A changed conflict requires separate acknowledgement.",
+        {{"conflict_id",RPCArg::Type::STR,RPCArg::Optional::NO,"Current nonempty conflict identifier"}},
+        RPCResult{RPCResult::Type::BOOL,"","Acknowledged"},
+        RPCExamples{HelpExampleCli("ackposfinalityconflict","<conflict_id>")},
+        [&](const RPCHelpMan&,const JSONRPCRequest& request) -> UniValue {
+            auto& manager = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+            if (!g_con_pos || !PosFinalityActiveAt(manager.ActiveChain().Height()))
+                throw JSONRPCError(RPC_MISC_ERROR,"PoS finality is inactive");
+            auto& view = PosCurrentFork(manager);
+            const auto id = request.params[0].get_str();
+            if (id.empty() || id != view.conflict_id)
+                throw JSONRPCError(RPC_INVALID_PARAMETER,"Expected the current nonempty finality conflict ID");
+            if (!view.Acknowledge(manager.FinalityStores(),id))
+                throw JSONRPCError(RPC_DATABASE_ERROR,"Could not persist conflict acknowledgement");
+            return true;
+        }};
+}
+
+static std::vector<RPCResult> WithFinalityHelp(std::vector<RPCResult> fields)
+{
+    using T = RPCResult::Type;
+    const std::vector<RPCResult> activated{
+        {T::BOOL,"poscertified",/*optional=*/true,"Legacy certificate flag, false after activation"},
+        {T::BOOL,"posfinal",/*optional=*/true,"An active proof covers this block with every anchor standing"},
+        {T::NUM,"anchordepth",/*optional=*/true,"Minimum Bitcoin confirmations through the proving block, or -1"},
+        {T::NUM,"proofheight",/*optional=*/true,"Height of the selected proving block, or -1"},
+        {T::STR,"anchorstatus",/*optional=*/true,"Standing path (standing), replaced, or undecided"},
+        {T::NUM,"finalityepoch",/*optional=*/true,"Number of escapes through this block"},
+        {T::NUM,"blocks_since_epoch_change",/*optional=*/true,"Distance from the latest escape, or -1"},
+        {T::BOOL,"recent_epoch_change",/*optional=*/true,"Within six Bitcoin heights of an escape or its progress is unknown"},
+        {T::BOOL,"finalityconflict",/*optional=*/true,"Incomparable standing proofs exist"},
+        {T::STR,"current_conflict_id",/*optional=*/true,"Digest of divergent branch roots, empty without conflict"},
+        {T::BOOL,"finalityconflict_acked",/*optional=*/true,"The operator acknowledged this conflict"},
+        {T::STR,"finalityconflict_acked_id",/*optional=*/true,"Persisted acknowledgement digest, or empty"},
+        {T::BOOL,"unresolvedconflict",/*optional=*/true,"An unacknowledged surviving proof conflicts with this block"},
+        {T::STR,"posstatus",/*optional=*/true,"conflict, final, certified, or unverified"},
+        {T::ARR,"conflictproofs",/*optional=*/true,"Conflicting standing proofs",{
+            {T::OBJ,"","",{
+                {T::NUM,"height","Proved height"},
+                {T::STR_HEX,"hash","Proved block hash"},
+                {T::NUM,"epoch","Proof epoch"},
+                {T::BOOL,"disqualified_by_sec6_3","Excluded by deep reorganization protection"},
+            }},
+        }},
+        {T::BOOL,"escapestall",/*optional=*/true,"Unfinalized escape tip or finality progress timeout"},
+        {T::BOOL,"peers_synced",/*optional=*/true,"Outbound peer, initial download and finality sync requirements met"},
+        {T::BOOL,"chain_operational",/*optional=*/true,"Standing path, synced peers, trusted clock and no stall"},
+        {T::BOOL,"healthy_chain",/*optional=*/true,"Operational with no standing conflict"},
+    };
+    for (const auto& field : activated) fields.push_back(field);
+    return fields;
+}
+
 static RPCHelpMan getblockheader()
 {
     return RPCHelpMan{"getblockheader",
@@ -1013,7 +1166,7 @@ static RPCHelpMan getblockheader()
                 {
                     RPCResult{"for verbose = true",
                         RPCResult::Type::OBJ, "", "",
-                        {
+                        WithFinalityHelp({
                             {RPCResult::Type::STR_HEX, "hash", "the block hash (same as provided)"},
                             {RPCResult::Type::NUM, "confirmations", "The number of confirmations, or -1 if the block is not on the main chain"},
                             {RPCResult::Type::NUM, "height", "The block height or index"},
@@ -1048,7 +1201,7 @@ static RPCHelpMan getblockheader()
                             }},
                             {RPCResult::Type::STR_HEX, "previousblockhash", /*optional=*/true, "The hash of the previous block (if available)"},
                             {RPCResult::Type::STR_HEX, "nextblockhash", /*optional=*/true, "The hash of the next block (if available)"},
-                        }},
+                        })},
                     RPCResult{"for verbose=false",
                         RPCResult::Type::STR_HEX, "", "A string that is serialized, hex-encoded data for block 'hash'"},
                 },
@@ -1088,7 +1241,7 @@ static RPCHelpMan getblockheader()
         return strHex;
     }
 
-    return blockheaderToJSON(tip, pblockindex);
+    return WithFinality(request,blockheaderToJSON(tip,pblockindex),pblockindex);
 },
     };
 }
@@ -1142,7 +1295,7 @@ static RPCHelpMan getblock()
                 RPCResult::Type::STR_HEX, "", "A string that is serialized, hex-encoded data for block 'hash'"},
                     RPCResult{"for verbosity = 1",
                 RPCResult::Type::OBJ, "", "",
-                {
+                WithFinalityHelp({
                     {RPCResult::Type::STR_HEX, "hash", "the block hash (same as provided)"},
                     {RPCResult::Type::NUM, "confirmations", "The number of confirmations, or -1 if the block is not on the main chain"},
                     {RPCResult::Type::NUM, "size", "The block size"},
@@ -1182,10 +1335,10 @@ static RPCHelpMan getblock()
                     }},
                     {RPCResult::Type::STR_HEX, "previousblockhash", /*optional=*/true, "The hash of the previous block (if available)"},
                     {RPCResult::Type::STR_HEX, "nextblockhash", /*optional=*/true, "The hash of the next block (if available)"},
-                }},
+                })},
                     RPCResult{"for verbosity = 2",
                 RPCResult::Type::OBJ, "", "",
-                {
+                WithFinalityHelp({
                     {RPCResult::Type::ELISION, "", "Same output as verbosity = 1"},
                     {RPCResult::Type::ARR, "tx", "",
                     {
@@ -1195,10 +1348,10 @@ static RPCHelpMan getblock()
                             {RPCResult::Type::NUM, "fee", "The transaction fee in " + CURRENCY_UNIT + ", omitted if block undo data is not available"},
                         }},
                     }},
-                }},
+                })},
                     RPCResult{"for verbosity = 3",
                 RPCResult::Type::OBJ, "", "",
-                {
+                WithFinalityHelp({
                     {RPCResult::Type::ELISION, "", "Same output as verbosity = 2"},
                     {RPCResult::Type::ARR, "tx", "",
                     {
@@ -1226,7 +1379,7 @@ static RPCHelpMan getblock()
                             }},
                         }},
                     }},
-                }},
+                })},
         },
                 RPCExamples{
                     HelpExampleCli("getblock", "\"00000000c937983704a73af28acdec37b049d214adbda81d7e2a3dd146f6ed09\"")
@@ -1278,7 +1431,7 @@ static RPCHelpMan getblock()
         tx_verbosity = TxVerbosity::SHOW_DETAILS_AND_PREVOUT;
     }
 
-    return blockToJSON(block, tip, pblockindex, tx_verbosity);
+    return WithFinality(request,blockToJSON(block,tip,pblockindex,tx_verbosity),pblockindex);
 },
     };
 }
@@ -1858,7 +2011,7 @@ RPCHelpMan getblockchaininfo()
 namespace {
 const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
-    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
+    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status; absent for btc_payment on a chain that has not chosen a height)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
     {RPCResult::Type::OBJ, "bip9", /*optional=*/true, "status of bip9 softforks (only for \"bip9\" type)",
     {
@@ -1881,6 +2034,27 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     }},
 };
 
+// SEQUENTIA: the proof of a bitcoin payment (doc/sequentia/bitcoin-payment-proof.md,
+// section 7), reported as a buried deployment. "height" is the first block under
+// the rule (0 from genesis); a chain of this project that has not chosen one yet
+// (the running testnet) lists the rule as not active, with no height. Chains that
+// are not this project's (Bitcoin's, Liquid's) never have it and do not list it.
+static void BtcPaymentDescPushBack(const CBlockIndex* blockindex, UniValue& softforks, const Consensus::Params& params)
+{
+    const bool from_genesis = params.BtcPaymentActiveAt(0);
+    const bool never = !from_genesis && params.btc_payment_height == std::numeric_limits<int>::max();
+    if (never && !g_con_bitcoin_anchor) return;
+    UniValue rv(UniValue::VOBJ);
+    rv.pushKV("type", "buried");
+    rv.pushKV("active", params.BtcPaymentActiveAt(blockindex ? blockindex->nHeight + 1 : 0));
+    if (from_genesis) {
+        rv.pushKV("height", 0);
+    } else if (!never) {
+        rv.pushKV("height", params.btc_payment_height);
+    }
+    softforks.pushKV("btc_payment", rv);
+}
+
 UniValue DeploymentInfo(const CBlockIndex* blockindex, const Consensus::Params& consensusParams)
 {
     UniValue softforks(UniValue::VOBJ);
@@ -1892,7 +2066,19 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const Consensus::Params& 
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_DYNA_FED);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_TESTDUMMY);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_TAPROOT);
+    BtcPaymentDescPushBack(blockindex, softforks, consensusParams);
     SoftForkDescPushBack(blockindex, softforks, consensusParams, Consensus::DEPLOYMENT_SIMPLICITY);
+    // SEQUENTIA: the stake statement rule binds from a fixed height
+    // (Consensus::Params::pos_stake_auth_height), so it reads as a buried
+    // deployment. A chain with no height scheduled reports it inactive and
+    // with no height.
+    if (g_con_pos) {
+        UniValue rv(UniValue::VOBJ);
+        rv.pushKV("type", "buried");
+        rv.pushKV("active", consensusParams.PosStakeAuthActiveAt(blockindex ? blockindex->nHeight + 1 : 0));
+        if (consensusParams.pos_stake_auth_height > 0) rv.pushKV("height", consensusParams.pos_stake_auth_height);
+        softforks.pushKV("stakeauth", rv);
+    }
     return softforks;
 }
 } // anon namespace
@@ -1900,7 +2086,11 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const Consensus::Params& 
 static RPCHelpMan getdeploymentinfo()
 {
     return RPCHelpMan{"getdeploymentinfo",
-        "Returns an object containing various state info regarding deployments of consensus changes.",
+        "Returns an object containing various state info regarding deployments of consensus changes.\n"
+        "On a proof-of-stake chain, \"stakeauth\" is the stake statement rule: from its height a delegation\n"
+        "record and a payout record each need a statement by the key they bind (getrecordauthorization), and so\n"
+        "does a committee key registration where the public committee is on, as on the mainnet and the testnet\n"
+        "(getblsauthorization). It has no height while none is scheduled.",
         {
             {"blockhash", RPCArg::Type::STR_HEX, RPCArg::Default{"hash of current chain tip"}, "The block hash at which to query deployment state"},
         },
@@ -2072,6 +2262,74 @@ UniValue MempoolInfoToJSON(const CTxMemPool& pool)
     ret.pushKV("minrelaytxfee", ValueFromAmount(::minRelayTxFee.GetFeePerK()));
     ret.pushKV("unbroadcastcount", uint64_t{pool.GetUnbroadcastTxs().size()});
     return ret;
+}
+
+// SEQUENTIA: the early set of bitcoin-payment claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+static RPCHelpMan getbtcpaymentearly()
+{
+    return RPCHelpMan{"getbtcpaymentearly",
+        "\nReturns the claims held beside the mempool for the block that records their Bitcoin block, with the transactions held to follow them.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::NUM, "count", "checked claims and dependents held"},
+            {RPCResult::Type::NUM, "bytes", "their serialized bytes and entry costs"},
+            {RPCResult::Type::NUM, "maxcount", "the limit on count"},
+            {RPCResult::Type::NUM, "maxbytes", "the limit on bytes"},
+            {RPCResult::Type::NUM, "unchecked_count", "claims and dependents held whose Bitcoin block is not checked yet"},
+            {RPCResult::Type::NUM, "unchecked_bytes", "their serialized bytes and entry costs"},
+            {RPCResult::Type::NUM, "maxunchecked_count", "the limit on unchecked_count"},
+            {RPCResult::Type::NUM, "maxunchecked_bytes", "the limit on unchecked_bytes"},
+            {RPCResult::Type::NUM, "bitcoin_view", "the Bitcoin height this node last read its daemon's best chain to, -1 before the first read"},
+            {RPCResult::Type::ARR, "claims", "", {{RPCResult::Type::OBJ, "", "", {
+                {RPCResult::Type::STR_HEX, "txid", ""},
+                {RPCResult::Type::STR_HEX, "wtxid", ""},
+                {RPCResult::Type::NUM, "target_height", "the Bitcoin height its proofs end at"},
+                {RPCResult::Type::STR_HEX, "target_hash", "the Bitcoin block its proofs end at"},
+                {RPCResult::Type::BOOL, "verified", "whether that block was seen on this node's Bitcoin best chain"},
+                {RPCResult::Type::NUM, "source", "the connection it came from (its peer id), -1 for this node's own submissions"},
+                {RPCResult::Type::NUM_TIME, "held_at", ""},
+                {RPCResult::Type::NUM, "fee_value", "the fees of the claim and its dependents, in the reference unit"},
+                {RPCResult::Type::NUM, "vsize", "the virtual size of the claim and its dependents"},
+                {RPCResult::Type::NUM, "rank", "the best fee per virtual byte of the claim with its first dependents"},
+                {RPCResult::Type::ARR, "dependents", "", {{RPCResult::Type::STR_HEX, "", "txid"}}},
+            }}}},
+        }},
+        RPCExamples{HelpExampleCli("getbtcpaymentearly", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    const BtcPayEarlyUse u = BtcPayEarlyUsage();
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("count", (uint64_t)u.count);
+    ret.pushKV("bytes", u.bytes);
+    ret.pushKV("maxcount", (uint64_t)u.max_count);
+    ret.pushKV("maxbytes", u.max_bytes);
+    ret.pushKV("unchecked_count", (uint64_t)u.unchecked_count);
+    ret.pushKV("unchecked_bytes", u.unchecked_bytes);
+    ret.pushKV("maxunchecked_count", (uint64_t)u.max_unchecked_count);
+    ret.pushKV("maxunchecked_bytes", u.max_unchecked_bytes);
+    ret.pushKV("bitcoin_view", u.bitcoin_view);
+    UniValue claims(UniValue::VARR);
+    for (const BtcPayEarlyInfo& i : BtcPayEarlyEntries()) {
+        UniValue c(UniValue::VOBJ);
+        c.pushKV("txid", i.txid.GetHex());
+        c.pushKV("wtxid", i.wtxid.GetHex());
+        c.pushKV("target_height", (uint64_t)i.target_height);
+        c.pushKV("target_hash", i.target_hash.GetHex());
+        c.pushKV("verified", i.verified);
+        c.pushKV("source", i.source);
+        c.pushKV("held_at", i.held_at);
+        c.pushKV("fee_value", i.fee_value);
+        c.pushKV("vsize", i.vsize);
+        c.pushKV("rank", i.rank);
+        UniValue deps(UniValue::VARR);
+        for (const uint256& d : i.deps) deps.push_back(d.GetHex());
+        c.pushKV("dependents", deps);
+        claims.push_back(c);
+    }
+    ret.pushKV("claims", claims);
+    return ret;
+},
+    };
 }
 
 static RPCHelpMan getmempoolinfo()
@@ -3887,6 +4145,9 @@ static RPCHelpMan getdelegationscript()
                 "stake. Fund this bare script with a small amount to activate it. While the output is unspent, all\n"
                 "of the controller's stake weight counts for the signer, and the signer is the key that must\n"
                 "produce and sign blocks (and which the coinbase pays).\n"
+                "From the chain's stake-authorization height, the funding output must be unblinded and its\n"
+                "transaction must also carry the controller key's authorization output (getrecordauthorization),\n"
+                "or the record is refused; delegatestake does both.\n"
                 "\nThe signer can NEVER spend the staked coins: only the controller key can. Spending this record\n"
                 "(which only the controller can do) reclaims the rights; spending it and creating another in the\n"
                 "same transaction rotates to a new signer. Because the record is a separate output, this works\n"
@@ -3927,6 +4188,9 @@ static RPCHelpMan getpayoutscript()
     return RPCHelpMan{"getpayoutscript",
                 "\nSEQUENTIA: returns the canonical payout-record script, by which a block producer commits to how\n"
                 "the fees it earns will be paid. Fund this bare script with a small amount to announce the policy.\n"
+                "From the chain's stake-authorization height, the funding output must be unblinded and its\n"
+                "transaction must also carry the signer key's authorization output (getrecordauthorization), or\n"
+                "the record is refused; announcepayout does both.\n"
                 "\nMODES:\n"
                 "  direct  - the coinbase must pay `payout_script`. The operator cannot silently redirect the reward,\n"
                 "            but the chain does not check that the destination shares anything with delegators.\n"
@@ -4447,7 +4711,9 @@ static RPCHelpMan getstakescript()
                 "\nFor Proof-of-Stake chains: returns the canonical staking-output script for a staker public key. "
                 "Sending an explicit Sequence (SEQ) amount to this (bare) script registers that amount as the key's "
                 "on-chain stake while the output remains unspent. Spending it (unbonding) requires the staker's "
-                "signature and csv_blocks of relative-height maturity, enforced by the script itself.\n",
+                "signature and csv_blocks of relative-height maturity, enforced by the script itself. A transaction "
+                "creating a script that carries blspubkey also needs the staker key's authorization output "
+                "(getblsauthorization); registerstake adds it.\n",
                 {
                     {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The staker public key (hex)."},
                     {"csv_blocks", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Height-based unbonding delay, in blocks (BIP68 relative-height CSV, max 65535)."},
@@ -4590,27 +4856,34 @@ static RPCHelpMan getcheckpointpayload()
 static RPCHelpMan getposfinality()
 {
     return RPCHelpMan{"getposfinality",
-        "\nThe immediate-finality point of this node and what, if anything, is holding the next one: a\n"
+        "At explicit finality activation, report the active tip's proof, anchor, conflict and operational status.\n"
+        "Below activation, report the immediate-finality point and what holds the next one. A\n"
         "quorum-certified block becomes final after -posfinalitydelayms on the active chain, and not while a\n"
         "competing quorum certificate at its height awaits its block (at most -posfinalityholdms).\n",
         {},
-        RPCResult{RPCResult::Type::OBJ, "", "", {
+        RPCResult{RPCResult::Type::OBJ, "", "", WithFinalityHelp({
             {RPCResult::Type::NUM, "finalized_height", "height of the immediately-finalized block, or -1"},
             {RPCResult::Type::STR_HEX, "finalized_hash", /*optional=*/true, "its hash"},
-            {RPCResult::Type::NUM, "window_ms", "the observation window (-posfinalitydelayms)"},
-            {RPCResult::Type::NUM, "hold_ms", "the competing-certificate hold (-posfinalityholdms)"},
-            {RPCResult::Type::ARR, "held_by", "competing certificates whose blocks are still awaited", {
+            {RPCResult::Type::NUM, "window_ms", /*optional=*/true, "the observation window (-posfinalitydelayms)"},
+            {RPCResult::Type::NUM, "hold_ms", /*optional=*/true, "the competing-certificate hold (-posfinalityholdms)"},
+            {RPCResult::Type::ARR, "held_by", /*optional=*/true, "competing certificates whose blocks are still awaited", {
                 {RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::NUM, "height", "height of the contested block"},
                     {RPCResult::Type::STR_HEX, "hash", "the competing block"},
                 }},
             }},
-        }},
+        })},
         RPCExamples{HelpExampleCli("getposfinality", "")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     if (!g_con_pos) throw JSONRPCError(RPC_MISC_ERROR, "Proof-of-Stake (con_pos) is not enabled on this chain");
     ChainstateManager& chainman = EnsureAnyChainman(request.context);
+    bool activated;
+    {
+        LOCK(cs_main);
+        activated = PosFinalityActiveAt(chainman.ActiveChain().Height());
+    }
+    if (activated) return WithFinality(request,UniValue(UniValue::VOBJ),nullptr);
     const PosFinalityInfo info = PosGetFinalityInfo(chainman);
     UniValue result(UniValue::VOBJ);
     result.pushKV("finalized_height", info.final_height);
@@ -4739,6 +5012,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         &getmempooldescendants,              },
     { "blockchain",         &getmempoolentry,                    },
     { "blockchain",         &getmempoolinfo,                     },
+    { "blockchain",         &getbtcpaymentearly,                 },
     { "blockchain",         &getmempoolcongestion,               },
     { "blockchain",         &getrawmempool,                      },
     { "blockchain",         &gettxout,                           },
@@ -4770,6 +5044,7 @@ static const CRPCCommand commands[] =
     { "blockchain",         &getpayoutinfo,                      },
     { "blockchain",         &getcheckpointpayload,               },
     { "blockchain",         &getcheckpointinfo,                  },
+    { "blockchain",         &ackposfinalityconflict,             },
     { "blockchain",         &getposfinality,                     },
 
     /* Not shown in help */

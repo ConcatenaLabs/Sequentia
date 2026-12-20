@@ -222,7 +222,15 @@ class TestNode():
         # add environment variable LIBC_FATAL_STDERR_=1 so that libc errors are written to stderr and not the terminal
         subp_env = dict(os.environ, LIBC_FATAL_STDERR_="1")
 
-        self.process = subprocess.Popen(self.args + extra_args, env=subp_env, stdout=stdout, stderr=stderr, cwd=cwd, **kwargs)
+        args = self.args + list(extra_args)
+        # SEQUENTIA: SEQUENTIA_TEST_TESTNET_TIMING=1 runs every proof-of-stake
+        # node at the testnet's block timing (60 s spacing from height 1, the
+        # 6,750 ms collection window), whatever the test asks, so the PoS suites
+        # can be run as the testnet runs.
+        if os.environ.get("SEQUENTIA_TEST_TESTNET_TIMING") and "-con_pos=1" in args:
+            args = [a for a in args if not a.startswith(("-posblockspacing=", "-posblockspacingheight=", "-poswindowms="))]
+            args += ["-posblockspacing=60", "-posblockspacingheight=1", "-poswindowms=6750"]
+        self.process = subprocess.Popen(args, env=subp_env, stdout=stdout, stderr=stderr, cwd=cwd, **kwargs)
 
         self.running = True
         self.log.debug("bitcoind started, waiting for RPC to come up")

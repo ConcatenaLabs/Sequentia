@@ -17,11 +17,14 @@
 
 extern RecursiveMutex cs_main;
 
-class CBlock;
+class UniValue;
 class CBlockIndex;
+class CChain;
+struct PosForkView;
+void PosFinalityFields(UniValue&, const CBlockIndex&, const CChain&, PosForkView&, bool, bool, bool, bool);
+class CBlock;
 class CChainState;
 class CTxMemPool;
-class UniValue;
 namespace node {
 struct NodeContext;
 } // namespace node

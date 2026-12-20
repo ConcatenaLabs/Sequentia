@@ -16,6 +16,7 @@
 
 #include <arith_uint256.h>
 #include <asset.h>
+#include <consensus/consensus.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/script.h>
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <atomic>
 #include <optional>
@@ -236,6 +238,33 @@ static const uint32_t DEFAULT_POS_PAYOUT_NOTICE = 2880; // ~1 day at 30s slots
 /** Basis-point denominator for a LOTTERY operator commission. */
 static const uint32_t POS_COMMISSION_DENOM = 10000;
 
+//! A staker's registering outputs: creation height -> (BLS key, output count).
+using PosBlsByHeight = std::map<int, std::pair<std::vector<unsigned char>, uint32_t>>;
+
+//! How many blocks a stake statement the wallet signs stays valid, counted from
+//! the next block: long enough to outlast an ordinary wait in the mempool, and
+//! no longer than that needs. A chain stall does not use it up, since it counts
+//! blocks. -posauthexpiry overrides it.
+static const int DEFAULT_POS_AUTH_EXPIRY_BLOCKS = 144;
+//! The window of a statement signed for a transaction another party assembles
+//! (getblsauthorization, getrecordauthorization): such a statement may be bound
+//! to a coin its signer does not control, so nothing it does later voids it, and
+//! it stays valid until this runs out, even after a later registration. Enough
+//! for the transaction to be broadcast and a few blocks to be missed, and no more.
+static const int DEFAULT_POS_THIRD_PARTY_AUTH_EXPIRY_BLOCKS = 12;
+//! The longest window a node will sign for on request.
+static const int MAX_POS_AUTH_EXPIRY_BLOCKS = 10080;
+
+//! Immutable raw election inputs captured under a single StakeRegistry::m_mutex
+//! hold (zero nested registry locks, zero g_committee_cache_mutex acquisition,
+//! zero cryptographic decoding under the lock).
+struct RawElectionInputs {
+    uint64_t election_version{0};
+    uint64_t config_version{0};
+    std::map<CPubKey, uint64_t> weights;
+    std::map<CPubKey, std::vector<unsigned char>> bls_keys;
+    bool has_local_overrides{false};
+};
 class StakeRegistry
 {
 private:
@@ -254,14 +283,16 @@ private:
     //! last staking output is spent), so it is reorg-safe by construction. The
     //! config layer takes precedence when both are present.
     std::map<CPubKey, std::vector<unsigned char>> m_bls GUARDED_BY(m_mutex);
-    std::map<CPubKey, std::vector<unsigned char>> m_bls_utxo GUARDED_BY(m_mutex);
-    //! How many unspent staking outputs of each staker carry its BLS key. The
-    //! key stays registered while any of them exists: a staker may hold
-    //! BLS-less outputs beside registered ones (the registration is added by
-    //! funding one more output), and losing the registered output to a spend
-    //! or a reorg must drop the key even though weight remains, exactly as a
-    //! restart's rebuild from the UTXO set would.
-    std::map<CPubKey, uint32_t> m_bls_utxo_outputs GUARDED_BY(m_mutex);
+    //! Each staker's unspent registering outputs, by creation height: the key
+    //! they carry and how many there are. The key in force is the one at the
+    //! greatest height, so a newer authorized registration replaces an older
+    //! one while both are unspent. One block holds one key per staker (a
+    //! consensus rule), so a height has one key and the choice is a pure
+    //! function of the UTXO set. A staker may hold BLS-less outputs beside
+    //! registered ones, and losing the registered output to a spend or a reorg
+    //! drops its entry even though weight remains, exactly as a restart's
+    //! rebuild from the UTXO set would.
+    std::map<CPubKey, PosBlsByHeight> m_bls_utxo GUARDED_BY(m_mutex);
     //! SEQUENTIA delegation: controller pubkey -> the signer that produces blocks
     //! with the controller's weight. Derived from unspent delegation-record
     //! outputs (BuildDelegationScript), so it is a pure function of the UTXO set,
@@ -303,6 +334,12 @@ private:
     //! reads the claim's own inputs).
     std::map<CPubKey, std::map<COutPoint, PosPotRef>> m_pot_utxo GUARDED_BY(m_mutex);
 
+    using BlsKey = std::vector<unsigned char>;
+    using BlsClaims = std::map<BlsKey, std::pair<int, CPubKey>>;
+    mutable std::optional<BlsClaims> m_bls_owners GUARDED_BY(m_mutex);
+    const BlsClaims& BlsOwnersLocked() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    const BlsKey* BlsLocked(const CPubKey& pk, bool canonical) const EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+
     //! Effective weight per SIGNER (WeightsLocked), kept until the next change
     //! to a layer it is derived from. The registry changes once per connected or
     //! disconnected block and is read many times in between (leader election,
@@ -315,8 +352,14 @@ private:
     //! even in two registries that happen to live at the same address one after
     //! the other. Derived results (the committee seats) are cached against it.
     uint64_t m_election_version GUARDED_BY(m_mutex){NextElectionVersion()};
+    std::atomic<uint64_t> m_config_version{0};
 
     static uint64_t NextElectionVersion()
+    {
+        static std::atomic<uint64_t> counter{0};
+        return ++counter;
+    }
+    static uint64_t NextConfigVersion()
     {
         static std::atomic<uint64_t> counter{0};
         return ++counter;
@@ -325,7 +368,13 @@ private:
     void TouchElectionLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
     {
         m_weights_cache.reset();
+        m_bls_owners.reset();
         m_election_version = NextElectionVersion();
+    }
+    void TouchConfigLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
+    {
+        TouchElectionLocked();
+        m_config_version.store(NextConfigVersion(), std::memory_order_relaxed);
     }
     const std::map<CPubKey, uint64_t>& CachedWeightsLocked() const EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
     {
@@ -355,22 +404,51 @@ private:
     }
 
 public:
-    static StakeRegistry& GetInstance()
+    static StakeRegistry& GetCanonicalInstance()
     {
+        if (t_scratch) return *t_scratch;
         static StakeRegistry instance;
         return instance;
+    }
+
+    static StakeRegistry& GetInstance()
+    {
+        if (t_scratch) return *t_scratch;
+        return GetCanonicalInstance();
+    }
+    //! While set, GetInstance() on this thread answers with this copy, so the
+    //! ordinary validation code can judge a block off the active chain against
+    //! the stake state its own parent leaves (PosVerifyRivalBranches).
+    static inline thread_local StakeRegistry* t_scratch{nullptr};
+
+    //! Become a copy of `other`'s state, under an election version of its own
+    //! (derived results are cached per version, so a scratch copy that then
+    //! moves never shares one with the registry it came from).
+    void CopyStateFrom(const StakeRegistry& other)
+    {
+        LOCK2(m_mutex, other.m_mutex);
+        TouchElectionLocked();
+        m_config_version.store(other.m_config_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        m_config = other.m_config;
+        m_utxo = other.m_utxo;
+        m_bls = other.m_bls;
+        m_bls_utxo = other.m_bls_utxo;
+        m_deleg_utxo = other.m_deleg_utxo;
+        m_payout_utxo = other.m_payout_utxo;
+        m_utxo_tranches = other.m_utxo_tranches;
+        m_deleg_height = other.m_deleg_height;
+        m_pot_utxo = other.m_pot_utxo;
     }
 
     //! Clear the configuration layer (chain parameter (re)load).
     void Clear()
     {
         LOCK(m_mutex);
-        TouchElectionLocked();
+        TouchConfigLocked();
         m_config.clear();
         m_utxo.clear();
         m_bls.clear();
         m_bls_utxo.clear();
-        m_bls_utxo_outputs.clear();
         m_deleg_utxo.clear();
         m_payout_utxo.clear();
         m_utxo_tranches.clear();
@@ -381,7 +459,7 @@ public:
     void SetStake(const CPubKey& pubkey, uint64_t weight)
     {
         LOCK(m_mutex);
-        TouchElectionLocked();
+        TouchConfigLocked();
         m_config[pubkey] = weight;
     }
     //! Register a CONFIG-layer staker's BLS public key (impl spec Option A,
@@ -389,23 +467,64 @@ public:
     void SetBls(const CPubKey& pubkey, const std::vector<unsigned char>& bls_pubkey)
     {
         LOCK(m_mutex);
-        TouchElectionLocked();
+        TouchConfigLocked();
         m_bls[pubkey] = bls_pubkey;
     }
-    //! A staker's registered BLS public key (config layer preferred, else UTXO
-    //! layer), or an empty vector if none.
-    std::vector<unsigned char> GetBls(const CPubKey& pubkey) const
+    //! Config takes precedence over the newest live output. Only the canonical
+    //! owner can use that key for finality. Historical certificate validation
+    //! and same-staker registration checks need the unfiltered registration.
+    std::vector<unsigned char> GetBls(const CPubKey& pubkey, bool canonical = true) const
+    {
+        LOCK(m_mutex);
+        const auto* key = BlsLocked(pubkey, canonical);
+        return key ? *key : BlsKey{};
+    }
+    //! The staker's configured BLS key, or an empty vector. A configured key is
+    //! the operator's and no output replaces it.
+    std::vector<unsigned char> GetConfigBls(const CPubKey& pubkey) const
     {
         LOCK(m_mutex);
         auto it = m_bls.find(pubkey);
-        if (it != m_bls.end()) return it->second;
-        auto it2 = m_bls_utxo.find(pubkey);
-        return it2 == m_bls_utxo.end() ? std::vector<unsigned char>() : it2->second;
+        return it == m_bls.end() ? std::vector<unsigned char>() : it->second;
     }
-    bool HasBls(const CPubKey& pubkey) const
+    //! The UTXO-layer key that would be in force if `spent` (creation height ->
+    //! number of registering outputs) were spent; empty if none would remain.
+    std::vector<unsigned char> GetBlsWithout(const CPubKey& pubkey, const std::map<int, uint32_t>& spent) const
     {
         LOCK(m_mutex);
-        return m_bls.count(pubkey) > 0 || m_bls_utxo.count(pubkey) > 0;
+        auto it = m_bls_utxo.find(pubkey);
+        if (it == m_bls_utxo.end()) return {};
+        for (auto h = it->second.rbegin(); h != it->second.rend(); ++h) {
+            auto s = spent.find(h->first);
+            if (s == spent.end() || s->second < h->second.second) return h->second.first;
+        }
+        return {};
+    }
+    bool HasBls(const CPubKey& pubkey, bool canonical = true) const
+    {
+        LOCK(m_mutex);
+        return BlsLocked(pubkey, canonical) != nullptr;
+    }
+    //! Return another staker holding `bls_pubkey` in its config layer or in any
+    //! live unspent registering output, ignoring `except`, or an invalid CPubKey
+    //! if none holds it. Every live registering output reserves its BLS key
+    //! until spent, so spending a rotated registration output can never restore
+    //! an older key that another staker registered in the meantime.
+    CPubKey FindBlsKeyOwner(const std::vector<unsigned char>& bls_pubkey, const CPubKey& except = CPubKey()) const
+    {
+        if (bls_pubkey.empty()) return CPubKey();
+        LOCK(m_mutex);
+        for (const auto& [pk, key] : m_bls) {
+            if (pk != except && key == bls_pubkey) return pk;
+        }
+        for (const auto& [pk, by_height] : m_bls_utxo) {
+            if (pk == except) continue;
+            for (const auto& [h, entry] : by_height) {
+                (void)h;
+                if (entry.second > 0 && entry.first == bls_pubkey) return pk;
+            }
+        }
+        return CPubKey();
     }
     //! Replace the UTXO-derived layers wholesale (startup rebuild): weights and
     //! the UTXO BLS registrations, both pure functions of the UTXO set.
@@ -416,17 +535,16 @@ public:
                       std::map<CPubKey, std::map<int, uint64_t>>&& utxo_tranches = {},
                       std::map<CPubKey, int>&& deleg_height = {},
                       std::map<CPubKey, std::map<COutPoint, PosPotRef>>&& pot_utxo = {},
-                      std::map<CPubKey, uint32_t>&& bls_utxo_outputs = {})
+                      std::map<CPubKey, PosBlsByHeight>&& bls_by_height = {})
     {
         LOCK(m_mutex);
         TouchElectionLocked();
         m_utxo = std::move(utxo);
-        m_bls_utxo = std::move(bls_utxo);
-        // A caller that supplies registrations without counting the outputs
-        // behind them (the unit tests) means one output each.
-        m_bls_utxo_outputs = std::move(bls_utxo_outputs);
-        if (m_bls_utxo_outputs.empty()) {
-            for (const auto& e : m_bls_utxo) m_bls_utxo_outputs[e.first] = 1;
+        m_bls_utxo = std::move(bls_by_height);
+        // A caller that supplies keys without the outputs behind them (the unit
+        // tests) means one output each, of the genesis era.
+        if (m_bls_utxo.empty()) {
+            for (const auto& e : bls_utxo) m_bls_utxo[e.first][0] = {e.second, 1};
         }
         m_deleg_utxo = std::move(deleg_utxo);
         m_payout_utxo = std::move(payout_utxo);
@@ -441,8 +559,9 @@ public:
         }
     }
     //! A staking output entered the UTXO set. A non-empty bls_pubkey registers
-    //! (or re-affirms) the staker's UTXO-layer committee BLS key; ConnectBlock
-    //! has verified its PoP and that it does not conflict with an existing key.
+    //! (or re-affirms) the staker's UTXO-layer committee BLS key at this height;
+    //! ConnectBlock has verified its PoP and, where the rule is active, its
+    //! authorization by the staking key.
     void AddUtxoStake(const CPubKey& pubkey, uint64_t amount,
                       const std::vector<unsigned char>& bls_pubkey = {}, int height = 0)
     {
@@ -451,15 +570,16 @@ public:
         m_utxo[pubkey] += amount;
         m_utxo_tranches[pubkey][height] += amount;
         if (!bls_pubkey.empty()) {
-            m_bls_utxo[pubkey] = bls_pubkey;
-            ++m_bls_utxo_outputs[pubkey];
+            auto& entry = m_bls_utxo[pubkey][height];
+            entry.first = bls_pubkey;
+            ++entry.second;
         }
     }
     //! A staking output left the UTXO set (spent, or its creation reverted).
-    //! `carried_bls` says whether that output registered the staker's BLS key:
-    //! the key stays while any registered output remains and goes with the last
-    //! one, so the registry keeps matching a rebuild from the UTXO set. It also
-    //! goes when the staker's last output of any kind is gone.
+    //! `carried_bls` says whether that output registered a BLS key, at creation
+    //! height `height`: its entry goes with the last output of that height, so
+    //! the registry keeps matching a rebuild from the UTXO set. Every entry goes
+    //! when the staker's last output of any kind is gone.
     void SubUtxoStake(const CPubKey& pubkey, uint64_t amount, int height = 0, bool carried_bls = false)
     {
         LOCK(m_mutex);
@@ -486,16 +606,16 @@ public:
             if (tit->second.empty()) m_utxo_tranches.erase(tit);
         }
         if (carried_bls) {
-            auto cit = m_bls_utxo_outputs.find(pubkey);
-            if (cit != m_bls_utxo_outputs.end() && --cit->second == 0) {
-                m_bls_utxo_outputs.erase(cit);
-                m_bls_utxo.erase(pubkey);
+            auto cit = m_bls_utxo.find(pubkey);
+            if (cit != m_bls_utxo.end()) {
+                auto hit = cit->second.find(height);
+                if (hit != cit->second.end() && --hit->second.second == 0) cit->second.erase(hit);
+                if (cit->second.empty()) m_bls_utxo.erase(cit);
             }
         }
         if (it->second == 0) {
             m_utxo.erase(it);
             m_bls_utxo.erase(pubkey);
-            m_bls_utxo_outputs.erase(pubkey);
         }
     }
 
@@ -730,6 +850,30 @@ public:
      *  configuration layer. Returns false (with an error string) on
      *  malformed input. */
     bool AddFromSpec(const std::string& spec, std::string& error);
+
+    /** Monotonic counter incremented only on local config-layer changes
+     *  (Clear / SetStake / SetBls), readable without locking. */
+    uint64_t ConfigVersion() const
+    {
+        return m_config_version.load(std::memory_order_relaxed);
+    }
+
+    /** True when local config-layer weight or BLS overrides (-staker / SetStake /
+     *  SetBls) are active beyond on-chain UTXO stake. */
+    bool HasLocalElectionOverrides() const
+    {
+        LOCK(m_mutex);
+        return !m_config.empty() || !m_bls.empty();
+    }
+
+    /** Deterministic fingerprint of local config-layer stake weights and BLS
+     *  key overrides, stable across restarts for identical configuration. */
+    uint256 ConfigFingerprint() const;
+
+    /** Capture raw election inputs (effective signer weights, registered BLS
+     *  public keys, and local-override flag) under a single m_mutex hold with
+     *  zero nested locks and zero committee-cache or cryptographic work. */
+    void CaptureRawElectionInputs(RawElectionInputs& out, bool canonical = true) const;
 };
 
 /** Derive the per-block election seed (whitepaper §3.5) from the parent's
@@ -764,9 +908,9 @@ int PosQuorum(size_t committee_size);
  *  (the seed decides WHO is in the committee, not how many). Counted in
  *  members; from g_pos_hardening_height the committee is counted in SEATS
  *  instead (PosPublicCommitteeSeats). */
-int PosPublicCommitteeSize(const StakeRegistry& registry);
+int PosPublicCommitteeSize(const StakeRegistry& registry, bool canonical = true);
 /** PosPublicCommitteeSize without its cache (tests compare the two). */
-int PosPublicCommitteeSizeUncached(const StakeRegistry& registry);
+int PosPublicCommitteeSizeUncached(const StakeRegistry& registry, bool canonical = true);
 
 /** SEQUENTIA: from g_pos_hardening_height (the audit hardening fork) the public
  *  committee holds g_pos_committee_size SEATS, apportioned to stakers in
@@ -796,6 +940,17 @@ struct PosCommitteeSeats {
 PosCommitteeSeats PosPublicCommitteeSeats(const StakeRegistry& registry, const uint256& seed, int height);
 /** PosPublicCommitteeSeats without its cache (tests compare the two). */
 PosCommitteeSeats PosPublicCommitteeSeatsUncached(const StakeRegistry& registry, const uint256& seed, int height);
+/** Lock-free committee-seat derivation from captured RawElectionInputs. */
+PosCommitteeSeats PosComputePublicCommitteeSeatsFromInputs(
+    const std::map<CPubKey, uint64_t>& weights,
+    const std::map<CPubKey, std::vector<unsigned char>>& bls_keys,
+    const uint256& seed,
+    int height);
+/** Lock-free certification quorum derivation from captured RawElectionInputs. */
+int PosComputeSlotQuorumFromInputs(
+    const std::map<CPubKey, uint64_t>& weights,
+    const std::map<CPubKey, std::vector<unsigned char>>& bls_keys,
+    int height);
 
 /** Total seats of the public committee for a slot at `height`, which the quorum
  *  is a strict majority of: min(g_pos_committee_size, eligible registered
@@ -821,7 +976,7 @@ int PosSlotQuorumAt(const StakeRegistry& registry, int height);
  *  schedule prefix (PosSchedule order) restricted to BLS-registered stakers and
  *  capped at g_pos_committee_size. The ORDER is the bitfield index order of the
  *  certificate, so producer and validator must derive it identically. */
-std::vector<CPubKey> PosPublicCommittee(const StakeRegistry& registry, const uint256& seed);
+std::vector<CPubKey> PosPublicCommittee(const StakeRegistry& registry, const uint256& seed, bool canonical = true);
 /** PosPublicCommittee for a block at `height`: the seat-holding members, in
  *  bitfield order, from g_pos_hardening_height (PosPublicCommitteeSeats). */
 std::vector<CPubKey> PosPublicCommitteeAt(const StakeRegistry& registry, const uint256& seed, int height);
@@ -1183,12 +1338,255 @@ std::optional<PosBlsBitfieldCert> ParsePosBlsBitfieldSolution(const CScript& sol
 int PosVerifyBitfieldCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
                                  const StakeRegistry& registry, std::string& reason);
 
+/** The round-bound counterpart of PosVerifyBitfieldCertificate, for a block at
+ *  or above the round-certificate height: decodes the certificate, derives the
+ *  committee and its quorum from the registry at `pindexPrev`'s stake state,
+ *  and applies PosCheckRoundCertificate with the anchor-height half of valve
+ *  eligibility (the caller checks the parent-chain time half for the escape
+ *  form). Sets `form` when the certificate decodes. Returns the seat total, or
+ *  -1 with `reason` set (bad-posround-malformed when it does not decode). */
+enum class PosRoundCertForm : uint8_t;
+struct PosRoundCommitteeRecord;
+int PosVerifyRoundCertificate(const CBlockHeader& header, const CBlockIndex* pindexPrev,
+                              const StakeRegistry& registry, std::string& reason, PosRoundCertForm* form = nullptr,
+                              PosRoundCommitteeRecord* committee_out = nullptr);
+
 /** Test bit i (LSB-first) of a signer bitfield. */
 bool PosBitfieldTest(const std::vector<unsigned char>& bitfield, size_t i);
 /** Set bit i (LSB-first) of a signer bitfield, growing it as needed. */
 void PosBitfieldSet(std::vector<unsigned char>& bitfield, size_t i);
 /** Count set bits in a signer bitfield. */
 int PosBitfieldPopcount(const std::vector<unsigned char>& bitfield);
+
+// --- Round-bound certificates (from the round-certificate height) ---
+//
+// A certificate is a quorum of PRECOMMITS OF ONE ROUND: a member prevotes a
+// block in a numbered round, precommits it only on a quorum of prevotes of that
+// round (a polka), and a block is certified by a quorum of one round's
+// precommits. Message delay alone then cannot certify two blocks at one height
+// and parent: that takes seats that sign twice in one round, or that leave a
+// block they precommitted with no polka of that round or a later one to justify
+// it (the lock, PosRoundLockAllows in pos_signing_record.h). Below the
+// activation height the bitfield certificate over the bare block hash
+// (PosBlsBitfieldCert) stays the rule, for ever: a block is judged by the rule
+// of its own height (PosRoundCertsActiveAt).
+//
+// What each committee message signs is SHA256 of a tag and its fields, in this
+// order, every integer little-endian at a fixed width and every hash in the
+// node's internal byte order (uint256 as stored); `genesis` is the chain's
+// genesis block hash, which binds every vote to one chain:
+//   prevote    "SEQ/PREVOTE/1"   || genesis || height(u32) || parent || round(u32) || block
+//   precommit  "SEQ/PRECOMMIT/1" || genesis || height(u32) || parent || round(u32) || block
+//   nominate   "SEQ/NOMINATE/1"  || genesis || height(u32) || parent || round(u32) || block || vr(i32, -1 = none)
+//   valve      "SEQ/VALVE/1"     || genesis || block
+// A vote also carries its signer's member index (its place in the committee's
+// member list, as in the certificate's bitfield); the index is not signed, and
+// one key signs once for all the seats it holds. Each vote kind is signed under
+// its own BLS domain as well (bls.h BlsDomain).
+uint256 PosPrevoteDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block);
+uint256 PosPrecommitDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round, const uint256& block);
+uint256 PosNominateDigest(const uint256& genesis, uint32_t height, const uint256& parent, uint32_t round,
+                          const uint256& block, int32_t vr);
+uint256 PosValveDigest(const uint256& genesis, const uint256& block);
+
+uint256 PosFinalSigDigest(const uint256& genesis, uint32_t height, uint32_t epoch,
+    const uint256& block);
+uint256 PosQuorumCertHdrDigest(const uint256& genesis, uint32_t height, const uint256& parent,
+    uint32_t round, const uint256& block, Span<const unsigned char> bits,
+    Span<const unsigned char> sig);
+uint256 PosRevoteCertHdrDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root, Span<const unsigned char> bits, Span<const unsigned char> sig);
+uint256 PosRevoteNominateDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    int32_t vr, const uint256& root);
+uint256 PosRevotePrevoteDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root);
+uint256 PosRevotePrecommitDigest(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, uint32_t round, const uint256& block,
+    const uint256& root);
+uint256 PosConflictProofRootVoid(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, const uint256& parent1, const uint256& block1,
+    uint32_t round1);
+uint256 PosConflictProofRootDual(const uint256& genesis, uint32_t height, const uint256& scope,
+    uint32_t gen, const uint256& parent1, const uint256& block1,
+    uint32_t round1, const uint256& parent2, const uint256& block2,
+    uint32_t round2);
+
+uint256 PosEvidenceRefHash(const CPubKey& staker, uint32_t height);
+
+/** Expands a committee once for repeated constant-time leader draws. */
+class PosSeatOwners {
+    std::vector<size_t> owners;
+
+public:
+    explicit PosSeatOwners(const PosCommitteeSeats& committee);
+    size_t Owner(uint64_t draw) const { return owners[draw % owners.size()]; }
+};
+size_t PosRevoteLeaderIndex(const uint256& genesis, uint32_t height, const uint256& scope_anchor,
+                            uint32_t gen, uint32_t round, const PosSeatOwners& owners);
+
+/** The round-certificate height, mirrored from Consensus::Params by
+ *  chainparams.cpp (this module cannot see chainparams), and the genesis hash it
+ *  was written for (null: bound to none). POS_ROUND_CERTS_NEVER: not scheduled. */
+static constexpr int POS_ROUND_CERTS_NEVER = std::numeric_limits<int>::max();
+extern int g_pos_round_certs_height;
+extern uint256 g_pos_round_certs_genesis;
+
+/** Whether a block at `height` of the chain whose genesis hash is `genesis` is
+ *  certified by the round-bound forms (PosRoundCert) rather than the bitfield
+ *  certificate. Never while the height is POS_ROUND_CERTS_NEVER. A height
+ *  bound to another chain's genesis does not apply here, and the chain has the
+ *  rule from its first block, as every fresh chain should. Otherwise from the
+ *  height on; every height below keeps the bitfield certificate for good, so a
+ *  reorganization that returns below it validates by the old rule. */
+bool PosRoundCertsActiveAt(const uint256& genesis, int height);
+/** Where the round-bound forms are the rule, for the producer, the round
+ *  engine, its message handlers and its RPC: a public BLS committee with a cap
+ *  above one seat, at a scheduled height. With a cap of one there is no
+ *  committee: a block's challenge is the single signer's, its certificate the
+ *  leader's signature at every height (CheckProof), so nothing is scheduled. */
+bool PosRoundCertsApply(const uint256& genesis, int height);
+/** Whether the test-only round signer (signposroundcert, which bypasses a
+ *  member's lock) may run on the chain named `network`: never on test,
+ *  sequentia or main. */
+bool PosRoundTestSignerAllowed(const std::string& network);
+
+/** Round-bound certificate forms. Revotes require finality activation. */
+enum class PosRoundCertForm : uint8_t {
+    QUORUM, //!< Q seats' precommits of one round: certified for fork choice and finality
+    REVOTE_QUORUM = 0x52,
+    ESCAPE = 1, //!< escape signatures on a valve-eligible block: uncertified, as a below-quorum block
+};
+
+/** The escape form's marker: the one-byte push "V" where the quorum form has its round. */
+static constexpr unsigned char POS_ESCAPE_CERT_MARKER = 0x56;
+
+/** A decoded round-bound certificate, carried in the block's proof solution:
+ *      quorum: <leader_sig> <round(4, uint32 LE)> <agg_sig(96)> <bitfield> <seat total>
+ *      escape: <leader_sig> <0x56>                <agg_sig(96)> <bitfield> <seat total>
+ *  Revotes replace the round with 0x52, round, generation and root.
+ *  A block revote also carries a sixth push containing its cold citations. The bitfield is the
+ *  bitfield certificate's (bit i: committee member i signed, LSB-first), and a
+ *  member's bit counts every seat it holds. */
+struct PosRoundCert {
+    PosRoundCertForm form{PosRoundCertForm::QUORUM};
+    std::vector<unsigned char> leader_sig; //!< the leader's ECDSA signature over the block hash
+    uint32_t round{0};                     //!< the precommits' round (quorum form only)
+    std::vector<unsigned char> agg_sig;    //!< 96-byte BLS aggregate of the signers' precommits or escape signatures
+    std::vector<unsigned char> bitfield;
+    int seats{0};                          //!< the seats the signers hold together
+    uint32_t gen{0};
+    uint256 root;
+    std::vector<unsigned char> seqcp; //!< Push 6 including tag, absent from citations
+};
+
+/** The empty signer bitfield of a committee of `members`: exactly
+ *  ceil(members / 8) zero bytes, the only length the certificate rule accepts.
+ *  An encoder sets signer bits in it; PosBitfieldSet alone grows a bitfield only
+ *  to its highest set bit, which is too short whenever no member of the last
+ *  byte signs. */
+std::vector<unsigned char> PosRoundBitfield(size_t members);
+
+/** Encode a round-bound certificate for a committee of `members` into a block
+ *  proof solution, its bitfield first brought to ceil(members / 8) bytes. */
+CScript BuildPosRoundCertSolution(const PosRoundCert& cert, size_t members);
+
+/** Encode a round-bound certificate exactly as given, bitfield and all (for
+ *  tests of the grammar and of refused encodings). */
+CScript EncodePosRoundCertSolution(const PosRoundCert& cert);
+
+/** Decode a round-bound certificate solution, or nullopt unless it is exactly
+ *  one of the two forms: five pushes, each minimal (CheckMinimalPush), the
+ *  second a four-byte round or the one byte POS_ESCAPE_CERT_MARKER, a 96-byte
+ *  aggregate, a non-empty bitfield within the committee cap, and a seat total
+ *  from 1 to the committee cap as a minimal script number. */
+std::optional<PosRoundCert> ParsePosRoundCertSolution(const CScript& solution, bool finality = false, bool citation = false);
+
+/** The committee a round-bound certificate is checked against: each member's
+ *  registered BLS key (empty when it has none) and its seats, in bitfield order. */
+struct PosRoundCommittee {
+    std::vector<std::vector<unsigned char>> bls;
+    std::vector<int> seats;
+};
+
+/** What a round-bound certificate's signers must have signed, and what it must
+ *  carry, as the caller derives it from the block and its parent. */
+struct PosRoundCertContext {
+    uint256 genesis;
+    uint32_t height{0};
+    uint256 parent;
+    uint256 block;
+    int quorum{0};            //!< Q of the parent's stake state, in seats
+    bool valve_eligible{false}; //!< the block may escape a stall (the caller has checked both Bitcoin conditions)
+};
+
+/** The committee a parent's state leaves its children: what a certificate for
+ *  a child of that parent is checked against when the parent is not the tip
+ *  (validation.cpp PosRecordRoundCommittee). */
+struct PosRoundCommitteeRecord {
+    int height{0};
+    uint256 parent;
+    int quorum{0};
+    std::vector<std::vector<unsigned char>> bls;
+    std::vector<int> seats;
+    std::vector<CPubKey> identities;
+    std::map<CPubKey, uint64_t> leader_weights;
+    bool has_leader_weights{false};
+    uint256 election_config_fingerprint;
+    bool has_election_config_fingerprint{false};
+
+    uint64_t GetLeaderWeight(const CPubKey& pk) const
+    {
+        const auto it = leader_weights.find(pk);
+        return it == leader_weights.end() ? 0 : it->second;
+    }
+
+    bool IsEligibleLeader(const CPubKey& pk) const;
+
+    SERIALIZE_METHODS(PosRoundCommitteeRecord, obj) { READWRITE(obj.height, obj.parent, obj.quorum, obj.bls, obj.seats); }
+};
+
+/** The committee a parent's state leaves its children at a round-certificate
+ *  height, recorded by the parent's hash the first time a child is checked
+ *  against that state (connect, or the accept-time check of a tip child), and
+ *  saved with the block index's flush in posroundcommittees.dat. Every
+ *  certificate for a child of that parent, held or not, is judged by it when
+ *  the parent is not the tip. An entry goes once its children's height is
+ *  final here and the active chain's block at that height is not held with the
+ *  escape form, and always 1,440 heights below the newest. About 13 KB an entry
+ *  at 250 members: a few entries usually, about 19 MB at the 1,440 bound.
+ *  Defined in validation.cpp. */
+uint256 PosElectionConfigFingerprint();
+void PosRecordRoundCommittee(const PosRoundCommitteeRecord& record);
+std::optional<PosRoundCommitteeRecord> PosRoundCommitteeOf(const uint256& parent);
+/** Prune (`escape_held_at(h)`: the active block at h is held with the escape
+ *  form) and save, if anything changed. Called with the block index's flush;
+ *  false when the file could not be written (the entries stay to be written
+ *  again, and the flush fails with it). */
+[[nodiscard]] bool PosRoundCommitteesFlush(int final_height, const std::function<bool(int)>& escape_held_at);
+size_t PosRoundCommitteesCount();
+void PosRoundCommitteesResetForTesting();
+/** A quorum certificate offered for a block held with the escape form, checked
+ *  against the committee that block was connected with. Returns the seat
+ *  total, or -1 with `reason` set. Defined in validation.cpp. */
+int PosVerifyAdoptedRoundCertificate(const CBlockHeader& header, const PosRoundCommitteeRecord& record, std::string& reason);
+
+/** The certificate rule from the round-certificate height, for a decoded
+ *  certificate against its committee. One encoding only: the leader signature
+ *  is strict DER with a low S, and the bitfield is exactly ceil(members / 8)
+ *  bytes. The bitfield names members (no bit
+ *  beyond the committee, no member without a registered key, no BLS key named
+ *  twice); the stated seat total equals the seats they hold. The quorum form:
+ *  that total is at least the quorum, and the aggregate verifies over the
+ *  precommit digest of the certificate's round and this block. The escape
+ *  form: the block is valve-eligible, at least one seat signs, and the
+ *  aggregate verifies over the valve digest. Returns the seat total, or -1
+ *  with `reason` set to a bad-posround-* string. Defined in validation.cpp,
+ *  beside PosVerifyBitfieldCertificate, so tools linking pos.o need no blst. */
+int PosCheckRoundCertificate(const PosRoundCert& cert, const PosRoundCommittee& committee,
+                             const PosRoundCertContext& ctx, std::string& reason);
 
 // --- On-chain stake registration (locked staking outputs) ---
 
@@ -1229,6 +1627,12 @@ inline bool PosEscapeStallMtpHeightActive(int height)
 inline bool PosIsEligibleStake(uint64_t weight)
 {
     return weight >= std::max<uint64_t>(g_pos_min_stake, 1);
+}
+
+inline bool PosRoundCommitteeRecord::IsEligibleLeader(const CPubKey& pk) const
+{
+    const uint64_t w = GetLeaderWeight(pk);
+    return w > 0 && PosIsEligibleStake(w);
 }
 
 /** The canonical staking output script:
@@ -1449,8 +1853,8 @@ std::optional<std::pair<CPubKey, CPubKey>> ParseDelegationScript(const CScript& 
  *  output, or a delegation or payout record it controls. From
  *  pos_hardening_height a delegation record may only be created by a
  *  transaction that spends such a coin of its controller, and a payout record
- *  by one that spends such a coin of its signer: both records direct what the
- *  key's stake earns or decides, and anyone could otherwise create them. */
+ *  by one that spends such a coin of its signer. From pos_stake_auth_height the
+ *  record also needs the key's own statement (PosRecordAuthHash). */
 bool PosTxSpendsKey(const CPubKey& key, const std::vector<Coin>& spent);
 
 /** The (controller, signer) a txout registers, or nullopt if it is not a
@@ -1490,6 +1894,109 @@ std::optional<std::pair<CPubKey, uint32_t>> ParseStakeScript(const CScript& scri
  *  library and rejects a block whose new staking output has an invalid PoP. */
 std::optional<std::pair<std::vector<unsigned char>, std::vector<unsigned char>>>
 ParseStakeBlsRegistration(const CScript& script);
+
+/** A key's signed statement, as carried in an authorization output: the last
+ *  block height it is valid in, and its BIP340 signature. */
+struct PosAuthStatement {
+    uint32_t expiry{0};
+    std::vector<unsigned char> sig;
+};
+//! A transaction's statements of one kind, by the output each names.
+using PosAuthMap = std::map<uint32_t, PosAuthStatement>;
+
+//! Why a statement does or does not authorize an output at a height.
+enum class PosAuthCheck { VALID, INVALID, EXPIRED };
+
+/** The staking key's authorization of a BLS registration, carried beside the
+ *  staking output in the same transaction (the staking script and its spend
+ *  path do not change):
+ *      OP_RETURN <"SEQBLS"> <stake_vout> <expiry_height> <BIP340 signature(64)>
+ *  From Consensus::Params::pos_stake_auth_height every registering output needs
+ *  exactly one, naming its index, in a block at or below its expiry height. */
+CScript BuildStakeAuthScript(uint32_t stake_vout, uint32_t expiry, const std::vector<unsigned char>& sig);
+
+/** The statement of a canonical authorization output with the output it names,
+ *  or nullopt. */
+std::optional<std::pair<uint32_t, PosAuthStatement>> ParseStakeAuthScript(const CScript& script);
+
+/** What the staking key signs: a tagged hash of the chain's genesis hash, the
+ *  SHA256 of the registering output's whole script, the outpoint of the
+ *  transaction's first input and the expiry height. The script holds the
+ *  staking key, the BLS key and its proof, the unbonding delay and any vesting
+ *  lock, so the output it authorizes is exactly the one the key named, lock and
+ *  delay included. The outpoint can be spent once, so an authorization serves
+ *  one transaction; the expiry bounds when one that was never mined can first
+ *  be mined, since its signer may not control that outpoint; the genesis hash
+ *  keeps it on its own chain; the tag keeps it apart from every transaction
+ *  signature. It is a statement about one output, separate from any signature
+ *  on the transaction. */
+uint256 PosStakeAuthHash(const uint256& genesis_hash, const CScript& stake_script, const COutPoint& first_input,
+                         uint32_t expiry);
+
+/** Sign PosStakeAuthHash with the staking key. */
+bool PosSignStakeAuth(const CKey& key, const uint256& genesis_hash, const CScript& stake_script,
+                      const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig);
+
+/** The authorization outputs of `tx` by the output each names, or nullopt if
+ *  two name the same output. */
+std::optional<PosAuthMap> PosStakeAuths(const CTransaction& tx);
+
+/** Whether the registering output `stake_vout` of `tx` is authorized by its
+ *  staking key in a block at `height`. A coinbase never is: it has no outpoint
+ *  to bind to. EXPIRED is reported only for a statement whose signature holds. */
+PosAuthCheck PosVerifyStakeAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t stake_vout,
+                                const ParsedStake& stake, const uint256& genesis_hash, int height);
+
+/** The authorizing key's statement for a delegation or payout record, carried
+ *  beside the record in the same transaction:
+ *      OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <BIP340 signature(64)>
+ *  From Consensus::Params::pos_stake_auth_height every record a transaction
+ *  creates needs exactly one, by the record's controller (delegation) or signer
+ *  (payout), in a block at or below its expiry height, and must be an explicit
+ *  output, so that its key can always spend it. */
+CScript BuildRecordAuthScript(uint32_t record_vout, uint32_t expiry, const std::vector<unsigned char>& sig);
+
+/** The statement of a canonical record authorization with the output it names,
+ *  or nullopt. */
+std::optional<std::pair<uint32_t, PosAuthStatement>> ParseRecordAuthScript(const CScript& script);
+
+/** What the record's key signs: a tagged hash of the chain's genesis hash, the
+ *  SHA256 of the record's whole script (so everything the record says), the
+ *  outpoint of the transaction's first input, which can be spent once, and the
+ *  expiry height. It is a statement about one record, separate from any
+ *  signature on the transaction. */
+uint256 PosRecordAuthHash(const uint256& genesis_hash, const CScript& record, const COutPoint& first_input,
+                          uint32_t expiry);
+
+/** Sign PosRecordAuthHash with the record's key. */
+bool PosSignRecordAuth(const CKey& key, const uint256& genesis_hash, const CScript& record,
+                       const COutPoint& first_input, uint32_t expiry, std::vector<unsigned char>& sig);
+
+/** The record authorizations of `tx` by the output each names, or nullopt if
+ *  two name the same output. */
+std::optional<PosAuthMap> PosRecordAuths(const CTransaction& tx);
+
+/** Whether output `record_vout` of `tx` carries `key`'s statement for a block at
+ *  `height`. A coinbase never does: it has no outpoint to bind to. EXPIRED is
+ *  reported only for a statement whose signature holds. */
+PosAuthCheck PosVerifyRecordAuth(const CTransaction& tx, const PosAuthMap& auths, uint32_t record_vout,
+                                 const CPubKey& key, const uint256& genesis_hash, int height);
+
+/** Carry the stake statements of `old_tx` into its unsigned replacement `mtx`,
+ *  for a block at `next_height`. Takes no key, so it never signs: every
+ *  statement keeps its signature and expiry, and only the output index, which is
+ *  outside the signed message, follows its output. It needs the statement to
+ *  verify and be unexpired, the same first input (moved back to the front if the
+ *  rebuild shuffled it), and the same output, with outputs that are equal told
+ *  apart by their order. Returns why it cannot, leaving `mtx` as it was. */
+std::optional<std::string> PosCarryAuthStatements(const CTransaction& old_tx, CMutableTransaction& mtx,
+                                                  const uint256& genesis_hash, int next_height);
+
+/** Whether `tx` creates a registration or record whose own statement has expired
+ *  by `height`, so it cannot be mined unless the chain reorganizes back below the
+ *  statement's expiry height. A statement naming anything else is an inert data
+ *  output and does not count. */
+bool PosTxAuthExpired(const CTransaction& tx, int height, const Consensus::Params& params);
 
 /** The wall-clock lock duration (seconds) a staking CSV value enforces:
  *  time-based CSV in 512-second units, height-based CSV times the slot

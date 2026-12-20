@@ -63,6 +63,7 @@ struct NodeContext {
     //! so a slow server never holds the scheduler that block connection waits
     //! on (through the validation-interface queue it drains).
     std::unique_ptr<CScheduler> feeds_scheduler;
+    std::unique_ptr<CScheduler> finality_anchor_scheduler;
     //! SEQUENTIA: dedicated thread running the Bitcoin-anchor reorg watcher
     //! (AnchorWatchTask). It must NOT run on the main scheduler: the watcher
     //! calls InvalidateBlock -> SyncWithValidationInterfaceQueue(), which blocks
@@ -71,6 +72,10 @@ struct NodeContext {
     //! (self-deadlock under load). Joined during shutdown before chainman is
     //! reset.
     std::thread anchor_watch_thread;
+    //! SEQUENTIA: re-attaches bitcoin-payment proofs (BtcPaymentReattachTick),
+    //! on its own thread so that nothing it does can delay the anchor watcher.
+    //! Joined during shutdown with the anchor watcher.
+    std::thread btcpay_attach_thread;
     //! SEQUENTIA: started only when the user chose to start without a reachable
     //! Bitcoin daemon. Polls until Bitcoin answers again, then stops; the GUI
     //! turns that into "restart to get the checks back". Holds no references

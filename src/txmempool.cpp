@@ -20,6 +20,7 @@
 #include <policy/settings.h>
 #include <policy/value.h>
 #include <reverse_iterator.h>
+#include <pos.h>
 #include <supervision.h>
 #include <util/check.h>
 #include <util/moneystr.h>
@@ -766,6 +767,22 @@ void CTxMemPool::removeStaleSupervision(CCoinsView& view)
         LogPrintf("Supervision: evicting %s from the mempool, a record invalidated it\n",
                   txid.ToString());
         removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+        ClearPrioritisation(txid);
+    }
+}
+
+void CTxMemPool::removeExpiredStakeAuth(int next_height, const Consensus::Params& params)
+{
+    AssertLockHeld(cs);
+    if (!params.PosStakeAuthActiveAt(next_height)) return;
+    std::vector<CTransactionRef> to_remove;
+    for (const auto& entry : mapTx) {
+        if (PosTxAuthExpired(entry.GetTx(), next_height, params)) to_remove.push_back(entry.GetSharedTx());
+    }
+    for (const auto& tx : to_remove) {
+        const uint256 txid = tx->GetHash();
+        LogPrint(BCLog::MEMPOOL, "evicting %s: its stake statement expired before height %d\n", txid.ToString(), next_height);
+        removeRecursive(*tx, MemPoolRemovalReason::EXPIRY);
         ClearPrioritisation(txid);
     }
 }

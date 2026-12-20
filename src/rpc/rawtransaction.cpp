@@ -933,6 +933,9 @@ static RPCHelpMan sendrawtransaction()
                 "for manual rebroadcast may degrade privacy by leaking the transaction's origin, as\n"
                 "nodes will normally not rebroadcast non-wallet transactions already in their mempool.\n"
                 "\nA specific exception, RPC_TRANSACTION_ALREADY_IN_CHAIN, may throw if the transaction cannot be added to the mempool.\n"
+                "\nA bitcoin-payment claim whose proof ends at a Bitcoin block no Sequentia block has recorded yet, or a spend of\n"
+                "one, may instead be held beside the mempool and relayed: the call then fails with RPC_TRANSACTION_HELD_EARLY (-37),\n"
+                "since the transaction is not in the mempool (getbtcpaymentearly lists what is held).\n"
                 "\nRelated RPCs: createrawtransaction, signrawtransactionwithkey\n",
                 {
                     {"hexstring", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The hex string of the raw transaction"},

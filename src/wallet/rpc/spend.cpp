@@ -110,8 +110,205 @@ static std::vector<CAsset> SubtractFeeFromAssets(const std::vector<CRecipient>& 
 // change before the node has taken it; if not, nothing is committed or sent,
 // and the caller is told why. Building and signing, an external signer's
 // included, hold no lock a writer waits on.
+// --- SEQUENTIA: building without sending (buildonly, sendbuilt, dropbuilt) ---
+//
+// A staking command asked to build only runs exactly as it does when it sends,
+// up to the moment it would hand a transaction to the node or record it: there
+// the transaction, already signed, is held in the wallet instead, with the
+// coins it spends locked. sendbuilt later takes the very same steps the command
+// would have taken with it; dropbuilt lets it go. So what is held is, byte for
+// byte, what the command sends, and nothing is chosen again when it is sent.
+
+//! Blocks a step's statements must still hold for when it is sent (sendbuilt).
+static constexpr int64_t SENDBUILT_STATEMENT_MARGIN{6};
+
+//! The kind of a sendbuilt refusal, a field of its own beside the message, so
+//! that no reader has to look for words in a sentence that carries ids.
+static const std::string SENDBUILT_KIND_EXPIRED{"statement-expired"};
+static const std::string SENDBUILT_KIND_COIN{"coin-spent"};
+static const std::string SENDBUILT_KIND_FEE{"fee-rules"};
+
+//! The kind of the node's own refusal, from its reject reason compared against
+//! the reasons validation gives; any other reason has no kind.
+std::string SendbuiltRefusalKind(const std::string& reason)
+{
+    // A statement past its expiry height. checkMempoolAccept appends an
+    // explanatory sentence after these two reasons, so match them by prefix
+    // as well as exact equality.
+    if (reason == "bad-record-auth-expired" || reason.rfind("bad-record-auth-expired", 0) == 0 ||
+        reason == "bad-stake-bls-auth-expired" || reason.rfind("bad-stake-bls-auth-expired", 0) == 0) {
+        return SENDBUILT_KIND_EXPIRED;
+    }
+    // An input missing, or spent by another transaction.
+    static const std::set<std::string> coin{"bad-txns-inputs-missingorspent", "txn-mempool-conflict",
+                                            "bad-txns-spends-conflicting-tx"};
+    // The node's fee rules: a fee too small for them, or worth more than the
+    // rate configured for its asset can express.
+    static const std::set<std::string> fee{"min relay fee not met", "mempool min fee not met", "insufficient fee",
+                                           "fee-value-out-of-range"};
+    if (coin.count(reason)) return SENDBUILT_KIND_COIN;
+    if (fee.count(reason)) return SENDBUILT_KIND_FEE;
+    return {};
+}
+
+namespace {
+struct BuildCapture {
+    CWallet* wallet{nullptr};
+    uint64_t step{0};
+    std::vector<uint256> held;   //!< in the order the command made them
+};
+//! Set while buildonly runs a command on this thread.
+thread_local BuildCapture* g_build_capture{nullptr};
+} // namespace
+
+//! Whether the command running now is building only, for this wallet.
+static bool Building(const CWallet& wallet)
+{
+    if (!g_build_capture) return false;
+    if (g_build_capture->wallet != &wallet) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "a command asked to build only reached another wallet; nothing was sent");
+    }
+    return true;
+}
+
+//! Whether `tx` spends an output of a transaction this wallet holds unsent.
+static bool SpendsHeld(const CWallet& wallet, const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    for (const CTxIn& in : tx.vin) {
+        if (wallet.m_held_transactions.count(in.prevout.hash)) return true;
+    }
+    return false;
+}
+
+//! Let a held transaction go: unlock the coins its hold locked and forget it.
+static void ReleaseHeld(CWallet& wallet, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    const auto it = wallet.m_held_transactions.find(txid);
+    if (it == wallet.m_held_transactions.end()) return;
+    for (const COutPoint& op : it->second.locked) wallet.UnlockCoin(op);
+    wallet.m_held_transactions.erase(it);
+}
+
+bool HoldTransactionInBuild(CWallet& wallet, const CTransactionRef& tx, uint64_t step, size_t position,
+                            CWallet::HeldTransaction::Send send, mapValue_t map_value,
+                            const BlindDetails* blind_details, std::string& error)
+{
+    if (wallet.m_held_transactions.count(tx->GetHash())) {
+        error = "This transaction is already held by another pending build";
+        return false;
+    }
+    CWallet::HeldTransaction held;
+    held.tx = tx;
+    held.wtx = std::make_shared<CWalletTx>(tx, TxStateInactive{});
+    held.wtx->fFromMe = true;
+    held.send = send;
+    held.map_value = std::move(map_value);
+    if (blind_details) held.blind_details = std::make_shared<BlindDetails>(*blind_details);
+    for (const CTxIn& in : tx->vin) {
+        if (wallet.IsLockedCoin(in.prevout.hash, in.prevout.n)) {
+            for (const COutPoint& op : held.locked) wallet.UnlockCoin(op);
+            error = "An input is already locked by another pending transaction";
+            return false;
+        }
+        wallet.LockCoin(in.prevout);
+        held.locked.push_back(in.prevout);
+    }
+    held.step = step;
+    held.position = position;
+    wallet.m_held_transactions[tx->GetHash()] = std::move(held);
+    return true;
+}
+
+//! Inside buildonly: hold `tx` instead of sending it, lock the coins it spends,
+//! and return true. Otherwise return false and do nothing. The node judges it
+//! now, as it would when sent, unless it spends a transaction held before it,
+//! which the node can judge only once that one is in its mempool (sendbuilt).
+static bool HoldIfBuilding(CWallet& wallet, const CTransactionRef& tx, CWallet::HeldTransaction::Send send,
+                           mapValue_t map_value, const BlindDetails* blind_details)
+{
+    if (!Building(wallet)) return false;
+    LOCK(wallet.cs_wallet);
+    if (wallet.m_held_transactions.count(tx->GetHash())) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "This transaction is already held by another pending build");
+    }
+    if (!SpendsHeld(wallet, *tx)) {
+        if (const auto refusal = wallet.chain().checkMempoolAccept(tx)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this transaction (%s); nothing was built", refusal->reason));
+        }
+    }
+    std::string error;
+    if (!HoldTransactionInBuild(wallet, tx, g_build_capture->step, g_build_capture->held.size(),
+                                send, std::move(map_value), blind_details, error)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, error);
+    }
+    g_build_capture->held.push_back(tx->GetHash());
+    return true;
+}
+
+//! The time form of a stake's lock lasting `value` seconds, rounded up to the
+//! lock's 512-second units. A value the lock cannot hold is refused before it
+//! is rounded, so no value can overflow on the way.
+static uint32_t CsvFromSeconds(const UniValue& value)
+{
+    const int64_t secs = value.get_int64();
+    const int64_t max_secs = (int64_t)CTxIn::SEQUENCE_LOCKTIME_MASK << CTxIn::SEQUENCE_LOCKTIME_GRANULARITY;
+    if (secs < 1 || secs > max_secs) throw JSONRPCError(RPC_INVALID_PARAMETER, "csv_seconds out of range");
+    const int64_t units = (secs + (1 << CTxIn::SEQUENCE_LOCKTIME_GRANULARITY) - 1) >> CTxIn::SEQUENCE_LOCKTIME_GRANULARITY;
+    return CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG | (uint32_t)units;
+}
+
+//! Hand a staking spend (a withdrawal, a claim, a replacement) to the node and,
+//! when `commit`, record it in the wallet afterwards; or, building only, hold it.
+static void BroadcastStakingSpend(CWallet& wallet, const CTransactionRef& tx, bool commit, mapValue_t map_value,
+                                  const char* what)
+{
+    if (HoldIfBuilding(wallet, tx, commit ? CWallet::HeldTransaction::Send::BROADCAST_THEN_COMMIT
+                                          : CWallet::HeldTransaction::Send::BROADCAST,
+                       map_value, nullptr)) {
+        return;
+    }
+    std::string err_string;
+    if (!wallet.chain().broadcastTransaction(tx, wallet.m_default_max_tx_fee, /*relay=*/true, err_string)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("failed to broadcast %s: %s", what, err_string));
+    }
+    if (commit) wallet.CommitTransaction(tx, std::move(map_value), {});
+}
+
+//! Record a delegation change in the wallet, then hand it to the node; or, if
+//! the node refuses it, abandon it and say so. Recorded BEFORE broadcasting: a
+//! re-pointing pays nothing the wallet recognises as its own -- its only
+//! outputs are the new bare record and the fee -- so nothing would ever add it,
+//! and the wallet would lose sight of the very record it just created: unable
+//! to re-point it again, and unable to reclaim the coins in it. Adding it first
+//! also means a broadcast that fails after the transaction has already
+//! propagated leaves the record tracked rather than orphaned, which is the safe
+//! way for that race to go.
+static void RecordThenBroadcast(CWallet& wallet, const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    wallet.AddToWallet(tx, TxStateInactive{}, [](CWalletTx& wtx, bool /*new_tx*/) {
+        wtx.fTimeReceivedIsTxTime = true;
+        wtx.fFromMe = true;
+        // The same change, refused and abandoned before, is built again
+        // byte for byte when nothing about the record has moved since; it
+        // is being sent anew, so it is no longer abandoned.
+        if (wtx.isAbandoned()) wtx.m_state = TxStateInactive{};
+        return true;
+    });
+
+    std::string err_string;
+    if (!wallet.chain().broadcastTransaction(tx, wallet.m_default_max_tx_fee, /*relay=*/true, err_string)) {
+        // This node's own mempool refused it, so it never left this node.
+        // Kept, it would mark the record as being spent by a transaction
+        // that will never confirm, and every later re-pointing or reclaim
+        // would wait for it forever. Abandoning it frees the record.
+        wallet.AbandonTransaction(tx->GetHash());
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("failed to broadcast the delegation change, and nothing was sent: %s", err_string));
+    }
+}
+
 void CommitTransactionUnderFeeList(CWallet& wallet, CTransactionRef tx, mapValue_t map_value, BlindDetails* blind_details)
 {
+    if (HoldIfBuilding(wallet, tx, CWallet::HeldTransaction::Send::COMMIT, map_value, blind_details)) return;
     if (const int64_t delay_ms = gArgs.GetIntArg("-testfeedecisiondelay", 0); delay_ms > 0) {
         UninterruptibleSleep(std::chrono::milliseconds{delay_ms});
     }
@@ -150,6 +347,15 @@ UniValue SendMoney(CWallet& wallet, const CCoinControl &coin_control, std::vecto
     }
     // SEQUENTIA: judged against the fee whitelist in force at the commit.
     CommitTransactionUnderFeeList(wallet, tx, std::move(map_value), blind_details.get());
+    if (Building(wallet)) {
+        if (verbose) {
+            UniValue entry(UniValue::VOBJ);
+            entry.pushKV("txid", tx->GetHash().GetHex());
+            entry.pushKV("fee_reason", StringForFeeReason(fee_calc_out.reason));
+            return entry;
+        }
+        return tx->GetHash().GetHex();
+    }
     // SEQUENTIA: the fee whitelist can change between building a transaction
     // and offering it (a connected node reads its price server's list every
     // minute), so this node may refuse what it just signed for its fee. Such a
@@ -237,7 +443,13 @@ static uint256 SelectKeyAuthorization(CWallet& wallet, const CPubKey& key, CCoin
     CommitTransactionUnderFeeList(wallet, tx, {}, blind_details.get());
     for (uint32_t n = 0; n < tx->vout.size(); ++n) {
         if (tx->vout[n].scriptPubKey == script) {
-            coin_control.Select(COutPoint(tx->GetHash(), n));
+            // Building only, the payment is held rather than in the wallet: the
+            // record's transaction names its output as an input it brings.
+            if (Building(wallet)) {
+                coin_control.SelectExternal(COutPoint(tx->GetHash(), n), tx->vout[n]);
+            } else {
+                coin_control.Select(COutPoint(tx->GetHash(), n));
+            }
             coin_control.fAllowOtherInputs = true;
             return tx->GetHash();
         }
@@ -250,6 +462,81 @@ namespace {
 bool WalletControlsStakerKey(const CWallet& wallet, const CPubKey& pubkey) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
 bool GetStakerKey(const CWallet& wallet, const CPubKey& pubkey, CKey& key_out);
 } // namespace
+
+//! The expiry height of a stake statement this wallet signs now: the last block
+//! it can be mined in. -posauthexpiry sets the window.
+static uint32_t WalletAuthExpiry(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    const int64_t window = gArgs.GetIntArg("-posauthexpiry", DEFAULT_POS_AUTH_EXPIRY_BLOCKS);
+    if (window < 1 || window > MAX_POS_AUTH_EXPIRY_BLOCKS) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("-posauthexpiry must be between 1 and %d blocks", MAX_POS_AUTH_EXPIRY_BLOCKS));
+    }
+    return (uint32_t)(std::max(wallet.GetLastBlockHeight(), 0) + window);
+}
+
+//! Fund and send a transaction creating `record_script`, a delegation or payout
+//! record, with the statement of `key`, the key it names. Whenever the chain has
+//! an activation height the statement is included, even below it: it is inert
+//! until then, and a transaction built just before the height may be mined
+//! after it. It commits to the transaction's first input, which is known only
+//! once the coins are chosen, so the transaction is built with a placeholder of
+//! the same size and signed again over the final outputs. Throws, with nothing
+//! sent, if the node refuses it.
+static UniValue SendAuthorizedRecord(CWallet& wallet, const CCoinControl& coin_control, std::vector<CRecipient> recipients,
+                                     const CScript& record_script, const CPubKey& key) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    if (Params().GetConsensus().pos_stake_auth_height <= 0) {
+        mapValue_t mapValue;
+        return SendMoney(wallet, coin_control, recipients, mapValue, /*verbose=*/false, /*ignore_blind_fail=*/true);
+    }
+    CKey signing_key;
+    if (!GetStakerKey(wallet, key, signing_key)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the private key for %s is not available in this wallet, and a record must be authorized by it", HexStr(key)));
+    }
+    const uint32_t expiry = WalletAuthExpiry(wallet);
+    const CScript placeholder = BuildRecordAuthScript(0, expiry, std::vector<unsigned char>(64, 0));
+    recipients.push_back({placeholder, 0, Params().GetConsensus().pegged_asset, CPubKey(), false});
+
+    CAmount fee = 0;
+    int change_pos = -1;
+    bilingual_str error;
+    CTransactionRef tx;
+    FeeCalculation fee_calc;
+    auto blind_details = g_con_elementsmode ? std::make_unique<BlindDetails>() : nullptr;
+    if (blind_details) blind_details->ignore_blind_failure = true;
+    if (!CreateTransaction(wallet, recipients, tx, fee, change_pos, error, coin_control, fee_calc, /*sign=*/true, blind_details.get())) {
+        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, error.original);
+    }
+    CMutableTransaction mtx(*tx);
+    std::optional<uint32_t> record_n, auth_n;
+    for (uint32_t n = 0; n < mtx.vout.size(); ++n) {
+        if (mtx.vout[n].scriptPubKey == record_script) record_n = n;
+        if (mtx.vout[n].scriptPubKey == placeholder) auth_n = n;
+    }
+    std::vector<unsigned char> sig;
+    if (!record_n || !auth_n || !PosSignRecordAuth(signing_key, Params().GetConsensus().hashGenesisBlock, record_script, mtx.vin[0].prevout, expiry, sig)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the record with its key");
+    }
+    mtx.vout[*auth_n].scriptPubKey = BuildRecordAuthScript(*record_n, expiry, sig);
+    // The signatures over the placeholder are void, and a signer reuses any
+    // signature it finds on an input.
+    for (size_t i = 0; i < mtx.vin.size(); ++i) {
+        mtx.vin[i].scriptSig.clear();
+        if (i < mtx.witness.vtxinwit.size()) mtx.witness.vtxinwit[i].scriptWitness.SetNull();
+    }
+    if (!wallet.SignTransaction(mtx)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the record's transaction");
+    }
+    tx = MakeTransactionRef(std::move(mtx));
+    // A record that spends a payment held unsent is judged when it is sent.
+    if (!SpendsHeld(wallet, *tx)) {
+        if (const auto refusal = wallet.chain().checkMempoolAccept(tx)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this record (%s); nothing was sent", refusal->reason));
+        }
+    }
+    CommitTransactionUnderFeeList(wallet, tx, {}, blind_details.get());
+    return tx->GetHash().GetHex();
+}
 
 RPCHelpMan registerstake()
 {
@@ -264,10 +551,18 @@ RPCHelpMan registerstake()
                 "On a chain with the public fixed-size committee (-pospubliccommittee), a staker also needs a\n"
                 "committee BLS key registered in its staking output, or the committee can never certify the\n"
                 "blocks it leads. When this wallet holds the staker key and no blspubkey is given, that\n"
-                "registration is derived from the key and included automatically.\n",
+                "registration is derived from the key and included automatically. A registration carries the\n"
+                "staker key's own authorization, so only a wallet that holds the key can make one; it replaces\n"
+                "the key an older output of this staker carries. The call fails, and nothing is sent, if the\n"
+                "node refuses the transaction.\n"
+                "A height-based lock (csv_blocks, the default) is judged as its block count times the slot\n"
+                "interval (-posslotinterval). Where blocks come further apart than that it lasts longer in time:\n"
+                "on a chain with 60-second blocks and 30-second slots, the testnet's, it lasts twice as long as\n"
+                "the time it is judged by. A time-based lock (csv_seconds) lasts the time it names, rounded up\n"
+                "to 512-second units; the chain's minimum in that form is the shortest lock that counts.\n",
                 {
                     {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The staker public key (hex)."},
-                    {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount of Sequence (SEQ) to stake (at or above the chain's minimum stake)."},
+                    {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount of Sequence (SEQ) to stake: at or above the chain's minimum stake, or any amount that relays when the key already commands eligible weight and this output registers its BLS key."},
                     {"csv_blocks", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Height-based unbonding delay in blocks (default: the chain minimum)."},
                     {"csv_seconds", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Time-based unbonding delay in seconds (mutually exclusive with csv_blocks)."},
                     {"blspubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "SEQUENTIA: committee BLS public key to register with this stake (from getblsregistration), so the staker can join the public fixed-size committee. Requires pop. Omit it when this wallet holds the staker key: on a public-committee chain the registration is derived and included by itself."},
@@ -301,10 +596,7 @@ RPCHelpMan registerstake()
     if (has_blocks && has_seconds) throw JSONRPCError(RPC_INVALID_PARAMETER, "Specify at most one of csv_blocks or csv_seconds");
     uint32_t csv;
     if (has_seconds) {
-        int64_t secs = request.params[3].get_int64();
-        int64_t units = (secs + (1 << CTxIn::SEQUENCE_LOCKTIME_GRANULARITY) - 1) >> CTxIn::SEQUENCE_LOCKTIME_GRANULARITY;
-        if (units < 1 || units > (int64_t)CTxIn::SEQUENCE_LOCKTIME_MASK) throw JSONRPCError(RPC_INVALID_PARAMETER, "csv_seconds out of range");
-        csv = CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG | (uint32_t)units;
+        csv = CsvFromSeconds(request.params[3]);
     } else {
         int64_t blocks = has_blocks ? request.params[2].get_int64() : (int64_t)g_pos_unbonding_period;
         if (blocks < 1 || blocks > (int64_t)CTxIn::SEQUENCE_LOCKTIME_MASK) throw JSONRPCError(RPC_INVALID_PARAMETER, "csv_blocks must be between 1 and 65535");
@@ -337,24 +629,34 @@ RPCHelpMan registerstake()
     // staker key when this wallet holds it. A stake without one carries weight
     // and can be elected leader, but its blocks can never be certified, which
     // is invisible until the operator wonders why it produces nothing. The
-    // registry admits one BLS key per staker, and the derivation is a pure
-    // function of the key, so a later output always matches an earlier one.
+    // registry holds one BLS key in force per staker, and the derivation is a
+    // pure function of the key, so a later output always matches an earlier one.
     std::string bls_note;
-    if (!has_bls && g_pos_public_committee) {
-        CKey staker_key;
-        bool held = false;
-        {
-            LOCK(pwallet->cs_wallet);
-            held = WalletControlsStakerKey(*pwallet, pubkey);
-            if (held && pwallet->IsLocked()) {
-                throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, "Error: Please enter the wallet passphrase with walletpassphrase first: the committee BLS registration is derived from the staker key");
-            }
-            if (held) held = GetStakerKey(*pwallet, pubkey, staker_key);
+    // Included whenever the chain has an activation height, even below it: the
+    // authorization is inert until then, and a transaction built just before
+    // the height may be mined after it.
+    const bool auth_rule = g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0;
+    CKey staker_key;
+    bool held = false;
+    if (g_pos_public_committee && (!has_bls || auth_rule)) {
+        LOCK(pwallet->cs_wallet);
+        held = WalletControlsStakerKey(*pwallet, pubkey);
+        if (held && pwallet->IsLocked()) {
+            throw JSONRPCError(RPC_WALLET_UNLOCK_NEEDED, "Error: Please enter the wallet passphrase with walletpassphrase first: the committee BLS registration is authorized by the staker key");
         }
+        if (held) held = GetStakerKey(*pwallet, pubkey, staker_key);
+    }
+    if (has_bls && auth_rule && !held) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "this wallet does not hold the staker key, and a BLS registration must be authorized by that key: register from the wallet that holds it, or have its holder sign with getblsauthorization");
+    }
+    if (!has_bls && g_pos_public_committee) {
         if (held) {
+            const int next_height = WITH_LOCK(pwallet->cs_wallet, return pwallet->GetLastBlockHeight() + 1);
+            const bool stake_auth_active = Params().GetConsensus().PosStakeAuthActiveAt(next_height);
             const std::vector<unsigned char> seed = PosBlsSeedFromKey(staker_key);
             auto pub = BlsDerivePubKey(seed);
-            auto pop = BlsProvePossession(seed);
+            auto pop = stake_auth_active ? BlsProvePossessionForStaker(seed, pubkey)
+                                         : BlsProvePossession(seed);
             if (!pub || !pop) throw JSONRPCError(RPC_MISC_ERROR, "BLS registration derivation failed");
             bls_pubkey = *pub;
             bls_pop = *pop;
@@ -367,20 +669,83 @@ RPCHelpMan registerstake()
     // Enforce the chain's minimum-stake floor: a sub-floor output is silently
     // dropped from the schedule/committee by PosIsEligibleStake and would never
     // count, so refuse it here rather than fund a stake that does nothing.
-    if (g_pos_min_stake > 0 && (uint64_t)amount < g_pos_min_stake)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("amount is below the chain's minimum stake of %d SEQ; it would not count as stake", g_pos_min_stake / 100000000ULL));
+    // The one exception: a key of this wallet that already commands eligible
+    // weight and is naming its BLS key. The output's job is the registration,
+    // not more stake, and a staker whose whole stake is bonded must be able to
+    // register its key again without finding a second minimum stake. It still
+    // has to relay.
+    if (g_pos_min_stake > 0 && (uint64_t)amount < g_pos_min_stake) {
+        const bool holds_key = WITH_LOCK(pwallet->cs_wallet, return WalletControlsStakerKey(*pwallet, pubkey));
+        const bool registers_bonded_key = holds_key && !bls_pubkey.empty() &&
+                                          PosIsEligibleStake(StakeRegistry::GetInstance().GetWeight(pubkey));
+        if (!registers_bonded_key) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("amount is below the chain's minimum stake of %d SEQ; it would not count as stake", g_pos_min_stake / 100000000ULL));
+        }
+        if (IsDust(CTxOut(Params().GetConsensus().pegged_asset, amount, stake_script), pwallet->chain().relayDustFee())) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "amount is below the relay floor for this output, so the registration would not relay");
+        }
+    }
 
     LOCK(pwallet->cs_wallet);
     EnsureWalletIsUnlocked(*pwallet);
 
-    CRecipient recipient = {stake_script, amount, Params().GetConsensus().pegged_asset, CPubKey(), false};
-    std::vector<CRecipient> recipients = {recipient};
+    if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: Private keys are disabled for this wallet");
+    }
+    const CAsset& stake_asset = Params().GetConsensus().pegged_asset;
+    std::vector<CRecipient> recipients = {{stake_script, amount, stake_asset, CPubKey(), false}};
+    // The authorization commits to the transaction's first input, which is known
+    // only once the coins are chosen: build with a placeholder of the same size,
+    // fill it in, and sign again over the final outputs.
+    const bool needs_auth = auth_rule && !bls_pubkey.empty();
+    const uint32_t auth_expiry = needs_auth ? WalletAuthExpiry(*pwallet) : 0;
+    const CScript auth_placeholder = needs_auth ? BuildStakeAuthScript(0, auth_expiry, std::vector<unsigned char>(64, 0)) : CScript();
+    if (needs_auth) recipients.push_back({auth_placeholder, 0, stake_asset, CPubKey(), false});
     CCoinControl coin_control;
-    mapValue_t mapValue;
-    UniValue txid = SendMoney(*pwallet, coin_control, recipients, mapValue, /*verbose=*/false, /*ignore_blind_fail=*/true);
+    CAmount fee_required = 0;
+    int change_pos = -1;
+    bilingual_str create_error;
+    CTransactionRef tx;
+    FeeCalculation fee_calc;
+    auto blind_details = g_con_elementsmode ? std::make_unique<BlindDetails>() : nullptr;
+    if (blind_details) blind_details->ignore_blind_failure = true;
+    if (!CreateTransaction(*pwallet, recipients, tx, fee_required, change_pos, create_error, coin_control, fee_calc,
+                           /*sign=*/true, blind_details.get())) {
+        throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, create_error.original);
+    }
+    if (needs_auth) {
+        CMutableTransaction mtx(*tx);
+        std::optional<uint32_t> stake_n, auth_n;
+        for (uint32_t n = 0; n < mtx.vout.size(); ++n) {
+            if (mtx.vout[n].scriptPubKey == stake_script) stake_n = n;
+            if (mtx.vout[n].scriptPubKey == auth_placeholder) auth_n = n;
+        }
+        std::vector<unsigned char> auth_sig;
+        if (!stake_n || !auth_n ||
+            !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, stake_script, mtx.vin[0].prevout, auth_expiry, auth_sig)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the BLS registration with the staker key");
+        }
+        mtx.vout[*auth_n].scriptPubKey = BuildStakeAuthScript(*stake_n, auth_expiry, auth_sig);
+        // The signatures over the placeholder are void, and a signer reuses any
+        // signature it finds on an input.
+        for (size_t i = 0; i < mtx.vin.size(); ++i) {
+            mtx.vin[i].scriptSig.clear();
+            if (i < mtx.witness.vtxinwit.size()) mtx.witness.vtxinwit[i].scriptWitness.SetNull();
+        }
+        if (!pwallet->SignTransaction(mtx)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "could not sign the staking transaction");
+        }
+        tx = MakeTransactionRef(std::move(mtx));
+    }
+    // Ask the node before anything is recorded or sent: a stake it refuses must
+    // not come back as a txid and committee_ready.
+    if (const auto refusal = pwallet->chain().checkMempoolAccept(tx)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this stake (%s); nothing was sent", refusal->reason));
+    }
+    CommitTransactionUnderFeeList(*pwallet, tx, {}, blind_details.get());
 
     UniValue result(UniValue::VOBJ);
-    result.pushKV("txid", txid);
+    result.pushKV("txid", tx->GetHash().GetHex());
     result.pushKV("script", HexStr(stake_script));
     result.pushKV("csv", (int64_t)csv);
     if (lock) result.pushKV("unbonding_seconds", (int64_t)*lock);
@@ -448,7 +813,7 @@ bool GetStakerKey(const CWallet& wallet, const CPubKey& pubkey, CKey& key_out)
 //! wallet toward one of our keys is out of scope (finding it would take a full
 //! UTXO-set scan). Maturity is judged against the current tip: the spend would
 //! land in block tip+1.
-std::vector<StakeUtxo> FindWalletStakeUtxos(CWallet& wallet, const std::optional<CPubKey>& only_pubkey) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+std::vector<StakeUtxo> FindWalletStakeUtxos(CWallet& wallet, const std::optional<CPubKey>& only_pubkey, bool include_locked = false) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     // Who spends what, so a staking output that is already spent can be told
     // apart: spent by a CONFIRMED transaction means the stake is gone, spent by
@@ -487,6 +852,7 @@ std::vector<StakeUtxo> FindWalletStakeUtxos(CWallet& wallet, const std::optional
             if (!WalletControlsStakerKey(wallet, parsed->pubkey)) continue;
             StakeUtxo s;
             s.outpoint = COutPoint(wtxid, n);
+            if (!include_locked && wallet.IsLockedCoin(wtxid, n)) continue;
             if (wallet.IsSpent(wtxid, n)) {
                 // Report it only while the spend is still pending, so the caller
                 // can say "a withdrawal is on its way" instead of contradicting
@@ -835,7 +1201,7 @@ RPCHelpMan liststakeutxos()
     pwallet->chain().findBlock(pwallet->GetLastBlockHash(), interfaces::FoundBlock().time(tip_time));
 
     UniValue result(UniValue::VARR);
-    for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, only)) {
+    for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, only, /*include_locked=*/true)) {
         UniValue o(UniValue::VOBJ);
         o.pushKV("txid", s.outpoint.hash.GetHex());
         o.pushKV("vout", (int64_t)s.outpoint.n);
@@ -866,7 +1232,8 @@ RPCHelpMan withdrawstake()
                 "confirms, and the key's registered stake weight drops at that same confirmation. See\n"
                 "liststakeutxos for what is withdrawable and when.\n"
                 "\nStaking outputs are whole coins. To withdraw part of one, the remainder is re-staked into a\n"
-                "fresh staking output for the same key — which restarts the remainder's unbonding clock.\n"
+                "fresh staking output for the same key — which restarts the remainder's unbonding clock. It keeps\n"
+                "the lock of the output it came from, or the time lock csv_seconds names.\n"
                 "\nUnder two-step unbonding the stake goes to an unbonding output of its own key instead, and\n"
                 "claimunbonded sends it to an address once the unbonding depth has passed.\n"
                 "\nThe network fee is the node's fee rate over the transaction's size, converted into the fee\n"
@@ -878,6 +1245,7 @@ RPCHelpMan withdrawstake()
                     {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Amount of SEQ to remove from the stake (default: all withdrawable stake). Unless fee_asset is named, the network fee is paid out of this amount."},
                     {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Destination address (default: a fresh address of this wallet). The withdrawal output is explicit (not confidential). Refused under two-step unbonding, where the coins go to an unbonding output: pass it to claimunbonded."},
                     {"fee_asset", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Label or hex id of the asset to pay the network fee in, from this wallet's own transparent coins of it, any asset this node accepts for fees (getfeeexchangerates), the Sequence token included. Then the whole amount withdrawn arrives. Default: the fee is paid in SEQ out of the amount withdrawn."},
+                    {"csv_seconds", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "When a staked coin is split, re-stake the remainder with a time-based unbonding lock of this many seconds (rounded up to 512-second units, at least the chain's minimum; see registerstake) instead of the lock of the coin it came from."},
                 },
                 RPCResult{RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::STR_HEX, "txid", "the withdrawal transaction id"},
@@ -889,12 +1257,20 @@ RPCHelpMan withdrawstake()
                     {RPCResult::Type::NUM, "unbond_depth", /*optional=*/true, "parent-chain (Bitcoin) blocks the unbonding output must wait"},
                     {RPCResult::Type::STR_AMOUNT, "unstaked", "stake weight removed from the staker key (amount + fee)"},
                     {RPCResult::Type::STR_AMOUNT, "restaked", /*optional=*/true, "remainder re-staked into a fresh output (its unbonding clock restarts)"},
+                    {RPCResult::Type::STR, "note", /*optional=*/true, "why the remainder does not carry the BLS key in force"},
                     {RPCResult::Type::ARR, "withdrawn_outputs", "the staking outputs this withdrawal spends", {
                         {RPCResult::Type::OBJ, "", "", {
                             {RPCResult::Type::STR_HEX, "txid", "funding transaction id"},
                             {RPCResult::Type::NUM, "vout", "funding output index"},
                             {RPCResult::Type::STR_AMOUNT, "amount", "staked amount"},
                             {RPCResult::Type::STR_HEX, "pubkey", "staker public key"},
+                        }},
+                    }},
+                    {RPCResult::Type::ARR, "lent_to", "the pools the withdrawn stake is lent to", {
+                        {RPCResult::Type::OBJ, "", "", {
+                            {RPCResult::Type::STR_HEX, "controller", "the staker key withdrawn from"},
+                            {RPCResult::Type::STR_HEX, "signer", "the pool's signer"},
+                            {RPCResult::Type::STR, "mode", "the pool's payout policy in force: \"split\", \"lottery\", \"direct\", or \"none\""},
                         }},
                     }},
                     {RPCResult::Type::NUM, "stake_before", "this wallet's registered stake weight before the withdrawal (atoms)"},
@@ -925,6 +1301,17 @@ RPCHelpMan withdrawstake()
         if (*want <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "amount must be positive");
     }
     const SpendFee fee_choice = ParseSpendFeeAsset(request.params[3]);
+    // The remainder's lock, when the caller names one: checked before anything
+    // is chosen, so a lock that would not count refuses the whole withdrawal.
+    std::optional<uint32_t> remainder_csv;
+    if (!request.params[4].isNull()) {
+        remainder_csv = CsvFromSeconds(request.params[4]);
+        const auto lock = PosStakeLockSeconds(*remainder_csv);
+        const int64_t required = PosRequiredUnbondingSeconds();
+        if (!lock || *lock < required) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("the unbonding lock (%d s) is below the chain's minimum (%d s); the remainder would not count as stake", lock ? *lock : 0, required));
+        }
+    }
 
     LOCK(pwallet->cs_wallet);
     EnsureWalletIsUnlocked(*pwallet);
@@ -948,6 +1335,9 @@ RPCHelpMan withdrawstake()
     // 1) The wallet's live staking outputs, split by maturity.
     std::vector<StakeUtxo> stakes = FindWalletStakeUtxos(*pwallet, only);
     if (stakes.empty()) {
+        if (!FindWalletStakeUtxos(*pwallet, only, /*include_locked=*/true).empty()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "all matching staking outputs are locked by another pending transaction");
+        }
         throw JSONRPCError(RPC_WALLET_ERROR, only
             ? strprintf("this wallet has no staking outputs for key %s", HexStr(*only))
             : std::string("this wallet has no staking outputs (see registerstake)"));
@@ -1030,6 +1420,57 @@ RPCHelpMan withdrawstake()
             FormatMoney(want_amt), FormatMoney(restake_amt), FormatMoney(stake_floor), FormatMoney(selected_total)));
     }
 
+    // Which BLS key a remainder may carry. Where the chain has an activation
+    // height the wallet signs a statement for it, so only a key the wallet can
+    // derive from the staking key: the wallet signs only for keys it derives,
+    // whatever key an older output carries.
+    const bool auth_scheduled = g_pos_public_committee && Params().GetConsensus().pos_stake_auth_height > 0;
+    const bool rule_active = Params().GetConsensus().PosStakeAuthActiveAt(pwallet->GetLastBlockHeight() + 1);
+    const auto may_reregister = [&](const CPubKey& pk, const std::vector<unsigned char>& bls) {
+        if (bls.empty()) return false;
+        if (!auth_scheduled) return true;
+        CKey key;
+        if (!GetStakerKey(*pwallet, pk, key)) return false;
+        const auto derived = BlsDerivePubKey(PosBlsSeedFromKey(key));
+        return derived && *derived == bls;
+    };
+
+    // A staker's key is the one on its newest registering output. If this spends
+    // that output and an older one with another key stays, the older key comes
+    // back into force.
+    // It matters only to a key that keeps a seat, so what is weighed is the
+    // weight it signs with: stake delegated to another signer holds no seat of
+    // its own, and weight delegated to this key does.
+    if (rule_active) {
+        const StakeRegistry& reg = StakeRegistry::GetInstance();
+        std::map<CPubKey, std::map<int, uint32_t>> spent_regs;
+        std::map<CPubKey, uint64_t> spent_weight;
+        for (const StakeUtxo& s : selected) {
+            spent_weight[s.parsed.pubkey] += (uint64_t)s.amount;
+            if (!s.parsed.bls_pubkey.empty()) ++spent_regs[s.parsed.pubkey][s.fund_height];
+        }
+        for (const auto& entry : spent_regs) {
+            const auto& pk = entry.first;
+            const auto& spent = entry.second;
+            if (!reg.GetConfigBls(pk).empty()) continue;
+            const std::vector<unsigned char> now = reg.GetBls(pk), after = reg.GetBlsWithout(pk, spent);
+            if (after.empty() || after == now) continue;
+            const bool remainder_keeps = restake_amt > 0 && selected.back().parsed.pubkey == pk && may_reregister(pk, now) &&
+                std::any_of(selected.begin(), selected.end(), [&](const StakeUtxo& s) {
+                    return s.parsed.pubkey == pk && s.parsed.bls_pubkey == now;
+                });
+            if (remainder_keeps) continue;
+            const uint64_t before = reg.GetWeight(pk);
+            const uint64_t leaves = reg.SignerFor(pk) == pk ? std::min(before, spent_weight[pk]) : 0;
+            if (!PosIsEligibleStake(before - leaves)) continue;
+            throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+                "this withdrawal would spend the output carrying staker %s's current BLS key while an older output "
+                "with a different key stays, and that older key would be in force again. Withdraw a smaller amount, "
+                "so the remainder keeps the current key, or register the current key in another output first",
+                HexStr(pk)));
+        }
+    }
+
     // 3) The destination: a fresh address of this wallet unless one was given.
     //    None under two-step unbonding, where the coins go to an unbonding
     //    output and claimunbonded takes the address.
@@ -1091,13 +1532,60 @@ RPCHelpMan withdrawstake()
     } else {
         mtx.vout.push_back(CTxOut(asset, want_amt, dest_script)); // fee patched out below
     }
+    std::string remainder_note;
     if (restake_amt > 0) {
         const StakeUtxo& src = selected.back(); // the output whose split created the remainder
-        // Same key, same unbonding delay, same BLS registration (a consensus
-        // rule requires all of a staker's outputs to carry the same BLS key).
-        // No vesting lock: it was already served, or there was none.
+        // Same key, and the unbonding delay of that output unless csv_seconds
+        // names another. No vesting lock: it was already served,
+        // or there was none. The remainder is the staker's newest output, so it
+        // carries the BLS key in force, taken from a spent output that has it,
+        // and never an older key that output happens to carry; with none among
+        // them the key in force lives on elsewhere and the remainder needs none.
+        const std::vector<unsigned char> in_force = StakeRegistry::GetInstance().GetBls(src.parsed.pubkey);
+        const StakeUtxo* carrier = nullptr;
+        for (const StakeUtxo& s : selected) {
+            if (s.parsed.pubkey == src.parsed.pubkey && !s.parsed.bls_pubkey.empty() && s.parsed.bls_pubkey == in_force) {
+                carrier = &s;
+                break;
+            }
+        }
+        if (carrier && !may_reregister(src.parsed.pubkey, carrier->parsed.bls_pubkey)) {
+            carrier = nullptr;
+            remainder_note = "the BLS key in force is not one this wallet derives from the staking key, so the "
+                             "remainder does not register it; registerstake names the wallet's own key";
+        }
+        const uint32_t restake_csv = remainder_csv.value_or(src.parsed.csv);
+        std::vector<unsigned char> restake_pop;
+        if (carrier) {
+            if (rule_active) {
+                CKey carrier_key;
+                if (!GetStakerKey(*pwallet, src.parsed.pubkey, carrier_key)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, "could not derive the remainder's BLS registration proof with the staker key");
+                }
+                auto derived_pop = BlsProvePossessionForStaker(PosBlsSeedFromKey(carrier_key), src.parsed.pubkey);
+                if (!derived_pop) {
+                    throw JSONRPCError(RPC_MISC_ERROR, "BLS registration derivation failed");
+                }
+                restake_pop = std::move(*derived_pop);
+            } else {
+                restake_pop = carrier->parsed.bls_pop;
+            }
+        }
         mtx.vout.push_back(CTxOut(asset, restake_amt,
-            BuildStakeScript(src.parsed.pubkey, src.parsed.csv, src.parsed.bls_pubkey, src.parsed.bls_pop, 0)));
+            carrier ? BuildStakeScript(src.parsed.pubkey, restake_csv, carrier->parsed.bls_pubkey, restake_pop, 0)
+                    : BuildStakeScript(src.parsed.pubkey, restake_csv, {}, {}, 0)));
+        if (carrier && auth_scheduled) {
+            CKey staker_key;
+            std::vector<unsigned char> auth_sig;
+            const uint32_t expiry = WalletAuthExpiry(*pwallet);
+            if (!GetStakerKey(*pwallet, src.parsed.pubkey, staker_key) ||
+                !PosSignStakeAuth(staker_key, Params().GetConsensus().hashGenesisBlock, mtx.vout.back().scriptPubKey,
+                                  mtx.vin[0].prevout, expiry, auth_sig)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the remainder's BLS registration with the staker key");
+            }
+            const uint32_t stake_n = (uint32_t)mtx.vout.size() - 1;
+            mtx.vout.push_back(CTxOut(asset, 0, BuildStakeAuthScript(stake_n, expiry, auth_sig)));
+        }
     }
     // 5) The fee: the node's fee rate over the final transaction's size with
     //    worst-case signatures (a staking spend's scriptSig is a single ECDSA
@@ -1180,19 +1668,13 @@ RPCHelpMan withdrawstake()
     const uint64_t mine_after = mine_before > (uint64_t)unstaked ? mine_before - (uint64_t)unstaked : 0;
     const uint64_t total_after = total_before > (uint64_t)unstaked ? total_before - (uint64_t)unstaked : 0;
 
-    // 8) Broadcast.
+    // 8) Broadcast. An unbonding output is not an address of this wallet, so
+    //    the wallet would not pick the transaction up by itself; record it, or
+    //    claimunbonded could never find what it has to claim. Record it too
+    //    when it spends wallet coins for the fee, so they are not offered again
+    //    before it confirms.
     const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
-    std::string err_string;
-    if (!pwallet->chain().broadcastTransaction(tx, pwallet->m_default_max_tx_fee, /*relay=*/true, err_string)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("failed to broadcast the withdrawal: %s", err_string));
-    }
-    // An unbonding output is not an address of this wallet, so the wallet would
-    // not pick the transaction up by itself; record it, or claimunbonded could
-    // never find what it has to claim. Record it too when it spends wallet
-    // coins for the fee, so they are not offered again before it confirms.
-    if (two_step || !fee_coins.empty()) {
-        pwallet->CommitTransaction(tx, {}, {});
-    }
+    BroadcastStakingSpend(*pwallet, tx, two_step || !fee_coins.empty(), {}, "the withdrawal");
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("txid", tx->GetHash().GetHex());
@@ -1206,6 +1688,7 @@ RPCHelpMan withdrawstake()
     }
     result.pushKV("unstaked", ValueFromAmount(unstaked));
     if (restake_amt > 0) result.pushKV("restaked", ValueFromAmount(restake_amt));
+    if (!remainder_note.empty()) result.pushKV("note", remainder_note);
     UniValue ins(UniValue::VARR);
     for (const StakeUtxo& s : selected) {
         UniValue o(UniValue::VOBJ);
@@ -1216,6 +1699,24 @@ RPCHelpMan withdrawstake()
         ins.push_back(o);
     }
     result.pushKV("withdrawn_outputs", ins);
+    // The pools the withdrawn stake is lent to, and how each pays its members:
+    // a split pool owes a member nothing for stake that has gone.
+    {
+        UniValue lent(UniValue::VARR);
+        std::set<CPubKey> seen;
+        for (const StakeUtxo& s : selected) {
+            if (!seen.insert(s.parsed.pubkey).second) continue;
+            const CPubKey signer = registry.SignerFor(s.parsed.pubkey);
+            if (signer == s.parsed.pubkey) continue;
+            UniValue o(UniValue::VOBJ);
+            o.pushKV("controller", HexStr(s.parsed.pubkey));
+            o.pushKV("signer", HexStr(signer));
+            const auto policy = registry.PayoutFor(signer, tip_height);
+            o.pushKV("mode", policy ? PosPayoutModeName(policy->mode) : std::string("none"));
+            lent.push_back(o);
+        }
+        result.pushKV("lent_to", lent);
+    }
     result.pushKV("stake_before", mine_before);
     result.pushKV("stake_after", mine_after);
     result.pushKV("network_stake_before", total_before);
@@ -1256,7 +1757,7 @@ int UnbondSpendPoint(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_w
                                 : wallet.GetLastBlockHeight() + 1;
 }
 
-std::vector<UnbondUtxo> FindWalletUnbondUtxos(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+std::vector<UnbondUtxo> FindWalletUnbondUtxos(const CWallet& wallet, bool include_locked = false) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     const int depth = Params().GetConsensus().pos_unbond_anchor_depth;
     const int spend_point = UnbondSpendPoint(wallet);
@@ -1266,6 +1767,7 @@ std::vector<UnbondUtxo> FindWalletUnbondUtxos(const CWallet& wallet) EXCLUSIVE_L
             const CTxOut& out = wtx.tx->vout[n];
             auto pk = ParseUnbondScript(out.scriptPubKey);
             if (!pk || wallet.IsSpent(txid, n) || !WalletControlsStakerKey(wallet, *pk)) continue;
+            if (!include_locked && wallet.IsLockedCoin(txid, n)) continue;
             UnbondUtxo u;
             u.op = COutPoint(txid, n);
             u.out = out;
@@ -1338,7 +1840,12 @@ RPCHelpMan claimunbonded()
         if (u.unlock_at >= 0 && (soonest < 0 || u.unlock_at < soonest)) soonest = u.unlock_at;
     }
     if (mature.empty()) {
-        if (waiting == 0) throw JSONRPCError(RPC_WALLET_ERROR, "this wallet has no unbonding outputs (see withdrawstake)");
+        if (waiting == 0) {
+            if (!FindWalletUnbondUtxos(*pwallet, /*include_locked=*/true).empty()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "all unbonding outputs are locked by another pending transaction");
+            }
+            throw JSONRPCError(RPC_WALLET_ERROR, "this wallet has no unbonding outputs (see withdrawstake)");
+        }
         throw JSONRPCError(RPC_WALLET_ERROR, soonest >= 0
             ? strprintf("%d unbonding output(s) not claimable yet; the soonest unlocks at %s height %d (now %d)",
                         waiting, g_con_bitcoin_anchor ? "parent-chain" : "block", soonest, spend_anchor)
@@ -1405,11 +1912,7 @@ RPCHelpMan claimunbonded()
         mtx.vin[i].scriptSig = CScript() << sig;
     }
     const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
-    std::string err_string;
-    if (!pwallet->chain().broadcastTransaction(tx, pwallet->m_default_max_tx_fee, /*relay=*/true, err_string)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("failed to broadcast the claim: %s", err_string));
-    }
-    if (!fee_coins.empty()) pwallet->CommitTransaction(tx, {}, {});
+    BroadcastStakingSpend(*pwallet, tx, !fee_coins.empty(), {}, "the claim");
     UniValue result(UniValue::VOBJ);
     result.pushKV("txid", tx->GetHash().GetHex());
     result.pushKV("amount", ValueFromAmount(fee_choice.from_wallet ? total : total - fee));
@@ -1462,7 +1965,7 @@ RPCHelpMan listunbonding()
     const int spend_point = UnbondSpendPoint(*pwallet);
     UniValue outputs(UniValue::VARR);
     CAmount total = 0, claimable = 0;
-    for (const UnbondUtxo& u : FindWalletUnbondUtxos(*pwallet)) {
+    for (const UnbondUtxo& u : FindWalletUnbondUtxos(*pwallet, /*include_locked=*/true)) {
         const CAmount amt = u.out.nValue.GetAmount();
         total += amt;
         if (u.claimable) claimable += amt;
@@ -1503,6 +2006,10 @@ RPCHelpMan bumpwithdrawstakefee()
                 "could the generic signer re-sign it. This rebuilds the very same withdrawal — same staking\n"
                 "inputs, same destination, same re-staked remainder — and only moves value from the withdrawn\n"
                 "amount to the fee, so the replacement is the original transaction paying more.\n"
+                "\nBy design, a fee bump never re-signs a re-staked remainder output or its BLS proof of\n"
+                "possession or authorization statement across pos_stake_auth_height; if the pending withdrawal\n"
+                "is evicted across that activation boundary (or its statement expires), wait for the wallet to\n"
+                "release its inputs and run withdrawstake again.\n"
                 "\nThe fee is paid in the asset, and from the coins, the pending withdrawal pays it with, unless\n"
                 "fee_asset names an asset: then it is paid in that asset from this wallet's other coins, and the\n"
                 "withdrawn amount arrives whole. The replacement must pay the fee value of the original plus one\n"
@@ -1540,7 +2047,9 @@ RPCHelpMan bumpwithdrawstakefee()
         if (s.withdrawing) spent.push_back(s);
     }
     if (spent.empty()) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "there is no pending stake withdrawal to re-send");
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "there is no pending stake withdrawal to re-send (a withdrawal the node refused, for example for an "
+            "expired stake statement, no longer holds the stake: run withdrawstake again)");
     }
     // Every input of one withdrawal shares its spending transaction. Skip the
     // dead ones: after an earlier bump the transaction that was replaced is
@@ -1548,15 +2057,46 @@ RPCHelpMan bumpwithdrawstakefee()
     // transaction that no longer exists anywhere.
     std::set<uint256> spender_ids;
     const CWalletTx* original = nullptr;
+    bool statement_expired{false};
+    bool pop_domain_crossed{false};
+    const Consensus::Params& consensus = Params().GetConsensus();
+    const int next_height = pwallet->GetLastBlockHeight() + 1;
+    const bool auth_active = consensus.PosStakeAuthActiveAt(next_height);
     for (const StakeUtxo& s : spent) {
         for (const auto& [txid, wtx] : pwallet->mapWallet) {
             if (wtx.isAbandoned() || pwallet->GetTxDepthInMainChain(wtx) != 0) continue;
-            // Replaced but not yet conflicted (its replacement has not confirmed).
-            if (!wtx.InMempool()) continue;
-            for (const CTxIn& in : wtx.tx->vin) {
-                if (in.prevout == s.outpoint) { spender_ids.insert(txid); original = &wtx; }
+            const bool spends_it = std::any_of(wtx.tx->vin.begin(), wtx.tx->vin.end(),
+                                               [&](const CTxIn& in) { return in.prevout == s.outpoint; });
+            if (!spends_it) continue;
+            // Replaced but not yet conflicted (its replacement has not confirmed),
+            // or dropped from the mempool because its statement ran out or crossed activation.
+            if (!wtx.InMempool()) {
+                statement_expired |= PosTxAuthExpired(*wtx.tx, next_height, consensus);
+                for (const CTxOut& out : wtx.tx->vout) {
+                    if (!StakeFromTxOut(out)) continue;
+                    const auto full = ParseStakeScriptFull(out.scriptPubKey);
+                    if (!full || full->bls_pubkey.empty()) continue;
+                    const bool pop_ok = auth_active
+                                            ? BlsVerifyPossessionForStaker(full->bls_pubkey, full->pubkey, full->bls_pop)
+                                            : BlsVerifyPossession(full->bls_pubkey, full->bls_pop);
+                    if (!pop_ok) pop_domain_crossed = true;
+                }
+                continue;
             }
+            spender_ids.insert(txid);
+            original = &wtx;
         }
+    }
+    if (!original && statement_expired) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "this withdrawal's stake statement has expired, and a fee bump never signs a new one: the wallet "
+            "makes its stake spendable again within a minute, then run withdrawstake again");
+    }
+    if (!original && pop_domain_crossed) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "this withdrawal's stake BLS proof of possession is for the other side of the stake-authorization height, "
+            "and a fee bump never signs a new one: the wallet makes its stake spendable again within a minute, then "
+            "run withdrawstake again");
     }
     if (!original) throw JSONRPCError(RPC_WALLET_ERROR, "could not find the pending withdrawal transaction");
     if (spender_ids.size() > 1) {
@@ -1606,6 +2146,11 @@ RPCHelpMan bumpwithdrawstakefee()
         // The re-staked remainder must not shrink, which would silently change
         // how much stays staked; it is kept as it is.
         if (ParseStakeScript(out.scriptPubKey)) { mtx.vout.push_back(out); continue; }
+        // The remainder's BLS authorization, carried below.
+        if (ParseStakeAuthScript(out.scriptPubKey)) {
+            mtx.vout.push_back(out);
+            continue;
+        }
         // The payout: an unbonding output, or the destination, which
         // withdrawstake puts first.
         if (ParseUnbondScript(out.scriptPubKey) || i == 0) {
@@ -1620,6 +2165,12 @@ RPCHelpMan bumpwithdrawstakefee()
     }
     if (dest_idx < 0 || !fee_seen) {
         throw JSONRPCError(RPC_WALLET_ERROR, "the pending withdrawal does not look like one this wallet built");
+    }
+    // The remainder's statement survives as it is or the bump is refused: a fee
+    // bump never signs one.
+    if (const auto refusal = PosCarryAuthStatements(old_tx, mtx, Params().GetConsensus().hashGenesisBlock,
+                                                    pwallet->GetLastBlockHeight() + 1)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, *refusal);
     }
     // A fee taken out of the payout goes back into it; the replacement takes its own.
     if (!old_from_wallet) mtx.vout[dest_idx].nValue = mtx.vout[dest_idx].nValue.GetAmount() + old_fee;
@@ -1741,16 +2292,11 @@ RPCHelpMan bumpwithdrawstakefee()
     }
 
     const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
-    std::string err_string;
-    if (!pwallet->chain().broadcastTransaction(tx, pwallet->m_default_max_tx_fee, /*relay=*/true, err_string)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("failed to broadcast the replacement: %s", err_string));
-    }
     const uint256 replaced = original->GetHash();
-    if (two_step || !fee_coins.empty() || old_from_wallet) {
-        // As in withdrawstake: nothing in an unbonding is an address of this
-        // wallet, and coins paying the fee must not be offered again.
-        pwallet->CommitTransaction(tx, {{"replaces_txid", replaced.GetHex()}}, {});
-    }
+    // As in withdrawstake: nothing in an unbonding is an address of this
+    // wallet, and coins paying the fee must not be offered again.
+    BroadcastStakingSpend(*pwallet, tx, two_step || !fee_coins.empty() || old_from_wallet,
+                          {{"replaces_txid", replaced.GetHex()}}, "the replacement");
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("txid", tx->GetHash().GetHex());
@@ -1823,7 +2369,7 @@ RPCHelpMan startstaking()
             // a stake still in the mempool is exactly the one the operator just
             // made and wants producing the moment it confirms.
             std::set<CPubKey> seen;
-            for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, std::nullopt)) {
+            for (const StakeUtxo& s : FindWalletStakeUtxos(*pwallet, std::nullopt, /*include_locked=*/true)) {
                 if (!s.withdrawing && seen.insert(s.parsed.pubkey).second) pubkeys.push_back(s.parsed.pubkey);
             }
             if (pubkeys.empty()) throw JSONRPCError(RPC_WALLET_ERROR, "This wallet has no registered stake to produce with (see registerstake)");
@@ -1922,7 +2468,7 @@ struct DelegationUtxo {
     uint256 spender;          //!< that reclaim or rotation, when spending
 };
 
-std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std::optional<CPubKey>& only_controller) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std::optional<CPubKey>& only_controller, bool include_locked = false) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     // Which wallet transaction, if any, still spends an outpoint. Conflicted
     // and abandoned spenders are dead and must not count -- the same reasoning
@@ -1952,6 +2498,7 @@ std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std
             if (!WalletControlsStakerKey(wallet, parsed->first)) continue;
             DelegationUtxo d;
             d.outpoint = COutPoint(wtxid, n);
+            if (!include_locked && wallet.IsLockedCoin(wtxid, n)) continue;
             if (wallet.IsSpent(wtxid, n)) {
                 const CWalletTx* sp = live_spender(d.outpoint);
                 if (!sp) continue;
@@ -1992,16 +2539,31 @@ std::vector<DelegationUtxo> FindWalletDelegationUtxos(CWallet& wallet, const std
 //! ever holding two records for one controller). So the default is the dust
 //! floor plus room for ten rotations, and the record shrinks by a fee each time
 //! it is re-pointed.
-//! The network fee for spending a delegation record: one bare input, one output
-//! and the explicit fee output, about 250 vB once the worst-case signature is
-//! counted. Every reclaim and every re-pointing pays this out of the record,
-//! so it is an amount of the record's asset: the fee rate is priced in
-//! reference fee units, and paid unconverted it would be too small to relay
-//! whenever that asset is worth less than the reference unit.
-CAmount DelegationSpendFee(const CWallet& wallet)
+//! The network fee for re-pointing a delegation record, the largest spend a
+//! record pays for out of itself: one bare input, the new record, the
+//! controller's statement where the chain has a stake-authorization height, and
+//! the explicit fee output. It is sized from the transaction
+//! SpendDelegationRecords builds, with the same worst-case signature and the
+//! statement's real expiry, so it is what that re-pointing pays at the same fee
+//! rate (a reclaim, with no new record or statement, pays less). Every reclaim
+//! and every re-pointing pays out of the record, so it is an amount of the
+//! record's asset: the fee rate is priced in reference fee units, and paid
+//! unconverted it would be too small to relay whenever that asset is worth less
+//! than the reference unit.
+CAmount DelegationSpendFee(const CWallet& wallet, const CScript& record) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
+    const CAsset& asset = Params().GetConsensus().pegged_asset;
+    CMutableTransaction sizing;
+    sizing.nVersion = 2;
+    sizing.vin.emplace_back(COutPoint(uint256::ONE, 0));
+    sizing.vin[0].scriptSig = CScript() << std::vector<unsigned char>(73);
+    sizing.vout.push_back(CTxOut(asset, 1, record));
+    if (Params().GetConsensus().pos_stake_auth_height > 0) {
+        sizing.vout.push_back(CTxOut(asset, 0, BuildRecordAuthScript(0, WalletAuthExpiry(wallet), std::vector<unsigned char>(64, 0))));
+    }
+    sizing.vout.push_back(CTxOut(asset, 1, CScript()));
     CCoinControl coin_control;
-    return GetMinimumFeeRate(wallet, coin_control, nullptr).GetFee(250, Params().GetConsensus().pegged_asset);
+    return GetMinimumFeeRate(wallet, coin_control, nullptr).GetFee(GetVirtualTransactionSize(CTransaction(sizing)), asset);
 }
 
 //! The least a delegation record may hold and still be RECLAIMABLE: the dust
@@ -2012,17 +2574,17 @@ CAmount DelegationSpendFee(const CWallet& wallet)
 //! the two would relay, delegate correctly, and then be impossible to reclaim,
 //! because it could not pay for its own spend. That is a trap, so it is refused
 //! at the point of creation rather than discovered later.
-CAmount MinDelegationRecordAmount(const CWallet& wallet, const CScript& record)
+CAmount MinDelegationRecordAmount(const CWallet& wallet, const CScript& record) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     const CAsset& asset = Params().GetConsensus().pegged_asset;
-    return GetDustThreshold(CTxOut(asset, 1, record), ::dustRelayFee) + DelegationSpendFee(wallet);
+    return GetDustThreshold(CTxOut(asset, 1, record), ::dustRelayFee) + DelegationSpendFee(wallet, record);
 }
 
 //! The value to put in a record by default: enough to be reclaimed, plus room
 //! for ten re-pointings, since each takes its fee out of the record.
-CAmount DefaultDelegationRecordAmount(const CWallet& wallet, const CScript& record)
+CAmount DefaultDelegationRecordAmount(const CWallet& wallet, const CScript& record) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
-    return MinDelegationRecordAmount(wallet, record) + 10 * DelegationSpendFee(wallet);
+    return MinDelegationRecordAmount(wallet, record) + 10 * DelegationSpendFee(wallet, record);
 }
 
 //! Spend delegation records back to `dest_script`, signing each with its
@@ -2054,6 +2616,18 @@ CTransactionRef SpendDelegationRecords(CWallet& wallet, const std::vector<Delega
     // Output 0 is what the records' value becomes: the new record when
     // re-pointing, otherwise the reclaimed coins coming back to the wallet.
     mtx.vout.push_back(CTxOut(asset, total, rotate_to ? *rotate_to : dest_script));
+    // A re-pointing creates a record, so it carries the controller's statement,
+    // bound to the first input: the record being replaced.
+    if (rotate_to && Params().GetConsensus().pos_stake_auth_height > 0) {
+        CKey key;
+        std::vector<unsigned char> auth_sig;
+        const uint32_t expiry = WalletAuthExpiry(wallet);
+        if (!GetStakerKey(wallet, records.front().controller, key) ||
+            !PosSignRecordAuth(key, Params().GetConsensus().hashGenesisBlock, *rotate_to, mtx.vin[0].prevout, expiry, auth_sig)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "could not authorize the new record with the controller key");
+        }
+        mtx.vout.push_back(CTxOut(asset, 0, BuildRecordAuthScript(0, expiry, auth_sig)));
+    }
     mtx.vout.push_back(CTxOut(asset, 0, CScript())); // explicit fee output, patched below
 
     CAmount fee = 0;
@@ -2126,33 +2700,8 @@ CTransactionRef SpendDelegationRecords(CWallet& wallet, const std::vector<Delega
     }
 
     const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
-
-    // Record it in the wallet BEFORE broadcasting. A re-pointing pays nothing
-    // the wallet recognises as its own -- its only outputs are the new bare
-    // record and the fee -- so nothing would ever add it, and the wallet would
-    // lose sight of the very record it just created: unable to re-point it
-    // again, and unable to reclaim the coins in it. Adding it first also means
-    // a broadcast that fails after the transaction has already propagated
-    // leaves the record tracked rather than orphaned, which is the safe way for
-    // that race to go.
-    wallet.AddToWallet(tx, TxStateInactive{}, [](CWalletTx& wtx, bool /*new_tx*/) {
-        wtx.fTimeReceivedIsTxTime = true;
-        wtx.fFromMe = true;
-        // The same change, refused and abandoned before, is built again
-        // byte for byte when nothing about the record has moved since; it
-        // is being sent anew, so it is no longer abandoned.
-        if (wtx.isAbandoned()) wtx.m_state = TxStateInactive{};
-        return true;
-    });
-
-    std::string err_string;
-    if (!wallet.chain().broadcastTransaction(tx, wallet.m_default_max_tx_fee, /*relay=*/true, err_string)) {
-        // This node's own mempool refused it, so it never left this node.
-        // Kept, it would mark the record as being spent by a transaction
-        // that will never confirm, and every later re-pointing or reclaim
-        // would wait for it forever. Abandoning it frees the record.
-        wallet.AbandonTransaction(tx->GetHash());
-        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("failed to broadcast the delegation change, and nothing was sent: %s", err_string));
+    if (!HoldIfBuilding(wallet, tx, CWallet::HeldTransaction::Send::RECORD_THEN_BROADCAST, {}, nullptr)) {
+        RecordThenBroadcast(wallet, tx);
     }
     if (fee_out) *fee_out = fee;
     if (rotate_value_out) *rotate_value_out = rotate_to ? out_value : 0;
@@ -2166,7 +2715,7 @@ CTransactionRef SpendDelegationRecords(CWallet& wallet, const std::vector<Delega
 std::vector<CPubKey> WalletStakerKeys(CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     std::set<CPubKey> keys;
-    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt)) {
+    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt, /*include_locked=*/true)) {
         if (!s.withdrawing) keys.insert(s.parsed.pubkey);
     }
     return std::vector<CPubKey>(keys.begin(), keys.end());
@@ -2181,6 +2730,8 @@ RPCHelpMan delegatestake()
                 "this staker's own online key -- WITHOUT moving the staked coins. This funds a delegation record\n"
                 "(see getdelegationscript) naming the controller and the signer. While it is unspent the\n"
                 "controller's whole stake weight counts for the signer, who must produce and sign the blocks.\n"
+                "The record's transaction also carries the controller key's signed statement, which every record\n"
+                "needs from the chain's stake-authorization height (see getrecordauthorization).\n"
                 "\nThe signer can NEVER spend the staked coins: only the controller's key appears in the record's\n"
                 "signature check, and the staking outputs are not touched at all. Because the record is a separate\n"
                 "output, this works even while the stake itself is frozen by a vesting lock, and it lets the key\n"
@@ -2202,6 +2753,7 @@ RPCHelpMan delegatestake()
                     {"signer", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The public key that will produce blocks with this stake's weight (hex). Pool operators publish theirs; the pool board lists them."},
                     {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "SEQ to bond and lend, in one transaction. No minimum: delegated weight counts toward the pool's total, not your own. Omit to lend stake this wallet has already bonded."},
                     {"controller", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The staker public key to bond to, or whose already-bonded weight to lend (hex). Defaults to a fresh key when `amount` is given, and to this wallet's staker key when it has exactly one."},
+                    {"csv_seconds", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "With `amount`: bond it with a time-based unbonding lock of this many seconds (rounded up to 512-second units, at least the chain's minimum; see registerstake) instead of the default height-based lock of the chain's minimum in blocks. A height lock is judged as its blocks times the slot interval, so where blocks come further apart than that, as on the testnet, it lasts longer in time; a time lock lasts what it names."},
                 },
                 RPCResult{RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::STR_HEX, "txid", "the transaction that funded (or re-pointed) the record"},
@@ -2241,6 +2793,9 @@ RPCHelpMan delegatestake()
     if (!request.params[1].isNull()) {
         stake_amount = AmountFromValue(request.params[1], true);
         if (*stake_amount <= 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "amount must be positive");
+    }
+    if (!request.params[3].isNull() && !stake_amount) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "csv_seconds applies only to the stake that `amount` bonds; lending stake already bonded keeps its own lock");
     }
 
     CPubKey controller;
@@ -2309,11 +2864,21 @@ RPCHelpMan delegatestake()
         }
         live_record = &d;
     }
+    if (!live_record) {
+        for (const DelegationUtxo& d : FindWalletDelegationUtxos(*pwallet, controller, /*include_locked=*/true)) {
+            if (pwallet->IsLockedCoin(d.outpoint.hash, d.outpoint.n)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+                    "the delegation record for controller %s is locked by another pending transaction",
+                    HexStr(controller)));
+            }
+        }
+    }
     if (!live_record && registry.HasDelegation(controller)) {
         throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
             "controller %s already has a delegation record (to signer %s) that this wallet did not fund and "
-            "cannot find, so it cannot be re-pointed from here. Spend that record first; a second record for "
-            "the same controller would make any block containing it invalid.",
+            "cannot find, so it cannot be re-pointed from here. Spend that record first with reclaimstakerecord "
+            "(scantxoutset finds its outpoint from getdelegationscript); a second record for the same controller "
+            "would make any block containing it invalid.",
             HexStr(controller), HexStr(registry.SignerFor(controller))));
     }
     if (live_record && live_record->signer == signer) {
@@ -2371,9 +2936,15 @@ RPCHelpMan delegatestake()
             // resolved (PosIsEligibleStake over registry.Weights()), so a small
             // holding pooled behind an eligible signer counts in full. Refusing
             // it here would deny delegation to exactly the people it is for.
-            const uint32_t csv = (uint32_t)g_pos_unbonding_period;
+            uint32_t csv = (uint32_t)g_pos_unbonding_period;
+            if (!request.params[3].isNull()) {
+                csv = CsvFromSeconds(request.params[3]);
+            }
             const auto lock = PosStakeLockSeconds(csv);
             const int64_t required = PosRequiredUnbondingSeconds();
+            if (!request.params[3].isNull() && (!lock || *lock < required)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("the unbonding lock (%d s) is below the chain's minimum (%d s); it would not count as stake", lock ? *lock : 0, required));
+            }
             if (!lock || *lock < required) {
                 throw JSONRPCError(RPC_MISC_ERROR, strprintf(
                     "this chain's default unbonding delay (%d blocks) does not meet its own minimum (%d s); "
@@ -2392,8 +2963,7 @@ RPCHelpMan delegatestake()
 
         CCoinControl coin_control;
         const uint256 auth = SelectKeyAuthorization(*pwallet, controller, coin_control);
-        mapValue_t mapValue;
-        UniValue txid = SendMoney(*pwallet, coin_control, recipients, mapValue, /*verbose=*/false, /*ignore_blind_fail=*/true);
+        UniValue txid = SendAuthorizedRecord(*pwallet, coin_control, recipients, record_script, controller);
         result.pushKV("txid", txid);
         if (!auth.IsNull()) result.pushKV("authorization_txid", auth.GetHex());
         if (stake_amount) result.pushKV("staked", ValueFromAmount(*stake_amount));
@@ -2488,6 +3058,9 @@ RPCHelpMan undelegatestake()
                 "the delegation is still waiting to confirm; it is not in force yet, and can be reclaimed "
                 "once it is");
         }
+        if (!FindWalletDelegationUtxos(*pwallet, only, /*include_locked=*/true).empty()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "the matching delegation record is locked by another pending transaction");
+        }
         throw JSONRPCError(RPC_WALLET_ERROR, only
             ? strprintf("this wallet holds no delegation for controller %s", HexStr(*only))
             : std::string("this wallet is not delegating any stake (see delegatestake)"));
@@ -2534,6 +3107,171 @@ RPCHelpMan undelegatestake()
 }
 
 
+RPCHelpMan reclaimstakerecord()
+{
+    return RPCHelpMan{"reclaimstakerecord",
+                "\nSEQUENTIA staking: spend one delegation or payout record whose key this wallet holds, including one\n"
+                "it does not list, such as a record made with getrecordauthorization. Spending a delegation returns\n"
+                "the weight to the controller at that confirmation, and spending a payout record that has not bound\n"
+                "yet withdraws it. A payout record already in force cannot be spent; announce a new policy with\n"
+                "announcepayout, and reclaim the old record once that one binds.\n"
+                "Find a record's outpoint with scantxoutset over its script (getdelegationscript, getpayoutscript).\n",
+                {
+                    {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction holding the record."},
+                    {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "The record's output index."},
+                    {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Where the record's coins go (default: a fresh address of this wallet). Explicit, not confidential."},
+                    {"fee_asset", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Pay the fee in this asset from this wallet's coins, for a record too small to pay its own (default: out of the record)."},
+                },
+                RPCResult{RPCResult::Type::OBJ, "", "", {
+                    {RPCResult::Type::STR_HEX, "txid", "the transaction spending the record"},
+                    {RPCResult::Type::STR, "record", "\"delegation\" or \"payout\""},
+                    {RPCResult::Type::STR_HEX, "key", "the record's controller or signer"},
+                    {RPCResult::Type::STR_AMOUNT, "fee", "the network fee"},
+                    {RPCResult::Type::STR_HEX, "fee_asset", "the asset the fee is paid in"},
+                }},
+                RPCExamples{HelpExampleCli("reclaimstakerecord", "\"ab12...\" 1")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    if (!g_con_pos) throw JSONRPCError(RPC_MISC_ERROR, "Proof-of-Stake (con_pos) is not enabled on this chain");
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return NullUniValue;
+    pwallet->BlockUntilSyncedToCurrentChain();
+
+    const int n = request.params[1].get_int();
+    if (n < 0) throw JSONRPCError(RPC_INVALID_PARAMETER, "vout must not be negative");
+    const COutPoint outpoint(ParseHashV(request.params[0], "txid"), (uint32_t)n);
+    const SpendFee fee_choice = ParseSpendFeeAsset(request.params[3]);
+
+    LOCK(pwallet->cs_wallet);
+    EnsureWalletIsUnlocked(*pwallet);
+    RequireAcceptedFeeAsset(fee_choice);
+
+    std::map<COutPoint, Coin> coins;
+    coins[outpoint];
+    pwallet->chain().findCoins(coins);
+    const Coin coin = coins[outpoint];
+    if (coin.out.IsNull()) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "no such unspent output");
+    const int tip_height = pwallet->GetLastBlockHeight();
+    if ((int64_t)coin.nHeight > tip_height) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "that record is still waiting to confirm");
+    }
+
+    CPubKey key;
+    std::string kind;
+    if (const auto deleg = DelegationFromTxOut(coin.out)) {
+        key = deleg->first;
+        kind = "delegation";
+    } else if (const auto payout = PayoutFromTxOut(coin.out)) {
+        key = payout->first;
+        kind = "payout";
+        if (PosPayoutInForce(StakeRegistry::GetInstance(), payout->first, payout->second, tip_height + 1)) {
+            throw JSONRPCError(RPC_WALLET_ERROR,
+                "this payout policy is in force and cannot be removed without notice: announce a new one with "
+                "announcepayout, and reclaim this record once that one binds");
+        }
+    } else {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "that output is not a delegation or payout record");
+    }
+    if (!WalletControlsStakerKey(*pwallet, key)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("this wallet does not hold the key the record names (%s)", HexStr(key)));
+    }
+    if (!coin.out.nValue.IsExplicit() || !coin.out.nAsset.IsExplicit()) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+            "this record is in a blinded output, which its key cannot spend without the blinding factors");
+    }
+    const CAsset record_asset = coin.out.nAsset.GetAsset();
+    const CAmount value = coin.out.nValue.GetAmount();
+
+    CTxDestination dest;
+    if (!request.params[2].isNull()) {
+        dest = DecodeDestination(request.params[2].get_str());
+        if (!IsValidDestination(dest)) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
+    } else {
+        bilingual_str dest_error;
+        if (!pwallet->GetNewDestination(pwallet->m_default_address_type, "", dest, dest_error)) {
+            throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, dest_error.original);
+        }
+    }
+    std::visit(SetBlindingPubKeyVisitor(CPubKey()), dest);
+    const CScript dest_script = GetScriptForDestination(dest);
+
+    CMutableTransaction mtx;
+    mtx.nVersion = 2;
+    mtx.nLockTime = (uint32_t)tip_height;
+    CTxIn in(outpoint);
+    in.nSequence = MAX_BIP125_RBF_SEQUENCE;
+    mtx.vin.push_back(in);
+
+    CCoinControl fee_control;
+    const CFeeRate fee_rate = GetMinimumFeeRate(*pwallet, fee_control, nullptr);
+    CAmount fee = 0;
+    std::vector<std::pair<COutPoint, CTxOut>> fee_coins;
+    if (fee_choice.from_wallet) {
+        // The record's value may be too small for an output of its own: what
+        // cannot be paid out is burned, not lost in a transaction that would
+        // never relay.
+        if (value > 0) {
+            const bool dust = IsDust(CTxOut(record_asset, value, dest_script), pwallet->chain().relayDustFee());
+            mtx.vout.push_back(CTxOut(record_asset, value, dust ? CScript() << OP_RETURN : dest_script));
+        }
+        fee = AddWalletFee(*pwallet, mtx, 1, fee_choice.asset, fee_rate, [](int64_t) { return CAmount{0}; }, {}, fee_coins);
+    } else {
+        if (record_asset != Params().GetConsensus().pegged_asset) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "this record does not hold the fee asset; pass fee_asset to pay the fee from this wallet's coins");
+        }
+        mtx.vout.push_back(CTxOut(record_asset, value, dest_script));
+        mtx.vout.push_back(CTxOut(record_asset, 0, CScript()));
+        fee = fee_rate.GetFee(SignedSpendVsize(*pwallet, mtx, 1, {}), record_asset);
+        if (value <= fee || IsDust(CTxOut(record_asset, value - fee, dest_script), pwallet->chain().relayDustFee())) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
+                "the record holds %s, too little to pay its own fee (%s) and leave a spendable amount; pass fee_asset "
+                "to pay the fee from this wallet's coins", FormatMoney(value), FormatMoney(fee)));
+        }
+        mtx.vout.front().nValue = value - fee;
+        mtx.vout.back().nValue = fee;
+    }
+    SignWalletFeeInputs(*pwallet, mtx, 1, {coin.out}, fee_coins);
+
+    CKey signing_key;
+    if (!GetStakerKey(*pwallet, key, signing_key)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the private key for %s is not available in this wallet", HexStr(key)));
+    }
+    FlatSigningProvider provider;
+    provider.keys[key.GetID()] = signing_key;
+    std::vector<unsigned char> sig;
+    MutableTransactionSignatureCreator creator(&mtx, 0, coin.out.nValue, SIGHASH_ALL);
+    if (!creator.CreateSig(provider, sig, key.GetID(), coin.out.scriptPubKey, PosRecordSigVersion(*pwallet), /*flags=*/0)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "failed to sign the record's spend");
+    }
+    mtx.vin[0].scriptSig = CScript() << sig;
+
+    const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
+    // Recorded before it is sent, as a delegation change is. CommitTransaction
+    // cannot be used: it looks up the parent of every input, and the point of
+    // this call is a record whose parent this wallet never saw.
+    pwallet->AddToWallet(tx, TxStateInactive{}, [](CWalletTx& wtx, bool /*new_tx*/) {
+        wtx.fTimeReceivedIsTxTime = true;
+        wtx.fFromMe = true;
+        if (wtx.isAbandoned()) wtx.m_state = TxStateInactive{};
+        return true;
+    });
+    std::string err_string;
+    if (!pwallet->chain().broadcastTransaction(tx, pwallet->m_default_max_tx_fee, /*relay=*/true, err_string)) {
+        pwallet->AbandonTransaction(tx->GetHash());
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("the node refused this spend, and nothing was sent: %s", err_string));
+    }
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("txid", tx->GetHash().GetHex());
+    result.pushKV("record", kind);
+    result.pushKV("key", HexStr(key));
+    result.pushKV("fee", ValueFromAmount(fee));
+    result.pushKV("fee_asset", fee_choice.asset.GetHex());
+    return result;
+},
+    };
+}
+
 RPCHelpMan announcepayout()
 {
     return RPCHelpMan{"announcepayout",
@@ -2561,7 +3299,9 @@ RPCHelpMan announcepayout()
                 "an earlier policy: the one in force at a height is the announced policy with the greatest\n"
                 "activation at or below it, so a pending change and the current rule coexist until the switch.\n"
                 "\nThe record is spendable by the signer, so this wallet must hold the signer's key -- otherwise the\n"
-                "announcement could never be withdrawn.\n",
+                "announcement could never be withdrawn. The record's transaction also carries the signer key's\n"
+                "signed statement, which every record needs from the chain's stake-authorization height (see\n"
+                "getrecordauthorization).\n",
                 {
                     {"mode", RPCArg::Type::STR, RPCArg::Optional::NO, "\"direct\", \"lottery\" or \"split\"."},
                     {"signer", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The block-producing public key this binds (hex). Defaults to this wallet's staker key when it has exactly one."},
@@ -2758,8 +3498,7 @@ RPCHelpMan announcepayout()
     std::vector<CRecipient> recipients = {recipient};
     CCoinControl coin_control;
     const uint256 auth = SelectKeyAuthorization(*pwallet, signer, coin_control);
-    mapValue_t mapValue;
-    UniValue txid = SendMoney(*pwallet, coin_control, recipients, mapValue, /*verbose=*/false, /*ignore_blind_fail=*/true);
+    UniValue txid = SendAuthorizedRecord(*pwallet, coin_control, recipients, record_script, signer);
 
     UniValue result(UniValue::VOBJ);
     result.pushKV("txid", txid);
@@ -3287,6 +4026,541 @@ RPCHelpMan claimpoolrewards()
     };
 }
 
+// --- SEQUENTIA: build a staking command's transactions without sending them ---
+
+namespace {
+//! What an output is, in the terms a confirmation needs: its amount and asset,
+//! and what the chain will make of it.
+void DescribeOutput(const CWallet& wallet, const CTxOut& out, std::optional<CAmount> known_amount, UniValue& o)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    if (out.nValue.IsExplicit()) o.pushKV("amount", ValueFromAmount(out.nValue.GetAmount()));
+    else if (known_amount) o.pushKV("amount", ValueFromAmount(*known_amount));
+    o.pushKV("confidential", !out.nValue.IsExplicit());
+    if (out.nAsset.IsExplicit()) o.pushKV("asset", out.nAsset.GetAsset().GetHex());
+    const CScript& script = out.scriptPubKey;
+    if (out.IsFee()) {
+        o.pushKV("kind", "fee");
+    } else if (const auto stake = ParseStakeScriptFull(script)) {
+        o.pushKV("kind", "stake");
+        o.pushKV("pubkey", HexStr(stake->pubkey));
+        if (stake->csv & CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG) {
+            o.pushKV("lock_seconds", (int64_t)(stake->csv & CTxIn::SEQUENCE_LOCKTIME_MASK) << CTxIn::SEQUENCE_LOCKTIME_GRANULARITY);
+        } else {
+            o.pushKV("lock_blocks", (int64_t)(stake->csv & CTxIn::SEQUENCE_LOCKTIME_MASK));
+        }
+        if (!stake->bls_pubkey.empty()) o.pushKV("blspubkey", HexStr(stake->bls_pubkey));
+        if (stake->liquid_locktime > 0) o.pushKV("liquid_locktime", stake->liquid_locktime);
+    } else if (const auto unbond = ParseUnbondScript(script)) {
+        o.pushKV("kind", "unbonding");
+        o.pushKV("pubkey", HexStr(*unbond));
+    } else if (const auto deleg = ParseDelegationScript(script)) {
+        o.pushKV("kind", "delegation");
+        o.pushKV("controller", HexStr(deleg->first));
+        o.pushKV("signer", HexStr(deleg->second));
+    } else if (const auto payout = ParsePayoutScript(script)) {
+        o.pushKV("kind", "payout_record");
+        o.pushKV("signer", HexStr(payout->first));
+        o.pushKV("mode", PosPayoutModeName(payout->second.mode));
+        o.pushKV("activation", payout->second.activation);
+        if (payout->second.mode == PosPayoutMode::DIRECT) o.pushKV("payout_script", HexStr(payout->second.script));
+        else o.pushKV("commission_bp", (int64_t)payout->second.commission_bp);
+    } else if (ParseStakeAuthScript(script) || ParseRecordAuthScript(script)) {
+        o.pushKV("kind", "statement");
+    } else if (ParsePotScript(script) || ParseRoundScript(script)) {
+        o.pushKV("kind", "pool");
+    } else {
+        CTxDestination dest;
+        if (ExtractDestination(script, dest)) {
+            o.pushKV("kind", "address");
+            o.pushKV("address", EncodeDestination(dest));
+            o.pushKV("mine", (wallet.IsMine(script) & ISMINE_SPENDABLE) != 0);
+            o.pushKV("change", OutputIsChange(wallet, out));
+            // The key a key-hash address of this wallet pays: what a record's
+            // authorising payment is told apart by.
+            CKeyID keyid;
+            if (const auto* wpkh = std::get_if<WitnessV0KeyHash>(&dest)) keyid = ToKeyID(*wpkh);
+            else if (const auto* pkh = std::get_if<PKHash>(&dest)) keyid = ToKeyID(*pkh);
+            CPubKey pubkey;
+            if (!keyid.IsNull()) {
+                if (const auto provider = wallet.GetSolvingProvider(script); provider && provider->GetPubKey(keyid, pubkey)) {
+                    o.pushKV("pubkey", HexStr(pubkey));
+                }
+            }
+        } else {
+            o.pushKV("kind", "other");
+            o.pushKV("script", HexStr(script));
+        }
+    }
+}
+
+//! The output `op` spends, from the wallet or from a transaction held with it.
+std::optional<std::pair<CTxOut, std::optional<CAmount>>> SpentOutput(const CWallet& wallet, const COutPoint& op)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    if (const CWalletTx* wtx = wallet.GetWalletTx(op.hash); wtx && op.n < wtx->tx->vout.size()) {
+        const CAmount amount = wtx->GetOutputValueOut(wallet, op.n);
+        return std::make_pair(wtx->tx->vout[op.n], amount >= 0 ? std::optional<CAmount>{amount} : std::nullopt);
+    }
+    const auto held = wallet.m_held_transactions.find(op.hash);
+    if (held != wallet.m_held_transactions.end() && op.n < held->second.tx->vout.size()) {
+        return std::make_pair(held->second.tx->vout[op.n], std::optional<CAmount>{});
+    }
+    return std::nullopt;
+}
+
+//! Every transaction of a build, as it will be sent: its bytes, and what each
+//! input spends and each output makes.
+UniValue DescribeBuild(const CWallet& wallet, const std::vector<uint256>& txids) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    UniValue arr(UniValue::VARR);
+    for (const uint256& txid : txids) {
+        const CWallet::HeldTransaction& held = wallet.m_held_transactions.at(txid);
+        const CTransaction& tx = *held.tx;
+        UniValue t(UniValue::VOBJ);
+        t.pushKV("txid", tx.GetHash().GetHex());
+        t.pushKV("wtxid", tx.GetWitnessHash().GetHex());
+        t.pushKV("hex", EncodeHexTx(tx));
+        t.pushKV("vsize", GetVirtualTransactionSize(tx));
+        UniValue ins(UniValue::VARR);
+        for (const CTxIn& in : tx.vin) {
+            UniValue o(UniValue::VOBJ);
+            o.pushKV("txid", in.prevout.hash.GetHex());
+            o.pushKV("vout", (int64_t)in.prevout.n);
+            if (const auto spent = SpentOutput(wallet, in.prevout)) DescribeOutput(wallet, spent->first, spent->second, o);
+            o.pushKV("built_here", wallet.m_held_transactions.count(in.prevout.hash) > 0);
+            ins.push_back(o);
+        }
+        t.pushKV("inputs", ins);
+        UniValue outs(UniValue::VARR);
+        CAmount fee = 0;
+        std::string fee_asset;
+        for (size_t n = 0; n < tx.vout.size(); ++n) {
+            UniValue o(UniValue::VOBJ);
+            o.pushKV("n", (int64_t)n);
+            std::optional<CAmount> known;
+            if (held.blind_details && n < held.blind_details->o_amounts.size()) known = held.blind_details->o_amounts[n];
+            DescribeOutput(wallet, tx.vout[n], known, o);
+            if (tx.vout[n].IsFee() && tx.vout[n].nValue.IsExplicit()) {
+                fee += tx.vout[n].nValue.GetAmount();
+                fee_asset = tx.vout[n].nAsset.GetAsset().GetHex();
+            }
+            outs.push_back(o);
+        }
+        t.pushKV("outputs", outs);
+        t.pushKV("fee", ValueFromAmount(fee));
+        t.pushKV("fee_asset", fee_asset);
+        arr.push_back(t);
+    }
+    return arr;
+}
+
+//! The commands buildonly runs. Each sends only through the hold above.
+const std::map<std::string, RPCHelpMan (*)()>& BuildableCommands()
+{
+    static const std::map<std::string, RPCHelpMan (*)()> commands{
+        {"registerstake", &registerstake},
+        {"withdrawstake", &withdrawstake},
+        {"claimunbonded", &claimunbonded},
+        {"bumpwithdrawstakefee", &bumpwithdrawstakefee},
+        {"delegatestake", &delegatestake},
+        {"undelegatestake", &undelegatestake},
+        {"announcepayout", &announcepayout},
+    };
+    return commands;
+}
+
+//! Drop every held transaction of the builds `steps`.
+void ReleaseSteps(CWallet& wallet, const std::set<uint64_t>& steps) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    std::vector<uint256> drop;
+    for (const auto& [txid, held] : wallet.m_held_transactions) {
+        if (steps.count(held.step)) drop.push_back(txid);
+    }
+    for (const uint256& txid : drop) ReleaseHeld(wallet, txid);
+}
+} // namespace
+
+RPCHelpMan buildonly()
+{
+    std::string names;
+    for (const auto& [name, fn] : BuildableCommands()) names += (names.empty() ? "" : ", ") + name;
+    return RPCHelpMan{"buildonly",
+                "\nRun a staking command of this wallet as it runs when it sends, but send nothing: the transactions\n"
+                "it would send are built and signed, and held in this wallet, with the coins they spend locked.\n"
+                "The answer is the command's own answer and every transaction, byte for byte, with what each input\n"
+                "spends and each output makes, so what is sent can be shown before it is sent.\n"
+                "sendbuilt sends exactly those transactions, taking the steps the command would have taken with\n"
+                "them; nothing is chosen again. dropbuilt lets them go and unlocks their coins; so does unloading\n"
+                "the wallet. A wallet that is locked must be unlocked first, as for the command itself.\n"
+                "The answer holds signed transactions: whoever has it can send them, and dropping the build does\n"
+                "not change that.\n"
+                "Commands: " + names + ".\n",
+                {
+                    {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "The command to build."},
+                    {"arguments", RPCArg::Type::ARR, RPCArg::Default{UniValue::VARR}, "Its arguments, in order, as the command takes them.",
+                        {
+                            {"argument", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "An argument (any JSON value)"},
+                        },
+                    },
+                },
+                RPCResult{RPCResult::Type::OBJ, "", "", {
+                    {RPCResult::Type::OBJ_DYN, "result", "the command's own answer, as if it had sent", {{RPCResult::Type::ANY, "", ""}}},
+                    {RPCResult::Type::ARR, "transactions", "what it would send, in the order sendbuilt sends it", {
+                        {RPCResult::Type::OBJ, "", "", {
+                            {RPCResult::Type::STR_HEX, "txid", "the transaction id"},
+                            {RPCResult::Type::STR_HEX, "wtxid", "the witness transaction id: it commits to every byte"},
+                            {RPCResult::Type::STR_HEX, "hex", "the signed transaction"},
+                            {RPCResult::Type::NUM, "vsize", "its virtual size"},
+                            {RPCResult::Type::ARR, "inputs", "what it spends", {{RPCResult::Type::OBJ, "", "", {{RPCResult::Type::ELISION, "", "txid, vout, built_here, and the output spent, as for outputs"}}}}},
+                            {RPCResult::Type::ARR, "outputs", "what it makes", {{RPCResult::Type::OBJ, "", "", {
+                                {RPCResult::Type::NUM, "n", "the output's index"},
+                                {RPCResult::Type::STR_AMOUNT, "amount", /*optional=*/true, "its amount, when known"},
+                                {RPCResult::Type::BOOL, "confidential", "whether its amount is blinded"},
+                                {RPCResult::Type::STR_HEX, "asset", /*optional=*/true, "its asset, when explicit"},
+                                {RPCResult::Type::STR, "kind", "fee, stake, unbonding, delegation, payout_record, statement, pool, address or other"},
+                                {RPCResult::Type::ELISION, "", "for a stake: pubkey, lock_seconds or lock_blocks, blspubkey; unbonding: pubkey; delegation: controller, signer; payout_record: signer, mode, activation, commission_bp or payout_script; address: address, mine, change, and pubkey for a key of this wallet"},
+                            }}}},
+                            {RPCResult::Type::STR_AMOUNT, "fee", "the network fee it pays"},
+                            {RPCResult::Type::STR_HEX, "fee_asset", "the asset it pays it in"},
+                        }},
+                    }},
+                }},
+                RPCExamples{HelpExampleCli("buildonly", "withdrawstake '[null, 1000]'") +
+                            HelpExampleRpc("buildonly", "\"claimunbonded\", []")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return NullUniValue;
+    const std::string command = request.params[0].get_str();
+    const auto it = BuildableCommands().find(command);
+    if (it == BuildableCommands().end()) {
+        std::string list;
+        for (const auto& [name, fn] : BuildableCommands()) list += (list.empty() ? "" : ", ") + name;
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("buildonly builds only these commands: %s", list));
+    }
+    if (g_build_capture) throw JSONRPCError(RPC_MISC_ERROR, "a build is already running on this thread");
+
+    JSONRPCRequest sub = request;
+    sub.strMethod = command;
+    sub.params = request.params[1].isNull() ? UniValue(UniValue::VARR) : request.params[1].get_array();
+
+    BuildCapture capture;
+    capture.wallet = pwallet.get();
+    {
+        LOCK(pwallet->cs_wallet);
+        if (pwallet->m_building_step != 0) throw JSONRPCError(RPC_MISC_ERROR, "another build of this wallet is running; try again");
+        capture.step = pwallet->m_next_held_step++;
+        pwallet->m_building_step = capture.step;
+        pwallet->m_building_thread = std::this_thread::get_id();
+    }
+    UniValue result;
+    g_build_capture = &capture;
+    try {
+        result = it->second().HandleRequest(sub);
+    } catch (...) {
+        g_build_capture = nullptr;
+        LOCK(pwallet->cs_wallet);
+        pwallet->m_building_step = 0;
+        ReleaseSteps(*pwallet, {capture.step});
+        throw;
+    }
+    g_build_capture = nullptr;
+
+    LOCK(pwallet->cs_wallet);
+    pwallet->m_building_step = 0;
+    if (capture.held.empty()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf("%s built no transaction", command));
+    }
+    UniValue out(UniValue::VOBJ);
+    out.pushKV("result", result);
+    out.pushKV("transactions", DescribeBuild(*pwallet, capture.held));
+    return out;
+},
+    };
+}
+
+RPCHelpMan sendbuilt()
+{
+    return RPCHelpMan{"sendbuilt",
+                "\nSend transactions buildonly built and this wallet holds: exactly these bytes, in the order they were\n"
+                "built, each the way the command that built it sends it. Every transaction of the build must be\n"
+                "given, unchanged. One the network or this wallet already has counts as sent. Before anything is\n"
+                "sent, every statement must still hold in the next block, every coin spent from outside the build\n"
+                "must be unspent, and the node must take the first transaction: if not, nothing is sent. While two\n"
+                "or more transactions remain to be sent, every statement must also hold for the next 6 blocks, or\n"
+                "for its whole window (-posauthexpiry) where that is shorter, so the last can still be mined after\n"
+                "the first. A later transaction spends an earlier one, so it can be judged only once that one is in\n"
+                "the mempool; should the node refuse it then, the error names what was sent. Either way the build\n"
+                "is let go, its coins unlocked. A refusal's error carries, beside its message, \"sent\" (the\n"
+                "transactions sent, perhaps none), \"total\", \"not_sent\" (the first not sent), \"why\", and\n"
+                "\"kind\" when the reason is a known one: \"statement-expired\", \"coin-spent\" or \"fee-rules\".\n",
+                {
+                    {"transactions", RPCArg::Type::ARR, RPCArg::Optional::NO, "The transactions, as buildonly returned them (hex).",
+                        {
+                            {"hex", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "A signed transaction"},
+                        },
+                    },
+                },
+                RPCResult{RPCResult::Type::OBJ, "", "", {
+                    {RPCResult::Type::ARR, "sent", "the transactions sent, in order", {{RPCResult::Type::STR_HEX, "txid", ""}}},
+                }},
+                RPCExamples{HelpExampleCli("sendbuilt", "'[\"0200...\"]'")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return NullUniValue;
+    pwallet->BlockUntilSyncedToCurrentChain();
+    const UniValue& given = request.params[0].get_array();
+    if (given.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "no transaction given");
+
+    LOCK(pwallet->cs_wallet);
+    // Exactly the bytes held: the same transaction id and the same witness.
+    std::vector<CTransactionRef> txs;
+    std::set<uint64_t> steps;
+    for (size_t i = 0; i < given.size(); ++i) {
+        CMutableTransaction mtx;
+        if (!DecodeHexTx(mtx, given[i].get_str())) throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "a transaction could not be decoded");
+        const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
+        const auto held = pwallet->m_held_transactions.find(tx->GetHash());
+        if (held == pwallet->m_held_transactions.end() || held->second.tx->GetWitnessHash() != tx->GetWitnessHash()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
+                "transaction %s is not one this wallet built and holds, byte for byte; nothing was sent", tx->GetHash().GetHex()));
+        }
+        steps.insert(held->second.step);
+        txs.push_back(held->second.tx);
+    }
+    if (steps.size() != 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "these transactions come from more than one build; nothing was sent");
+    const uint64_t step = *steps.begin();
+    std::vector<std::pair<size_t, uint256>> order;
+    for (const auto& [txid, held] : pwallet->m_held_transactions) {
+        if (held.step == step) order.emplace_back(held.position, txid);
+    }
+    std::sort(order.begin(), order.end());
+    if (order.size() != txs.size()) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
+            "the build holds %d transactions and %d were given: all of them are sent together or none; nothing was sent",
+            order.size(), txs.size()));
+    }
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (order[i].second != txs[i]->GetHash()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "the transactions are not in the order they were built; nothing was sent");
+        }
+    }
+
+    // Before anything is sent, the whole build is judged: a transaction the
+    // network or the wallet already has (sent by another route) counts as sent;
+    // otherwise every statement must still hold in the next block (and, while
+    // two or more transactions remain, for the margin below), every coin from
+    // outside the build must still be unspent, and the node must take the
+    // first transaction not yet sent. Any of these failing sends nothing. A
+    // later transaction can still be refused once an earlier one has gone out:
+    // the error then says which were sent.
+    std::set<uint256> in_build;
+    for (const CTransactionRef& tx : txs) in_build.insert(tx->GetHash());
+    // A refusal: what was sent (perhaps nothing), the first transaction not
+    // sent, why, and the kind of the reason when it is a known one.
+    const auto refused = [&](const std::string& message, const UniValue& sent_so_far, const uint256& not_sent,
+                             const std::string& why, const std::string& kind) {
+        UniValue e = JSONRPCError(RPC_VERIFY_REJECTED, message);
+        e.pushKV("sent", sent_so_far);
+        e.pushKV("total", (uint64_t)txs.size());
+        e.pushKV("not_sent", not_sent.GetHex());
+        e.pushKV("why", why);
+        if (!kind.empty()) e.pushKV("kind", kind);
+        return e;
+    };
+    const auto refuse_all = [&](const std::string& why, const uint256& not_sent, const std::string& kind) {
+        ReleaseSteps(*pwallet, {step});
+        return refused(strprintf("nothing was sent: %s", why), UniValue(UniValue::VARR), not_sent, why, kind);
+    };
+    const int next_height = pwallet->GetLastBlockHeight() + 1;
+    // Blocks a statement must still hold for while two or more transactions of
+    // its step remain to be sent: the six next, or the whole window statements
+    // are signed for, where that is shorter.
+    const int statement_margin = (int)std::clamp<int64_t>(
+        gArgs.GetIntArg("-posauthexpiry", DEFAULT_POS_AUTH_EXPIRY_BLOCKS), 1, SENDBUILT_STATEMENT_MARGIN);
+    std::vector<bool> known(txs.size(), false);
+    for (size_t i = 0; i < txs.size(); ++i) {
+        const uint256& txid = txs[i]->GetHash();
+        if (const CWalletTx* wtx = pwallet->GetWalletTx(txid)) {
+            if (wtx->InMempool() || pwallet->GetTxDepthInMainChain(*wtx) > 0) {
+                known[i] = true;
+                continue;
+            }
+            // Not known to be a spent coin: no kind.
+            throw refuse_all(strprintf("transaction %s is already in this wallet, abandoned or replaced", txid.GetHex()),
+                             txid, {});
+        }
+        known[i] = pwallet->chain().isInMempool(txid);
+    }
+    // A single transaction cannot be half sent: the margin is for steps that can.
+    const size_t unsent = std::count(known.begin(), known.end(), false);
+    for (size_t i = 0; i < txs.size(); ++i) {
+        if (known[i]) continue;
+        if (PosTxAuthExpired(*txs[i], next_height, Params().GetConsensus())) {
+            throw refuse_all(strprintf("the statement in transaction %s has expired: the next block, %d, is past it",
+                                       txs[i]->GetHash().GetHex(), next_height), txs[i]->GetHash(), SENDBUILT_KIND_EXPIRED);
+        }
+        // A step's transactions are sent one after the other, and no wallet can
+        // make two broadcasts one act: while two or more remain, a statement
+        // must hold for the next blocks too, so the last transaction still has
+        // room to be mined after the first.
+        if (unsent >= 2 && PosTxAuthExpired(*txs[i], next_height + statement_margin - 1, Params().GetConsensus())) {
+            throw refuse_all(strprintf("the statement in transaction %s holds for fewer than %d more blocks, too "
+                                       "close to its expiry to send", txs[i]->GetHash().GetHex(), statement_margin),
+                             txs[i]->GetHash(), SENDBUILT_KIND_EXPIRED);
+        }
+        std::map<COutPoint, Coin> coins;
+        for (const CTxIn& in : txs[i]->vin) {
+            if (!in_build.count(in.prevout.hash)) coins[in.prevout];
+        }
+        pwallet->chain().findCoins(coins);
+        // A replacement spends the coins of the transaction it replaces: that one
+        // does not count. Nor does one the mempool no longer holds.
+        const auto replaces = pwallet->m_held_transactions.at(txs[i]->GetHash()).map_value.count("replaces_txid")
+            ? uint256S(pwallet->m_held_transactions.at(txs[i]->GetHash()).map_value.at("replaces_txid")) : uint256();
+        const auto spent_elsewhere = [&](const COutPoint& op) {
+            for (const auto& [spender_id, spender] : pwallet->mapWallet) {
+                if (spender_id == replaces) continue;
+                const bool spends = std::any_of(spender.tx->vin.begin(), spender.tx->vin.end(),
+                                                [&](const CTxIn& in) { return in.prevout == op; });
+                if (!spends) continue;
+                const int depth = pwallet->GetTxDepthInMainChain(spender);
+                if (depth > 0 || (depth == 0 && spender.InMempool())) return true;
+            }
+            return false;
+        };
+        for (const auto& [op, coin] : coins) {
+            if (coin.IsSpent() || spent_elsewhere(op)) {
+                throw refuse_all(strprintf("coin %s:%d, which transaction %s spends, has been spent by another transaction",
+                                           op.hash.GetHex(), op.n, txs[i]->GetHash().GetHex()),
+                                 txs[i]->GetHash(), SENDBUILT_KIND_COIN);
+            }
+        }
+    }
+    for (size_t i = 0; i < txs.size(); ++i) {
+        if (known[i]) continue;
+        if (const auto refusal = pwallet->chain().checkMempoolAccept(txs[i])) {
+            throw refuse_all(strprintf("the node refused transaction %s (%s)", txs[i]->GetHash().GetHex(), refusal->reason),
+                             txs[i]->GetHash(), SendbuiltRefusalKind(refusal->reason));
+        }
+        break;   // a later one is judged once those before it are in the mempool
+    }
+
+    UniValue sent(UniValue::VARR);
+    for (size_t i = 0; i < txs.size(); ++i) {
+        const CTransactionRef& tx = txs[i];
+        const CWallet::HeldTransaction held = pwallet->m_held_transactions.at(tx->GetHash());
+        if (known[i]) {
+            // Already sent by another route: the wallet records it if it has not
+            // seen it (an unbonding or a record pays nothing it would pick up).
+            ReleaseHeld(*pwallet, tx->GetHash());
+            if (!pwallet->GetWalletTx(tx->GetHash())) {
+                pwallet->AddToWallet(tx, TxStateInMempool{}, [&](CWalletTx& wtx, bool /*new_tx*/) {
+                    if (wtx.mapValue.empty()) wtx.mapValue = held.map_value;
+                    wtx.fTimeReceivedIsTxTime = true;
+                    wtx.fFromMe = true;
+                    return true;
+                });
+            }
+            sent.push_back(tx->GetHash().GetHex());
+            continue;
+        }
+        std::string fail_kind;   // known only from a reason of the node's own
+        try {
+            if (i > 0) {
+                if (const auto refusal = pwallet->chain().checkMempoolAccept(tx)) {
+                    fail_kind = SendbuiltRefusalKind(refusal->reason);
+                    throw JSONRPCError(RPC_VERIFY_REJECTED, strprintf("the node refused it (%s)", refusal->reason));
+                }
+            }
+            // Released first: a transaction recorded in the wallet must not keep its coins locked.
+            ReleaseHeld(*pwallet, tx->GetHash());
+            switch (held.send) {
+            case CWallet::HeldTransaction::Send::COMMIT: {
+                CommitTransactionUnderFeeList(*pwallet, tx, held.map_value, held.blind_details.get());
+                const CWalletTx* wtx = pwallet->GetWalletTx(tx->GetHash());
+                if (pwallet->GetBroadcastTransactions() && (!wtx || !wtx->InMempool())) {
+                    pwallet->AbandonTransaction(tx->GetHash());
+                    throw JSONRPCError(RPC_VERIFY_REJECTED, "the node did not take it into its mempool; it was abandoned");
+                }
+                break;
+            }
+            case CWallet::HeldTransaction::Send::BROADCAST:
+            case CWallet::HeldTransaction::Send::BROADCAST_THEN_COMMIT: {
+                std::string err_string;
+                if (!pwallet->chain().broadcastTransaction(tx, pwallet->m_default_max_tx_fee, /*relay=*/true, err_string)) {
+                    throw JSONRPCError(RPC_VERIFY_REJECTED, err_string);
+                }
+                if (held.send == CWallet::HeldTransaction::Send::BROADCAST_THEN_COMMIT) {
+                    pwallet->CommitTransaction(tx, held.map_value, {});
+                }
+                break;
+            }
+            case CWallet::HeldTransaction::Send::RECORD_THEN_BROADCAST:
+                RecordThenBroadcast(*pwallet, tx);
+                break;
+            }
+        } catch (const UniValue& err) {
+            ReleaseSteps(*pwallet, {step});
+            const std::string why = find_value(err, "message").isStr() ? find_value(err, "message").get_str() : std::string("refused");
+            if (sent.empty()) {
+                throw refused(strprintf("nothing was sent: %s", why), sent, tx->GetHash(), why, fail_kind);
+            }
+            std::string done;
+            for (size_t k = 0; k < sent.size(); ++k) done += (done.empty() ? "" : ", ") + sent[k].get_str();
+            throw refused(strprintf("%d of %d transactions were sent (%s); transaction %s was not sent: %s",
+                                    sent.size(), txs.size(), done, tx->GetHash().GetHex(), why),
+                          sent, tx->GetHash(), why, fail_kind);
+        }
+        sent.push_back(tx->GetHash().GetHex());
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("sent", sent);
+    return result;
+},
+    };
+}
+
+RPCHelpMan dropbuilt()
+{
+    return RPCHelpMan{"dropbuilt",
+                "\nLet go of a build buildonly made, unsent: forget its transactions and unlock the coins they spend.\n"
+                "Naming any one transaction of a build drops the whole build.\n"
+                "It cannot take back the signed bytes buildonly returned: they stay a valid transaction until a coin\n"
+                "they spend is spent, or the statement they carry expires, and only whoever called buildonly holds them.\n",
+                {
+                    {"txids", RPCArg::Type::ARR, RPCArg::Optional::NO, "Transaction ids from the build.",
+                        {
+                            {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "A transaction id"},
+                        },
+                    },
+                },
+                RPCResult{RPCResult::Type::OBJ, "", "", {
+                    {RPCResult::Type::NUM, "dropped", "how many held transactions were let go"},
+                }},
+                RPCExamples{HelpExampleCli("dropbuilt", "'[\"txid\"]'")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return NullUniValue;
+    const UniValue& txids = request.params[0].get_array();
+    LOCK(pwallet->cs_wallet);
+    std::set<uint64_t> steps;
+    for (size_t i = 0; i < txids.size(); ++i) {
+        const auto held = pwallet->m_held_transactions.find(ParseHashV(txids[i], "txid"));
+        if (held != pwallet->m_held_transactions.end()) steps.insert(held->second.step);
+    }
+    const size_t before = pwallet->m_held_transactions.size();
+    ReleaseSteps(*pwallet, steps);
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("dropped", (int64_t)(before - pwallet->m_held_transactions.size()));
+    return result;
+},
+    };
+}
+
 RPCHelpMan listdelegations()
 {
     return RPCHelpMan{"listdelegations",
@@ -3365,7 +4639,7 @@ RPCHelpMan listdelegations()
     // with, and one it holds a delegation record for (which may have no stake
     // registered against it yet).
     std::map<CPubKey, const DelegationUtxo*> records;
-    const std::vector<DelegationUtxo> record_list = FindWalletDelegationUtxos(*pwallet, only);
+    const std::vector<DelegationUtxo> record_list = FindWalletDelegationUtxos(*pwallet, only, /*include_locked=*/true);
     for (const DelegationUtxo& d : record_list) records[d.controller] = &d;
 
     std::set<CPubKey> controllers;
@@ -3514,10 +4788,10 @@ std::vector<StakingReward> FindWalletStakingRewards(CWallet& wallet, bool includ
     };
     for (const auto& e : registry.ControllerWeights()) consider(e.first);
     for (const auto& e : registry.Weights()) consider(e.first);
-    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt)) {
+    for (const StakeUtxo& s : FindWalletStakeUtxos(wallet, std::nullopt, /*include_locked=*/true)) {
         staking_scripts.emplace(PosLeaderFeeScript(s.parsed.pubkey), s.parsed.pubkey);
     }
-    for (const DelegationUtxo& d : FindWalletDelegationUtxos(wallet, std::nullopt)) {
+    for (const DelegationUtxo& d : FindWalletDelegationUtxos(wallet, std::nullopt, /*include_locked=*/true)) {
         staking_scripts.emplace(PosLeaderFeeScript(d.controller), d.controller);
     }
 

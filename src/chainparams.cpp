@@ -15,6 +15,7 @@
 #include <pos.h>
 #include <supervision.h>
 #include <primitives/transaction.h>
+#include <util/strencodings.h>
 #include <util/system.h>
 #include <crypto/sha256.h>
 
@@ -187,6 +188,9 @@ class CMainParams : public CChainParams {
 public:
     CMainParams() {
         strNetworkID = CBaseChainParams::MAIN;
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
         consensus.signet_blocks = false;
         consensus.signet_challenge.clear();
         consensus.nSubsidyHalvingInterval = 210000;
@@ -345,6 +349,28 @@ public:
     }
 };
 
+static void ConfigurePosCheckpoints(const ArgsManager& args)
+{
+    // Operator-configured static checkpoints: "-poscheckpoint=height:hash".
+    ClearConfiguredPosCheckpoints();
+    for (const std::string& spec : args.GetArgs("-poscheckpoint")) {
+        size_t colon = spec.find(':');
+        int height = -1;
+        if (colon == std::string::npos ||
+            !ParseInt32(spec.substr(0, colon), &height)) {
+            throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': expected <height>:<blockhash>", spec));
+        }
+        std::string hash_hex = spec.substr(colon + 1);
+        if (hash_hex.size() != 64 || !IsHex(hash_hex)) {
+            throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': block hash must be 64 hex chars", spec));
+        }
+        std::string err;
+        if (!AddConfiguredPosCheckpoint(height, uint256S(hash_hex), err)) {
+            throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': %s", spec, err));
+        }
+    }
+}
+
 class CSequentiaParams : public CChainParams {
 public:
     explicit CSequentiaParams(const ArgsManager& args) {
@@ -457,11 +483,18 @@ public:
         // a chain with no history can simply have. Mainnet has a placeholder
         // genesis and no blocks yet; were it ever launched from an existing
         // history, both heights below must be set past that history.
+        // Round-bound certificates (params.h) are not scheduled yet: no
+        // released binary carries the round engine that produces them. Once one
+        // does, a chain with no history takes them from its first block (0).
+        consensus.pos_round_certs_height = POS_ROUND_CERTS_NEVER;
         consensus.pos_hardening_height = 1;
         g_pos_hardening_height = consensus.pos_hardening_height;
         // Second-generation stake records (params.h), from the first block.
         consensus.pos_records_v2_height = 1;
         g_pos_records_v2_height = consensus.pos_records_v2_height;
+        // A BLS registration needs its staking key's authorization (params.h),
+        // from the first block. The genesis registration is not checked.
+        consensus.pos_stake_auth_height = 1;
         g_pos_split_epoch = DEFAULT_POS_SPLIT_EPOCH;
         // Supervised assets (src/supervision.h): in force from mainnet's first
         // block, so a supervised issuance is possible from day one and there is
@@ -567,23 +600,18 @@ public:
         // this node accepts: the first decides whether a sub-quorum block is
         // rejected as bad-pos-escape-stall-too-soon, the second how much of the
         // parent chain is searched for the checkpoints behind the finality floor.
-        for (const char* flag : {"-posbls", "-pospubliccommittee", "-poscommitteesize", "-posvrf", "-posaggcommittee", "-posunbonding", "-posminstake", "-pospayoutnotice", "-posslotinterval", "-poscheckpointdepth", "-posescapestallmtpgap", "-poscheckpointscan", "-con_max_block_sig_size"}) {
+        for (const char* flag : {"-posbls", "-pospubliccommittee", "-poscommitteesize", "-posvrf", "-posaggcommittee", "-posunbonding", "-posminstake", "-pospayoutnotice", "-posslotinterval", "-poscheckpointdepth", "-posescapestallmtpgap", "-poscheckpointscan", "-con_max_block_sig_size", "-con_pos_round_certs_height"}) {
             if (args.IsArgSet(flag)) {
                 throw std::runtime_error(strprintf("%s is a consensus rule of the Sequentia network and cannot be overridden; remove it from the configuration", flag));
             }
         }
-        for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
-                                 "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
-                                 "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce"}) {
-            if (args.IsArgSet(flag)) {
-                throw std::runtime_error(strprintf("%s is a test-only fault injection and is refused on the Sequentia network", flag));
+        {
+            std::string fault_error;
+            if (!CheckPosFaultSwitches(args, strNetworkID, fault_error)) {
+                throw std::runtime_error(fault_error);
             }
         }
-        // Parsed only on custom chains. Ignoring it here would leave an operator
-        // believing a static checkpoint protects them when nothing does.
-        if (args.IsArgSet("-poscheckpoint")) {
-            throw std::runtime_error("-poscheckpoint is only available on custom chains; on the Sequentia network the long-range defense is the parent-chain checkpoints");
-        }
+        ConfigurePosCheckpoints(args);
         g_pos_min_stake = 4000000000000ULL;              // 40,000 SEQ = 0.01% of 400M (§3.3)
         g_split_payout_height = 0;
         g_pos_slot_interval = 30;                        // 30s nominal block time (doc 11 §4)
@@ -957,6 +985,11 @@ public:
         // the audit hardening: one upgrade, one height, for all of it.
         consensus.pos_records_v2_height = 163000;
         g_pos_records_v2_height = consensus.pos_records_v2_height;
+        // A BLS registration needs its staking key's authorization (params.h),
+        // scheduled on the unified public testnet activation at height 265,500
+        // (~72 hours from tip 261,176 at 2026-12-20T00:08Z); this class asserts
+        // its genesis hash below, so the height can only ever bind this chain.
+        consensus.pos_stake_auth_height = 265500;
         g_pos_split_epoch = DEFAULT_POS_SPLIT_EPOCH;
         g_coinbase_maturity = consensus.coinbase_maturity;
         g_coinbase_maturity_height = consensus.coinbase_maturity_height;
@@ -1118,6 +1151,15 @@ public:
             // decides whether a sub-quorum block is rejected outright
             // (bad-pos-escape-stall-too-soon), so a different value forks.
             refuse_int("-posescapestallmtpgap", (int64_t)DEFAULT_POS_ESCAPE_STALL_MTP_GAP);
+            // Read on custom chains only. The round-certificate height is not
+            // scheduled here (below), so only a value meaning "not scheduled"
+            // (negative, as on a custom chain) agrees with the network.
+            if (args.IsArgSet("-con_pos_round_certs_height") && args.GetIntArg("-con_pos_round_certs_height", -1) >= 0) {
+                throw std::runtime_error(
+                    "-con_pos_round_certs_height is a consensus rule of the Sequentia testnet, which has no round-certificate "
+                    "height scheduled; a different value forks this node off in silence. Remove it from the configuration, "
+                    "or use -chain=regtest / a custom chain to experiment.");
+            }
             // A wider checkpoint scan only finds more checkpoints, which can only
             // raise the finality floor; a narrower one can miss the checkpoint
             // that holds it, and accept forks the network refuses.
@@ -1200,18 +1242,13 @@ public:
         }
         // Fault injection for the functional tests. On a real network it turns
         // the node into an attacker of the network it serves.
-        for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
-                                 "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
-                                 "-posdebugsharedelayms", "-posgossipnobodycheck", "-posgossipstaleonce"}) {
-            if (args.IsArgSet(flag)) {
-                throw std::runtime_error(strprintf("%s is a test-only fault injection and is refused on the Sequentia testnet", flag));
+        {
+            std::string fault_error;
+            if (!CheckPosFaultSwitches(args, strNetworkID, fault_error)) {
+                throw std::runtime_error(fault_error);
             }
         }
-        // Parsed only on custom chains. Ignoring it here would leave an operator
-        // believing a static checkpoint protects them when nothing does.
-        if (args.IsArgSet("-poscheckpoint")) {
-            throw std::runtime_error("-poscheckpoint is only available on custom chains; on the Sequentia testnet the long-range defense is the parent-chain checkpoints");
-        }
+        ConfigurePosCheckpoints(args);
         g_signed_blocks = true;
 
         // Calculate regcoin asset
@@ -1317,6 +1354,13 @@ public:
         consensus.simplicity_budget4_height = 101810;
         consensus.simplicity_budget4_chain_genesis = expected_genesis;
 
+        // SEQUENTIA: the proof of a bitcoin payment activates on the running
+        // public testnet at height 265,500 (~72 hours from tip 261,176 at
+        // 2026-12-20T00:08Z), bound to the genesis so a re-genesis gets it
+        // from block 0.
+        consensus.btc_payment_height = 265500;
+        consensus.btc_payment_chain_genesis = expected_genesis;
+
         // SEQUENTIA: flag day for the SPLIT payout mode (proportional pool
         // payouts through a claimable pot; doc/sequentia/split-payouts-design.md).
         // Same discipline as the budget flag above: the height is a promise to
@@ -1335,6 +1379,19 @@ public:
         consensus.split_payout_height = 102150;
         consensus.split_payout_chain_genesis = expected_genesis;
         g_split_payout_height = consensus.split_payout_height;
+
+        // SEQUENTIA: round-bound certificates (params.h pos_round_certs_height)
+        // stay POS_ROUND_CERTS_NEVER because pos_finality_height activates
+        // round-bound certificates together with explicit finality.
+        consensus.pos_round_certs_height = POS_ROUND_CERTS_NEVER;
+        consensus.pos_round_certs_chain_genesis = expected_genesis;
+
+        // SEQUENTIA: explicit finality and archival rules (Design 6 Draft 2.6)
+        // activate on the public testnet at height 265,500 (~72 hours from tip
+        // 261,176 at 2026-12-20T00:08Z), riding the unified cutover alongside
+        // pos_stake_auth_height and btc_payment_height. Bound to this chain's
+        // genesis hash by the assertion above.
+        consensus.pos_finality_height = 265500;
 
         // SEQUENTIA: ONE-TIME treasury UTXO recovery. Read this before touching it.
         //
@@ -1570,6 +1627,9 @@ public:
         }
 
         strNetworkID = CBaseChainParams::SIGNET;
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
         consensus.signet_blocks = true;
         consensus.signet_challenge.assign(bin.begin(), bin.end());
         consensus.nSubsidyHalvingInterval = 210000;
@@ -1684,6 +1744,10 @@ public:
 class CRegTestParams : public CChainParams {
 public:
     explicit CRegTestParams(const ArgsManager& args) {
+        if (!ParseInt32(args.GetArg("-con_pos_finality_height", "0"), &consensus.pos_finality_height) ||
+            consensus.pos_finality_height < 0) {
+            throw std::runtime_error("Invalid -con_pos_finality_height");
+        }
         strNetworkID =  CBaseChainParams::REGTEST;
         // The audit hardening is off here (pos_hardening_height 0); custom
         // chains set it below. Reset the mirror, which another chain's
@@ -1929,6 +1993,29 @@ protected:
             consensus.utxo_recovery.chain_genesis = consensus.hashGenesisBlock;
         }
     }
+    //! SEQUENTIA: set by a chain built on this class that is not a custom chain
+    //! (liquidtestnet), before its own UpdateFromArgs: its activation gates are
+    //! fixed in code, and a custom-chain flag must not move them.
+    bool m_fixed_activation_gates{false};
+    //! SEQUENTIA: the activation height a custom-chain flag names, or `chain_value`
+    //! when the flag is not given. A height is an int, and 0 means "from
+    //! genesis", so anything that is not a plain number in [0, INT_MAX] is
+    //! refused rather than converted: cast to int, 4294967296 wraps to 0 and a
+    //! word reads as 0, both turning the rule on from genesis.
+    int ActivationHeightArg(const ArgsManager& args, const std::string& name, int chain_value) const
+    {
+        if (!args.IsArgSet(name)) return chain_value;
+        if (m_fixed_activation_gates) {
+            throw std::runtime_error(strprintf("%s is for custom chains only: %s fixes its activation heights", name, strNetworkID));
+        }
+        const std::string given = args.IsArgNegated(name) ? "(negated)" : args.GetArg(name, "");
+        int64_t height;
+        if (args.IsArgNegated(name) || !ParseInt64(given, &height) || height < 0 || height > std::numeric_limits<int>::max()) {
+            throw std::runtime_error(strprintf("%s=%s is not a block height: give a number from 0 (from genesis) to %d",
+                                               name, given, std::numeric_limits<int>::max()));
+        }
+        return static_cast<int>(height);
+    }
     void UpdateFromArgs(const ArgsManager& args)
     {
         UpdateActivationParametersFromArgs(args);
@@ -1938,6 +2025,12 @@ protected:
         // the functional suite can exercise the gate. 0 (default) = active from
         // genesis, the correct shape for any fresh chain.
         consensus.split_payout_height = args.GetIntArg("-con_splitpayoutheight", 0);
+        // SEQUENTIA: the bitcoin-payment-proof gate, overridable on custom chains
+        // so the functional suite can show the behaviour before activation.
+        // The default is the chain's own value: 0 for a custom chain. A running
+        // chain built on this class (liquidtestnet) fixes it itself and refuses
+        // the flag (ActivationHeightArg).
+        consensus.btc_payment_height = ActivationHeightArg(args, "-con_btc_payment_height", consensus.btc_payment_height);
         g_split_payout_height = consensus.split_payout_height;
         // SEQUENTIA: coinbase maturity, settable on custom chains so the
         // functional suite can run a chain with the real chains' 1,000 blocks
@@ -2119,8 +2212,18 @@ protected:
         // arg-readable so tests can exercise both sides of the activation.
         consensus.pos_hardening_height = (int)args.GetIntArg("-poshardeningheight", 1);
         g_pos_hardening_height = consensus.pos_hardening_height;
+        // Round-bound certificates (params.h), for the tests of the certificate
+        // rule: -con_pos_round_certs_height=N takes them from height N (0: from
+        // the first block). Not scheduled by default, nor for any negative N,
+        // since no engine produces them yet.
+        {
+            const int64_t h = args.GetIntArg("-con_pos_round_certs_height", -1);
+            consensus.pos_round_certs_height = (h < 0 || h >= POS_ROUND_CERTS_NEVER) ? POS_ROUND_CERTS_NEVER : (int)h;
+            consensus.pos_round_certs_chain_genesis.SetNull();
+        }
         consensus.pos_records_v2_height = (int)args.GetIntArg("-posrecordsv2height", 1);
         g_pos_records_v2_height = consensus.pos_records_v2_height;
+        consensus.pos_stake_auth_height = (int)args.GetIntArg("-posstakeauthheight", 1);
         g_pos_split_epoch = (int)args.GetIntArg("-possplitepoch", DEFAULT_POS_SPLIT_EPOCH);
         if (g_pos_split_epoch < 1 || g_pos_split_epoch > 1000000) {
             throw std::runtime_error("-possplitepoch must be between 1 and 1000000");
@@ -2139,9 +2242,8 @@ protected:
             throw std::runtime_error(strprintf("-poscommitteesize must be between 1 and %d under -pospubliccommittee", MAX_POS_PUBLIC_COMMITTEE_SIZE));
         }
         if (g_con_pos) {
-            // MuSig2 aggregation lifts the script-multisig committee cap of 16
-            // to the paper's 100 (doc 07 §6).
-            const int max_committee = (g_pos_agg_committee || g_pos_bls) ? MAX_POS_AGG_COMMITTEE_SIZE : MAX_POS_COMMITTEE_SIZE;
+            const int max_committee = g_pos_public_committee ? MAX_POS_PUBLIC_COMMITTEE_SIZE :
+                (g_pos_agg_committee || g_pos_bls) ? MAX_POS_AGG_COMMITTEE_SIZE : MAX_POS_COMMITTEE_SIZE;
             if (g_pos_committee_size < 1 || g_pos_committee_size > max_committee) {
                 throw std::runtime_error(strprintf("-poscommitteesize must be between 1 and %d", max_committee));
             }
@@ -2213,24 +2315,7 @@ protected:
                 }
                 m_genesis_stake = std::make_pair(BuildStakeScript(pub, (uint32_t)csv64), (CAmount)amt);
             }
-            // Operator-configured static checkpoints: "-poscheckpoint=height:hash".
-            ClearConfiguredPosCheckpoints();
-            for (const std::string& spec : args.GetArgs("-poscheckpoint")) {
-                size_t colon = spec.find(':');
-                int height = -1;
-                if (colon == std::string::npos ||
-                    !ParseInt32(spec.substr(0, colon), &height)) {
-                    throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': expected <height>:<blockhash>", spec));
-                }
-                std::string hash_hex = spec.substr(colon + 1);
-                if (hash_hex.size() != 64 || !IsHex(hash_hex)) {
-                    throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': block hash must be 64 hex chars", spec));
-                }
-                std::string err;
-                if (!AddConfiguredPosCheckpoint(height, uint256S(hash_hex), err)) {
-                    throw std::runtime_error(strprintf("Invalid -poscheckpoint '%s': %s", spec, err));
-                }
-            }
+            ConfigurePosCheckpoints(args);
             // The block solution carries the leader's signature plus up to a
             // committee majority of countersignatures; budget ~80 bytes per
             // signature (DER + pushes) over the default single-signature cap,
@@ -2242,6 +2327,10 @@ protected:
         // Note: These globals are needed to avoid circular dependencies.
         // Default to true for custom chains.
         g_con_blockheightinheader = args.GetBoolArg("-con_blockheightinheader", true);
+        if (consensus.pos_finality_height &&
+            (!g_con_pos || !g_pos_bls || !g_con_blockheightinheader || !g_pos_public_committee || g_pos_committee_size <= 1)) {
+            throw std::runtime_error("PoS finality requires height-bearing headers and a public BLS committee with multiple seats");
+        }
         // SEQUENTIA: opt-in Bitcoin anchoring for custom chains
         g_con_bitcoin_anchor = args.GetBoolArg("-con_bitcoin_anchor", false);
         // SEQUENTIA: whether wallets give blinded addresses by default
@@ -2445,6 +2534,12 @@ public:
     CLiquidTestNetParams(const std::string& chain, const ArgsManager& args) : CCustomParams(chain, args)
     {
         strNetworkID = chain;
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        // The custom-chain flag that sets it cannot reach this: UpdateFromArgs
+        // below refuses it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
+        m_fixed_activation_gates = true;
         // not a debug chain
         fDefaultConsistencyChecks = false;
 
@@ -2503,6 +2598,9 @@ public:
     {
 
         strNetworkID = "liquidv1";
+        // SEQUENTIA: the proof of a bitcoin payment belongs to the chains this
+        // project starts. This one is running and is not ours, so it never has it.
+        consensus.btc_payment_height = std::numeric_limits<int>::max();
         consensus.nSubsidyHalvingInterval = 150;
         consensus.BIP16Exception = uint256();
         consensus.BIP34Height = 0;
@@ -3057,10 +3155,45 @@ const CChainParams &Params() {
     return *globalChainParams;
 }
 
+bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, std::string& error)
+{
+    if (chain != CBaseChainParams::SEQUENTIA && chain != CBaseChainParams::TESTNET) return true;
+    const char* const net_label = (chain == CBaseChainParams::SEQUENTIA) ? "Sequentia network" : "Sequentia testnet";
+    for (const char* flag : {"-posbyzantineequivocate", "-posbyzantineinvalid", "-posbyzantinefakeanchor",
+                             "-posbyzantinebackdate", "-posbyzantinestampfloor", "-posdebugroundskewms",
+                             "-posdebugsharedelayms", "-posdebugsigndelayms", "-posgossipnobodycheck",
+                             "-posgossipstaleonce", "-posreconcilestepsperpoll", "-posreconcilereleasedelayms",
+                             "-btcpayearlynocheck", "-btcpayearlynoholdcheck",
+                             "-posroundtestlateprevotems", "-posroundtestsplitnomination",
+                             "-posroundtestfutureflood", "-posroundtestrelabel"}) {
+        if (args.IsArgSet(flag)) {
+            error = strprintf("%s is a test-only fault injection and is refused on the %s", flag, net_label);
+            return false;
+        }
+    }
+    return true;
+}
+
 std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, const std::string& chain)
 {
+    const bool locked = !PosRoundTestSignerAllowed(chain);
+    for (const auto& [option, expected] : std::map<std::string,int>{
+        {"-posfinalitywait",15},{"-posrevotewait",15},{"-posexclusionheights",100}}) {
+        if (!args.IsArgSet(option)) continue;
+        int32_t value;
+        if (!ParseInt32(args.GetArg(option,""),&value) || value < 0 || (locked && value != expected))
+            throw std::runtime_error(strprintf("Invalid %s on %s (default %d)",option,chain,expected));
+    }
+    if (args.IsArgSet("-con_pos_finality_height") &&
+        (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::TESTNET)) {
+        throw std::runtime_error("-con_pos_finality_height is only available on custom chains");
+    }
     // Reserved names for non-custom chains
     if (chain == CBaseChainParams::MAIN) {
+        // Bitcoin's own rules: it has no committee certificates to schedule.
+        if (args.IsArgSet("-con_pos_round_certs_height")) {
+            throw std::runtime_error("-con_pos_round_certs_height is only available on custom chains");
+        }
         return std::unique_ptr<CChainParams>(new CMainParams());
     } else if (chain == CBaseChainParams::SEQUENTIA) {
         return std::unique_ptr<CChainParams>(new CSequentiaParams(args));
@@ -3085,6 +3218,12 @@ void SelectParams(const std::string& network)
 {
     SelectBaseParams(network);
     globalChainParams = CreateChainParams(gArgs, network);
+    // SEQUENTIA: mirror the round-certificate height for the common layer
+    // (pos.h), from the chain actually selected, so no earlier selection leaks.
+    static_assert(POS_ROUND_CERTS_NEVER == std::numeric_limits<int>::max());
+    g_pos_finality_height = globalChainParams->GetConsensus().pos_finality_height;
+    g_pos_round_certs_height = globalChainParams->GetConsensus().pos_round_certs_height;
+    g_pos_round_certs_genesis = globalChainParams->GetConsensus().pos_round_certs_chain_genesis;
 
     // SEQUENTIA: the open fee market FOLLOWS elements mode, and is settled HERE,
     // deliberately, for the chain actually selected.

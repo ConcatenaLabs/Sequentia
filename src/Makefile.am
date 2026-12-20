@@ -236,8 +236,19 @@ BITCOIN_CORE_H = \
   policy/rbf.h \
   policy/settings.h \
   policy/value.h \
+  pos_finality_types.h \
   pos.h \
+  pos_cert_service.h \
   pos_producer.h \
+  pos_finality_consensus.h \
+  pos_round.h \
+  pos_round_engine.h \
+  pos_round_nominate.h \
+  pos_round_voter.h \
+  pos_finality_store.h \
+  pos_finality_engine.h \
+  pos_finality_net.h \
+  pos_finality_forkchoice.h \
   pos_signing_record.h \
   bls.h \
   musig.h \
@@ -424,7 +435,17 @@ libbitcoin_node_a_SOURCES = \
   node/pos_control.cpp \
   node/miner.cpp \
   node/minisketchwrapper.cpp \
+  pos_cert_service.cpp \
   pos_producer.cpp \
+  pos_finality_consensus.cpp \
+  pos_round.cpp \
+  pos_round_engine.cpp \
+  pos_round_nominate.cpp \
+  pos_round_voter.cpp \
+  pos_finality_store.cpp \
+  pos_finality_engine.cpp \
+  pos_finality_net.cpp \
+  pos_finality_forkchoice.cpp \
   pos_signing_record.cpp \
   node/psbt.cpp \
   node/transaction.cpp \
@@ -638,6 +659,8 @@ libelements_consensus_a_SOURCES = \
   pubkey.cpp \
   pubkey.h \
   script/bitcoinconsensus.cpp \
+  script/btcpayment.cpp \
+  script/btcpayment.h \
   script/interpreter.cpp \
   script/interpreter.h \
   script/script.cpp \
@@ -670,6 +693,7 @@ libbitcoin_common_a_SOURCES = \
   exchangerates.cpp \
   bls.cpp \
   musig.cpp \
+  pos_finality_types.cpp \
   pos.cpp \
   vrf.cpp \
   common/bloom.cpp \

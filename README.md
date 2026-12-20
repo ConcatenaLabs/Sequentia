@@ -233,12 +233,13 @@ Added by this fork (each gated on the relevant chain feature):
   `-mainchainrpc*` connection).
 - **Proof of stake:** `getstakerinfo`, `getposschedule`, `getposslot`,
   `getposrecentblocks`, `getstakescript`, `getblsregistration`,
-  `startposproducer`, `generateposblock`, `getposblocktemplate` /
-  `submitposblock` (coordinator-driven block production), the staking wallet
-  (`registerstake`, `liststakeutxos`, `withdrawstake`,
-  `bumpwithdrawstakefee`), delegation and payout addresses
+  `getblsauthorization`, `startposproducer`, `generateposblock`,
+  `getposblocktemplate` / `submitposblock` (coordinator-driven block
+  production), the staking wallet (`registerstake`, `liststakeutxos`,
+  `withdrawstake`, `bumpwithdrawstakefee`), delegation and payout addresses
   (`getdelegationinfo` / `getdelegationscript`, `getpayoutinfo` /
-  `getpayoutscript`), `vrfprove` / `vrfverify`, the MuSig2 suite
+  `getpayoutscript`, `getrecordauthorization`, `reclaimstakerecord`),
+  `vrfprove` / `vrfverify`, the MuSig2 suite
   (`musigaggregatepubkey`, `musignonce`, `musigpartialsign`,
   `musigaggregate`, `musigverify`),
   `getcheckpointpayload` / `getcheckpointinfo`; options `-con_pos`, `-staker`,

@@ -644,8 +644,90 @@ registration from that key and includes it, and its result says
 `committee_ready`. `startstaking` hands the key to the node's producer in the
 same process, so nothing is exported, and the node remembers it across
 restarts. The Staking tab of the desktop wallet is these two calls with
-buttons. The steps below are the same thing done by hand, for a key that lives
-outside a wallet.
+buttons: its Stake button first confirms the amount, how long the stake stays
+locked and the network fee.
+
+The lock is a relative one, in either of two forms. `registerstake` defaults
+to the height form (`csv_blocks`), which the node judges as its block count
+times the slot interval (`-posslotinterval`); where blocks come further apart
+than that it lasts longer in time. On the testnet, with 30-second slots and
+60-second blocks, the minimum height lock (43,200 blocks) lasts about 30 days.
+The time form (`csv_seconds`) lasts what it names, rounded up to 512-second
+units: the minimum, `registerstake <pubkey> <amount> null 1296000` on the
+testnet, lasts about 15 days. Stakes of either form count, are listed and are
+withdrawn the same way.
+
+The lock of the time form is `csv_seconds` wherever a command makes a new
+staking output: `registerstake`, `delegatestake` with an amount, and
+`withdrawstake` for the remainder of a coin it splits (without it, the
+remainder keeps the lock of the coin it came from). The desktop wallet passes
+the chain's minimum to all three, so every staking output it makes is
+time-locked for the minimum.
+
+**Building without sending.** Each staking command that sends a transaction
+can be asked to build only:
+
+```
+sequentia-cli -rpcwallet=<name> buildonly withdrawstake '[null, 300]'
+sequentia-cli -rpcwallet=<name> sendbuilt '["<hex>"]'
+sequentia-cli -rpcwallet=<name> dropbuilt '["<txid>"]'
+```
+
+`buildonly` runs `registerstake`, `withdrawstake`, `claimunbonded`,
+`bumpwithdrawstakefee`, `delegatestake`, `undelegatestake` or `announcepayout`
+exactly as it runs when it sends, but holds what it would send in the wallet
+instead, signed, with the coins it spends locked. Its answer is the command's
+own answer and every transaction, byte for byte, with what each input spends and
+each output makes: amounts, keys, locks, records, addresses and the fee.
+`sendbuilt` sends those transactions, unchanged and in the order built, the way
+the command would have. They go out one after the other, and no wallet can make
+two broadcasts one act: if a later one is refused, the ones before it stay sent.
+Before anything is sent, every statement in the step must still hold in the next
+block, every coin it spends must still be there, and the node must take the
+first transaction; if not, nothing is sent. While two or more of its
+transactions remain to be sent, every statement must also hold for the next 6
+blocks, or for the statement's whole window (`-posauthexpiry`) where that is
+shorter, which leaves the last transaction room to be mined after the first. A
+single transaction cannot be half sent, so it is sent whenever the node itself
+would take it. A refusal names, in fields of its own beside the message, what
+was sent, why, and the kind of a known reason: a statement expired, a coin
+spent, or the node's fee rules. A delegation or payout announcement whose
+payment went out alone leaves that payment in the wallet, at the address of the
+record's key, as ordinary balance; delegating or announcing again builds a whole
+new step. `dropbuilt` lets a build go and unlocks its coins, and so does
+unloading the wallet. It cannot take back the signed bytes: a dropped build
+stays a valid transaction until a coin it spends is spent or its statement
+expires, and only whoever called `buildonly` holds them. A transaction of the
+build that has already reached the network by another route counts as sent; one
+whose coin was spent elsewhere, or whose statement would not hold for long
+enough, stops the whole build before anything is sent.
+
+The desktop wallet's Staking tab works this way for every action that sends a
+transaction: Stake, Withdraw, Speed up, Claim, Delegate, Leave, Announce payout
+and Start producing blocks. A step is built once. Every amount, fee, address and
+lock its confirmation shows is read from the transactions built; the figures
+that are not part of them (a stake and its share before and after, the wait
+before an unbonding output can be claimed, the withdrawal being replaced and its
+fee, a key's stake, a pool's terms, a policy's notice) are shown under their own
+label, read from the chain when the step was built. Yes sends exactly those
+bytes, and nothing is read again, chosen again or created after Yes. If only
+part of a step of two transactions goes out, the tab says what was sent, what
+was not and why, and the one thing to do next. Cancel, closing the window,
+closing the wallet and shutting down let the step go. If a coin it spends has
+gone by the time Yes is pressed, or a statement in it would expire too soon,
+nothing is sent and the tab offers to start again, building anew and asking
+again. Speed up carries its withdrawal's statement rather than signing a new
+one, so when that statement is too old it offers no start again, which could not
+renew it, and points to the Withdraw stake card. One thing is read at Yes: that
+a pool about to be joined still holds less than a third of all stake with this
+stake added; if not, nothing is sent and the tab says why. An encrypted wallet
+is unlocked only while it signs: it asks for its passphrase before the step is
+built and is locked again as soon as the step is held, since sending needs no
+key. Starting block production after Stake or a set-up hands the key to the
+producer, so it asks for the passphrase once more, after Yes.
+
+The steps below are the same thing done by hand, for a key that lives outside
+a wallet.
 
 **Becoming a staker, by hand.**
 
@@ -663,13 +745,43 @@ outside a wallet.
    sequentia-cli getstakescript "<pubkey>" null <csv_seconds> <blspubkey> <pop>
    ```
    (omit the last two arguments on a chain without the public committee). It
-   returns the `scriptPubKey`, the lock it encodes (`lock_seconds`), and the
+   returns the staking scriptPubKey (`script`), the lock it encodes (`lock_seconds`), and the
    chain's required minimum (`min_unbonding_seconds`); a lock below that minimum
    is refused, because the output would not count as stake. `null` skips the
    height-based `csv_blocks` form - the ~2-week lock exceeds the 16-bit
    height-CSV range, so the bundled chains use a **time-based** CSV
    (`csv_seconds`).
-3. Pay at least the minimum stake to that script in an ordinary transaction (it
+3. On a public-committee chain, a staking output that carries a BLS key needs,
+   in the same transaction, your staker key's signed authorization for exactly
+   that transaction (see doc 04, "A BLS registration carries its staking
+   key's statement"). Once you have chosen the transaction's first input and
+   the index the staking output will take, sign it:
+   ```
+   sequentia-cli getblsauthorization "<staker-WIF>" <scriptPubKey> <first-input-txid> <first-input-vout> <stake-vout>
+   ```
+   and add the returned `script` to the transaction as an explicit zero-value
+   output, at any index; `<stake-vout>` is the staking output's index in that
+   transaction, and the txid is given as RPCs print it. It holds for this chain,
+   this exact staking script and a transaction whose first input is that
+   outpoint, up to its `expiry_height` (12 blocks ahead unless you pass a later
+   one, at most 10,080), which is compared with the height of the block that
+   includes it: the mempool takes it only while the next block is at or below
+   that height. Changing the first input, or a byte of the staking script, voids
+   it; moving the staking output needs only the index in the statement changed,
+   since the index is outside what is signed. Two
+   statements naming the same output void each other. Below the
+   stake-authorization height the statement is ignored, so including it is
+   always safe. The byte-level encoding is in doc 04, "How a statement is
+   encoded and judged". A registration without it is refused
+   (`bad-stake-bls-auth`), and one mined past its expiry too
+   (`bad-stake-bls-auth-expired`), from the chain's stake-authorization height:
+   the first block on the mainnet and on custom chains, the height set for it on
+   the testnet (`getdeploymentinfo` reports it as `stakeauth`). A standard
+   transaction holds one such output, so each staker registers in a transaction
+   of its own. When another party funds the transaction, keep the expiry
+   short: until it passes, the statement can be mined even after a later
+   registration of yours.
+4. Pay at least the minimum stake to that script in an ordinary transaction (it
    relays and mines under standard policy - no special configuration). The
    staking script is a bare script with no address form, so a plain
    `sendtoaddress` cannot target it: build the funding transaction raw
@@ -679,7 +791,7 @@ outside a wallet.
    confirms and stays unspent, its weight registers automatically: the registry
    is rebuilt from the UTXO set at startup and mirrored on every connect,
    disconnect, and reorg.
-4. Run a producer holding that key (`-posproducer -posproducerkey=<WIF>`, with
+5. Run a producer holding that key (`-posproducer -posproducerkey=<WIF>`, with
    the default BLS gossip committee) so the node signs and produces when it is
    selected.
 
@@ -772,7 +884,16 @@ You therefore do not bond first and delegate second. One call does both:
 ```
 sequentia-cli delegatestake "<signer pubkey>" 150   # bond 150 SEQ and lend it
 sequentia-cli delegatestake "<signer pubkey>"       # lend stake already bonded
+sequentia-cli -named delegatestake signer="<signer pubkey>" amount=150 csv_seconds=1296000   # with the testnet's minimum time lock
 ```
+
+Bonding with an amount uses the height form of the lock unless `csv_seconds`
+names a time lock (at least the chain's minimum). On the desktop wallet the
+Staking pool card's Delegate with an amount bonds with the minimum time lock,
+and its confirmation, written from the two transactions built, names the
+amount bonded and its key, how long it stays locked, what the record holds,
+each fee, and that it sends two transactions: a small payment to the new
+stake's own key, then the stake and its record together, which spend it.
 
 The stake and the record go in one transaction, so the weight counts for the
 pool from the block that confirms it. In a wallet it is one action on the Staking
@@ -783,7 +904,10 @@ announces a change, and leaves in one action.
 Pools are listed on the public board, not in the wallets: a wallet takes the
 signer key of the pool you chose.
 
-`delegatestake` funds the record from the wallet. Calling it again with a
+`delegatestake` funds the record from the wallet, as an unblinded output beside
+the controller key's signed statement, which every record needs from the chain's
+stake-authorization height (doc 04; `getrecordauthorization` signs one for a
+transaction built by hand). Calling it again with a
 different signer **re-points** the delegation: it spends the old record and
 creates the new one in the *same* transaction. That is not an optimisation - two
 loose transactions could be mined in an order that leaves two live records for
@@ -800,6 +924,62 @@ cooperation, no permission, no lock and no notice period. The weight counts for
 the controller again the moment the reclaim confirms. This does **not** unstake;
 the staked coins were never moved. Use `withdrawstake` for that.
 
+**A stake that earns nothing.** A stake earns only while something signs
+blocks with it. On a public-committee chain that means its key has a committee
+signing key in force (`getstakerinfo true true` shows a `blspubkey`) or its
+weight is delegated; elsewhere, that this node's producer holds its key or its
+weight is delegated. A stake bonded by `delegatestake` with an amount carries no
+signing key, so taking it back from its pool leaves it counting as stake and
+earning nothing. The desktop wallet's Staking tab asks the owner of such a stake
+what to do with it: once at start-up and once on opening the tab, as soon as the
+node is synced and the wallet can read the stake's state, and never from a state
+it could not read. With more than one wallet open, the question names the wallet
+it is about, and its answers act on that wallet only. A stake that is delegated,
+whose key signs, that is being withdrawn, that has a transaction of its own
+still waiting to confirm, or that the wallet only watches is never asked about.
+The question offers three answers and "Not now":
+
+- **Delegate it**: `delegatestake <signer> null <stake key>`. The question
+  suggests, smallest first, only a pool that is producing blocks, whose payout
+  policy in force pays its members on the chain (split or lottery) and keeps
+  less than all of it, that has announced no change of that policy, and that
+  would hold less than a third of all stake with this stake added. Any other
+  pool can still be chosen on the Staking pool card. Leaving a pool returns
+  what the membership holds, less a network fee, and needs no one's
+  permission.
+- **Sign with it yourself**, for a stake at or above the minimum stake: this
+  computer then has to stay on and connected. On a public-committee chain the
+  wallet first adds the smallest amount that relays to the stake with its
+  signing key, time-locked for the chain's minimum (`registerstake <stake key>
+  <amount> null <minimum seconds>`); elsewhere nothing is sent.
+  Then it starts block production for the key (`startstaking`). "Start
+  producing blocks" is shown whenever a stake of the wallet could sign but does
+  not, also while the node already produces with another key, and whenever a
+  key has a signing key in force that this node does not sign with. On a
+  public-committee chain it sets up each such stake behind its own
+  confirmation, and a stake whose confirmation is cancelled is left out while
+  the others start. An encrypted wallet asks for its passphrase for each
+  set-up and once more to start; if starting fails or the passphrase is not
+  given after the set-up was sent, the wallet says so, and the same button
+  starts it.
+- **Withdraw it**, when its lock has passed: `withdrawstake <stake key>`,
+  everything of that key that can be withdrawn now. The confirmation says how
+  long the coins then wait before they can be claimed: on the testnet,
+  2,016 Bitcoin blocks, about two weeks.
+
+Each answer is built first and shown in one confirmation, written from what
+was built, and Yes sends exactly that, as everywhere on the tab. For Delegate,
+the one thing read at Yes is that the pool still holds less than a third of
+all stake once it has all the stake of the key (a membership lends whatever
+the key holds); if not, nothing is sent and the tab says why.
+Nothing happens without the click, and nothing is scheduled for later. "Not now"
+is remembered for the stake it was given about, per chain, wallet and stake, in
+the desktop wallet's settings; it no longer applies once that stake is delegated
+or signs, or once the key is staked again. An answer that completed is not
+needed again for the same stake: if that stake is idle later (its delegation
+ended, say), it is asked about once more. A cancelled or failed answer is not
+remembered, so the question comes back.
+
 **What a pool is trusted for.** Blocks pay their fees to whoever produced them,
 so a pool's honesty about the *reward* is the only thing at stake. An operator
 commits to a payout policy on-chain, and a delegator checks it.
@@ -811,7 +991,7 @@ and spells out what each means for the people delegating before anything is
 signed. Running headless:
 
 ```
-sequentia-cli announcepayout split null null null 500     # operator: proportional shares, 5% commission
+sequentia-cli -named announcepayout mode=split commission_bp=500   # operator: proportional shares, 5% commission
 sequentia-cli listdelegations                             # delegator: where my weight is, and what is coming
 ```
 

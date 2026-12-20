@@ -7,6 +7,7 @@
 #include <chainparamsbase.h>
 #include <consensus/params.h>
 #include <util/strencodings.h>
+#include <util/string.h>
 #include <util/system.h>
 #include <validation.h>
 
@@ -36,6 +37,31 @@ static void CheckTaprootAlwaysActive(const std::string& chain)
     BOOST_CHECK_EQUAL(taproot.nStartTime, Consensus::BIP9Deployment::ALWAYS_ACTIVE);
     BOOST_CHECK_EQUAL(taproot.nTimeout, Consensus::BIP9Deployment::NO_TIMEOUT);
     BOOST_CHECK_EQUAL(taproot.min_activation_height, 0);
+}
+
+//! The proof of a bitcoin payment (doc/sequentia/bitcoin-payment-proof.md 7) is
+//! active from genesis on the chains this project starts, and never on a running
+//! chain that is not ours: Bitcoin's main and signet, and the Liquid chains.
+//! The public Sequentia testnet activates at its scheduled height.
+BOOST_AUTO_TEST_CASE(btc_payment_proof_activation_is_pinned)
+{
+    ArgsManager empty;
+    for (const std::string chain : {CBaseChainParams::SEQUENTIA, CBaseChainParams::REGTEST, std::string("elementsregtest")}) {
+        const auto params = CreateChainParams(empty, chain);
+        BOOST_CHECK_MESSAGE(params->GetConsensus().BtcPaymentActiveAt(0), chain);
+    }
+    for (const std::string chain : {CBaseChainParams::MAIN, CBaseChainParams::SIGNET, std::string("liquidv1"),
+                                    std::string("liquidv1test"), std::string("liquidtestnet")}) {
+        const auto params = CreateChainParams(empty, chain);
+        BOOST_CHECK_MESSAGE(!params->GetConsensus().BtcPaymentActiveAt(1000000), chain);
+    }
+    const auto testnet = CreateChainParams(empty, CBaseChainParams::TESTNET);
+    const auto& consensus = testnet->GetConsensus();
+    BOOST_CHECK_EQUAL(consensus.btc_payment_height, 265500);
+    BOOST_CHECK(consensus.btc_payment_chain_genesis == consensus.hashGenesisBlock);
+    BOOST_CHECK(!consensus.BtcPaymentActiveAt(265499));
+    BOOST_CHECK(consensus.BtcPaymentActiveAt(265500));
+    SelectParams(CBaseChainParams::REGTEST);
 }
 
 BOOST_AUTO_TEST_CASE(taproot_always_active_on_sequentia_networks)
@@ -235,6 +261,20 @@ BOOST_AUTO_TEST_CASE(testnet_pos_consensus_flags_are_refused_when_conflicting)
     SelectParams(CBaseChainParams::REGTEST);
 }
 
+BOOST_AUTO_TEST_CASE(regtest_public_committee_size)
+{
+    ArgsManager args;
+    for (const auto flag : {"-con_pos","-posvrf","-posbls","-pospubliccommittee"}) args.ForceSetArg(flag,"1");
+    for (int size : {250,MAX_POS_PUBLIC_COMMITTEE_SIZE}) {
+        args.ForceSetArg("-poscommitteesize",ToString(size));
+        BOOST_CHECK_NO_THROW(CreateChainParams(args,"elementsregtest"));
+        BOOST_CHECK_EQUAL(g_pos_committee_size,size);
+    }
+    args.ForceSetArg("-poscommitteesize",ToString(MAX_POS_PUBLIC_COMMITTEE_SIZE+1));
+    BOOST_CHECK_THROW(CreateChainParams(args,"elementsregtest"),std::runtime_error);
+    SelectParams(CBaseChainParams::REGTEST);
+}
+
 //! A value EQUAL to the network's is still accepted. Existing testnet configs
 //! legitimately pin these — they had to, before the defaults matched the live
 //! network — and refusing those too would break every current node's config on
@@ -335,6 +375,56 @@ BOOST_AUTO_TEST_CASE(fresh_chains_have_no_utxo_recovery)
         BOOST_CHECK_MESSAGE(consensus.utxo_recovery.IsNull(), chain << " has a UTXO recovery table");
         BOOST_CHECK(!consensus.UtxoRecoveryAppliesAt(0));
         BOOST_CHECK(!consensus.UtxoRecoveryAppliesAt(89500));
+    }
+    SelectParams(CBaseChainParams::REGTEST);
+}
+
+static std::unique_ptr<const CChainParams> ParamsWith(const std::string& chain, const std::vector<std::string>& flags)
+{
+    ArgsManager args;
+    SetupChainParamsBaseOptions(args);
+    std::vector<const char*> argv{"sequentiad"};
+    for (const std::string& f : flags) argv.push_back(f.c_str());
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(args.ParseParameters(argv.size(), argv.data(), error), error);
+    return CreateChainParams(args, chain);
+}
+
+//! The custom-chain flag that sets the payment gate (-con_btc_payment_height)
+//! cannot turn the rule on where the chain fixes it: liquidtestnet is built on
+//! the custom-chain class, so it refuses the flag rather than letting it
+//! through. And a value that is not a height in [0, INT_MAX] is refused rather
+//! than converted, since a wrapped or misread value would read as 0, "from
+//! genesis".
+BOOST_AUTO_TEST_CASE(activation_height_flag_is_checked)
+{
+    const int max = std::numeric_limits<int>::max();
+    const std::string flag{"-con_btc_payment_height"};
+    for (const std::string value : {"0", "1", "30", "2147483647"}) {
+        BOOST_CHECK_EXCEPTION(ParamsWith("liquidtestnet", {flag + "=" + value}), std::runtime_error,
+                              HasReason(flag + " is for custom chains only: liquidtestnet fixes its activation heights"));
+    }
+    // Without the flag, liquidtestnet never enforces the rule.
+    BOOST_CHECK(!ParamsWith("liquidtestnet", {})->GetConsensus().BtcPaymentActiveAt(max - 1));
+
+    for (const std::string value : {"4294967296", "4294967326", "2147483648", "-1", "-4294967296", "abc", "", "30x", "1e3"}) {
+        BOOST_CHECK_EXCEPTION(ParamsWith("elementsregtest", {flag + "=" + value}), std::runtime_error,
+                              HasReason(flag + "=" + value + " is not a block height"));
+        BOOST_CHECK_EXCEPTION(ParamsWith("liquidtestnet", {flag + "=" + value}), std::runtime_error,
+                              HasReason(" is not a block height"));
+    }
+    BOOST_CHECK_EXCEPTION(ParamsWith("elementsregtest", {"-no" + flag.substr(1)}), std::runtime_error,
+                          HasReason(" is not a block height"));
+
+    for (const auto& [value, height] : std::vector<std::pair<std::string, int>>{{"0", 0}, {"30", 30}, {"2147483647", max}}) {
+        const auto custom = ParamsWith("elementsregtest", {flag + "=" + value});
+        const auto& c = custom->GetConsensus();
+        BOOST_CHECK_EQUAL(c.btc_payment_height, height);
+        BOOST_CHECK_EQUAL(c.BtcPaymentActiveAt(0), height == 0);
+        if (height > 0) {
+            BOOST_CHECK(!c.BtcPaymentActiveAt(height - 1));
+            BOOST_CHECK(c.BtcPaymentActiveAt(height));
+        }
     }
     SelectParams(CBaseChainParams::REGTEST);
 }

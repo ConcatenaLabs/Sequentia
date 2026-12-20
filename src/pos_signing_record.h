@@ -28,8 +28,14 @@
 // (a share, a certified or led block, or a MuSig2 partial signature whose
 // block it knows) is judged against Bitcoin:
 //  - its anchor is gone from Bitcoin's best chain, as the parent chain's
-//    daemon answers in this check (never a remembered answer): it binds
-//    nothing (Bitcoin anchoring is supreme), and any escape it had is void;
+//    daemon answers in this check (never a remembered answer): any escape it
+//    had is void, and it binds nothing for a block that cannot share a
+//    Bitcoin history with it: one anchored at least as high, whose Bitcoin
+//    chain holds a different block at the old anchor's height, or one
+//    anchored lower at a block the old anchor's own chain does not hold (read
+//    from the old anchor's header when the daemon has it). Bitcoin may
+//    return to the old anchor, so a block that could stand on the same history
+//    stays refused, with no timer and no Bitcoin release;
 //  - the parent chain's daemon gives no verdict (no answer within the check's
 //    bound, PosSigningDaemonBudgetMs): B is refused until it does;
 //  - its anchor stands: it binds until its escape, which is the protocol's
@@ -39,7 +45,8 @@
 //    anchor and later returns to it, the block binds again and the next rival
 //    waits for a new query and a new round.
 // The same block again is always free, and blocks signed on two Bitcoin
-// branches never refuse each other: that is following Bitcoin, not a fault.
+// branches that share no history never refuse each other: that is following
+// Bitcoin, not a fault.
 // A block this node holds a verified full certificate for binds its height for
 // good, whether or not this member signed it, for as long as this node could
 // still accept it: its block index entry is not failed for any reason, and its
@@ -47,8 +54,9 @@
 // active chain). A certified block invalid here for a reason other than
 // Bitcoin (an operator's invalidateblock, an invalid ancestor) escapes as
 // above, with or without the anchor watcher; one the anchor watcher dropped,
-// through its own anchor or an ancestor's, binds nothing once the parent
-// chain says now that the anchor is replaced (the watcher's mark alone,
+// through its own anchor or an ancestor's, binds nothing for a block that
+// cannot share a Bitcoin history with it once the parent chain says now that
+// the anchor is replaced (the watcher's mark alone,
 // which can be from before a restart, is no verdict). What binds a height is decided in RunCheck, from
 // one map of what this node learned (the record's entries: this member's
 // signatures; and every verified certificate, which comes from the block index
@@ -75,12 +83,16 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 class CBlock;
+class ChainstateManager;
+extern RecursiveMutex cs_main;
 
 /** What a signing record entry's signature was. */
 enum class PosSignKind : uint8_t {
@@ -92,7 +104,33 @@ enum class PosSignKind : uint8_t {
     RECERTIFY = 6,  //!< a new certificate for an existing block (recertifyposblock, test chains only)
     UNREADABLE = 7, //!< stands for a last entry found whole but unreadable at a start (height: the floor of its hold)
     CHAIN = 8,      //!< the record's first entry: block_hash is the chain's genesis hash
+    // From the round-certificate height (pos.h PosRoundCert): one entry per vote,
+    // in their own frame (PosSigningRoundKind), with the round in a header that
+    // has a checksum of its own.
+    PREVOTE = 9,         //!< a prevote: height, parent, round, block (and the block's anchor, for retention)
+    PRECOMMIT = 10,      //!< a precommit: height, parent, round, block, anchor
+    ESCAPE_SIG = 11,     //!< an escape signature: height, parent, block, anchor
+    FINAL_SIG = 13,
+    GEN0_NOMINATE = 14,
+    REVOTE_NOMINATE = 15,
+    REVOTE_PREVOTE = 16,
+    REVOTE_PRECOMMIT = 17,
+    CERT_HDR_SIGN = 18,
+    STORED_PROPOSAL = 12, //!< a leader's stored proposal on one anchor: height, parent, anchor, block
 };
+
+/** Or'd into a round vote's kind (PREVOTE, PRECOMMIT, ESCAPE_SIG), the mark
+ *  that the vote of the entry before it was recorded and never sent: found no
+ *  longer due after its record (RV141 L1). The vote's own entry still binds as
+ *  if sent; the mark binds nothing. It says only that the vote never left, so
+ *  that nothing re-sending recorded votes (after a restart) sends it after its
+ *  edge or beside a polka. Written in the round frame, retained like its vote. */
+constexpr uint8_t POS_SIGN_WITHHELD = 0x40;
+
+/** Whether `kind` is one of the round-bound kinds, written in the second frame
+ *  format (a withheld mark among them), and whether it names a round. */
+bool PosSigningRoundKind(uint8_t kind);
+bool PosSigningKindHasRound(uint8_t kind);
 
 /** One signing event: what was signed, by which keys, and what the block spends. */
 struct PosSigningEntry {
@@ -106,6 +144,10 @@ struct PosSigningEntry {
     std::vector<CPubKey> signers;
     //! What the block spends: each non-coinbase input's outpoint and the spending transaction's id.
     std::vector<std::pair<COutPoint, uint256>> spends;
+    //! The round of a prevote or a precommit. Round-bound kinds only: it is
+    //! written in their frame's header, never by SERIALIZE_METHODS below, which
+    //! is the legacy entries' format byte for byte.
+    uint32_t round{0};
 
     SERIALIZE_METHODS(PosSigningEntry, obj)
     {
@@ -125,8 +167,53 @@ struct PosSigningEntry {
 /** Build an entry for `block` at `height` signed by `signers`. */
 PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int height, std::vector<CPubKey> signers);
 
-/** Load possigned.dat from the data directory for the chain whose genesis is
- *  `genesis`. Returns false, with `error` set to what to do, when the file
+/** Build a round-bound entry (`kind` one of PREVOTE, PRECOMMIT, ESCAPE_SIG,
+ *  STORED_PROPOSAL; `round` is kept for the first two only) by `key`. Like every
+ *  entry it is appended and synced (PosSigningRecordAppend) after the signature
+ *  is made and before the message leaves: sign, append, sync, send.
+ *
+ *  These entries are recorded, loaded and retained like the others. A
+ *  precommit and an escape signature hold their height like a share (§12):
+ *  across parents at that height (the signing check, with its query and its
+ *  silent round) and for the second arm at the next height
+ *  (PosSigningBoundAt). An escape signature binds as today's share (§8): no
+ *  prevote, precommit or escape signature at its height, on any parent, until
+ *  its block's certificate was asked for and one round passed with none, or its
+ *  anchor is replaced. A precommit binds an escape signature the same way on
+ *  any parent (§8, "today's release from X"); a precommit on its own parent is
+ *  the lock's business (PosRoundLockAllows), not the check's. A prevote and a
+ *  stored proposal bind nothing; a prevote is refused only by an escape
+ *  signature or a certified block, a stored proposal only by a certified block. */
+PosSigningEntry PosSigningRoundEntryFor(PosSignKind kind, int height, const uint256& parent, uint32_t round,
+                                        const uint256& block, uint32_t anchor_height, const uint256& anchor_hash,
+                                        const CPubKey& key);
+
+/** The highest round of any entry recorded at (`height`, `parent`): its prevotes
+ *  and precommits, and a damaged entry whose header was still trustworthy. A
+ *  member must never act there in a lower round, whatever its clock says.
+ *  nullopt when nothing with a round is recorded there. */
+std::optional<uint32_t> PosSigningHighestRound(int height, const uint256& parent);
+
+/** A damaged entry found by the last load: either its header (kind, height,
+ *  parent, round) passed its own checksum though the entry did not, so it is
+ *  known what and where it was; or not even the header can be trusted (any
+ *  damaged legacy entry, whose frame has no header checksum). */
+struct PosSigningDamage {
+    bool header_trusted{false};
+    uint8_t kind{0};
+    int height{-1};
+    uint256 parent;
+    std::optional<uint32_t> round;
+    uint64_t offset{0};   //!< where in the file the entry starts
+    bool last{false};     //!< nothing readable follows it
+    std::string Describe() const;
+};
+/** The damaged entries the last load found (today it stops at the first). */
+std::vector<PosSigningDamage> PosSigningRecordDamage();
+
+/** Load possigned.dat and poscerts.dat from the data directory for the chain
+ *  whose genesis is `genesis`, and start the pos-cert-io persistence thread.
+ *  Returns false, with `error` set to what to do, when possigned.dat
  *  cannot be read, belongs to another chain or names none, was written by a
  *  newer format, or is damaged before its last entry. A last entry cut short
  *  is a write that never completed, and is dropped. A last entry whole in
@@ -134,6 +221,9 @@ PosSigningEntry PosSigningEntryFor(PosSignKind kind, const CBlock& block, int he
  *  was synced: the node starts, keeps a copy of the file beside it, and holds
  *  the next height it would sign at (see PosSigningDamagedHold). */
 bool PosSigningRecordLoad(const uint256& genesis, std::string& error);
+
+/** Stop and join the dedicated pos-cert-io persistence thread on shutdown. */
+void PosSigningRecordStop();
 
 /** Append `entry` and sync it to the disk. Returns true only once it is
  *  durable; on failure (now or at any earlier write) returns false, and the
@@ -162,7 +252,8 @@ enum class PosAnchorStanding {
  *  entries loaded from the disk bind nothing: such a node cannot tell a
  *  replaced anchor from a standing one. An entry invalid on the node escapes
  *  after one round either way.
- *  GONE releases a block at once, so it must be the daemon's answer in this
+ *  GONE releases a block at once for a block that cannot share a Bitcoin
+ *  history with it, so it must be the daemon's answer in this
  *  check, never a remembered one (init: CheckMainchainAnchorsFresh); STANDS
  *  may come from what the node remembers, since it only ever holds more (a
  *  remembered STANDS lasts until the anchor watcher's next tick, so that is
@@ -172,6 +263,14 @@ enum class PosAnchorStanding {
 using PosAnchorJudge = std::function<std::optional<std::vector<PosAnchorStanding>>(
     const std::vector<std::pair<uint32_t, uint256>>& anchors)>;
 void PosSigningSetAnchorJudge(PosAnchorJudge judge);
+
+/** How the signing check reads Bitcoin's block tree: the hash of the block at
+ *  `ancestor_height` on the chain ending at the block `hash` (at `height`), or
+ *  nothing when the daemon gives no answer. It walks that block's own ancestry,
+ *  so its answer does not depend on which chain is best when it is asked, and
+ *  it never needs the header of a block the daemon may not have received. */
+using PosAnchorAncestorReader = std::function<std::optional<uint256>(uint32_t height, const uint256& hash, uint32_t ancestor_height)>;
+void PosSigningSetAncestorReader(PosAnchorAncestorReader reader);
 void PosSigningSetNetwork(std::function<void(const uint256& block_hash)> query_certificate, std::function<int()> peer_count);
 
 /** The parent chain moved (the anchor watcher): every anchor above
@@ -198,6 +297,10 @@ enum class PosCertRoute {
 };
 const char* PosCertRouteName(PosCertRoute route);
 
+/** How long a node holds production at a height for which it knows a verified
+ *  quorum certificate while awaiting the block body. */
+static constexpr int64_t POS_CERT_HOLD_MS = 30000;
+
 /** The one function by which every verified full certificate reaches the
  *  signing check, whatever its route. It records only that this node learned
  *  a verified certificate for this block; whether it binds is decided at each
@@ -206,6 +309,50 @@ const char* PosCertRouteName(PosCertRoute route);
  *  binding on one would let any leader freeze a height with a fake aggregate.
  *  Takes the record's lock; cs_main may be held. */
 void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute route);
+
+/** Flush any pending durable `poscerts.hold` write (e.g. after runtime capacity
+ *  overflow) via condition-variable barrier on `pos-cert-io`. Returns true if
+ *  no hold write is pending or the target hold sequence committed durably, and
+ *  false on write failure, inactive I/O thread, or shutdown. Call strictly
+ *  outside `cs_main` and the record lock. */
+bool PosSigningFlushPendingHold() LOCKS_EXCLUDED(::cs_main);
+
+/** Note an effective chain-state binding change (block revival or active-chain
+ *  certificate upgrade). Takes only the record's lock; cs_main may be held. */
+void PosSigningNoteBindingChange();
+
+/** Note that `hash` at `height` just connected to the active tip; updates the
+ *  active window reference, clears a damaged-certificate hold once past window,
+ *  and bumps the binding epoch if `hash` was already held as certified. Takes
+ *  only the record's lock; cs_main may be held. */
+void PosSigningNoteTipConnected(int height, const uint256& hash, std::optional<uint32_t> anchor_height = std::nullopt);
+
+/** Note that the active tip just disconnected down to `(new_tip_height,
+ *  new_tip_anchor_height)`; bumps the binding epoch and lowers the active
+ *  window reference so post-reorg pruning never drops in-window certificates.
+ *  Takes only the record's lock; cs_main may be held. */
+void PosSigningNoteTipDisconnected(int new_tip_height, uint32_t new_tip_anchor_height);
+
+/** Establish the startup active tip's window reference and damaged-hold floor,
+ *  pruning past-window persisted certificates before INDEX_AT_START scan.
+ *  Takes only the record's lock; cs_main may be held. */
+void PosSigningNoteStartupTip(int tip_height, uint32_t tip_anchor_height);
+
+/** Note that `hash` (and any held descendants) was invalidated via
+ *  InvalidateBlock: drops its cached producer certificate pin immediately and
+ *  bumps the binding epoch if any held certified block was affected. Takes
+ *  only the record's lock; cs_main may be held. */
+void PosSigningNoteInvalidated(const uint256& hash);
+
+/** Lock-only producer certificate pin query (acquires ONLY the record's lock,
+ *  zero cs_main, zero RPC): true iff `height` holds a verified certificate
+ *  that has not been invalidated and arrived within POS_CERT_HOLD_MS on the
+ *  monotonic steady clock (`now_ms < 0` reads `PosSigningSteadyMs()`). */
+bool PosSigningCachedCertPinAt(int height, int64_t now_ms = -1);
+
+/** Prune window-retained certificate records (`poscerts.dat`) past
+ *  POS_SIGNING_RECORD_WINDOW below the active tip `(tip_height, tip_anchor_height)`. */
+void PosSigningPruneCertsWindow(int tip_height, uint32_t tip_anchor_height);
 
 /** What this node's block index says of a held block, read at each check.
  *  Read, never stored: a flag set by an event (a connect, a disconnect, an
@@ -250,31 +397,151 @@ struct PosIndexState {
 using PosIndexJudge = std::function<PosIndexState(const uint256& hash, const uint256& parent)>;
 void PosSigningSetIndexJudge(PosIndexJudge judge);
 
+/** How two Bitcoin anchors stand to each other: comparable when one is an
+ *  ancestor of the other in Bitcoin's block tree (equal included), else
+ *  incomparable; unknown while the parent chain gives no answer. */
+enum class PosAnchorRelation { COMPARABLE, INCOMPARABLE, UNKNOWN };
+using PosAnchorRelate = std::function<PosAnchorRelation(uint32_t a_height, const uint256& a, uint32_t b_height, const uint256& b)>;
+
+/** R1's two tests, read through `reader` (the signing check's ancestor reader):
+ *  the higher anchor's chain holds the lower one at its height, or not. Equal
+ *  heights: comparable only when equal. UNKNOWN when the reader has no answer. */
+PosAnchorRelation PosAnchorsRelate(const PosAnchorAncestorReader& reader, uint32_t a_height, const uint256& a,
+                                   uint32_t b_height, const uint256& b);
+
+/** A block at one (height, parent) with its anchor and a round: a precommit
+ *  this member recorded, or a polka (prevotes of Q seats in one round for one
+ *  block) it holds. */
+struct PosRoundBlock {
+    uint256 block;
+    uint32_t anchor_height{0};
+    uint256 anchor_hash;
+    uint32_t round{0};
+};
+
+/** What the lock needs to know of one member at one (height, parent). */
+struct PosLockState {
+    std::vector<PosRoundBlock> precommits; //!< every precommit it recorded here (any number per block)
+    std::vector<PosRoundBlock> polkas;     //!< every polka it holds here
+    //! The blocks it signed at this height (precommitted or escape-signed),
+    //! with what its daemon says of their anchors now.
+    std::vector<std::pair<uint256, PosAnchorStanding>> signed_at_height;
+};
+
+enum class PosLockVerdict {
+    ALLOWED,
+    LOCKED,           //!< a block it precommitted binds it (`binding`, at `binding_round`)
+    UNDECIDED_ANCHOR, //!< a block it signed at this height has an anchor its daemon cannot judge (`binding`)
+    NO_POLKA,         //!< (precommit only) it holds no polka of this round for the block
+};
+struct PosLockAnswer {
+    PosLockVerdict verdict{PosLockVerdict::ALLOWED};
+    uint256 binding;
+    uint32_t binding_round{0};
+};
+
+/** The lock, as a pure predicate: whether a member in state `st` may prevote
+ *  `v` (its block and anchor) in round `r`. For every block u != v it
+ *  precommitted, with ru its last precommit round for u, one of:
+ *   (i)  u's and v's anchors are incomparable; or
+ *   (ii) it holds a polka of a round in [ru, r) for a block w != u comparable
+ *        with u;
+ *  and no block it signed at this height has an anchor its daemon cannot
+ *  judge. Nothing else releases it. An anchor relation the parent chain cannot
+ *  answer satisfies neither (i) nor (ii). A member whose record holds a
+ *  damaged entry does not vote at the heights it may cover at all (it sits
+ *  out, see ReportDamaged in pos_signing_record.cpp), so the predicate is never
+ *  asked there; that rule, and the round engine that calls this, are not built
+ *  yet. */
+PosLockAnswer PosRoundLockAllows(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate);
+
+/** For the round engine: the anchor relation as the signing check reads it
+ *  (the installed ancestor reader; UNKNOWN without one). */
+PosAnchorRelate PosSigningAnchorRelate();
+/** For the round engine: what the record says of `key` at (`height`,
+ *  `parent`): its precommits there (block, anchor, round), and the blocks it
+ *  signed at `height` (precommitted or escape-signed, any parent) with what the
+ *  daemon says of their anchors now. The caller adds the polkas it holds. Takes
+ *  the record's lock, then asks the judge with no lock held. */
+PosLockState PosSigningRoundLockState(const CPubKey& key, int height, const uint256& parent);
+/** Whether `key` recorded a prevote (or a precommit) at (height, parent, round). */
+bool PosSigningRoundRecorded(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round);
+
+/** Whether a member may precommit `v` in round `r`: it holds a polka of round r
+ *  for v (never an older one), and the lock allows v in round r as for a prevote
+ *  (the lock is checked for the precommit as well). */
+PosLockAnswer PosRoundMayPrecommit(const PosLockState& st, const PosRoundBlock& v, uint32_t r, const PosAnchorRelate& relate);
+
 /** The answer of the signing check. */
 struct PosSignCheck {
     bool ok{true};
     uint256 bound;     //!< the block that holds the height, when refused for one
     int height{-1};
     std::string why;   //!< the refusal, in words an RPC can return
+    uint64_t cert_gen{0};
+    uint64_t binding_epoch{0};
+    int bare_tip_height{-1};
+    std::set<uint256> checked_certified_hashes;
 };
+
+/** Outcome of PosSigningGate::Record(). */
+enum class PosSignRecordResult {
+    OK,
+    RETRYABLE_CONFLICT, //!< concurrent rival certificate or binding-epoch change since RunCheck
+    WRITE_ERROR,        //!< durability barrier or signing-record write failed (or shutdown)
+};
+
+/** Monotonic steady-clock milliseconds used for share-lock grace and damaged-entry
+ *  hold timing, immune to wall-clock/NTP jumps. */
+int64_t PosSigningSteadyMs();
+
+/** Unit tests only: override `PosSigningSteadyMs()`. */
+void PosSigningSetSteadyClockForTesting(std::function<int64_t()> clock);
+
+/** Coupled snapshot of the active tip and binding epoch sampled atomically
+ *  under cs_main -> record lock, ensuring bare-hash checks never pair a stale
+ *  higher tip height with a post-disconnect binding epoch. */
+struct PosTipBindingSnapshot {
+    int tip_height{-1};
+    uint256 tip_hash;
+    uint64_t binding_epoch{0};
+    bool has_epoch{false};
+};
+PosTipBindingSnapshot PosSigningSnapshotTipAndEpoch(const ChainstateManager& chainman);
+void PosSigningSnapshotTipAndEpoch(const ChainstateManager& chainman, int& tip_height, uint256& tip_hash, uint64_t& binding_epoch);
 
 /** The gate every signing path passes: it serialises check, signature and
  *  record across every path, so two callers cannot both pass the check for
  *  rivals. Construct it before making any signature; sign only if Allowed();
  *  then Record() before the signature leaves. For an entry whose block is not
- *  known (a bare hash, height -1), the caller passes the active tip. */
+ *  known (a bare hash, height -1), the caller passes the coupled active tip
+ *  snapshot (PosSigningSnapshotTipAndEpoch). */
+/** Append and sync the withheld mark of `vote`, a round vote's entry already
+ *  recorded (POS_SIGN_WITHHELD). False: the record failed (nothing is sent
+ *  either way). */
+bool PosSigningRecordWithheld(const PosSigningEntry& vote);
+
+/** Whether `key`'s round vote of `kind` at (height, parent, round) on `block`
+ *  carries a withheld mark: recorded, and never sent. */
+bool PosSigningRoundWithheld(uint8_t kind, const CPubKey& key, int height, const uint256& parent, uint32_t round,
+                             const uint256& block);
 class PosSigningGate
 {
 public:
-    PosSigningGate(PosSigningEntry entry, int64_t now_ms, int tip_height = -1, const uint256& tip_hash = uint256());
+    PosSigningGate(PosSigningEntry entry, int64_t steady_ms = -1, int tip_height = -1, const uint256& tip_hash = uint256());
+    PosSigningGate(PosSigningEntry entry, int64_t steady_ms, const PosTipBindingSnapshot& tip_snapshot);
     ~PosSigningGate();
     PosSigningGate(const PosSigningGate&) = delete;
     PosSigningGate& operator=(const PosSigningGate&) = delete;
     bool Allowed() const { return m_check.ok; }
     const PosSignCheck& Check() const { return m_check; }
     PosSigningEntry& Entry() { return m_entry; }
-    //! Append the entry (PosSigningRecordAppend); false: release nothing.
-    bool Record();
+    //! Wait for height-scoped certificate durability, re-verify generation and
+    //! binding-epoch invariants, and append the entry to possigned.dat.
+    //! Anything other than OK means the caller releases nothing.
+    PosSignRecordResult Record();
+    //! After Record: mark the entry withheld (PosSigningRecordWithheld).
+    bool Withhold() { return PosSigningRecordWithheld(m_entry); }
 
 private:
     PosSigningEntry m_entry;
@@ -284,30 +551,66 @@ private:
 
 /** The signing check alone, with its side effects (a grace started, a query
  *  sent), for a caller that wants to know before it does costly work. The gate
- *  runs it again. */
-PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t now_ms, int tip_height = -1, const uint256& tip_hash = uint256());
+ *  runs it again. `steady_ms < 0` reads `PosSigningSteadyMs()`. */
+PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms = -1, int tip_height = -1, const uint256& tip_hash = uint256());
+PosSignCheck PosSigningCheckNow(const PosSigningEntry& entry, int64_t steady_ms, const PosTipBindingSnapshot& tip_snapshot);
 
-/** A block this node signed at `height`, other than `except`, that binds now
- *  (anchor standing or undecided, not escaped). Starts its grace and its
- *  certificate query when they have not started. For the producer's ancestry
- *  arm. */
+/** A block this node signed at `height`, other than `except`, that binds the
+ *  signing of `to_sign` at the next height now: its anchor stands or is
+ *  undecided and it has not escaped, or its anchor was replaced and `to_sign`
+ *  can still stand on a Bitcoin history where it stands (the same test as at
+ *  its own height). Starts its grace and its certificate query when they have
+ *  not started. `grace_start_ms` is on the monotonic steady clock. For the
+ *  producer's ancestry arm. `escape_frees`: whether the share-lock's timed
+ *  release (a query and a silent round) frees it, as for today's arm below the
+ *  round height; the round arm passes false, its releases being keyed on the
+ *  parent chain alone (§12). */
 struct PosBoundBlock {
     uint256 hash;
     int64_t grace_start_ms{0};
     bool undecided{false};
     bool certified{false};
 };
-std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, int64_t now_ms);
+std::optional<PosBoundBlock> PosSigningBoundAt(int height, const uint256& except, const PosSigningEntry& to_sign, int64_t steady_ms = -1,
+                                               bool escape_frees = true);
+
+/** §12, the round arm's lookup at the child of `parent` (at `parent_height`,
+ *  anchored at `anchor_height`/`anchor_hash`): the block this member
+ *  precommitted, escape-signed or shared at the parent's height, other than
+ *  the parent, that still binds; the share-lock's timed release frees nothing
+ *  here (the arm's releases are keyed on the parent chain). */
+std::optional<PosBoundBlock> PosSigningRoundArmBound(int parent_height, const uint256& parent, uint32_t anchor_height,
+                                                     const uint256& anchor_hash, int64_t steady_ms = -1);
 
 /** Whether this node signed a block at `height` whose anchor has not been
  *  replaced (escaped or not): it then never produces alone there. */
 bool PosSigningSignedAt(int height);
 
+/** Whether this node signed, or holds a certificate for, a block at `height`
+ *  whose Bitcoin anchor the parent chain's daemon says now is replaced. Such a
+ *  member can sign there only a block on another Bitcoin branch, so a leader
+ *  in that position anchors its rebuild at the best tip. */
+bool PosSigningLostAnchorAt(int height);
+
+/** A proposal recorded in `possigned.dat` before this run at `height` building
+ *  on `parent_hash` by one of `signers`, together with its Bitcoin anchor's
+ *  standing now. Used by a restarted producer so it does not build and flood a
+ *  conflicting proposal into a still-active collection while its earlier
+ *  proposal's anchor stands. */
+struct PosPriorProposal {
+    uint256 block_hash;
+    int64_t time{0};
+    PosAnchorStanding standing{PosAnchorStanding::STANDS};
+};
+std::optional<PosPriorProposal> PosSigningPriorProposalAt(int height, const uint256& parent_hash,
+                                                          const std::set<CPubKey>& signers);
+
 /** A gossip collection restarted at `height`: the grace of every block that
- *  binds there starts again now, so that every locked member's grace ends
- *  together inside the re-seeded round. Returns the blocks to query again
- *  (PosSigningSendQueries), since the caller holds its own lock. */
-std::vector<uint256> PosSigningRestartGrace(int height, int64_t now_ms);
+ *  binds there starts again now on the monotonic steady clock, so that every
+ *  locked member's grace ends together inside the re-seeded round. Returns the
+ *  blocks to query again (PosSigningSendQueries), since the caller holds its
+ *  own lock. */
+std::vector<uint256> PosSigningRestartGrace(int height, int64_t steady_ms = -1);
 
 /** Ask the peers for these blocks' certificates (outside any producer lock). */
 void PosSigningSendQueries(const std::vector<uint256>& hashes);
@@ -316,6 +619,12 @@ void PosSigningSendQueries(const std::vector<uint256>& hashes);
  *  (-posroundms, -poswindowms, or the per-member formula). */
 int64_t PosSigningRoundMs();
 int64_t PosSigningWindowMs();
+/** Round 0's collection window at a round-certificate height: the chain's
+ *  500 + 25 x the committee cap, the same on every node. On `test` and
+ *  `sequentia` a local -poswindowms has no effect here; on a custom chain a
+ *  non-zero value is that chain's configuration (every node must set it alike). */
+int64_t PosRoundWindowMsFor(const std::string& network, int64_t option_ms, int committee_cap);
+int64_t PosRoundWindowMs();
 
 /** The longest one signing check waits for the parent chain's daemon: half a
  *  round, at least 500 ms, and never more than -mainchainrpctimeout. The check
@@ -333,6 +642,7 @@ int64_t PosSigningDaemonBudgetMs();
 struct PosSigningDamagedHold {
     bool active{false};
     int floor{0};
+    int32_t floor_anchor_height{-1}; //!< Bitcoin anchor height at floor (-1 if unknown)
     int height{-1};          //!< the height held, -1 until the node is first asked to sign at or above floor
     int64_t bound_start_ms{0}; //!< when the bound began (a peer connected at that height), 0 if not yet
     int64_t bound_ms{0};
@@ -340,15 +650,19 @@ struct PosSigningDamagedHold {
     std::string copy;        //!< the copy of the file kept beside the record
 };
 PosSigningDamagedHold PosSigningGetDamagedHold();
+PosSigningDamagedHold PosSigningGetCertsDamagedHold();
 
-/** The block index has just been written (cs_main held): drop every entry whose
- *  block the index carries with a verified full certificate (the check holds
- *  it as certified, and the scan at the next start finds it in the index
- *  again), and every entry more than POS_SIGNING_RECORD_WINDOW Bitcoin blocks
- *  (or, with no anchoring, Sequentia blocks) below the tip; forget certified
- *  blocks past the same window; rewrite the file once dropped entries are more
- *  than half of it. Nothing else is dropped: an entry is dropped only where
- *  something else answers for it, so compaction never weakens the check. */
+/** The block index has just been written (cs_main held): drop every non-round
+ *  entry whose block the index carries with a verified full certificate
+ *  already committed to poscerts.dat (the check holds it as certified, and the
+ *  scan at the next start finds it in the index again), and every entry more
+ *  than POS_SIGNING_RECORD_WINDOW Bitcoin blocks (or, with no anchoring,
+ *  Sequentia blocks) below the tip. Round-bound entries stay until past that
+ *  window so recorded-vote, lock-state, round-floor, and second-arm queries
+ *  survive certification, compaction, and restart; recovered round floors from
+ *  damaged round entries whose anchor height is unknown stay conservatively on
+ *  anchored chains. Forget certified blocks past the same window, and rewrite
+ *  the file once dropped entries are more than half of it. */
 //! Whether the block index carries `hash` with a verified full certificate
 //! (connected here at least once, carrying its parent's quorum).
 using PosIndexHoldsCertificate = std::function<bool(const uint256& hash)>;
@@ -356,6 +670,11 @@ void PosSigningRecordIndexWritten(int tip_height, uint32_t tip_anchor_height, co
 
 /** How far below the tip an entry is kept at most, in Bitcoin blocks (one day). */
 static constexpr uint32_t POS_SIGNING_RECORD_WINDOW = 144;
+
+/** Hard startup read cap for `poscerts.dat` (8 MiB) and maximum distinct
+ *  persisted certificate records retained within `POS_SIGNING_RECORD_WINDOW`. */
+static constexpr uint64_t POS_MAX_POSCERTS_FILE_BYTES = 8 * 1024 * 1024;
+static constexpr size_t POS_MAX_PERSISTED_CERTS = 4096;
 
 /** For getsigningrecord and the tests: the entries now in the record. */
 std::vector<PosSigningEntry> PosSigningRecordEntries();
@@ -396,5 +715,62 @@ PosSigningRecordStats PosSigningRecordGetStats();
 
 /** Unit tests: forget everything in memory (the file is untouched). */
 void PosSigningRecordResetForTesting();
+void PosSigningFlushCertsForTesting();
+bool PosSigningIsCertPersistedForTesting(const uint256& hash);
+bool PosSigningCertsWriteFailedForTesting();
+uint64_t PosSigningCertsLastGoodLenForTesting();
+size_t PosSigningPendingCertQueueSizeForTesting();
+size_t PosSigningPendingHeightSeqSizeForTesting();
+void PosSigningSetCertSyncHookForTesting(std::function<bool(FILE*)> hook);
+void PosSigningSetBeforeRecordHookForTesting(std::function<void(const PosSigningEntry&)> hook);
 
+class CDBWrapper;
+class CBlockIndex;
+class CChain;
+
+/** The finality journal is independent of the expiring share locks. */
+struct PosFinalityEntry {
+    PosSignKind kind{PosSignKind::FINAL_SIG};
+    CPubKey staker;
+    uint32_t height{0}, epoch{0}, gen{0}, round{0};
+    uint256 parent, scope, block, root, digest;
+    int32_t vr{-1};
+    std::vector<unsigned char> bytes;
+    SERIALIZE_METHODS(PosFinalityEntry, obj) {
+        uint8_t type = uint8_t(obj.kind);
+        READWRITE(type);
+        SER_READ(obj, obj.kind = PosSignKind(type));
+        READWRITE(obj.staker, obj.height, obj.epoch, obj.gen, obj.round,
+                  obj.parent, obj.scope, obj.block, obj.root, obj.digest, obj.vr, obj.bytes);
+    }
+};
+
+class PosFinalityJournal {
+    CDBWrapper& db;
+    struct Obligations {
+        uint64_t revision{0};
+        std::map<uint32_t, uint256> active;
+        std::vector<PosFinalityEntry> rivals;
+    };
+    std::map<CPubKey, Obligations> obligations;
+public:
+    explicit PosFinalityJournal(CDBWrapper& d) : db(d) {}
+    using History = std::function<const CBlockIndex*(const uint256&)>;
+    // Only a confirmed replacement of the held anchor AND proof of strict
+    // incomparability release a rival. Unknown headers remain undecided.
+    enum class Standing { STANDING, REPLACED, UNDECIDED };
+    using AnchorVerdict = std::pair<Standing, PosAnchorRelation>;
+    using Incomparable = std::function<AnchorVerdict(const CBlockIndex&, const CBlockIndex&)>;
+    using Sign = std::function<std::vector<unsigned char>()>;
+    std::vector<PosFinalityEntry> Finals(const CPubKey& id) const;
+    private:
+    Obligations* Authorize(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Incomparable&);
+public:
+    bool Proposal(const CPubKey& id, CBlock& block, const CChain&, const History&, const Incomparable&, const Sign& sign);
+    bool SaveEscape(const CPubKey& id, CBlock& block);
+    /** Return persisted bytes only after sync. A crash after reservation
+     * consumes that slot even if no signed bytes survive. */
+    std::optional<std::vector<unsigned char>> Record(PosFinalityEntry entry, const CChain& active,
+        const History& history, const Incomparable& incomparable, const Sign& sign);
+};
 #endif // BITCOIN_POS_SIGNING_RECORD_H

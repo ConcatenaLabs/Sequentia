@@ -13,6 +13,7 @@
 #include <sync.h>
 #include <uint256.h>
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -380,6 +381,21 @@ CScript BuildSupervisionRecordScript(const SupervisionRecord& record);
 /** Parse a record output, or nullopt if it is not one. */
 std::optional<SupervisionRecord> ParseSupervisionRecordScript(const CScript& script);
 
+/** The record a set of operation fields describes, without its signature: what
+ *  getsupervisionrecordhash reports, what buildsupervisionrecord assembles and
+ *  what signsupervisionhash signs, so the three cannot drift apart. `kind` is
+ *  freeze, pause, rotateoperational or rotaterecovery; `target` is an address or
+ *  scriptPubKey for a freeze, the new x-only key for a rotation, and ignored for
+ *  a pause; `old_key` is read for a rotation only. A target that is not hex is
+ *  an address, turned into its script by `decode_address` (the caller's, so that
+ *  this file need not know address formats); it returns false for a string that
+ *  is not one. On failure returns false with `error` set, and `bad_address` true
+ *  when the target could not be decoded. */
+using SupervisionAddressDecoder = std::function<bool(const std::string& address, CScript& script)>;
+bool SupervisionRecordFromFields(const std::string& kind, const std::string& asset, const std::string& target,
+                                 const std::string& old_key, const SupervisionAddressDecoder& decode_address,
+                                 SupervisionRecord& record, std::string& error, bool& bad_address);
+
 /** The message an admission signature covers.
  *
  *  Binds the record's contents AND the first outpoint the creating transaction
@@ -454,10 +470,26 @@ private:
     std::map<CAsset, Entry> m_assets GUARDED_BY(m_mutex);
 
 public:
-    static SupervisionRegistry& GetInstance()
+    static SupervisionRegistry& GetCanonicalInstance()
     {
         static SupervisionRegistry instance;
         return instance;
+    }
+
+    static SupervisionRegistry& GetInstance()
+    {
+        if (t_scratch) return *t_scratch;
+        return GetCanonicalInstance();
+    }
+
+    //! While set, GetInstance() on this thread answers with this copy (see
+    //! StakeRegistry::t_scratch).
+    static inline thread_local SupervisionRegistry* t_scratch{nullptr};
+
+    void CopyStateFrom(const SupervisionRegistry& other)
+    {
+        LOCK2(m_mutex, other.m_mutex);
+        m_assets = other.m_assets;
     }
 
     void Clear()

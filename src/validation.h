@@ -30,6 +30,7 @@
 #include <util/translation.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -48,6 +49,7 @@ class CBlockTreeDB;
 class CChainParams;
 class CTxMemPool;
 class ChainstateManager;
+struct PosFinalityStores;
 struct ChainTxData;
 struct DisconnectedBlockTransactions;
 struct PrecomputedTransactionData;
@@ -166,6 +168,7 @@ struct PosRecordState {
     std::set<CPubKey> created_delegations;
     std::set<std::pair<CPubKey, int64_t>> created_payouts;
     std::map<CPubKey, std::vector<unsigned char>> bls_keys;
+    std::map<std::vector<unsigned char>, CPubKey> bls_owners;
     std::set<CScript> spent_record_scripts;
     //! Records created so far in the block: ConnectBlock refuses a block that
     //! spends one of them, since its creation then matches a spend.
@@ -201,7 +204,7 @@ bool PosRecordSpendFailsNextBlock(const CTransaction& tx, const CCoinsViewCache&
 /** The input scripts of `tx` under the flags the mempool applies at the tip, for
  *  transactions that reach a block template without passing the mempool. */
 bool CheckTemplateTxScripts(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* tip,
-                            const Consensus::Params& params, TxValidationState& state)
+                            const Consensus::Params& params, TxValidationState& state, bool keep_cached = false)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /** SEQUENTIA PoS: derive every block's certified answer
@@ -275,9 +278,10 @@ extern int64_t g_pos_finality_hold_ms;
 bool PosNoteCompetingCertificate(const uint256& hash, int height);
 
 /** The number of committee members (seats, under the public committee) a BLS
- *  certificate names, as the fork-choice keys measure it; 0 for any other
- *  form. */
-int PosCertificateMembers(const CBlockHeader& header);
+ *  certificate for a block at `height` names, as the fork-choice keys measure
+ *  it; 0 for any other form. From the round-certificate height, the seat total
+ *  of either round-bound form. */
+int PosCertificateMembers(const CBlockHeader& header, int height);
 
 /** Whether `header`'s certificate names more members than the one this node
  *  holds for the same block: true only for a block whose body is stored here,
@@ -305,6 +309,14 @@ bool PosUpgradeCertificate(ChainstateManager& chainman, const CBlockHeader& head
  *  parent chain daemon could not yet vouch for their anchor. net_processing
  *  sends every peer one getheaders per bump. */
 extern std::atomic<uint64_t> g_anchor_refetch_epoch;
+/** SEQUENTIA, from the round-certificate height (A.38): an escape-form block
+ *  stamped more than POS_PARENT_AHEAD_SLACK_SECONDS ahead of this node's clock
+ *  is `time-too-new`, soft. Its stamp is noted, one value (the earliest), only
+ *  once its escape certificate has verified; when the clock passes it minus
+ *  5 s, every peer is asked for headers again (g_anchor_refetch_epoch). */
+void PosNoteEscapeDeferred(int64_t stamp);
+/** Whether a noted escape block has matured by `now` (and the note cleared). */
+bool PosEscapeDeferredMatured(int64_t now);
 
 /** Immediate-finality state, for getposfinality. */
 struct PosFinalityInfo {
@@ -349,7 +361,84 @@ void PosStampFinalAdvanceNow();
  *  block. Set by the reconciliation monitor once every release condition
  *  holds; cleared by UpdateTip when the active chain adopts the released
  *  branch (the finalized point then recomputes on the new chain). */
-void PosSetReconcileRelease(int height, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+/** The most time one call of PosVerifyRivalBranches spends. */
+static constexpr int64_t POS_RECONCILE_TICK_MS = 1000;
+
+/** What PosVerifyRivalBranches has established so far. */
+struct PosRivalVerdict {
+    //! The lowest block at or above the required height, on a branch off the
+    //! finalized block and above the checkpoint floor, that carries a full
+    //! quorum and out-ranks the active tip, with every block from the fork up
+    //! to it having passed ConnectBlock. nullptr until there is one. A
+    //! candidate only: PosTryReconcileRelease decides.
+    const CBlockIndex* certified{nullptr};
+    //! The blocks validated, from `certified` down to the fork, each with the
+    //! position of the body that was read.
+    std::vector<std::pair<const CBlockIndex*, FlatFilePos>> path;
+    //! A rival branch exists at the required height, verified or not.
+    bool rival_seen{false};
+    //! Why there is no answer yet, for the log.
+    std::string why;
+};
+
+/** Look for the evidence a finality reconciliation may release on, by running
+ *  the ordinary block validation over rival branches on scratch copies of the
+ *  coins and of the stake and supervision registries. Each pass walks at most
+ *  one branch per connected peer (the tip that peer currently announces as its
+ *  own, plus at most one locally submitted branch); when a peer's branch fails,
+ *  every stored non-active branch attributed solely to that peer is dropped
+ *  without dropping shared honest prefixes, and that peer is skipped for the
+ *  rest of the pass. Resumes where the last call stopped and starts no new step
+ *  once `budget_ms` has passed. A refused body is dropped and its sender
+ *  punished, as at connect; no block is marked invalid. */
+PosRivalVerdict PosVerifyRivalBranches(ChainstateManager& chainman, int final_height, const uint256& final_hash,
+                                       int required_height, int64_t budget_ms) LOCKS_EXCLUDED(::cs_main);
+
+/** Reset the static reconciliation verifier state between unit tests. */
+void PosResetRivalVerifierForTesting();
+
+/** Tag blocks processed on the current thread with the delivering P2P peer's
+ *  NodeId (non-P2P callers leave it at PosRivalPeerTracker::LOCAL_SOURCE) and
+ *  whether the block body was explicitly requested via full-block download. */
+class PosP2PBlockSenderScope
+{
+    int64_t m_prev;
+    bool m_prev_requested;
+public:
+    explicit PosP2PBlockSenderScope(int64_t peer_id, bool explicitly_requested = false);
+    ~PosP2PBlockSenderScope();
+    PosP2PBlockSenderScope(const PosP2PBlockSenderScope&) = delete;
+    PosP2PBlockSenderScope& operator=(const PosP2PBlockSenderScope&) = delete;
+};
+int64_t PosCurrentP2PBlockSender();
+bool PosCurrentP2PBlockWasRequested();
+/** The one place a finality reconciliation release is set. In this cs_main
+ *  hold it evaluates every condition again from current state: the finalized
+ *  point is still `judged_final`, active and not failed; the patience has run;
+ *  the evidence is a rival at the required depth; every block from the fork to
+ *  it is the body the walk validated, here and not failed; it is above the
+ *  checkpoint floor as it is now; it out-ranks the tip. The Bitcoin conditions
+ *  on the evidence's anchor are asked before, with no lock held, and can be
+ *  stale by now: the node may then leave its finalized block for the evidence
+ *  and end final on a rival block until the anchor watcher's next pass drops
+ *  what lost its anchor. On success the release
+ *  names (finalized block, evidence); false is never returned with a release
+ *  set. The release outlives this function but not its caller's call
+ *  (MaybeReconcileFinality withdraws it on every exit). A failed block on the
+ *  path is refused here and by candidate selection, not by the gate. */
+bool PosTryReconcileRelease(ChainstateManager& chainman, const uint256& judged_final, const PosRivalVerdict& verdict,
+                            std::string& why) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+/** After the activation a release triggered: if it did not reach the evidence
+ *  (a stall included), withdraw the release and return true, so the caller
+ *  activates again under the restored gate. Fork choice then picks among what
+ *  lies above the current finalized point. Once the reorganization has
+ *  disconnected the released block that is no longer it, so the node may
+ *  return to its own branch (which re-finalizes it and restarts the patience),
+ *  stay on the part of the rival already connected, or take another valid
+ *  branch that out-ranks both; a rival block that became final meanwhile holds
+ *  like any finalized block. */
+bool PosReconcileReleaseUnfinished(ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** Documentation for argument 'checklevel'. */
 extern const std::vector<std::string> CHECKLEVEL_DOC;
@@ -474,6 +563,111 @@ struct PackageMempoolAcceptResult
  *
  * @returns a MempoolAcceptResult indicating whether the transaction was accepted/rejected with reason.
  */
+/** SEQUENTIA: one tick of bitcoin-payment proof re-attachment
+ *  (doc/sequentia/bitcoin-payment-proof.md 6.3), on its own thread beside the
+ *  anchor watcher and never on its path. Bounded by a time budget per tick. */
+void BtcPaymentReattachTick(ChainstateManager& chainman);
+/** SEQUENTIA: how the node announces to every peer what the re-attach thread
+ *  puts back in the mempool, parents first (doc/sequentia/bitcoin-payment-proof.md 6.3). */
+void SetBtcPayRelay(std::function<void(const std::vector<CTransactionRef>&)> relay);
+/** SEQUENTIA: whether an input of `tx` carries a proof of a bitcoin payment. */
+bool BtcPayCarriesProof(const CTransaction& tx);
+
+/** SEQUENTIA: the early set (doc/sequentia/bitcoin-payment-proof.md 6.4):
+ *  claims whose proofs end at a Bitcoin block above the tip's anchor, held
+ *  beside the mempool (never in it) with the transactions spending them, for a
+ *  block that records that Bitcoin block. */
+enum class BtcPayEarlyOutcome {
+    NOT_EARLY,        //!< not held: the caller treats the refusal as it would
+    HELD,             //!< held, its Bitcoin block seen on this node's best chain: relay it
+    HELD_UNVERIFIED,  //!< held, to be checked against Bitcoin first; relayed once it is
+    FEE_TOO_HIGH,     //!< not held: its fee is above the caller's limit
+    NO_ROOM,          //!< not held: unchecked, and no room for its source; it may be held when offered again
+};
+/** -btcpayearlynoholdcheck (tests only, refused on the named networks): the early
+ *  set holds what it is offered without the mempool's checks. */
+bool BtcPayEarlyNoHoldCheck();
+/** The connections this node can have at once, as its settings allow
+ *  (-maxconnections with the manual and feeler slots) when the early set's
+ *  unchecked bound is fixed at start-up: four transactions and 25,000 bytes for
+ *  each, and for this node's own submissions. */
+static constexpr int64_t DEFAULT_BTCPAY_EARLY_SOURCES = 125 + 8 + 1 + 1;
+void BtcPayEarlySetSources(int64_t connections);
+/** A connection opened (connected) or closed: the unchecked entries of a closed
+ *  one yield first, and what it was refused for room is forgotten. */
+void BtcPayEarlyNoteSource(int64_t source, bool connected);
+/** Whether `source` offered exactly this transaction (`wtxid`) and was refused
+ *  only for room (in its own share, or a follower in its claim's source's share),
+ *  and no share has shrunk since: such an offer is dropped before anything is
+ *  checked. */
+bool BtcPayEarlyRefusedForRoom(int64_t source, const uint256& wtxid);
+/** Offer a transaction the mempool refused with btcpay-not-in-anchor-chain.
+ *  `max_fee_value` (value terms, 0 for none) is the caller's fee limit;
+ *  `source` is the connection it came from (its node id), -1 for this node. */
+BtcPayEarlyOutcome BtcPayEarlyOffer(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0, int64_t source = -1)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Offer a transaction the mempool refused for missing inputs, in case they are
+ *  outputs of a held claim or of a transaction held to follow it.
+ *  `max_fee_value` as for BtcPayEarlyOffer; `offered_by`, the connection it came
+ *  from, so that a refusal for room is remembered for it. */
+BtcPayEarlyOutcome BtcPayEarlyOfferChild(CChainState& cs, const CTransactionRef& tx, CAmount max_fee_value = 0,
+                                         std::optional<int64_t> offered_by = std::nullopt)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** A held transaction, by txid or wtxid, with the fee value it is announced at
+ *  (its entry's rank) and its vsize: only a checked one (for relay) unless
+ *  `unchecked_too` (for rebuilding a block). */
+CTransactionRef BtcPayEarlyGet(const uint256& hash, CAmount* fee_value = nullptr, int64_t* vsize = nullptr,
+                               bool unchecked_too = false);
+/** Every held transaction with its wtxid, for compact block reconstruction. */
+std::vector<std::pair<uint256, CTransactionRef>> BtcPayEarlyAll();
+/** Whether a claim or dependent with this txid or wtxid is held. */
+bool BtcPayEarlyHave(const uint256& hash);
+/** A claim whose proofs end at a block's anchor, followed by its dependents,
+ *  with the fee value and vsize of each. */
+struct BtcPayEarlyCandidate {
+    std::vector<CTransactionRef> txs;
+    std::vector<CAmount> fees;
+    std::vector<int64_t> sizes;
+};
+std::vector<BtcPayEarlyCandidate> BtcPayEarlyCandidates(uint32_t anchor_height, const uint256& anchor_hash);
+/** Read this node's Bitcoin best chain above the tip's anchor (daemon calls; never
+ *  under the chain lock), for the early set's checks. */
+void BtcPayEarlyReadBitcoin(ChainstateManager& chainman) LOCKS_EXCLUDED(cs_main);
+/** Record a parent-chain tip observed by the anchor watcher without making
+ *  extra daemon RPCs, keeping the early-set Bitcoin view current while the
+ *  early set is empty (and waking the attach thread when claims are waiting). */
+void BtcPayEarlyNoteMainchainTip(ChainstateManager& chainman, int count, const uint256& top,
+                                 const uint256& old_tip, bool extension) LOCKS_EXCLUDED(cs_main);
+void BtcPayEarlyNoteUnclassifiedTipMove(const uint256& old_tip, bool extension);
+std::optional<uint256> BtcPayEarlySnapshotHashAtForTesting(uint32_t height);
+struct BtcPayEarlyInfo {
+    uint256 txid, wtxid, target_hash;
+    uint32_t target_height{0};
+    bool verified{false};
+    int64_t source{-1};   //!< the connection it came from (its node id), -1 for this node
+    int64_t held_at{0};
+    std::vector<uint256> deps;
+    CAmount fee_value{0};
+    int64_t vsize{0};
+    double rank{0};
+};
+std::vector<BtcPayEarlyInfo> BtcPayEarlyEntries();
+/** Held transactions (claims and dependents) and bytes, checked and unchecked,
+ *  and the limits on each. */
+struct BtcPayEarlyUse {
+    size_t count{0}, unchecked_count{0}, max_count{0}, max_unchecked_count{0};
+    int64_t bytes{0}, unchecked_bytes{0}, max_bytes{0}, max_unchecked_bytes{0};
+    int bitcoin_view{-1};   //!< the Bitcoin height this node last read its daemon's best chain to (-1: not read)
+};
+BtcPayEarlyUse BtcPayEarlyUsage();
+/** Set to wake the re-attach thread at once (a new tip, an unchecked claim). */
+extern std::atomic<bool> g_btcpay_attach_wake;
+/** The records of `tx` judged for a block on `prev` that records the anchor
+ *  (anchor_height, anchor_hash): checks 5 to 8 of the specification, coins
+ *  from `view`. For block assembly of early claims. */
+bool BtcPayTxValidForNewBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* prev,
+                              uint32_t anchor_height, const uint256& anchor_hash, std::string& reason);
+
 MempoolAcceptResult AcceptToMemoryPool(CChainState& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -870,11 +1064,16 @@ public:
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! scratch_undo: judge the block as a real connect does, certificate
+    //! included, on a view and registries that are not the node's. Writes no
+    //! undo data, index entry or chain state; like TestBlockValidity it fills
+    //! the shared script and signature caches. The undo is handed back here.
     //! check_pos_rules: enforce the SEQUENTIA PoS stake-registry rules; false
     //! only for VerifyDB's reconnect pass, where the registry is still at the
     //! tip rather than the reconnected block's parent.
     bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                      CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck = false, bool check_pos_rules = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+                      CCoinsViewCache& view, std::set<std::pair<uint256, COutPoint>>* setPeginsSpent, bool fJustCheck = false, bool check_pos_rules = true,
+                      CBlockUndo* scratch_undo = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // Apply the effects of a block disconnection on the UTXO set.
     bool DisconnectTip(BlockValidationState& state, DisconnectedBlockTransactions* disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
@@ -986,9 +1185,25 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool, bool& fStall, bool reorg_pending) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
     void InvalidBlockFound(CBlockIndex* pindex, const BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    //! Forget a stored block body that turned out not to match its hash (a bad
-    //! PoS certificate), so the block is downloaded again instead of failed.
+    //! Forget stored block bodies that turned out not to match their hashes (a
+    //! bad PoS certificate) or came solely from a peer whose rival branch failed,
+    //! so any valid hash can still be fetched again instead of marked failed.
     void DiscardBlockData(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    void DiscardBlocksData(const std::vector<CBlockIndex*>& blocks) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    friend class PosRivalVerifier;
+    friend struct PosFinalityTestAccess;
+    struct FinalityWalk;
+    struct FinalityBudget {
+        int remaining{32};
+        std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::now()+std::chrono::milliseconds{100}};
+        bool Available() const { return remaining > 0 && std::chrono::steady_clock::now() < deadline; }
+    };
+    std::shared_ptr<FinalityWalk> m_finality_walk;
+    std::set<const CBlockIndex*> m_verified_branches;
+    const CBlockIndex* m_pruned_floor{nullptr};
+    void ResetFinalityBranches() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    CBlockIndex* FinalityCandidate() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** SEQUENTIA: does the immediate-finality gate refuse to ACTIVATE this
@@ -1025,10 +1240,16 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
      *
      * Passing fAddToMempool=false will skip trying to add the transactions back,
      * and instead just erase from the mempool as needed.
+     *
+     * SEQUENTIA: `final_tip` is where a reorganization that disconnects block by
+     * block will end. A claim whose payment proof links to an anchor above that
+     * tip's anchor can never be valid there, so it is held for re-attachment at
+     * once instead of being admitted while the tip still records that anchor and
+     * evicted again when the last block goes.
      */
     void MaybeUpdateMempoolForReorg(
         DisconnectedBlockTransactions& disconnectpool,
-        bool fAddToMempool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+        bool fAddToMempool, const CBlockIndex* final_tip = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
     /** Check warning conditions and do some notifications on new chain tip set. */
     void UpdateTip(const CBlockIndex* pindexNew)
@@ -1128,7 +1349,7 @@ private:
         BlockValidationState& state,
         const CChainParams& chainparams,
         CBlockIndex** ppindex,
-        bool* duplicate = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+        bool* duplicate = nullptr, bool have_body = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     friend CChainState;
 
 public:
@@ -1136,6 +1357,8 @@ public:
     //! A single BlockManager instance is shared across each constructed
     //! chainstate to avoid duplicating block metadata.
     node::BlockManager m_blockman;
+    std::shared_ptr<PosFinalityStores> m_pos_stores GUARDED_BY(cs_main);
+    PosFinalityStores& FinalityStores() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /**
      * In order to efficiently track invalidity of headers, we keep the set of
@@ -1164,6 +1387,93 @@ public:
     //! deep parent reorg the window lasts seconds: InvalidateBlock disconnects
     //! one block per cs_main hold.
     const CBlockIndex* m_anchor_invalidating GUARDED_BY(::cs_main){nullptr};
+
+    /** SEQUENTIA: per-peer announced tip and bounded stored-rival-block
+     *  attribution for finality reconciliation. */
+    struct PosRivalPeerTracker {
+        static constexpr int64_t LOCAL_SOURCE = -1;
+        static constexpr int64_t DISCONNECTED_SOURCE = -2;
+        static constexpr int64_t PRODUCER_GOSSIP_SOURCE = -3;
+        static constexpr size_t MAX_BLOCKS_PER_PEER = 16384;
+        static constexpr size_t MAX_BLOCKS_TOTAL = 131072;
+        static constexpr size_t DEFAULT_OUTBOUND_RESERVED = MAX_BLOCKS_TOTAL / 4;
+
+        size_t m_max_blocks_per_peer{MAX_BLOCKS_PER_PEER};
+        size_t m_max_blocks_total{MAX_BLOCKS_TOTAL};
+        size_t m_outbound_reserved{DEFAULT_OUTBOUND_RESERVED};
+
+        struct PeerBlockQueue {
+            std::vector<CBlockIndex*> order;
+            size_t head{0};
+            std::set<CBlockIndex*> set;
+        };
+
+        std::map<int64_t, CBlockIndex*> m_peer_tip;
+        std::set<int64_t> m_outbound_peers;
+        std::map<const CBlockIndex*, int64_t> m_body_supplier;
+        std::map<const CBlockIndex*, std::set<int64_t>> m_block_peers;
+        std::map<int64_t, PeerBlockQueue> m_peer_blocks;
+        std::set<CBlockIndex*> m_local_blocks;
+        std::vector<CBlockIndex*> m_local_order;
+
+        void Clear()
+        {
+            m_peer_tip.clear();
+            m_outbound_peers.clear();
+            m_body_supplier.clear();
+            m_block_peers.clear();
+            m_peer_blocks.clear();
+            m_local_blocks.clear();
+            m_local_order.clear();
+        }
+    };
+    PosRivalPeerTracker m_pos_rival_peers GUARDED_BY(::cs_main);
+
+    void PosNotePeerAnnouncement(int64_t peer_id, CBlockIndex* pindex, bool from_requested_block) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNotePeerBlockDelivered(int64_t peer_id, CBlockIndex* pindex, bool was_requested, bool stored_by_peer = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool PosAdmitPeerBlockForStorage(CBlockIndex* pindex, int64_t source_id, bool allow_cap_bypass, bool& newly_attributed) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteBlockStored(CBlockIndex* pindex, int64_t source_id) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteLocalAnnouncement(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteBlockConnected(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNoteBlockDiscarded(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosForgetPeer(int64_t peer_id, const std::function<void(const uint256&)>& on_block_forgotten = {}) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool PosIsPeerTracked(int64_t peer_id) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        return m_pos_rival_peers.m_peer_tip.count(peer_id) > 0;
+    }
+    int64_t PosGetBlockBodySupplier(const CBlockIndex* pindex) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    CBlockIndex* PosGetLocalRivalTip() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    std::vector<CBlockIndex*> PosDropFailedSourcesBlocks(
+        CChainState& chainstate,
+        CBlockIndex* failed_block,
+        const std::vector<int64_t>& culpable_sources,
+        const std::set<int64_t>& failed_in_pass,
+        const std::set<const CBlockIndex*>& validated_in_pass) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void PosNotePeerOutbound(int64_t peer_id, bool is_outbound) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        if (peer_id < 0) return;
+        if (is_outbound) {
+            m_pos_rival_peers.m_outbound_peers.insert(peer_id);
+        } else {
+            m_pos_rival_peers.m_outbound_peers.erase(peer_id);
+        }
+    }
+    void PosSetRivalTrackingCapsForTesting(size_t max_per_peer, size_t max_total, size_t outbound_reserved = 0) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        m_pos_rival_peers.m_max_blocks_per_peer = max_per_peer;
+        m_pos_rival_peers.m_max_blocks_total = max_total;
+        m_pos_rival_peers.m_outbound_reserved = std::min(outbound_reserved, max_total);
+    }
+    size_t PosTrackedRivalBlocksForTesting() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return m_pos_rival_peers.m_block_peers.size(); }
+    size_t PosPeerTrackedBlockCountForTesting(int64_t peer_id) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        auto it = m_pos_rival_peers.m_peer_blocks.find(peer_id);
+        return it != m_pos_rival_peers.m_peer_blocks.end() ? it->second.set.size() : 0;
+    }
+    size_t PosTrackedPeerCountForTesting() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        return m_pos_rival_peers.m_peer_tip.size() + m_pos_rival_peers.m_peer_blocks.size();
+    }
 
     /** SEQUENTIA: whether failed block pindex is failed only because the anchor
      *  watcher orphaned it, or an ancestor, after a parent-chain reorganization

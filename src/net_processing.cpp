@@ -18,9 +18,14 @@
 #include <merkleblock.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
+#include <pos_cert_service.h>
+#include <pos_finality_consensus.h>
+#include <pos_finality_net.h>
 #include <pos_producer.h>
+#include <pos_round_engine.h>
 #include <pos_signing_record.h>
 #include <node/blockstorage.h>
+#include <node/miner.h>
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
@@ -52,6 +57,21 @@ using node::ReadRawBlockFromDisk;
 using node::fImporting;
 using node::fPruneMode;
 using node::fReindex;
+
+/** Retain the common genesis fallback when shortening a deep locator. */
+static CSerializedNetMsg HeaderRequest(const CNetMsgMaker& maker, const CChain& chain,
+                                        const CBlockIndex* start, const uint256& stop = {})
+{
+    auto locator = chain.GetLocator(start);
+    if (g_con_pos && start && PosFinalityActiveAt(int64_t{start->nHeight} + 1)) {
+        if (locator.vHave.size() > 16) {
+            locator.vHave[15] = locator.vHave.back();
+            locator.vHave.resize(16);
+        }
+        return maker.Make(NetMsgType::GETPOSHDRS, locator, stop);
+    }
+    return maker.Make(NetMsgType::GETHEADERS, locator, stop);
+}
 
 /** How long to cache transactions in mapRelay for normal relay */
 static constexpr auto RELAY_TX_CACHE_TIME = 15min;
@@ -179,8 +199,9 @@ static constexpr size_t MAX_ADDR_PROCESSING_TOKEN_BUCKET{MAX_ADDR_TO_SEND};
 namespace {
 /** Blocks that are in flight, and that are in the queue to be downloaded. */
 struct QueuedBlock {
-    /** BlockIndex. We must have this since we only request blocks when we've already validated the header. */
-    const CBlockIndex* pindex;
+    // Staged PoS bodies do not have a block index until verification.
+    uint256 hash;
+    int height;
     /** Optional, used for CMPCTBLOCK downloads */
     std::unique_ptr<PartiallyDownloadedBlock> partialBlock;
 };
@@ -312,6 +333,7 @@ public:
     PeerManagerImpl(const CChainParams& chainparams, CConnman& connman, AddrMan& addrman,
                     BanMan* banman, ChainstateManager& chainman,
                     CTxMemPool& pool, bool ignore_incoming_txs);
+    ~PeerManagerImpl() override;
 
     /** Overridden from CValidationInterface. */
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexConnected) override;
@@ -320,6 +342,9 @@ public:
     void BlockChecked(const CBlock& block, const BlockValidationState& state) override;
     void NewPoWValidBlock(const CBlockIndex *pindex, const std::shared_ptr<const CBlock>& pblock) override;
     void PosCertificateToRelay(const CBlockHeader& header) override;
+    void PosBlockDataDiscarded(const uint256& hash) override;
+    void TransactionAddedToMempool(const CTransactionRef& tx, uint64_t mempool_sequence) override;
+    void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) override;
 
     /** Implement NetEventsInterface */
     void InitializeNode(const CNode* pnode) override;
@@ -343,6 +368,30 @@ public:
 private:
     void _RelayTransaction(const uint256& txid, const uint256& wtxid, bool reannounce = false)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** SEQUENTIA: pooled transactions that carry a proof of a bitcoin payment,
+     *  and when each is offered to peers again (doc/sequentia/bitcoin-payment-proof.md
+     *  6.3). An entry is written when its transaction is pooled and removed when
+     *  it leaves the mempool, for whatever reason. */
+    struct BtcPayOffer {
+        uint256 wtxid;
+        uint64_t pooled_epoch{0}; //!< m_btcpay_tip_epoch when pooled
+        uint32_t left_out{0};     //!< connected tips since then that left it out
+        uint32_t offers{0};       //!< times offered again
+        bool due{false};          //!< to be offered at the next tip whose template holds it
+    };
+    Mutex m_btcpay_claims_mutex;
+    std::map<uint256, BtcPayOffer> m_btcpay_claims GUARDED_BY(m_btcpay_claims_mutex);
+    /** SEQUENTIA: counts every change of tip, a block disconnected as well as a
+     *  new tip: only moves forward, so a reorganization that lowers the tip never
+     *  makes a pooled claim look newer than the tips that left it out. */
+    uint64_t m_btcpay_tip_epoch GUARDED_BY(m_btcpay_claims_mutex){0};
+    /** SEQUENTIA: offer again to every peer the claims that stayed in the mempool
+     *  while tips were connected without them and are due (their first two
+     *  left-out tips, then tips every node shares), when this node's own block
+     *  template for the next block holds them: in template order, each with the
+     *  template's transactions it spends and that spend it (doc 6.3). */
+    void ReofferBtcPayClaims(int height) EXCLUSIVE_LOCKS_REQUIRED(!m_btcpay_claims_mutex);
 
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -389,9 +438,10 @@ private:
 
     void ProcessOrphanTx(std::set<uint256>& orphan_work_set) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_cs_orphans);
     /** Process a single headers message from a peer. */
+    PosHeaderFailures m_pos_header_failures;
     void ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                                const std::vector<CBlockHeader>& headers,
-                               bool via_compact_block);
+                               bool via_compact_block, bool truncated = false);
 
     void SendBlockTransactions(CNode& pfrom, const CBlock& block, const BlockTransactionsRequest& req);
 
@@ -549,6 +599,9 @@ private:
     /** Have we requested this block from an outbound peer */
     bool IsBlockRequestedFromOutbound(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+    /** Have we requested a full block (not a compact-block partialBlock entry) from this peer */
+    bool IsFullBlockRequestedFromPeer(const uint256& hash, NodeId nodeid) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
     /** Remove this block from our tracked requested blocks. Called if:
      *  - the block has been received from a peer
      *  - the request for the block has timed out
@@ -562,6 +615,7 @@ private:
      * Returns false, still setting pit, if the block was already in flight from the same peer
      * pit will only be valid as long as the same cs_main lock is being held
      */
+    bool BlockRequested(NodeId nodeid, const uint256& hash, int height, std::list<QueuedBlock>::iterator** pit = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     bool TipMayBeStale() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -584,7 +638,7 @@ private:
     void ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc) EXCLUSIVE_LOCKS_REQUIRED(peer.m_getdata_requests_mutex) LOCKS_EXCLUDED(::cs_main);
 
     /** Process a new block. Perform any post-processing housekeeping */
-    void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing);
+    void ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry = true, bool via_full_block = true, bool explicitly_requested = false);
 
     /** Relay map (txid or wtxid -> CTransactionRef) */
     typedef std::map<uint256, CTransactionRef> MapRelay;
@@ -633,6 +687,8 @@ private:
     bool BlockRequestAllowed(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool AlreadyHaveBlock(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv);
+    /** SEQUENTIA: what a round vote's verdict costs or earns its sender. */
+    void PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict);
 
     /**
      * Validation logic for compact filters request handling.
@@ -717,6 +773,9 @@ struct CNodeState {
     const CBlockIndex* pindexBestHeaderSent{nullptr};
     //! Length of current-streak of unconnecting headers announcements
     int nUnconnectingHeaders{0};
+    // One deferred walk per peer. Never retain an unverified header.
+    uint256 pos_body;
+    const CBlockIndex* pos_parent{nullptr};
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted{false};
     //! When to potentially disconnect peer for stalling headers download
@@ -882,6 +941,17 @@ bool PeerManagerImpl::IsBlockRequestedFromOutbound(const uint256& hash)
     return false;
 }
 
+bool PeerManagerImpl::IsFullBlockRequestedFromPeer(const uint256& hash, NodeId nodeid) const
+{
+    for (auto range = mapBlocksInFlight.equal_range(hash); range.first != range.second; ++range.first) {
+        if (range.first->second.first == nodeid && !range.first->second.second->partialBlock) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<NodeId> from_peer)
 {
     auto range = mapBlocksInFlight.equal_range(hash);
@@ -925,8 +995,11 @@ void PeerManagerImpl::RemoveBlockRequest(const uint256& hash, std::optional<Node
 
 bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, std::list<QueuedBlock>::iterator** pit)
 {
-    const uint256& hash{block.GetBlockHash()};
+    return BlockRequested(nodeid, block.GetBlockHash(), block.nHeight, pit);
+}
 
+bool PeerManagerImpl::BlockRequested(NodeId nodeid, const uint256& hash, int height, std::list<QueuedBlock>::iterator** pit)
+{
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
 
@@ -946,7 +1019,7 @@ bool PeerManagerImpl::BlockRequested(NodeId nodeid, const CBlockIndex& block, st
     RemoveBlockRequest(hash, nodeid);
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {&block, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr)});
+            {hash, height, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr)});
     if (state->vBlocksInFlight.size() == 1) {
         // We're starting a block download (batch) from this peer.
         state->m_downloading_since = GetTime<std::chrono::microseconds>();
@@ -1052,11 +1125,12 @@ void PeerManagerImpl::ProcessBlockAvailability(NodeId nodeid) {
     assert(state != nullptr);
 
     if (!state->hashLastUnknownBlock.IsNull()) {
-        const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(state->hashLastUnknownBlock);
+        CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(state->hashLastUnknownBlock);
         if (pindex && pindex->nChainWork > 0) {
             if (state->pindexBestKnownBlock == nullptr || pindex->nChainWork >= state->pindexBestKnownBlock->nChainWork) {
                 state->pindexBestKnownBlock = pindex;
             }
+            m_chainman.PosNotePeerAnnouncement(nodeid, pindex, /*from_requested_block=*/false);
             state->hashLastUnknownBlock.SetNull();
         }
     }
@@ -1068,12 +1142,13 @@ void PeerManagerImpl::UpdateBlockAvailability(NodeId nodeid, const uint256 &hash
 
     ProcessBlockAvailability(nodeid);
 
-    const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);
+    CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);
     if (pindex && pindex->nChainWork > 0) {
         // An actually better block was announced.
         if (state->pindexBestKnownBlock == nullptr || pindex->nChainWork >= state->pindexBestKnownBlock->nChainWork) {
             state->pindexBestKnownBlock = pindex;
         }
+        m_chainman.PosNotePeerAnnouncement(nodeid, pindex, /*from_requested_block=*/false);
     } else {
         // An unknown block was announced; just assume that the latest one is the best one.
         state->hashLastUnknownBlock = hash;
@@ -1246,9 +1321,12 @@ void UpdateLastBlockAnnounceTime(NodeId node, int64_t time_in_seconds)
 void PeerManagerImpl::InitializeNode(const CNode *pnode)
 {
     NodeId nodeid = pnode->GetId();
+    // SEQUENTIA: a connected source of the early set's unchecked entries.
+    BtcPayEarlyNoteSource(nodeid, /*connected=*/true);
     {
         LOCK(cs_main);
         mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(pnode->IsInboundConn()));
+        m_chainman.PosNotePeerOutbound(nodeid, !pnode->IsInboundConn());
         assert(m_txrequest.Count(nodeid) == 0);
     }
     {
@@ -1284,11 +1362,24 @@ void PeerManagerImpl::ReattemptInitialBroadcast(CScheduler& scheduler)
     scheduler.scheduleFromNow([&] { ReattemptInitialBroadcast(scheduler); }, delta);
 }
 
+namespace {
+//! Connections with no address key (local, onion, non-routable) that relayed a
+//! valid committee message: known for that connection's life, until a bad
+//! signature on it.
+Mutex g_pos_known_connections_mutex;
+PosConnectionStanding g_pos_known_connections GUARDED_BY(g_pos_known_connections_mutex);
+
+} // namespace
+
 void PeerManagerImpl::FinalizeNode(const CNode& node)
 {
     NodeId nodeid = node.GetId();
-    // SEQUENTIA: a peer that leaves is no source of proposal bodies any more.
+    // SEQUENTIA: a peer that leaves is no source of proposal bodies or pending certificates any more.
     if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->ForgetProposalPeer(nodeid);
+    PosCertificateService::GetInstance().NotifyPeerDisconnected(nodeid);
+    if (g_con_pos && g_pos_finality_height) PosForgetFinality(m_chainman, nodeid);
+    // SEQUENTIA: its unchecked entries in the early set yield first from now on.
+    BtcPayEarlyNoteSource(nodeid, /*connected=*/false);
     int misbehavior{0};
     {
     LOCK(cs_main);
@@ -1309,7 +1400,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         nSyncStarted--;
 
     for (const QueuedBlock& entry : state->vBlocksInFlight) {
-        auto range = mapBlocksInFlight.equal_range(entry.pindex->GetBlockHash());
+        auto range = mapBlocksInFlight.equal_range(entry.hash);
         while (range.first != range.second) {
             auto [node_id, list_it] = range.first->second;
             if (node_id != nodeid) {
@@ -1329,6 +1420,10 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
     m_wtxid_relay_peers -= state->m_wtxid_relay;
     assert(m_wtxid_relay_peers >= 0);
 
+    m_chainman.PosForgetPeer(nodeid, [&](const uint256& h) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        auto it = mapBlockSource.find(h);
+        if (it != mapBlockSource.end() && it->second.first == nodeid) mapBlockSource.erase(it);
+    });
     mapNodeState.erase(nodeid);
 
     if (mapNodeState.empty()) {
@@ -1348,6 +1443,12 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         // call Connected() for feeler connections since they don't have
         // fSuccessfullyConnected set.
         m_addrman.Connected(node.addr);
+    }
+    // SEQUENTIA: the round engine's state for the peer ends with it.
+    if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) prod->RoundEngine().ForgetPeer(nodeid);
+    {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.Forget(nodeid);
     }
     LogPrint(BCLog::NET, "Cleared nodestate for peer=%d\n", nodeid);
 }
@@ -1381,8 +1482,7 @@ bool PeerManagerImpl::GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) c
         stats.nSyncHeight = state->pindexBestKnownBlock ? state->pindexBestKnownBlock->nHeight : -1;
         stats.nCommonHeight = state->pindexLastCommonBlock ? state->pindexLastCommonBlock->nHeight : -1;
         for (const QueuedBlock& queue : state->vBlocksInFlight) {
-            if (queue.pindex)
-                stats.vHeightInFlight.push_back(queue.pindex->nHeight);
+            stats.vHeightInFlight.push_back(queue.height);
         }
     }
 
@@ -1497,7 +1597,11 @@ bool PeerManagerImpl::BlockRequestAllowed(const CBlockIndex* pindex)
 {
     AssertLockHeld(cs_main);
     if (m_chainman.ActiveChain().Contains(pindex)) return true;
-    return pindex->IsValid(BLOCK_VALID_SCRIPTS) && (pindexBestHeader != nullptr) &&
+    const bool allowed_valid =
+        pindex->IsValid(BLOCK_VALID_SCRIPTS) ||
+        (g_con_pos && pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && !(pindex->nStatus & BLOCK_FAILED_MASK) &&
+         PosCertificateService::GetInstance().HasAdmittedCert(pindex->GetBlockHash()));
+    return allowed_valid && (pindexBestHeader != nullptr) &&
            (pindexBestHeader->GetBlockTime() - pindex->GetBlockTime() < STALE_RELAY_AGE_LIMIT) &&
            (GetBlockProofEquivalentTime(*pindexBestHeader, *pindex, *pindexBestHeader, m_chainparams.GetConsensus()) < STALE_RELAY_AGE_LIMIT);
 }
@@ -1556,6 +1660,12 @@ PeerManagerImpl::PeerManagerImpl(const CChainParams& chainparams, CConnman& conn
       m_mempool(pool),
       m_ignore_incoming_txs(ignore_incoming_txs)
 {
+    PosCertificateService::GetInstance().Start(m_chainman, m_chainparams, &m_connman, this);
+}
+
+PeerManagerImpl::~PeerManagerImpl()
+{
+    PosCertificateService::GetInstance().Stop();
 }
 
 void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
@@ -1579,7 +1689,16 @@ void PeerManagerImpl::StartScheduledTasks(CScheduler& scheduler)
  */
 void PeerManagerImpl::BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex)
 {
+    if (g_con_pos && PosFinalityActiveAt(pindex->nHeight))
+        PosRelayConnectedCertificate(m_chainman,m_connman,*pblock);
     m_orphanage.EraseForBlock(*pblock);
+    {
+        // SEQUENTIA: a mined claim, whichever proof the block carries, leaves the
+        // mempool without a removal signal. A disconnection that returns it pools
+        // it again, which tracks it again.
+        LOCK(m_btcpay_claims_mutex);
+        for (const auto& ptx : pblock->vtx) m_btcpay_claims.erase(ptx->GetHash());
+    }
     m_last_tip_update = GetTime<std::chrono::seconds>();
 
     {
@@ -1610,8 +1729,13 @@ void PeerManagerImpl::BlockDisconnected(const std::shared_ptr<const CBlock> &blo
     // block's worth of transactions in it, but that should be fine, since
     // presumably the most common case of relaying a confirmed transaction
     // should be just after a new block containing it is found.
-    LOCK(m_recent_confirmed_transactions_mutex);
-    m_recent_confirmed_transactions.reset();
+    {
+        LOCK(m_recent_confirmed_transactions_mutex);
+        m_recent_confirmed_transactions.reset();
+    }
+    // SEQUENTIA: a disconnected block is a change of tip too (ReofferBtcPayClaims).
+    LOCK(m_btcpay_claims_mutex);
+    ++m_btcpay_tip_epoch;
 }
 
 // All of the following cache a recent block, and are protected by cs_most_recent_block
@@ -1631,13 +1755,36 @@ void PeerManagerImpl::PosActivateAfterCertificateUpgrade()
 
 void PeerManagerImpl::PosCertificateToRelay(const CBlockHeader& header)
 {
-    // Ours: an echo of it from a peer is not verified again. (A producer
-    // drops the echo too: the block is held and the count is not larger.
-    // Its gossip lock is not taken here, under cs_main.)
+    if (PosFinalityActiveAt(header.block_height)) return;
     (void)PosCertificateSeenBefore(header);
+    int height = (int)header.block_height;
+    int signer_count = 0;
+    int tip_height = -1;
+    {
+        LOCK(cs_main);
+        tip_height = m_chainman.ActiveChain().Height();
+        if (const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(header.GetHash())) {
+            if (pindex->PosCarriesQuorum()) {
+                height = pindex->nHeight;
+                signer_count = pindex->m_pos_countersigs;
+            }
+        }
+    }
+    if (signer_count > 0) {
+        PosCertificateService::GetInstance().NoteLocalCertificate(header, height, signer_count, tip_height);
+    }
     m_connman.ForEachNode([&](CNode* pnode) {
         m_connman.PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));
     });
+}
+
+void PeerManagerImpl::PosBlockDataDiscarded(const uint256& hash)
+{
+    {
+        LOCK(cs_main);
+        mapBlockSource.erase(hash);
+    }
+    PosCertificateService::GetInstance().NotifyBlockDataDiscarded(hash);
 }
 
 /**
@@ -1694,6 +1841,7 @@ void PeerManagerImpl::NewPoWValidBlock(const CBlockIndex *pindex, const std::sha
  */
 void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload)
 {
+    WITH_LOCK(m_btcpay_claims_mutex, ++m_btcpay_tip_epoch);
     SetBestHeight(pindexNew->nHeight);
     SetServiceFlagsIBDCache(!fInitialDownload);
 
@@ -1725,7 +1873,140 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
     }
 
     m_connman.WakeMessageHandler();
+
+    // SEQUENTIA: a claim that is valid here and was not in this block may have
+    // missed the peers that produce the next ones.
+    ReofferBtcPayClaims(pindexNew->nHeight);
 }
+
+void PeerManagerImpl::TransactionAddedToMempool(const CTransactionRef& tx, uint64_t)
+{
+    if (!BtcPayCarriesProof(*tx)) return;
+    LOCK(m_btcpay_claims_mutex);
+    // Written, not kept: a claim pooled again starts its schedule afresh.
+    BtcPayOffer& o = m_btcpay_claims[tx->GetHash()];
+    o = BtcPayOffer{};
+    o.wtxid = tx->GetWitnessHash();
+    o.pooled_epoch = m_btcpay_tip_epoch;
+}
+
+void PeerManagerImpl::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason, uint64_t)
+{
+    LOCK(m_btcpay_claims_mutex);
+    const auto it = m_btcpay_claims.find(tx->GetHash());
+    if (it != m_btcpay_claims.end() && it->second.wtxid == tx->GetWitnessHash()) m_btcpay_claims.erase(it);
+}
+
+//! Every claim's offers after its first two left-out tips fall on the tips all
+//! nodes share: those whose height plus the claim's phase is a multiple of this.
+static constexpr int BTCPAY_REOFFER_PERIOD = 8;
+
+void PeerManagerImpl::ReofferBtcPayClaims(int height)
+{
+    const int64_t start = GetTimeMicros();
+    // Every claim pooled before this tip and still pooled was left out of it. It
+    // falls due at its 1st and 2nd left-out tips, then at the tips whose height
+    // plus its phase is a multiple of BTCPAY_REOFFER_PERIOD, the same on every
+    // node; it stays due until offered.
+    std::set<uint256> due;
+    size_t tracked;
+    {
+        LOCK(m_btcpay_claims_mutex);
+        tracked = m_btcpay_claims.size();
+        for (auto& [txid, o] : m_btcpay_claims) {
+            if (o.pooled_epoch >= m_btcpay_tip_epoch) continue;
+            ++o.left_out;
+            const int phase = txid.begin()[0] % BTCPAY_REOFFER_PERIOD;
+            if (!o.due && (o.left_out <= 2 || (height + phase) % BTCPAY_REOFFER_PERIOD == 0)) o.due = true;
+            if (o.due) due.insert(txid);
+        }
+    }
+    // Only then this node's own selection for the next block, as its block
+    // assembler makes it: whatever it holds can be mined now, in that order.
+    if (due.empty()) return;
+    const int64_t select_start = GetTimeMicros();
+    const std::vector<CTransactionRef> selected = node::BlockAssembler(m_chainman.ActiveChainstate(), m_mempool, m_chainparams).SelectForOffer();
+    const int64_t select_us = GetTimeMicros() - select_start;
+    std::map<uint256, size_t> position;
+    for (size_t i = 0; i < selected.size(); ++i) position.emplace(selected[i]->GetHash(), i);
+    // Each due claim the selection holds, with the selection's transactions it
+    // spends and that spend it, in the selection's order.
+    std::set<size_t> chosen;
+    std::set<uint256> offered;
+    {
+        LOCK(m_mempool.cs);
+        for (const uint256& txid : due) {
+            const auto at = position.find(txid);
+            if (at == position.end()) continue;
+            const std::optional<CTxMemPool::txiter> it = m_mempool.GetIter(txid);
+            if (!it) continue;
+            CTxMemPool::setEntries family;
+            std::string dummy;
+            const uint64_t no_limit = std::numeric_limits<uint64_t>::max();
+            m_mempool.CalculateMemPoolAncestors(**it, family, no_limit, no_limit, no_limit, no_limit, dummy, false);
+            m_mempool.CalculateDescendants(*it, family); // includes the claim itself
+            for (const CTxMemPool::txiter& e : family) {
+                const auto p = position.find(e->GetTx().GetHash());
+                if (p != position.end()) chosen.insert(p->second);
+            }
+            offered.insert(txid);
+        }
+    }
+    {
+        LOCK(m_btcpay_claims_mutex);
+        for (const uint256& t : offered) {
+            const auto it = m_btcpay_claims.find(t);
+            if (it == m_btcpay_claims.end()) continue;
+            ++it->second.offers;
+            it->second.due = false;
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: claim %s offered again (offer %u)\n", height, t.ToString(),
+                     it->second.offers);
+        }
+    }
+    if (!chosen.empty()) {
+        LOCK(cs_main);
+        for (const size_t i : chosen) {
+            _RelayTransaction(selected[i]->GetHash(), selected[i]->GetWitnessHash(), /*reannounce=*/true);
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %s announced\n", height, selected[i]->GetHash().ToString());
+        }
+    }
+    LogPrint(BCLog::MEMPOOL, "BtcPayment: tip %d: %u claim(s) offered again to peers (%u transaction(s)); %u due, %u tracked; the selection holds %u transaction(s), made in %d us; %d us in all\n",
+             height,
+             (unsigned)offered.size(), (unsigned)chosen.size(), (unsigned)due.size(), (unsigned)tracked,
+             (unsigned)selected.size(), select_us, GetTimeMicros() - start);
+}
+
+namespace {
+struct ActiveBlockDelivery {
+    const PeerManager* manager;
+    uint256 hash;
+    NodeId peer;
+    bool via_full_block;
+    bool new_source_entry;
+    bool* checked;
+};
+thread_local const ActiveBlockDelivery* g_active_block_delivery{nullptr};
+
+class ActiveBlockDeliveryScope
+{
+    ActiveBlockDelivery m_delivery;
+    const ActiveBlockDelivery* m_prev;
+public:
+    ActiveBlockDeliveryScope(const PeerManager* manager, const uint256& hash, NodeId peer,
+                             bool via_full_block, bool new_source_entry, bool* checked)
+        : m_delivery{manager, hash, peer, via_full_block, new_source_entry, checked},
+          m_prev(g_active_block_delivery)
+    {
+        g_active_block_delivery = &m_delivery;
+    }
+    ~ActiveBlockDeliveryScope()
+    {
+        g_active_block_delivery = m_prev;
+    }
+    ActiveBlockDeliveryScope(const ActiveBlockDeliveryScope&) = delete;
+    ActiveBlockDeliveryScope& operator=(const ActiveBlockDeliveryScope&) = delete;
+};
+} // namespace
 
 /**
  * Handle invalid block rejection and consequent peer discouragement, maintain which
@@ -1736,6 +2017,30 @@ void PeerManagerImpl::BlockChecked(const CBlock& block, const BlockValidationSta
     LOCK(cs_main);
 
     const uint256 hash(block.GetHash());
+    // When validation fails or completes synchronously during PeerManagerImpl::ProcessBlock,
+    // bind punishment/compact-block promotion directly to the currently delivering peer so a
+    // duplicate mutated BLOCK cannot blame or clear an earlier honest supplier in mapBlockSource.
+    if (g_active_block_delivery &&
+        g_active_block_delivery->manager == this &&
+        g_active_block_delivery->hash == hash) {
+        if (g_active_block_delivery->checked) {
+            *g_active_block_delivery->checked = true;
+        }
+        const NodeId sender = g_active_block_delivery->peer;
+        const bool via_full_block = g_active_block_delivery->via_full_block;
+        if (state.IsInvalid() && State(sender)) {
+            MaybePunishNodeForBlock(/*nodeid=*/sender, state, /*via_compact_block=*/!via_full_block);
+        } else if (state.IsValid() &&
+                   !m_chainman.ActiveChainstate().IsInitialBlockDownload() &&
+                   mapBlocksInFlight.count(hash) == mapBlocksInFlight.size()) {
+            MaybeSetPeerAsAnnouncingHeaderAndIDs(sender);
+        }
+        if (g_active_block_delivery->new_source_entry || state.IsValid()) {
+            mapBlockSource.erase(hash);
+        }
+        return;
+    }
+
     std::map<uint256, std::pair<NodeId, bool>>::iterator it = mapBlockSource.find(hash);
 
     // If the block failed validation, we know where it came from and we're still connected
@@ -1787,6 +2092,10 @@ bool PeerManagerImpl::AlreadyHaveTx(const GenTxid& gtxid)
         LOCK(m_recent_confirmed_transactions_mutex);
         if (m_recent_confirmed_transactions.contains(hash)) return true;
     }
+
+    // SEQUENTIA: a claim held in the early set, or a transaction held to follow
+    // one (doc/sequentia/bitcoin-payment-proof.md 6.4), is not fetched again.
+    if (BtcPayEarlyHave(hash)) return true;
 
     return m_recent_rejects.contains(hash) || m_mempool.exists(gtxid);
 }
@@ -1937,10 +2246,20 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
     if (!(pindex->nStatus & BLOCK_HAVE_DATA)) {
         return;
     }
+    // SEQUENTIA: from the round-certificate height a block is served with the
+    // certificate its index entry holds, which may be newer than the stored
+    // body's or a cached copy's (node::PosServedCertificate): read it through
+    // ReadBlockFromDisk then, never raw from the file or from a stale cache.
+    const std::optional<CScript> pos_served = node::PosServedCertificate(pindex, m_chainparams.GetConsensus());
+    const auto pos_stale = [&](const CScript& solution) { return pos_served && solution != *pos_served; };
+    if (pos_served) {
+        LogPrint(BCLog::NET, "serving block %s with its adopted quorum certificate to peer=%d\n",
+                 pindex->GetBlockHash().ToString(), pfrom.GetId());
+    }
     std::shared_ptr<const CBlock> pblock;
-    if (a_recent_block && a_recent_block->GetHash() == pindex->GetBlockHash()) {
+    if (a_recent_block && a_recent_block->GetHash() == pindex->GetBlockHash() && !pos_stale(a_recent_block->proof.solution)) {
         pblock = a_recent_block;
-    } else if (inv.IsMsgWitnessBlk()) {
+    } else if (inv.IsMsgWitnessBlk() && !pos_served) {
         // Fast-path: in this case it is possible to serve the block directly from disk,
         // as the network format matches the format on disk
         std::vector<uint8_t> block_data;
@@ -1994,7 +2313,8 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
             bool fPeerWantsWitness = State(pfrom.GetId())->fWantsCmpctWitness;
             int nSendFlags = fPeerWantsWitness ? 0 : SERIALIZE_TRANSACTION_NO_WITNESS;
             if (CanDirectFetch() && pindex->nHeight >= m_chainman.ActiveChain().Height() - MAX_CMPCTBLOCK_DEPTH) {
-                if ((fPeerWantsWitness || !fWitnessesPresentInARecentCompactBlock) && a_recent_compact_block && a_recent_compact_block->header.GetHash() == pindex->GetBlockHash()) {
+                if ((fPeerWantsWitness || !fWitnessesPresentInARecentCompactBlock) && a_recent_compact_block && a_recent_compact_block->header.GetHash() == pindex->GetBlockHash() &&
+                    !pos_stale(a_recent_compact_block->header.proof.solution)) {
                     m_connman.PushMessage(&pfrom, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, *a_recent_compact_block));
                 } else {
                     CBlockHeaderAndShortTxIDs cmpctblock(*pblock, fPeerWantsWitness);
@@ -2042,6 +2362,8 @@ CTransactionRef PeerManagerImpl::FindTxForGetData(const CNode& peer, const GenTx
             // ... or the relay pool.
             auto mi = mapRelay.find(gtxid.GetHash());
             if (mi != mapRelay.end()) return mi->second;
+            // ... or the early set (doc/sequentia/bitcoin-payment-proof.md 6.4).
+            if (CTransactionRef early = BtcPayEarlyGet(gtxid.GetHash())) return early;
         }
     }
 
@@ -2167,7 +2489,7 @@ void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, const CBlock& block, c
 
 void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                                             const std::vector<CBlockHeader>& headers,
-                                            bool via_compact_block)
+                                            bool via_compact_block, bool truncated)
 {
     const CNetMsgMaker msgMaker(pfrom.GetCommonVersion());
     size_t nCount = headers.size();
@@ -2224,7 +2546,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         //   nUnconnectingHeaders gets reset back to 0.
         if (!m_chainman.m_blockman.LookupBlockIndex(headers[0].hashPrevBlock) && nCount < MAX_BLOCKS_TO_ANNOUNCE) {
             nodestate->nUnconnectingHeaders++;
-            m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexBestHeader), uint256()));
+            m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexBestHeader, uint256()));
             LogPrint(BCLog::NET, "received header %s: missing prev block %s, sending getheaders (%d) to end (peer=%d, nUnconnectingHeaders=%d)\n",
                     headers[0].GetHash().ToString(),
                     headers[0].hashPrevBlock.ToString(),
@@ -2257,9 +2579,35 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         }
     }
 
+    const bool activated = g_con_pos && std::any_of(headers.begin(), headers.end(), [](const auto& h) {
+        return PosFinalityActiveAt(h.block_height);
+    });
+    const auto address = pfrom.addr.ToStringIP();
+    const auto subnet = HexStr(pfrom.addr.GetGroup({}));
+    auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    if (activated && !m_pos_header_failures.Allow(address, subnet, now())) return;
     BlockValidationState state;
     bool all_duplicate = false;
     if (!m_chainman.ProcessNewBlockHeaders(headers, state, m_chainparams, &pindexLast, &all_duplicate)) {
+        if (state.GetRejectReason() == "bad-pos-finality-cert") m_pos_header_failures.Failed(address, subnet, now());
+        if (state.GetRejectReason() == "pos-header-needs-body") {
+            LOCK(cs_main);
+            auto& node = *State(pfrom.GetId());
+            node.nUnconnectingHeaders = 0;
+            if (pindexLast) UpdateBlockAvailability(pfrom.GetId(), pindexLast->GetBlockHash());
+            for (const auto& header : headers) {
+                if (pindexLast && header.hashPrevBlock != pindexLast->GetBlockHash()) continue;
+                const auto* parent = m_chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock);
+                if (!parent) break;
+                node.pos_parent = parent;
+                node.pos_body = header.GetHash();
+                UpdateBlockAvailability(pfrom.GetId(), parent->GetBlockHash());
+                // SendMessages fills the tracked download queue as slots open.
+                break;
+            }
+            return;
+        }
         if (state.IsInvalid()) {
             MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
             return;
@@ -2290,8 +2638,11 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         //   headers at this point. Our logic is slightly more complex, to work around an apparent
         //   bug in the Bitcoin Core state machine, where we can end up downloading headers from
         ///  lots of peers at the same time by accident.
-        if (nCount == MAX_HEADERS_RESULTS) {
-            if (all_duplicate && !nodestate->fSyncStarted) {
+        // A byte-limited response can be short, including a legacy prefix
+        // ending immediately before activation. Probe once more until empty.
+        const bool pos_more = truncated || (g_con_pos && PosFinalityActiveAt(int64_t{pindexLast->nHeight} + 1));
+        if (nCount == MAX_HEADERS_RESULTS || pos_more) {
+            if (all_duplicate && !nodestate->fSyncStarted && !pos_more) {
                 // In this case two things are true:
                 // 1) This node's most recent batch of headers only included ones we already had.
                 // 2) We don't have this node marked as a peer to header-sync from.
@@ -2306,7 +2657,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                 // from there instead.
                 LogPrint(BCLog::NET, "more getheaders (%d) to end to peer=%d (startheight:%d)\n",
                                     pindexLast->nHeight, pfrom.GetId(), peer.m_starting_height);
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexLast), uint256()));
+                m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexLast, uint256()));
             }
         }
 
@@ -2354,6 +2705,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                 if (vGetData.size() > 0) {
                     if (!m_ignore_incoming_txs &&
                         nodestate->fSupportsDesiredCmpctVersion &&
+                        !PosUsePlainHeaders(pindexLast->nHeight) &&
                         vGetData.size() == 1 &&
                         mapBlocksInFlight.size() == 1 &&
                         pindexLast->pprev->IsValid(BLOCK_VALID_CHAIN)) {
@@ -2366,7 +2718,7 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
         }
         // If we're in IBD, we want outbound peers that will serve us a useful
         // chain. Disconnect peers that are on chains with insufficient work.
-        if (m_chainman.ActiveChainstate().IsInitialBlockDownload() && nCount != MAX_HEADERS_RESULTS) {
+        if (m_chainman.ActiveChainstate().IsInitialBlockDownload() && nCount != MAX_HEADERS_RESULTS && !pos_more) {
             // When nCount < MAX_HEADERS_RESULTS, we know we have no more
             // headers to fetch from this peer.
             if (nodestate->pindexBestKnownBlock && nodestate->pindexBestKnownBlock->nChainWork < nMinimumChainWork) {
@@ -2433,6 +2785,15 @@ void PeerManagerImpl::ProcessOrphanTx(std::set<uint256>& orphan_work_set)
             for (const CTransactionRef& removedTx : result.m_replaced_transactions.value()) {
                 AddToCompactExtraTransactions(removedTx);
             }
+            break;
+        } else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
+                   BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), porphanTx) != BtcPayEarlyOutcome::NOT_EARLY) {
+            // SEQUENTIA: its parent is a claim held in the early set (doc/sequentia/
+            // bitcoin-payment-proof.md 6.4): it is held to follow it.
+            LogPrint(BCLog::MEMPOOL, "   orphan tx %s held to follow an early claim\n", orphanHash.ToString());
+            if (BtcPayEarlyGet(orphanHash)) _RelayTransaction(orphanHash, porphanTx->GetWitnessHash());
+            m_orphanage.AddChildrenToWorkSet(*porphanTx, orphan_work_set);
+            m_orphanage.EraseTx(orphanHash);
             break;
         } else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS) {
             if (state.IsInvalid()) {
@@ -2647,20 +3008,169 @@ void PeerManagerImpl::ProcessGetCFCheckPt(CNode& peer, CDataStream& vRecv)
     m_connman.PushMessage(&peer, std::move(msg));
 }
 
-void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing)
+void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlock>& block, bool force_processing, bool new_source_entry, bool via_full_block, bool explicitly_requested)
 {
     bool new_block{false};
-    m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
-    if (new_block) {
+    bool block_checked{false};
+    {
+        PosP2PBlockSenderScope sender_scope(node.GetId(), /*explicitly_requested=*/explicitly_requested);
+        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry, &block_checked);
+        m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
+    }
+    LOCK(cs_main);
+    CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(block->GetHash());
+    const bool retained_body = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
+    if (new_block && retained_body) {
         node.m_last_block_time = GetTime<std::chrono::seconds>();
+    }
+    if (new_block) {
         // In case this block came from a different peer than we requested
         // from, we can erase the block request now anyway (as we just stored
         // this block to disk).
-        LOCK(cs_main);
         RemoveBlockRequest(block->GetHash(), std::nullopt);
-    } else {
-        LOCK(cs_main);
+    }
+    if (new_source_entry && (!new_block || !retained_body)) {
         mapBlockSource.erase(block->GetHash());
+    } else if (new_block && retained_body && !block_checked &&
+               !pindex->IsValid(BLOCK_VALID_SCRIPTS) && !(pindex->nStatus & BLOCK_FAILED_MASK)) {
+        // Restore supplier attribution for deferred BlockChecked if a concurrent
+        // PosBlockDataDiscarded cleared mapBlockSource between ProcessMessage
+        // releasing cs_main and ProcessNewBlock writing this body.
+        mapBlockSource.emplace(block->GetHash(), std::make_pair(node.GetId(), via_full_block));
+    }
+    if (CNodeState* state = State(node.GetId())) {
+        ProcessBlockAvailability(node.GetId());
+        if (pindex && !(pindex->nStatus & BLOCK_FAILED_MASK) && retained_body) {
+            if (!force_processing || state->pindexBestKnownBlock == nullptr ||
+                pindex->nChainWork >= state->pindexBestKnownBlock->nChainWork) {
+                UpdateBlockAvailability(node.GetId(), block->GetHash());
+            }
+            m_chainman.PosNotePeerBlockDelivered(node.GetId(), pindex, /*was_requested=*/force_processing, /*stored_by_peer=*/new_block);
+        }
+    }
+}
+
+namespace {
+//! SEQUENTIA: addresses that relayed a valid committee message (a round vote)
+//! in the last 24 hours, by a steady clock, at most PosCommitteeAddressBook::CAP
+//! of them. A bad round signature from any other peer, unless the operator
+//! connected it by hand, disconnects it at once (pos_round.h).
+Mutex g_pos_committee_addrs_mutex;
+PosCommitteeAddressBook g_pos_committee_addrs GUARDED_BY(g_pos_committee_addrs_mutex);
+
+int64_t PosSteadySeconds()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+//! The address a peer is known, shared and demoted by, across its
+//! connections: its IPv4 address, or its IPv6 /64 (one machine holds a whole
+//! /64). None for a local or non-routable address (every inbound onion peer
+//! arrives as 127.0.0.1): such a peer is keyed by its connection alone, with
+//! no address share, no demotion and no standing by address. Peers behind one
+//! NAT still share a key; that is a limit, not a fix.
+std::optional<std::string> PosAddressOf(const CNode& node) { return PosRoundAddressKey(node.addr); }
+
+bool PosKnownCommitteeAddress(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) {
+        if (node.IsManualConn()) return true;
+        LOCK(g_pos_known_connections_mutex);
+        return g_pos_known_connections.Known(node.GetId());
+    }
+    LOCK(g_pos_committee_addrs_mutex);
+    return PosCommitteeAddressBook::KnownPeer(node.IsManualConn(), g_pos_committee_addrs, *addr, PosSteadySeconds());
+}
+
+void PosNoteCommitteeAddress(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.Note(node.GetId());
+        return;
+    }
+    LOCK(g_pos_committee_addrs_mutex);
+    g_pos_committee_addrs.Note(*addr, PosSteadySeconds());
+}
+
+//! A bad signature from a known address: known no more, for 24 hours.
+void PosDemoteCommitteeAddress(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) {
+        LOCK(g_pos_known_connections_mutex);
+        g_pos_known_connections.Demote(node.GetId());
+        return;
+    }
+    LOCK(g_pos_committee_addrs_mutex);
+    g_pos_committee_addrs.Demote(*addr, PosSteadySeconds());
+}
+
+//! The key a peer's address counts its failed verifications under, across
+//! its connections; -1 (the connection's own) when it has no address.
+int64_t PosAddressKey(const CNode& node)
+{
+    const std::optional<std::string> addr = PosAddressOf(node);
+    if (!addr) return -1;
+    return (int64_t)(std::hash<std::string>{}(*addr) & 0x7fffffffffffffffULL);
+}
+
+//! posround and getposmsgs carry at most POS_ROUND_MAX_HASHES hashes: the count
+//! is read, and refused, before anything is allocated for them.
+enum class PosHashesRead { OK, MALFORMED, OVERSIZED };
+PosHashesRead PosReadHashes(CDataStream& vRecv, std::vector<uint256>& out)
+{
+    try {
+        const uint64_t n = ReadCompactSize(vRecv, false);
+        if (n > POS_ROUND_MAX_HASHES) return PosHashesRead::OVERSIZED;
+        out.resize(n);
+        for (uint256& h : out) vRecv >> h;
+    } catch (const std::ios_base::failure&) {
+        return PosHashesRead::MALFORMED;
+    }
+    return vRecv.empty() ? PosHashesRead::OK : PosHashesRead::MALFORMED;
+}
+
+//! A round message decoded whole: a short one, or one with bytes left over,
+//! is malformed.
+template <typename T>
+bool PosDecodeWhole(CDataStream& vRecv, T& out)
+{
+    try {
+        vRecv >> out;
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+    return vRecv.empty();
+}
+} // namespace
+
+void PeerManagerImpl::PosApplyRoundVerdict(CNode& node, PosRoundBook::Verdict verdict)
+{
+    switch (verdict) {
+    case PosRoundBook::Verdict::FILED:
+    case PosRoundBook::Verdict::EVIDENCE:
+        PosNoteCommitteeAddress(node);
+        break;
+    case PosRoundBook::Verdict::PENALIZE:
+        Misbehaving(node.GetId(), 10, "invalid round vote");
+        break;
+    case PosRoundBook::Verdict::BAD_SIGNATURE:
+        // A known address that sends a bad signature loses its standing (a
+        // manual connection keeps it: its operator vouches for it).
+        if (!node.IsManualConn()) PosDemoteCommitteeAddress(node);
+        Misbehaving(node.GetId(), 10, "round vote with a bad signature");
+        break;
+    case PosRoundBook::Verdict::DISCONNECT:
+        LogPrint(BCLog::NET, "round vote with a bad signature from peer=%d, disconnecting\n", node.GetId());
+        node.fDisconnect = true;
+        break;
+    case PosRoundBook::Verdict::DROP:
+    case PosRoundBook::Verdict::DUPLICATE:
+    case PosRoundBook::Verdict::QUEUED:
+        break;
     }
 }
 
@@ -3171,7 +3681,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         if (best_block != nullptr) {
-            m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexBestHeader), *best_block));
+            m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexBestHeader, *best_block));
             LogPrint(BCLog::NET, "getheaders (%d) %s to peer=%d\n", pindexBestHeader->nHeight, best_block->ToString(), pfrom.GetId());
         }
 
@@ -3320,10 +3830,19 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
-    if (msg_type == NetMsgType::GETHEADERS) {
+    const bool pos_headers = msg_type == NetMsgType::GETPOSHDRS;
+    if (pos_headers || msg_type == NetMsgType::GETHEADERS) {
         CBlockLocator locator;
         uint256 hashStop;
-        vRecv >> locator >> hashStop;
+        if (pos_headers) {
+            if (!g_con_pos || !g_pos_finality_height) return;
+            if (!WITH_LOCK(cs_main, return PosFinalityActiveAt(int64_t{m_chainman.ActiveHeight()}+1))) return;
+            auto request = PosDecode<GetPosHdrsMsg>(MakeUCharSpan(vRecv));
+            locator.vHave = std::move(request.locator);
+            hashStop = request.stop;
+        } else {
+            vRecv >> locator >> hashStop;
+        }
 
         if (locator.vHave.size() > MAX_LOCATOR_SZ) {
             LogPrint(BCLog::NET, "getheaders locator size %lld > %d, disconnect peer=%d\n", locator.vHave.size(), MAX_LOCATOR_SZ, pfrom.GetId());
@@ -3332,6 +3851,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         LOCK(cs_main);
+        if (pos_headers && !PosFinalityActiveAt(int64_t{m_chainman.ActiveHeight()} + 1)) return;
         if (m_chainman.ActiveChainstate().IsInitialBlockDownload() && !pfrom.HasPermission(NetPermissionFlags::Download)) {
             LogPrint(BCLog::NET, "Ignoring getheaders from peer=%d because node is in initial block download\n", pfrom.GetId());
             return;
@@ -3354,14 +3874,25 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
         else
         {
-            // Find the last block the caller has in the main chain
-            pindex = m_chainman.ActiveChainstate().FindForkInGlobalIndex(locator);
-            if (pindex)
-                pindex = m_chainman.ActiveChain().Next(pindex);
+            // A certificate may name a child that left the active chain
+            // pending a revote. Serve that exact header if the locator
+            // already supplies its parent, subject to normal relay limits.
+            const auto* target = pos_headers && !hashStop.IsNull() ?
+                m_chainman.m_blockman.LookupBlockIndex(hashStop) : nullptr;
+            if (target && target->pprev && PosFinalityActiveAt(target->nHeight) &&
+                !m_chainman.ActiveChain().Contains(target) && BlockRequestAllowed(target) &&
+                std::find(locator.vHave.begin(), locator.vHave.end(), target->pprev->GetBlockHash()) != locator.vHave.end()) {
+                pindex = target;
+            } else {
+                pindex = m_chainman.ActiveChainstate().FindForkInGlobalIndex(locator);
+                if (pindex) pindex = m_chainman.ActiveChain().Next(pindex);
+            }
         }
 
         // we must use CBlocks, as CBlockHeaders won't include the 0x00 nTx count at the end
         std::vector<CBlock> vHeaders;
+        PosHeaderBudget budget;
+        const CBlockIndex* last_sent = nullptr;
         int nLimit = MAX_HEADERS_RESULTS;
         LogPrint(BCLog::NET, "getheaders %d to %s from peer=%d\n", (pindex ? pindex->nHeight : -1), hashStop.IsNull() ? "end" : hashStop.ToString(), pfrom.GetId());
         for (; pindex; pindex = m_chainman.ActiveChain().Next(pindex))
@@ -3374,6 +3905,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             } else {
                 vHeaders.push_back(pindex->GetBlockHeader());
             }
+            if (!budget.Append(pos_headers || (g_con_pos && PosFinalityActiveAt(pindex->nHeight)),
+                               GetSerializeSize(vHeaders.back(), pfrom.GetCommonVersion()))) {
+                vHeaders.pop_back();
+                break;
+            }
+            last_sent = pindex;
             if (--nLimit <= 0 || pindex->GetBlockHash() == hashStop)
                 break;
         }
@@ -3390,7 +3927,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         // without the new block. By resetting the BestHeaderSent, we ensure we
         // will re-announce the new block via headers (or compact blocks again)
         // in the SendMessages logic.
-        nodestate->pindexBestHeaderSent = pindex ? pindex : m_chainman.ActiveChain().Tip();
+        nodestate->pindexBestHeaderSent = last_sent ? last_sent : m_chainman.ActiveChain().Tip();
         m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::HEADERS, vHeaders));
         return;
     }
@@ -3463,8 +4000,21 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
+        // SEQUENTIA: this very transaction, from this peer, was refused only for
+        // room in the peer's share of the early set's unchecked entries, and
+        // nothing has changed for it since: dropped before anything is checked.
+        // The other announcers are not forgotten (only this peer's response is
+        // recorded, above): the refusal is of this peer's share, not of the
+        // transaction, so the tracker asks the next announcer.
+        if (BtcPayEarlyRefusedForRoom(pfrom.GetId(), wtxid)) {
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %s from peer=%d dropped: refused for room in its share before, and nothing has changed\n",
+                     tx.GetHash().ToString(), pfrom.GetId());
+            return;
+        }
+
         const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
         const TxValidationState& state = result.m_state;
+        BtcPayEarlyOutcome early = BtcPayEarlyOutcome::NOT_EARLY;
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
             // As this version of the transaction was acceptable, we can forget about any
@@ -3486,6 +4036,41 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             }
 
             // Recursively process any orphan transactions that depended on this one
+            ProcessOrphanTx(peer->m_orphan_work_set);
+        }
+        else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS &&
+                 (early = BtcPayEarlyOfferChild(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId())) !=
+                     BtcPayEarlyOutcome::NOT_EARLY)
+        {
+            // SEQUENTIA: it spends a claim held in the early set (doc/sequentia/
+            // bitcoin-payment-proof.md 6.4) and is held to follow it, or was
+            // refused only for room in its claim's source's share. Such a refusal
+            // is of that share, not of the transaction: the other announcers are
+            // kept, and the tracker asks the next one.
+            if (early != BtcPayEarlyOutcome::NO_ROOM) {
+                m_txrequest.ForgetTxHash(tx.GetHash());
+                m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            }
+            if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
+        }
+        else if (state.GetResult() != TxValidationResult::TX_MISSING_INPUTS &&
+                 state.GetRejectReason() == "btcpay-not-in-anchor-chain" &&
+                 (early = BtcPayEarlyOffer(m_chainman.ActiveChainstate(), ptx, /*max_fee_value=*/0, pfrom.GetId())) !=
+                     BtcPayEarlyOutcome::NOT_EARLY)
+        {
+            // SEQUENTIA: a claim for the block that records its Bitcoin block,
+            // held in the early set and never put in the recent-rejects filter;
+            // nor is one refused only for room in its source's share of the
+            // unchecked entries (NO_ROOM), so that it is taken when offered
+            // again. That refusal is of the sender's share, not of the claim: the
+            // other announcers are kept, and the tracker asks the next one.
+            if (early != BtcPayEarlyOutcome::NO_ROOM) {
+                m_txrequest.ForgetTxHash(tx.GetHash());
+                m_txrequest.ForgetTxHash(tx.GetWitnessHash());
+            }
+            if (BtcPayEarlyGet(tx.GetHash())) _RelayTransaction(tx.GetHash(), tx.GetWitnessHash());
+            // Orphans waiting for it are offered to follow it.
+            m_orphanage.AddChildrenToWorkSet(tx, peer->m_orphan_work_set);
             ProcessOrphanTx(peer->m_orphan_work_set);
         }
         else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS)
@@ -3628,7 +4213,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (!m_chainman.m_blockman.LookupBlockIndex(cmpctblock.header.hashPrevBlock)) {
             // Doesn't connect (or is genesis), instead of DoSing in AcceptBlockHeader, request deeper headers
             if (!m_chainman.ActiveChainstate().IsInitialBlockDownload())
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexBestHeader), uint256()));
+                m_connman.PushMessage(&pfrom, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexBestHeader, uint256()));
             return;
         }
 
@@ -3639,6 +4224,9 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         const CBlockIndex *pindex = nullptr;
         BlockValidationState state;
+        if (PosUsePlainHeaders(cmpctblock.header.block_height, received_new_header)) {
+            return ProcessHeadersMessage(pfrom, *peer, {cmpctblock.header}, /*via_compact_block=*/true);
+        }
         if (!m_chainman.ProcessNewBlockHeaders({cmpctblock.header}, state, m_chainparams, &pindex)) {
             if (state.IsInvalid()) {
                 MaybePunishNodeForBlock(pfrom.GetId(), state, /*via_compact_block*/ true, "invalid header via cmpctblock");
@@ -3740,7 +4328,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 }
 
                 PartiallyDownloadedBlock& partialBlock = *(*queuedBlockIt)->partialBlock;
-                ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
+                // SEQUENTIA: and the early set's claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+                std::vector<std::pair<uint256, CTransactionRef>> extra_txn{vExtraTxnForCompact};
+                for (auto& t : BtcPayEarlyAll()) extra_txn.push_back(std::move(t));
+                ReadStatus status = partialBlock.InitData(cmpctblock, extra_txn);
                 if (status == READ_STATUS_INVALID) {
                     RemoveBlockRequest(pindex->GetBlockHash(), pfrom.GetId()); // Reset in-flight state in case Misbehaving does not result in a disconnect
                     Misbehaving(pfrom.GetId(), 100, "invalid compact block");
@@ -3795,7 +4386,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // Optimistically try to reconstruct anyway since we might be
                 // able to without any round trips.
                 PartiallyDownloadedBlock tempBlock(&m_mempool);
-                ReadStatus status = tempBlock.InitData(cmpctblock, vExtraTxnForCompact);
+                // SEQUENTIA: and the early set's claims (doc/sequentia/bitcoin-payment-proof.md 6.4).
+                std::vector<std::pair<uint256, CTransactionRef>> extra_txn{vExtraTxnForCompact};
+                for (auto& t : BtcPayEarlyAll()) extra_txn.push_back(std::move(t));
+                ReadStatus status = tempBlock.InitData(cmpctblock, extra_txn);
                 if (status != READ_STATUS_OK) {
                     // TODO: don't ignore failures
                     return;
@@ -3837,9 +4431,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (fBlockReconstructed) {
             // If we got here, we were able to optimistically reconstruct a
             // block that is in flight from some other peer.
+            bool new_source = false;
             {
                 LOCK(cs_main);
-                mapBlockSource.emplace(pblock->GetHash(), std::make_pair(pfrom.GetId(), false));
+                new_source = mapBlockSource.emplace(pblock->GetHash(), std::make_pair(pfrom.GetId(), false)).second;
             }
             // Setting force_processing to true means that we bypass some of
             // our anti-DoS protections in AcceptBlock, which filters
@@ -3850,7 +4445,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // we have a chain with at least nMinimumChainWork), and we ignore
             // compact blocks with less work than our tip, it is safe to treat
             // reconstructed compact blocks as having been requested.
-            ProcessBlock(pfrom, pblock, /*force_processing=*/true);
+            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false);
             LOCK(cs_main); // hold cs_main for CBlockIndex::IsValid()
             if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS)) {
                 // Clear download state for this block, which is in
@@ -3876,6 +4471,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
         bool fBlockRead = false;
+        bool new_source = false;
         {
             LOCK(cs_main);
 
@@ -3957,7 +4553,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // BIP 152 permits peers to relay compact blocks after validating
                 // the header only; we should not punish peers if the block turns
                 // out to be invalid.
-                mapBlockSource.emplace(resp.blockhash, std::make_pair(pfrom.GetId(), false));
+                new_source = mapBlockSource.emplace(resp.blockhash, std::make_pair(pfrom.GetId(), false)).second;
             }
         } // Don't hold cs_main when we call into ProcessNewBlock
         if (fBlockRead) {
@@ -3967,7 +4563,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // disk-space attacks), but this should be safe due to the
             // protections in the compact block handler -- see related comment
             // in compact block optimistic reconstruction handling.
-            ProcessBlock(pfrom, pblock, /*force_processing=*/true);
+            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false);
         }
         return;
     }
@@ -3988,13 +4584,24 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             Misbehaving(pfrom.GetId(), 20, strprintf("headers message size = %u", nCount));
             return;
         }
-        headers.resize(nCount);
+        // Stage one walk at a time. Unverified suffixes are refetched once
+        // their parent contexts are available, never retained across messages.
+        PosHeaderBudget budget;
+        bool activated = false;
         for (unsigned int n = 0; n < nCount; n++) {
-            vRecv >> headers[n];
-            ReadCompactSize(vRecv); // ignore tx count; assume it is 0.
+            const auto before = vRecv.size();
+            CBlockHeader header;
+            vRecv >> header;
+            const auto tx_count = ReadCompactSize(vRecv);
+            activated |= g_con_pos && PosFinalityActiveAt(header.block_height);
+            if (activated && tx_count != 0) return;
+            if (!budget.Append(activated, before - vRecv.size())) break;
+            headers.push_back(std::move(header));
         }
+        const bool truncated = headers.size() < nCount;
+        if (activated && !truncated && !vRecv.empty()) return;
 
-        return ProcessHeadersMessage(pfrom, *peer, headers, /*via_compact_block=*/false);
+        return ProcessHeadersMessage(pfrom, *peer, headers, /*via_compact_block=*/false, truncated);
     }
 
     if (msg_type == NetMsgType::BLOCK)
@@ -4011,19 +4618,23 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         LogPrint(BCLog::NET, "received block %s peer=%d\n", pblock->GetHash().ToString(), pfrom.GetId());
 
         bool forceProcessing = false;
+        bool full_block_requested = false;
+        bool new_source = false;
         const uint256 hash(pblock->GetHash());
+        const bool cert_requested = PosCertificateService::GetInstance().ConsumeRequestedBlock(hash, pfrom.GetId());
         {
             LOCK(cs_main);
             // Always process the block if we requested it, since we may
             // need it even when it's not a candidate for a new best tip.
-            forceProcessing = IsBlockRequested(hash);
+            forceProcessing = IsBlockRequested(hash) || cert_requested;
+            full_block_requested = IsFullBlockRequestedFromPeer(hash, pfrom.GetId()) || cert_requested;
             RemoveBlockRequest(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and
             // cs_main in ProcessNewBlock is fine.
-            mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true));
+            new_source = mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true)).second;
         }
-        ProcessBlock(pfrom, pblock, forceProcessing);
+        ProcessBlock(pfrom, pblock, forceProcessing, new_source, /*via_full_block=*/true, /*explicitly_requested=*/full_block_requested);
         return;
     }
 
@@ -4297,7 +4908,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (!prod) return; // not participating; do not relay committee traffic
         // SEQUENTIA: whoever sent a body is a peer it may be fetched from again.
         prod->NoteProposalSource(pblock->GetHash(), pblock->hashPrevBlock, pfrom.GetId());
-        switch (prod->OnProposal(pblock)) {
+        const PosGossipAction action = [&] {
+            PosP2PBlockSenderScope sender_scope(pfrom.GetId());
+            return prod->OnProposal(pblock);
+        }();
+        switch (action) {
         case PosGossipAction::Invalid:
             Misbehaving(pfrom.GetId(), 10, "invalid posproposal");
             // A refused body (an answer to our request, perhaps): ask another
@@ -4333,7 +4948,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             prod->FetchProposal(compact.header.GetHash());
             return;
         }
-        switch (prod->OnProposal(pblock)) {
+        const PosGossipAction action = [&] {
+            PosP2PBlockSenderScope sender_scope(pfrom.GetId());
+            return prod->OnProposal(pblock);
+        }();
+        switch (action) {
         case PosGossipAction::Invalid:
             Misbehaving(pfrom.GetId(), 10, "invalid poscmpctproposal");
             break;
@@ -4395,98 +5014,146 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         return;
     }
 
+    // SEQUENTIA, from the round-certificate height: the round engine's votes and
+    // their catch-up (pos_round.h, pos_round_engine.h). The producer judges them;
+    // a node without one neither keeps nor relays them.
+    if (msg_type == NetMsgType::POSPREVOTE || msg_type == NetMsgType::POSPRECOMMIT || msg_type == NetMsgType::POSVALVESIG) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosVote vote;
+        vote.kind = msg_type == NetMsgType::POSPREVOTE ? PosVoteKind::PREVOTE
+                  : msg_type == NetMsgType::POSPRECOMMIT ? PosVoteKind::PRECOMMIT
+                                                         : PosVoteKind::VALVE;
+        if (!PosDecodeWhole(vRecv, vote)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed round vote");
+            return;
+        }
+        const PosRoundBook::Verdict verdict = prod->RoundEngine().OnVote(vote, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom));
+        // A vote counts without the body; to vote for the block a member needs
+        // it, so the engine names the voter a source of a block it files, and
+        // the body is fetched through the proposal fetch book.
+        PosApplyRoundVerdict(pfrom, verdict);
+        return;
+    }
+
+    if (msg_type == NetMsgType::POSNOMINATE) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosNomination nom;
+        if (!PosDecodeWhole(vRecv, nom)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed round nomination");
+            return;
+        }
+        const PosRoundBook::Verdict verdict = prod->RoundEngine().OnNomination(nom, pfrom.GetId(), PosKnownCommitteeAddress(pfrom), PosAddressKey(pfrom));
+        // The nominated block's body, if this node lacks it, is fetched through
+        // the proposal fetch book, its sender named a source by the engine.
+        PosApplyRoundVerdict(pfrom, verdict);
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETPOSROUND) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosRoundQuery query;
+        if (!PosDecodeWhole(vRecv, query)) {
+            Misbehaving(pfrom.GetId(), 10, "malformed getposround");
+            return;
+        }
+        if (const std::optional<PosRoundInventory> inv = prod->RoundEngine().AnswerQuery(query, pfrom.GetId())) {
+            m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSROUND, *inv));
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::POSROUND) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        PosRoundInventory inv;
+        PosHashesRead read = PosHashesRead::MALFORMED;
+        try {
+            vRecv >> inv.query;
+            read = PosReadHashes(vRecv, inv.hashes);
+        } catch (const std::ios_base::failure&) {
+        }
+        if (read == PosHashesRead::OVERSIZED) {
+            Misbehaving(pfrom.GetId(), 20, "oversized posround");
+            return;
+        }
+        if (read == PosHashesRead::MALFORMED) {
+            Misbehaving(pfrom.GetId(), 10, "malformed posround");
+            return;
+        }
+        // Counted only as the answer to this node's own query (the engine
+        // fetches what it lacks); anything else is ignored.
+        (void)prod->RoundEngine().OnInventory(inv, pfrom.GetId());
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETPOSMSGS) {
+        // Below the round-certificate height nothing is read or scored: a
+        // round message is an unknown message there, as in the base.
+        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
+        if (!prod || !prod->RoundEngine().Working()) return;
+        std::vector<uint256> hashes;
+        const PosHashesRead read = PosReadHashes(vRecv, hashes);
+        if (read == PosHashesRead::OVERSIZED) {
+            Misbehaving(pfrom.GetId(), 20, "oversized getposmsgs");
+            return;
+        }
+        if (read == PosHashesRead::MALFORMED) {
+            Misbehaving(pfrom.GetId(), 10, "malformed getposmsgs");
+            return;
+        }
+        for (const PosVote& vote : prod->RoundEngine().Serve(hashes, pfrom.GetId())) {
+            const char* type = vote.kind == PosVoteKind::PREVOTE ? NetMsgType::POSPREVOTE
+                             : vote.kind == PosVoteKind::PRECOMMIT ? NetMsgType::POSPRECOMMIT
+                                                                   : NetMsgType::POSVALVESIG;
+            m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(type, vote));
+        }
+        return;
+    }
+
+    if (g_con_pos && g_pos_finality_height && PosFinalityCommand(msg_type)) {
+        const bool known = PosKnownCommitteeAddress(pfrom);
+        auto result = PosReceiveFinality(m_chainman, m_connman, pfrom, msg_type, MakeUCharSpan(vRecv), known);
+        if (result == PosNetworkResult::BAD_SIGNATURE) {
+            if (known) {
+                PosDemoteCommitteeAddress(pfrom);
+                Misbehaving(pfrom.GetId(), 10, "invalid finality signature");
+            } else {
+                pfrom.fDisconnect = true;
+            }
+        }
+        return;
+    }
+
     if (msg_type == NetMsgType::GETPOSCERT) {
-        // A share-locked member asking whether anyone certified `hash` (3B):
-        // answer with the certificate if we hold one; silence otherwise.
+        // Unified GETPOSCERT serving for both producers and non-producers from
+        // PosCertificateService::m_verified_certs with block-index fallback.
         uint256 hash;
         vRecv >> hash;
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) return;
-        if (std::optional<CBlockHeader> cert = prod->GetCertificate(hash)) {
+        if (std::optional<CBlockHeader> cert = PosCertificateService::GetInstance().GetCertificate(hash, pfrom.GetId())) {
+            if (PosFinalityActiveAt(cert->block_height)) return;
             m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(NetMsgType::POSCERT, *cert));
         }
         return;
     }
 
     if (msg_type == NetMsgType::POSCERT) {
-        // The header of a quorum-certified block: the certificate is its proof
-        // solution (3A). Verified and pinned by the producer; relayed onward
-        // so it crosses partitions that the full block could not; the body is
-        // fetched from the sender when we lack it.
+        // Unified POSCERT admission, fair pairing scheduling, cert-before-parent
+        // queueing, and delivery for both producers and non-producers.
         CBlockHeader header;
         vRecv >> header;
-        const std::shared_ptr<PosProducer> prod = GetActivePosProducer();
-        if (!prod) {
-            // No producer: still verify, so a competing certificate holds this
-            // node's finality (validation.h), relay it, and fetch the block.
-            // Each certificate once: verifying one costs pairings, and a peer
-            // could otherwise make us repeat that for the same bytes at will.
-            // A certificate for a block whose parent we do not know yet cannot
-            // be judged: leave it unrecorded so a later copy, once the parent
-            // has arrived, still pins finality and fetches the block.
-            {
-                LOCK(cs_main);
-                if (!m_chainman.m_blockman.LookupBlockIndex(header.hashPrevBlock)) return;
-            }
-            if (PosCertificateSeenBefore(header)) return;
-            int height = 0;
-            const uint256 hash = header.GetHash();
-            switch (PosVerifyCertificate(header, m_chainman, m_chainparams.GetConsensus(), height)) {
-            case PosGossipAction::Invalid:
-                Misbehaving(pfrom.GetId(), 10, "invalid poscert");
-                break;
-            case PosGossipAction::Relay:
-                // The signing check: a certificate decides its height.
-                PosSigningNoteCertificate(PosCertifiedBlock{hash, height, header.hashPrevBlock, header.m_anchor_height, header.m_anchor_hash},
-                                          PosCertRoute::CERTIFICATE);
-                // A fuller certificate for a block we hold: adopt it, which
-                // relays it on (PosCertificateToRelay), and choose again.
-                if (PosUpgradeCertificate(m_chainman, header)) {
-                    PosActivateAfterCertificateUpgrade();
-                    break;
-                }
-                if (!PosNoteCompetingCertificate(hash, height)) break; // already known
-                m_connman.PushMessage(&pfrom, CNetMsgMaker(pfrom.GetCommonVersion()).Make(
-                    NetMsgType::GETDATA, std::vector<CInv>{CInv(MSG_BLOCK | MSG_WITNESS_FLAG, hash)}));
-                m_connman.ForEachNode([&](CNode* pnode) {
-                    if (pnode->GetId() == pfrom.GetId()) return;
-                    m_connman.PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));
-                });
-                break;
-            case PosGossipAction::Ignore:
-                break;
-            }
-            return;
-        }
-        switch (prod->OnCertificate(header)) {
-        case PosGossipAction::Invalid:
-            Misbehaving(pfrom.GetId(), 10, "invalid poscert");
-            break;
-        case PosGossipAction::Relay: {
-            if (PosUpgradeCertificate(m_chainman, header)) {
-                PosActivateAfterCertificateUpgrade();
-                break;
-            }
-            const uint256 hash = header.GetHash();
-            bool have_body = prod->GetProposalBlock(hash) != nullptr;
-            if (!have_body) {
-                LOCK(cs_main);
-                const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);
-                have_body = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
-            }
-            if (!have_body) {
-                prod->NoteProposalSource(hash, header.hashPrevBlock, pfrom.GetId());
-                prod->FetchProposal(hash);
-            }
-            m_connman.ForEachNode([&](CNode* pnode) {
-                if (pnode->GetId() == pfrom.GetId()) return;
-                m_connman.PushMessage(pnode, CNetMsgMaker(pnode->GetCommonVersion()).Make(NetMsgType::POSCERT, header));
-            });
-            break;
-        }
-        case PosGossipAction::Ignore:
-            break;
-        }
+        if (PosFinalityActiveAt(header.block_height)) return;
+        (void)PosCertificateService::GetInstance().SubmitCertificate(header, pfrom.GetId());
         return;
     }
 
@@ -5015,6 +5682,25 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     if (!pto->fSuccessfullyConnected || pto->fDisconnect)
         return true;
 
+    if (g_con_pos && g_pos_finality_height) {
+        const bool known = PosKnownCommitteeAddress(*pto);
+        if (PosSyncFinality(m_chainman,m_connman,*pto,known) == PosNetworkResult::BAD_SIGNATURE) {
+            if (known) {
+                PosDemoteCommitteeAddress(*pto);
+                Misbehaving(pto->GetId(),10,"invalid queued finality signature");
+            } else pto->fDisconnect = true;
+            return true;
+        }
+    }
+
+    // SEQUENTIA: the round engine's periodic work (at most once per its tick),
+    // and the verdicts of this peer's votes that waited for verification.
+    if (const std::shared_ptr<PosProducer> prod = GetActivePosProducer()) {
+        prod->RoundEngine().Tick();
+        for (const PosRoundBook::Verdict v : prod->RoundEngine().TakeOutcomes(pto->GetId())) PosApplyRoundVerdict(*pto, v);
+        if (pto->fDisconnect) return true;
+    }
+
     // If we get here, the outgoing message serialization version is set and can't change.
     const CNetMsgMaker msgMaker(pto->GetCommonVersion());
 
@@ -5068,7 +5754,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 if (pindexStart->pprev)
                     pindexStart = pindexStart->pprev;
                 LogPrint(BCLog::NET, "initial getheaders (%d) to peer=%d (startheight:%d)\n", pindexStart->nHeight, pto->GetId(), peer->m_starting_height);
-                m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexStart), uint256()));
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexStart, uint256()));
             }
         }
 
@@ -5077,6 +5763,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         // since moved (anchor.h, NoteAnchorDeferredBlock). Ask the peer for the
         // headers past our best one, so the block is taken now rather than at
         // the next announcement. A block still unverifiable is left aside again.
+        // An escape block deferred for its stamp (A.38) matured: ask again.
+        if (PosEscapeDeferredMatured(GetTime<std::chrono::seconds>().count())) ++g_anchor_refetch_epoch;
         const uint64_t anchor_refetch = g_anchor_refetch_epoch.load();
         if (peer->m_anchor_refetch_seen != anchor_refetch) {
             peer->m_anchor_refetch_seen = anchor_refetch;
@@ -5084,7 +5772,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 const CBlockIndex* pindexStart = pindexBestHeader;
                 if (pindexStart->pprev) pindexStart = pindexStart->pprev;
                 LogPrint(BCLog::NET, "getheaders (%d) to peer=%d for blocks left aside on their anchor\n", pindexStart->nHeight, pto->GetId());
-                m_connman.PushMessage(pto, msgMaker.Make(NetMsgType::GETHEADERS, m_chainman.ActiveChain().GetLocator(pindexStart), uint256()));
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), pindexStart, uint256()));
             }
         }
 
@@ -5155,7 +5843,8 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 }
             }
             if (!fRevertToInv && !vHeaders.empty()) {
-                if (vHeaders.size() == 1 && state.fPreferHeaderAndIDs) {
+                const bool plain = vHeaders.size() == 1 && PosUsePlainHeaders(vHeaders.front().block_height);
+                if (vHeaders.size() == 1 && state.fPreferHeaderAndIDs && !plain) {
                     // We only send up to 1 block as header-and-ids, as otherwise
                     // probably means we're doing an initial-ish-sync or they're slow
                     LogPrint(BCLog::NET, "%s sending header-and-ids %s to peer=%d\n", __func__,
@@ -5164,9 +5853,17 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     int nSendFlags = state.fWantsCmpctWitness ? 0 : SERIALIZE_TRANSACTION_NO_WITNESS;
 
                     bool fGotBlockFromCache = false;
+                    // SEQUENTIA: a block whose quorum certificate was adopted
+                    // after it was cached is announced with that certificate,
+                    // read through ReadBlockFromDisk (node::PosServedCertificate),
+                    // never from a cache that holds its escape form.
+                    const std::optional<CScript> pos_served = node::PosServedCertificate(pBestIndex, consensusParams);
                     {
                         LOCK(cs_most_recent_block);
-                        if (most_recent_block_hash == pBestIndex->GetBlockHash()) {
+                        const bool pos_stale = pos_served && most_recent_block &&
+                            (most_recent_block->proof.solution != *pos_served ||
+                             (most_recent_compact_block && most_recent_compact_block->header.proof.solution != *pos_served));
+                        if (most_recent_block_hash == pBestIndex->GetBlockHash() && !pos_stale) {
                             if (state.fWantsCmpctWitness || !fWitnessesPresentInMostRecentCompactBlock)
                                 m_connman.PushMessage(pto, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, *most_recent_compact_block));
                             else {
@@ -5184,7 +5881,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                         m_connman.PushMessage(pto, msgMaker.Make(nSendFlags, NetMsgType::CMPCTBLOCK, cmpctblock));
                     }
                     state.pindexBestHeaderSent = pBestIndex;
-                } else if (state.fPreferHeaders) {
+                } else if (state.fPreferHeaders || plain) {
                     if (vHeaders.size() > 1) {
                         LogPrint(BCLog::NET, "%s: %u headers, range (%s, %s), to peer=%d\n", __func__,
                                 vHeaders.size(),
@@ -5341,7 +6038,15 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                         // Not in the mempool anymore? don't bother sending it.
                         auto txinfo = m_mempool.info(ToGenTxid(inv));
                         if (!txinfo.tx) {
-                            continue;
+                            // SEQUENTIA: unless the early set holds it (doc/sequentia/
+                            // bitcoin-payment-proof.md 6.4), announced at its entry's rate.
+                            CAmount early_fee_value{0};
+                            int64_t early_vsize{0};
+                            CTransactionRef early = BtcPayEarlyGet(hash, &early_fee_value, &early_vsize);
+                            if (!early) continue;
+                            txinfo.tx = std::move(early);
+                            txinfo.fee_value = early_fee_value;
+                            txinfo.vsize = txinfo.discountvsize = (size_t)early_vsize;
                         }
                         auto txid = txinfo.tx->GetHash();
                         auto wtxid = txinfo.tx->GetWitnessHash();
@@ -5415,7 +6120,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
             QueuedBlock &queuedBlock = state.vBlocksInFlight.front();
             int nOtherPeersWithValidatedDownloads = m_peers_downloading_from - 1;
             if (current_time > state.m_downloading_since + std::chrono::seconds{consensusParams.nPowTargetSpacing} * (BLOCK_DOWNLOAD_TIMEOUT_BASE + BLOCK_DOWNLOAD_TIMEOUT_PER_PEER * nOtherPeersWithValidatedDownloads)) {
-                LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.pindex->GetBlockHash().ToString(), pto->GetId());
+                LogPrintf("Timeout downloading block %s from peer=%d, disconnecting\n", queuedBlock.hash.ToString(), pto->GetId());
                 pto->fDisconnect = true;
                 return true;
             }
@@ -5520,6 +6225,22 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         // Message: getdata (blocks)
         //
         std::vector<CInv> vGetData;
+        if (state.pos_parent) {
+            const auto* child = m_chainman.m_blockman.LookupBlockIndex(state.pos_body);
+            if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK))) {
+                state.pos_parent = nullptr;
+            } else if (child && PosHeaderParentReady(*child)) {
+                UpdateBlockAvailability(pto->GetId(), state.pos_body);
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), child, uint256()));
+                state.pos_parent = nullptr;
+            } else if (PosHeaderParentReady(*state.pos_parent) &&
+                       (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
+                       state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                       !IsBlockRequested(state.pos_body) &&
+                       BlockRequested(pto->GetId(), state.pos_body, state.pos_parent->nHeight + 1)) {
+                vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), state.pos_body);
+            }
+        }
         if (!pto->fClient && ((fFetch && !pto->m_limited_node) || !m_chainman.ActiveChainstate().IsInitialBlockDownload()) && state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;

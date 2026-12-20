@@ -547,6 +547,14 @@ WalletModel::UnlockContext::~UnlockContext()
     }
 }
 
+void WalletModel::UnlockContext::relockNow()
+{
+    if (valid && relock && wallet) {
+        wallet->setWalletLocked(true);
+        relock = false;
+    }
+}
+
 void WalletModel::UnlockContext::CopyFrom(UnlockContext&& rhs)
 {
     // Transfer context; old object no longer relocks wallet

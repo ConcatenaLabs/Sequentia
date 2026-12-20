@@ -98,6 +98,164 @@ never needs renewing. Holding ordinary (non-staking-output) SEQ confers no
 weight; staking is opt-in. The `OP_CHECKSEQUENCEVERIFY` lock - the
 whitepaper's stake locktime - is enforced by the script itself.
 
+**A BLS registration carries its staking key's statement and a staker-bound proof**
+(`Consensus::Params::pos_stake_auth_height`; the mainnet and custom chains from
+their first block, the testnet from the height set for it;
+`-posstakeauthheight` moves it on a custom chain, and 0 turns it off). From this
+height the 96-byte proof-of-possession inside a registering output signs
+`(blspubkey || pubkey)` under the staker-bound domain tag
+`SEQ_STAKER_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_` (`registerstake` and
+`getblsregistration <privkey> [staker_pubkey]` derive it; pre-activation outputs
+and committee gossip keep the unbound `BLS_POP` proof), so another staker cannot
+copy `(blspubkey, pop)` into an output under its own staking key
+(`bad-stake-bls-pop`). A registering output also needs, in the same transaction,
+the staking key's **authorization output** naming its index:
+
+```
+OP_RETURN <"SEQBLS"> <stake_vout> <expiry_height> <signature(64)>
+```
+
+The signature is a BIP340 signature by the staking key over the tagged hash
+(tag `Sequentia/stake-bls-auth/v1`) of the genesis hash, the SHA256 of the
+registering output's **whole script**, the outpoint of the transaction's **first
+input** and the expiry height. The script holds the staking key, the BLS key and
+its proof, the unbonding delay and any vesting lock, so the statement authorizes
+only the exact output the staker named, lock and delay included. The amount is the
+funder's. That outpoint can be spent only once, so an authorization cannot be
+copied into another transaction, on this chain or any other. The expiry is the
+last block height the authorization can be mined in: the signer may not control
+that outpoint, so nothing else it does can void a statement that was never mined. It is a statement by
+the key about one output, separate from any signature on the transaction. A
+failure is `bad-stake-bls-auth`, and an authorization past its expiry
+is `bad-stake-bls-auth-expired`, in the mempool, in a template and in a block; a
+coinbase cannot carry a registration. A transaction whose authorization has
+expired leaves the mempool, and the wallet marks it refused and counts its coins
+as spendable again. It cannot be mined unless the chain reorganizes back below
+its expiry height; if one does, the wallet locks those coins again and resends
+it. A fee bump never signs: it carries a statement
+byte for byte, moving only the output index, which is outside the signed message,
+and refuses if the statement has expired or the replacement would change its first
+input or its output; the operation is then issued again. `registerstake` does
+all of this, and `getblsauthorization` signs one for a transaction assembled by
+hand. For a transaction it funds itself the wallet signs for 144 blocks by default
+(`-posauthexpiry`, up to 10,080): long enough to outlast an ordinary wait in the
+mempool, and counted in blocks so that a chain stall does not use it up.
+`getblsauthorization` and `getrecordauthorization` sign for a transaction another
+party assembles and default to **12 blocks**; `getblsauthorization` takes the exact
+staking script (`getstakescript`) and refuses one that does not name its key.
+**Sign for a transaction another party funds only with a short expiry:** nothing
+the signer does later voids that statement, and until it expires it can be mined
+after a later registration. A standard transaction holds one `OP_RETURN` and so one
+authorization: registering several stakers takes one transaction each. Under
+delegation the key that signs is the one the output names: a pool's operator
+registers the signer's key, and neither a delegator nor the operator can set
+the other's.
+
+**Which outputs need one.** A registering output is one that counts as stake (an
+explicit, non-zero amount of the policy asset in a staking script whose lock is
+at least the chain's minimum) and whose script carries a BLS key; the rule binds
+only where the public committee is on (the mainnet and the testnet; a custom
+chain with `-pospubliccommittee`). Every such output in a transaction needs its
+own statement. A staking output without a BLS key, or one that does not count as
+stake, registers nothing and needs none.
+
+**How a statement is encoded and judged.** The same rules hold for both kinds of
+statement, the BLS authorization here and the record statement below; only the
+marker, the tag and the key differ.
+
+- *The signed hash* is BIP340's tagged hash, one SHA256:
+  `SHA256(SHA256(tag) || SHA256(tag) || genesis || SHA256(script) || txid || n || expiry)`,
+  where `tag` is the ASCII string `Sequentia/stake-bls-auth/v1` (or
+  `Sequentia/stake-record-auth/v1`).
+- *Byte order.* `genesis` (the chain's genesis block hash) and `txid` (that of
+  the outpoint the transaction's first input spends) enter in their internal
+  byte order, as they are serialized in a block header and an outpoint: the
+  reverse of the hex an RPC prints. `n` (that outpoint's index) and `expiry` are
+  4-byte little-endian.
+- *`SHA256(script)`* is over the named output's `scriptPubKey` bytes alone, with
+  no length prefix.
+- *The key.* The signature is a 64-byte BIP340 signature (no sighash byte) that
+  verifies under the x-only form of the key the script names, its 32-byte X
+  coordinate, with no tweak: the staking key of a registering output, the
+  controller of a delegation record, the signer of a payout record.
+- *The output* is exactly `OP_RETURN`, a 6-byte push of the marker (`SEQBLS` or
+  `SEQREC`), the output index, the expiry, and a 64-byte push of the signature,
+  with nothing after. The index and the expiry are written as script numbers are
+  written by `CScript << n`: `OP_0` for 0, `OP_1` to `OP_16` for 1 to 16,
+  otherwise a minimal push of the minimal little-endian number, at most 4 bytes.
+  The index is 0 or more and the expiry 1 or more, both at most 2^31-1. Any other
+  bytes are not a statement, only an inert data output.
+- *Value, asset and position* are not checked: consensus reads the output's
+  script only, and the statement may sit at any output index, before or after
+  the output it names. The node's wallet makes it an explicit zero-value output
+  of the pegged asset. A standard transaction holds one `OP_RETURN`, so a
+  statement takes the place of any other data output.
+- *One per output.* If two statements of one kind name the same output index,
+  whatever that output is, the transaction carries no statement of that kind,
+  and each output that needed one is refused. A statement naming an output that
+  needs none is inert.
+- *The height.* A statement is valid in a block at or below its expiry height
+  and expired above it. A block is judged at its own height; the mempool and the
+  block template judge a transaction at the height of the next block, the tip's
+  plus one, and the mempool drops one whose next block would be above its
+  expiry.
+- *Below the activation height* a statement is not read at all: a transaction
+  is judged as if it carried none, whatever it carries. So a wallet that cannot
+  tell whether the rule is active may sign anyway; the node's wallet signs
+  whenever the chain has an activation height, even below it. When the next
+  block crosses `pos_stake_auth_height` — either as the chain advances or across
+  a reorganization — the mempool evicts registering transactions and their
+  descendants whose BLS proof of possession belongs to the other side of the
+  boundary. `getdeploymentinfo` reports the rule as `stakeauth`: its `height`
+  when one is set, and `active` when the next block is bound by it.
+- *The wallet's expiry* is its tip height plus `-posauthexpiry` (144 by
+  default), so the statement is valid in the next 144 blocks; the two RPCs that
+  sign for another party's transaction use the node's tip plus 12.
+
+A staker already bonded at the minimum registers its key without a second
+minimum stake: `registerstake` accepts any amount that relays when the wallet
+holds the key, the key already commands eligible weight, and the output carries a
+registration.
+
+**The newest registration decides, and live outputs reserve their keys.** A staker's BLS
+key is the one on its registering output with the greatest creation height, and
+one block may hold only one key per staker (`bad-stake-bls-conflict`). From
+`pos_stake_auth_height` or `pos_finality_height`, whichever binds first, new
+registrations may not claim a key reserved by another staker
+(`bad-stake-bls-duplicate`). Every live registering output reserves its key
+until spent, including older registrations. A staker can replace its key in one
+transaction. At explicit finality activation, each previously shared key has
+one canonical owner: a configured registration takes precedence, then the
+oldest unspent registering output, with equal heights resolved by the smallest
+staking public key. Only that owner may use the key on the finality committee.
+Certificates below activation use the historical registrations. Spending a
+registering output or reorganizing the chain recomputes ownership from the
+resulting registry. Admission and block validation apply the same uniqueness
+rule, and queued duplicate claims are removed as the rule or registry changes.
+
+What a statement does and does not promise:
+
+- A statement cannot be copied to another transaction or chain, and one past its
+  expiry cannot be mined unless the chain reorganizes back below its expiry
+  height. It covers the output's whole script, so the output is exactly the one
+  the staker named.
+- A statement the staker signed, still inside its window and with its first
+  input unspent, can be mined after a later registration and then decides,
+  because "newest" means last mined and not last signed, whether the later mining
+  follows a reorganization or a later broadcast. The expiry bounds only when such a statement can **first be mined**;
+  a registration or record that is mined stays in force until it is spent or
+  superseded, like any other. A statement does
+  not name the key it replaces, so that a valid recovery is not voided when a
+  reorganization changes the key beneath it. A staker rotating away from a
+  compromised key should wait out the expiry of anything it signed for that key,
+  and register again if the old key returned.
+- If a staker spends its newest registering output while an older one with
+  another key stays unspent, the older key is in force again; `withdrawstake`
+  refuses to do that while the key would keep a seat, and a remainder re-registers
+  only a key the wallet derives from the staking key, deriving a staker-bound
+  proof of possession for the remainder from `pos_stake_auth_height` and a plain
+  proof below it.
+
 **Two-step unbonding** (`Consensus::Params::pos_unbond_height`; the mainnet and
 custom chains from their first block, the testnet from height 159,000;
 `-posunbondheight` moves it on a custom chain, and 0 turns it off). Because the lock runs from the
@@ -202,6 +360,41 @@ Two rules keep the map well-defined:
   authorisation applies to payout records and their signer
   (`bad-payout-unauthorized`): without it anyone could have announced a DIRECT
   policy paying themselves from any producer's blocks.
+- **The record carries its key's own statement** (from
+  `pos_stake_auth_height`, the height of the BLS authorization above): a
+  statement about the record itself, separate from any signature on the
+  transaction. A record needs, in the same transaction, an output
+
+  ```
+  OP_RETURN <"SEQREC"> <record_vout> <expiry_height> <signature(64)>
+  ```
+
+  holding a BIP340 signature by the controller (delegation) or the signer
+  (payout) over the tagged hash (tag `Sequentia/stake-record-auth/v1`) of the
+  genesis hash, the SHA256 of the record's whole script, the outpoint of the
+  transaction's first input and the expiry height, the last block it is valid
+  in. It is encoded and judged exactly as a BLS authorization (above, "How a
+  statement is encoded and judged"). Every output that parses as a delegation or
+  payout record needs one, whatever its amount and asset (which must be
+  explicit, below), except a split record below the split mode's flag day. It therefore covers everything the record says and can be used once, on
+  this chain only, and one not mined by its expiry never can be; until then it
+  can be mined after a later record of the key, as with a BLS authorization. A
+  failure is `bad-record-auth`, and a statement past its expiry is
+  `bad-record-auth-expired`, in the mempool, in a template and in a block.
+  `delegatestake` and `announcepayout` do all of this; `getrecordauthorization`
+  signs one for a transaction assembled by hand.
+- **A record is an explicit output** (`bad-record-blinded`, from the same
+  height). Its key leaves by spending it, and an explicit output is one its key
+  can always spend. A split record
+  created below the split mode's flag day needs neither this nor a statement: it
+  is recognised by the height that created it, so it stays inert for good.
+- **Spending a record.** `reclaimstakerecord` spends a delegation or payout
+  record whose key the wallet holds, including one the wallet does not list,
+  such as a record made with `getrecordauthorization`; `scantxoutset` over the
+  record's script gives its outpoint. A delegation returns to its controller at that confirmation. A payout
+  record not yet in force is withdrawn. One already in force waits like any other
+  change: the signer announces its own policy and reclaims the old record once
+  that binds.
 - **At most one unspent record per controller**, enforced in `ConnectBlock`
   (`bad-delegation-conflict`, `bad-delegation-exists`). Two live records would
   make the resolved signer depend on iteration order, and so on the node. This
@@ -725,6 +918,89 @@ form) when `-posbls` is enabled.
 members because each member is a separate pubkey and signature push. The
 aggregate forms above are the paper-scale path.)
 
+### Explicit finality activation
+
+On custom PoS chains, `-con_pos_finality_height=N` selects the first height
+with finality certificates and archive commitments. Zero disables activation.
+The public networks pin the height to zero. The format requires header heights
+and a public BLS committee. The finality, revote prevote and revote precommit
+domains are separate. Each revote leader draw uses the anchor of the nearest
+non-escape ancestor and samples a seat in committee order.
+
+Activated headers carry a length-prefixed witness after the solution. The
+length is 114 for later ordinary rounds and zero otherwise. The header hash
+excludes both fields. The leader signs the exact bitfield and aggregate.
+Revote certificates carry cold citations in a sixth push tagged `SEQCP`.
+
+A zero-value coinbase output tagged `SEQESC` fixes escape status. Escapes
+preserve stake and increment the epoch. Optional `SEQFIN` and `SEQEV`
+outputs archive an ancestor proof and up to 32 pairs of conflicting votes.
+Verification uses the block's own ancestry and retained parent committees.
+The flat committee cache holds up to 1,440 parents. Each activated connection
+also stores the committee by parent hash in the genesis-scoped database, so
+an older proof remains verifiable after the cache entry expires.
+
+At activation, peers use `getposhdrs` with up to 16 locator hashes.
+The reply uses the standard `headers` envelope. Activated certificate
+updates travel as `posrndcert` with live justification via `posconfprf`.
+The original block stays unchanged. A quorum of verified `posfinalsig`
+shares produces a standalone `posfinproof` and triggers fork selection.
+
+Once a walk includes activated headers, the response fits 144 headers and
+100 KiB. If a parent lacks verification context the receiver tracks a body
+download and resumes from the connected block. A failed certificate with
+known context counts against both address and subnet limits.
+
+An active archive pins the representative for a staker and height. Startup
+reconciles pins with the persisted chain. Without a pin the lowest admitted
+evidence identifier wins, with one replacement per sender per ten seconds.
+Each pagination handle freezes its projection for five minutes. After expiry
+the caller starts again from the zero cursor. All four walks (evidence,
+conflict ranges, targeted conflict dependencies and finality signatures)
+pace snapshot starts across tip changes. Unreserved inbound peers share
+start budgets by address and subnet across connections. A non-routable
+proxy address has an aggregate allowance of eight connection windows. Non-identical
+evidence undergoes verification during both live and startup reconciliation,
+even when a preferred representative exists already.
+
+The genesis-scoped finality database keeps verified proofs, evidence and
+certificate variants. The finality journal synchronizes a leader reservation
+before signing and the exact signed bytes before release. A pending
+reservation blocks another signature across restarts. A finality obligation
+uses the compressed staking identity and survives rotation of its BLS key.
+A generation-zero nomination uses the actual parent. Votes share the scope
+across escape parents. An anchor releases a finality obligation for a rival
+only when Bitcoin has replaced the held anchor and neither anchor equals or
+descends from the other. An undecided verdict leaves the obligation in force.
+The legacy signing path stops at activation. At startup the node verifies
+its own journal against committee history and restores missing local shares.
+Unavailable rival blocks leave restoration pending for a periodic retry.
+A rival share awaits any anchor-dependent equivocation adjudication before
+entering the signature pool. Escape retries retain the exact signed body
+for the same parent and Bitcoin anchor.
+After initial download, outbound connections walk evidence, conflict proofs
+and signatures in order. A page must answer the outstanding request on the
+same connection within 15 seconds. At the activation parent the first
+walk waits three seconds for the block announcement.
+Public networks require two completed
+outbound peers with distinct network addresses. A private network with one
+configured peer requires one. A walk completes after its pending dependencies
+resolve, including evidence derived from its finality shares. A locally retained
+block remains available to verify historical citations and shares after an
+anchor failure. Live evidence
+continues to be adjudicated independently. Normal Bitcoin extensions retain
+known anchor verdicts and increase their standing depths. The cache retains
+every activated active-chain anchor; its 4,096-entry limit applies to other
+anchors. A discontinuity
+requires fresh verdicts on a dedicated scheduler. A failed Bitcoin tip
+poll withdraws the validated tip even when the next poll returns the same
+hash. Until validation resumes, activated anchors are undecided and
+finality signing pauses. Incomplete anchor paths
+hold startup completion and producer finality processing. Full nodes prune
+old signature, header and polka rows as the standing active finality height
+advances.
+Losing the required peers suspends signing.
+
 ## 4b. Minimum block spacing
 
 The chain's cadence is a **consensus rule**, not a convention of the producer
@@ -801,6 +1077,15 @@ query enters the validity rule, so every node agrees. When it holds,
 block stays a valid aggregate-committee block (every named member
 sortition-eligible, `aggkey` equal to the aggregate of the named set) - only the
 *count* relaxes. Otherwise the full strict-majority quorum is required.
+
+A producer uses the relaxation only for a block that has had its round: it
+assembles below quorum once the round in which it signed the block has ended
+without a quorum and a full round has passed since its own signature, so a
+block goes out at quorum even with a `+3` gap when the shares of a quorum
+arrive within a round of that signature. If the block is refused because
+Bitcoin replaced its anchor meanwhile, the member starts the height again and
+proposes on Bitcoin's chain as it now is, instead of waiting for the
+collection to run out.
 
 The path is self-limiting and abuse-proof: a `+3` anchor gap requires Bitcoin to
 have genuinely produced three blocks (~30 minutes), which a healthy
@@ -986,9 +1271,75 @@ accept time to activation time, `FindMostWorkChain`), and a monitor in the
 watcher thread releases the finalized point only for a rival that carries a
 full-quorum certificate strictly above the local finalized height (never a
 same-height comparison), anchored at/below the currently uncontested parent
-height, after the local branch has received no certified extension for
-`-posreconcilepatience`. The local blocks are not invalidated - they become
-valid-but-inactive history. Forging the release evidence requires a committee
+height and above the Bitcoin checkpoint floor, after the local branch has
+received no certified extension for `-posreconcilepatience`. The local blocks
+are not invalidated - they become valid-but-inactive history.
+
+A seat count in a header proves nothing, and a certificate means something only
+against the stake state its parent leaves, which the blocks below it determine.
+An honest node relays only branches whose certificates it has verified, so a
+forged branch can only come from the peer that forged it. Each walk pass
+therefore proceeds by peer rather than by stored branch: for each connected
+peer it walks only the branch of the tip that peer currently announces as its
+own (plus at most one locally submitted branch), running the ordinary block
+validation, peg-in ripeness included, on scratch copies of the coins and the
+stake and supervision registries from the fork up to the first block at the
+required depth that carries a full quorum and out-ranks the node's tip by fork
+choice's own comparator: the *evidence*. How far the rival is ahead of the
+evidence costs the walk nothing. The walk holds the main lock for one step at a
+time - one block's validation (which for a block below quorum asks the Bitcoin
+daemon for two median times, as ordinary connection does) or one snapshot of
+the peers' announced tips - starts no new step once a poll has spent a second
+on it, and takes the coins it reads back out of the node's own coins cache
+(clean entries only; peg-in spentness entries stay, one per peg-in read, which
+needs a chain with a parent chain and so never arises on `test` or
+`sequentia`). If a peer's announced branch fails validation, that peer is
+punished as at connection, skipped for the rest of the pass, and every stored
+non-active branch attributed solely to that peer has its block data dropped
+without dropping any shared honest prefix announced or supplied by another peer
+(or already validated in the pass), before moving on to the next peer; the next
+pass starts again from each connected peer's current tip. No block is marked
+invalid, so a block whose body carried a bad certificate can still arrive with
+its real certificate.
+
+The settled-anchor conditions are then asked about the evidence's own anchor,
+with no lock held, and every other condition is evaluated again from current
+state in the one lock hold that sets the release. The Bitcoin answers can go
+stale in between: if Bitcoin replaces the evidence's anchor then, the node leaves
+its finalized block for the evidence anyway and can end final on a rival block,
+until the anchor watcher's next pass drops whatever lost its anchor.
+The conditions read in the hold are: the finalized point is still the block
+judged; the patience has run; every block from the fork to the
+evidence is the body that was validated, still present and not failed; the
+evidence lies above the checkpoint floor as it is now; it out-ranks the tip. The
+release names the finalized block and the evidence. It lets fork choice leave the
+finalized block for a branch through the evidence only while finality has not
+moved off that block's own history and the floor has not risen above the fork,
+and it is withdrawn as soon as either changes, or when the activation it
+triggers does not reach the evidence; the monitor withdraws it on every exit
+from the call that set it. The gate does not read the path's failure flags:
+candidate selection refuses a failed block on the path, and the release is
+refused if one is failed when it is set. When the activation stops short of the
+evidence, fork choice settles under the restored gate. Once the reorganization
+has disconnected the released block, finality has fallen with it, so the node
+may go back to its own branch (which re-finalizes it and restarts the
+patience), stay on the part of the rival already connected, or take another
+valid branch that out-ranks both; a rival block that became final meanwhile
+holds like any finalized block. Above the evidence, ordinary fork choice and
+block validation decide.
+Because the anchors are judged on the evidence, blocks above it may still sit on
+contested Bitcoin heights; those answer to ordinary fork choice and the anchor
+watcher.
+
+A peer with no stake cannot cause a release, and because each pass walks at most
+one branch per connected peer and drops a failing peer's exclusively stored
+branches while preserving shared honest prefixes, the delay from forged branches
+is bounded by the number of connected peers rather than by how many branches one
+peer sends; the remaining limit is a node whose connections are almost all held
+by the attacker. A branch the monitor
+cannot judge (a body or undo data missing, as on a node pruned below the fork,
+or more coins to hold than `-dbcache` allows) releases nothing, and the node
+stays where it is. Forging the release evidence therefore requires a committee
 quorum (a stake majority), so no new attacker class; the majority side never
 releases, so convergence is one-way. Relatedly, the escaping-stall relaxation
 now also requires one parent-chain block interval of *median-time-past*
@@ -1179,11 +1530,21 @@ together. Three things keep that origin common:
 
 A second block from a leader that already has one in the collection is
 equivocation, unless it arrives once the collection has run out (within half a
-round, for clock skew): then it starts the next collection. Tested in
+round, for clock skew) or the Bitcoin daemon confirms that the prior block's
+anchor left Bitcoin's best chain (as when a member restarted the height after
+below-quorum assembly found its anchor replaced): then it starts the next
+collection, while a late copy whose own anchor has already left Bitcoin's best
+chain is ignored without excluding its leader (after one stale proposal at that
+height, further distinct conflicting copies from that leader are ignored before
+asking the parent daemon again). When the parent daemon gives no verdict on
+either anchor, the conflicting proposal is ignored without marking it seen or
+excluding its leader, and a member restarted mid-collection holds its recorded
+proposal from `possigned.dat` while that proposal's anchor stands and its
+collection is still running. Tested in
 `feature_pos_gossip_restart.py`, `feature_pos_gossip_anchor_reorg.py` (every
 proposal left aside), `feature_pos_gossip_anchor_split.py` (members with
-different views of Bitcoin, at the harness's and the testnet's round length)
-and `feature_pos_gossip_backdated_stamp.py`.
+different views of Bitcoin, at the harness's and the testnet's round length),
+`feature_pos_gossip_backdated_stamp.py` and `feature_pos_staggered_reset.py`.
 
 ### The share-lock
 
@@ -1191,8 +1552,8 @@ In the gossip committee a member does not sign a rival of a block it signed at
 the same height until that block has had its chance to be certified. Having
 share-signed block X at height H, a node does not sign a same-height rival Y
 until it has asked its peers for a certificate on X (`getposcert`) and one round
-has passed with no certificate arriving; a certificate that does arrive holds
-the height for X. A certificate is a self-verifying object of a few hundred
+has passed on its monotonic clock with no certificate arriving; a certificate
+that does arrive holds the height for X. A certificate is a self-verifying object of a few hundred
 bytes that travels on its own (`poscert`), so if X was certified anywhere, proof
 of it is one round-trip away, and the node adopts X instead of backing a rival.
 The escape is per block: having signed Y, the node again waits a query and a
@@ -1204,17 +1565,40 @@ Bitcoin anchor, and judges it again whenever its view of Bitcoin moves:
 
 - the anchor stands: X binds as above;
 - Bitcoin replaced it, or the anchor of a block below X (the anchor watcher
-  then drops X with that block): X binds nothing from the moment the node
-  learns it, and any escape X had is void;
+  then drops X with that block): any escape X had is void, and from the moment
+  the node learns it X binds nothing **for a block that cannot share a Bitcoin
+  history with X**: one anchored at least as high as the replaced anchor, whose
+  Bitcoin chain holds a different block at that height; or one anchored lower,
+  at a block that the replaced anchor's own chain does not hold, as when Bitcoin
+  moves to a shorter branch with more work. No block can stand on one chain with
+  X then, whatever Bitcoin does next. A block on the fork, or on any chain that
+  still holds the replaced anchor, stays refused, with no timer: were Bitcoin to
+  return, it and X would both be valid on one history. The first test reads
+  only the candidate's ancestry, so it needs no header the member's daemon may
+  never have received; the second reads the replaced anchor's ancestry, so
+  while the member's daemon lacks that header a block anchored lower stays
+  refused, however far Bitcoin's chain grows. Each ancestry read fetches raw
+  serialized 80-byte Bitcoin headers (`getblockheader` with `verbose=false`),
+  verifies every header's double-SHA256 hash against the expected block hash,
+  and extracts `previousblockhash` directly from bytes `[4..36]` of the verified
+  header down to and including the queried height before caching the walk
+  (falling back to a parent-by-parent raw header walk that also verifies the
+  final header at the queried height if Bitcoin reorganizes mid-batch), so
+  neither a transient tip flip nor a tampered RPC reply can record a
+  non-ancestor (`feature_pos_ancestry_verified_links.py`). The member signs again on
+  Bitcoin's active branch once that branch reaches the replaced anchor's height,
+  by the first test;
 - Bitcoin returns to it later: X binds again, so the next rival waits for a new
   query and a new round. An escape counts only while the anchor stood unbroken
-  (a Bitcoin block that only extends Bitcoin's chain breaks nothing);
+  (a Bitcoin block that only extends Bitcoin's chain breaks nothing, and nor
+  does a branch the node merely sees in its daemon's list of tips, such as a
+  header-only fork with less work than Bitcoin's tip);
 - the parent chain's daemon gives no verdict: the node signs nothing else at H
   until it does (see "The signing record" for what ends that wait).
 
 A member may hold signatures for X and for Y at one height on two Bitcoin
-branches: that is following Bitcoin, never a fault. The same block again is
-always free.
+branches that share no history: that is following Bitcoin, never a fault. The
+same block again is always free.
 
 A block the node holds a full certificate for binds its height for good while
 this node could still accept it, whether or not this member signed it, and
@@ -1236,8 +1620,9 @@ not failed for any reason (on the block or on any block below it) and its
 Bitcoin anchor stands. Otherwise:
 
 - Bitcoin replaced its anchor, or the anchor of a block below it (the anchor
-  watcher then drops that block and everything above it): it binds nothing
-  from the moment the node learns it. "Replaced" is the parent chain's verdict
+  watcher then drops that block and everything above it): from the moment the
+  node learns it, it binds nothing for a block that cannot share a Bitcoin
+  history with it, and refuses any other (see above). "Replaced" is the parent chain's verdict
   now, its daemon's answer in the check itself. It is not the watcher's mark
   in the block index, which persists on disk until the watcher revives the
   block, so after a restart it can name an anchor Bitcoin has returned to
@@ -1283,13 +1668,18 @@ Bitcoin anchor stands. Otherwise:
 Invalidating a certified block is the operator's responsibility: if its signers
 then certify a rival, two certified blocks exist at that height.
 
-The quorum arithmetic is what gives the rule its force. For X to be certifiable
-at all, at least a quorum must have signed it. Those members are all locked,
-fewer than a quorum remain free, and so no rival can gather a quorum while the
-lock holds. If too few members signed X for it ever to certify, fewer than a
-quorum are locked and the next leader certifies without waiting. The lock
-therefore delays the chain by one round only when a block was on the verge of
-certifying, and costs nothing otherwise.
+The quorum arithmetic is what gives the rule its force while messages cross the
+network within a round. For X to be certifiable at all, at least a quorum must
+have signed it. While each signer's monotonic one-round grace holds — long
+enough on a connected network for `getposcert` and `poscert` to deliver X's
+certificate — those members stay locked, fewer than a quorum remain free, and
+no rival can gather a quorum. If a partition or delay hides X's certificate past
+that round, locked members release at H so liveness continues, and the
+parent-chain-keyed second arm below bounds what can build on a rival. If too
+few members signed X for it ever to certify, fewer than a quorum are locked and
+the next leader certifies without waiting. The lock therefore delays the chain
+by one round only when a block was on the verge of certifying, and costs
+nothing otherwise.
 
 A partition can outlast any number of rounds: a member cut off from the side
 where X certified can ask its peers indefinitely and hear nothing. So the lock
@@ -1299,7 +1689,13 @@ signed until the escaping-stall evidence holds for that parent - the Bitcoin
 anchor gap of §5 together with the median-time-past gap of §6, the same
 evidence consensus accepts for a sub-quorum block - and it asks its peers for
 X's certificate while it waits. The cut-off minority waits out the partition; the
-majority side never waits.
+majority side never waits. If Bitcoin replaced X's anchor, the arm frees the
+member as the lock does at X's own height: only for a block at H+1 that cannot
+stand on a Bitcoin history where X stands, by the same two tests (anchored at
+least as high as the replaced anchor on a chain holding another block there, or
+lower at a block the replaced anchor's own chain does not hold). A block at H+1 that
+could share that history waits like any other, for the parent's finality or the
+escaping-stall evidence.
 
 That wait applies only to a parent that is not final. A quorum-certified parent
 is final on the node once its observation window has passed (§6), and from then
@@ -1378,12 +1774,14 @@ because they bind differently: the record's entries (this member's signatures,
 binding by the escape) and the blocks the node holds a full certificate for
 (binding for good). These record only what the node learned; whether each one
 binds is decided at each check from the node's state then (the block index and
-the parent chain). The second comes from the block index: at the start the
-node reads every certified block in the record's window from it, before any
-signing path can run, and while it runs every certificate is noted as it
-arrives, by every route above. Neither source can be lost to the other: an
-entry is dropped only once the block index on disk carries its block with a
-checked certificate.
+the parent chain). The second comes from `poscerts.dat` in the data directory
+and from the block index: at the start the node loads `poscerts.dat` and reads
+every certified block in the record's window from the block index, before any
+signing path can run, and while it runs every verified certificate is noted and
+persisted to `poscerts.dat` as it arrives, by every route above, coalesced to
+one record per block hash. Neither source can be lost to the other: an entry is
+dropped from `possigned.dat` only once the block index on disk carries its
+block with a checked certificate and `poscerts.dat` has committed it.
 
 At a restart the record restores the share-lock: every entry that holds a
 height binds again as the share-lock binds, each with a new query and a new
@@ -1394,8 +1792,9 @@ member signs nothing else at that height, for as long as that takes. That wait
 ends in every case:
 
 - the daemon answers: the check asks it again at every attempt and never keeps
-  a missing answer, so the first verdict ends the wait (replaced: free at once;
-  standing: the query and the round). Each check asks once, in one request,
+  a missing answer, so the first verdict ends the wait (replaced: free at once
+  for a block that cannot share a Bitcoin history with it; standing: the query
+  and the round). Each check asks once, in one request,
   about every anchor it needs, and waits at most half a round (at least
   500 ms, and never longer than `-mainchainrpctimeout`); an anchor not
   answered by then is undecided. For the same span after a request that ran
@@ -1428,18 +1827,22 @@ and round, as on a node that watches Bitcoin. On a chain without anchors no
 anchor can be replaced, and every entry binds.
 
 An entry is dropped once the block index on disk carries its block with a
-checked full certificate (the index then answers for it, at once and after a
-restart), or once its anchor is more than 144 Bitcoin blocks (a day) below the
-tip's (on a chain without anchors, 144 blocks below the tip). Nothing else
-drops one: a signature on a block that lost its height to a certified sibling
-stays, since it binds again if Bitcoin replaces the sibling's anchor and not
-its own. Certified blocks are kept in memory for the same window; reading them
-from the block index at the start takes about 25 ms on an index of 214,000
-blocks, and a node that never signs pays a few microseconds per connected
-block and writes no file. The file is append-only and is rewritten without the
-dropped entries whenever they make up more than half of it, so it holds about
-what was signed since the last index write. An entry is about 150 bytes plus 68
-per input the block spends.
+checked full certificate and `poscerts.dat` has committed it (both then answer
+for it, at once and after a restart), or once its anchor is more than 144
+Bitcoin blocks (a day) below the tip's (on a chain without anchors, 144 blocks
+below the tip). Nothing else drops one: a signature on a block that lost its
+height to a certified sibling stays, since it binds again if Bitcoin replaces
+the sibling's anchor and not its own. Certified blocks are kept in memory and
+in `poscerts.dat` for the same window (at most 4,096 distinct certified blocks,
+with startup reads bounded at 8 MiB, unresolved damage or capacity overflow
+persisted in `poscerts.hold` across restarts, and producer signing halted
+fail-closed while capacity is exceeded or a certificate write cannot be
+committed), pruned only when they pass below that
+window; reading them from the block index at the start takes about 25 ms on an
+index of 214,000 blocks. `possigned.dat` is append-only and is rewritten
+without the dropped entries whenever they make up more than half of it, so it
+holds about what was signed since the last index write. An entry is about 150
+bytes plus 68 per input the block spends.
 
 The file names its chain: its first entry carries the genesis hash, and a
 record of another chain, or one written by a newer format, refuses the start
@@ -1494,3 +1897,75 @@ moving `possigned.dat` aside to start past a refusal.
 Operating a producer and the surrounding tooling are covered in
 [`05-operating-sequentia.md`](05-operating-sequentia.md); the security model and
 internal review findings in [`07-security-and-audit.md`](07-security-and-audit.md).
+
+## Activated finality and operator status
+
+At the explicit finality height, the live committee discounts evidence from
+the shared non-escape ancestor and local observations. A certificate that
+falls short after carry-over cannot open a conflict. A certificate that loses
+quorum to live evidence can. A later certificate never lowers the conflict
+generation. A replaced Bitcoin anchor removes its block from the live
+ranking while preserving the admission and any conflict it establishes.
+A replacement certificate can therefore require a revote. Disconnected
+blocks remain available for checking signing obligations and citations.
+Ordinary signing ends at the first conflict in that scope.
+
+The finality wait and the revote settle interval are each 15 seconds.
+A leader collects matching precommits for 15 seconds after quorum unless
+every eligible seat has voted. A precommitter observing quorum holds higher
+rounds for up to 29 seconds or until a valid certificate arrives. Public
+networks fix `-posfinalitywait=15`, `-posrevotewait=15` and
+`-posexclusionheights=100`. A private network uses the same exclusion
+window on every node for both archival validation and live carry-over.
+
+An activated producer waits for initial block download to finish, checks
+the committee history and synchronizes with two outbound peers. A private
+chain configured with one peer requires that peer. Each connection walks
+evidence, conflict proofs and individual finality signatures through their
+terminal pages. Losing the required peers suspends signing. A restart
+restores the local signatures and starts the waits again after resync.
+The clock sample affects operational status independently of signing.
+
+At activated heights peers exchange round certificates with `posrndcert`.
+The leader reserves the signing slot before signing the aggregate. A revote
+certificate carries its cold conflict proof in the sixth solution push
+(`SEQCP`). The coinbase can archive one outstanding ancestor proof
+(`SEQFIN`) and eligible vote pairs (`SEQEV`). An escape commits `SEQESC`
+before the producer signs the block. An escape can replace an unfinalized
+suffix only after the producer observes a stall of at least 240 seconds,
+three Bitcoin blocks and the required Bitcoin median-time gap.
+
+At activation, selection requires a validated Bitcoin tip. Disabling
+anchor validation leaves the active tip in place. The node checks missing
+anchors from highest to lowest and reuses standing and replaced verdicts
+only on the same Bitcoin tip and cache generation. The cache retains up to
+4,096 distinct anchors, giving the most recent active chain anchors
+priority over side branches. A side branch is
+checked in a private coin view in steps of at most 32 blocks, yielding
+between blocks after 100 milliseconds. Scratch verification does not
+create disk undo data. Selection resumes a paused walk after releasing the
+chain lock. A failed child leaves the verified prefix eligible. A checkpoint
+change invalidates cached proof selection. A standing proof supplies the minimum branch
+even when no eligible child exists.
+
+At capacity, precommit collections prioritize local votes, active scopes,
+quorum, live seats, generation, height and earlier rounds, in that order.
+A rejected polka cannot affect selection. For each accepted choice the
+durable record changes only when the live weight improves. Pruning drops
+polkas more than 16 heights behind finality.
+
+Above the boundary, `getposfinality` describes the active tip.
+`getblock` and `getblockheader` describe the requested block.
+`poscertified` stays false. Use `posstatus` for display. Value release
+requires `posfinal`, sufficient `anchordepth`, standing `anchorstatus`,
+`chain_operational` and no `unresolvedconflict`. Depth includes every
+activated ancestor through the proving block at `proofheight`. A Bitcoin
+reorganization can remove inherited finality. A block flagged by
+`recent_epoch_change` remains in its epoch's initial six Bitcoin heights
+as the tip advances.
+
+Inspect `conflictproofs` and reconcile the affected branches before calling
+`ackposfinalityconflict` with the exact `current_conflict_id`. This records
+consent for every client using the node. A different conflict set requires
+separate consent. The acknowledgement leaves `finalityconflict` visible
+and never waives anchor, depth, resync or operational checks.

@@ -50,6 +50,30 @@ const char *GETPOSPROPOSAL="getposprop";
 const char *POSSHARE="posshare";
 const char *POSCERT="poscert";
 const char *GETPOSCERT="getposcert";
+const char *POSPREVOTE="posprevote";
+const char *POSPRECOMMIT="posprecommit";
+const char *POSNOMINATE="posnominate";
+const char *POSVALVESIG="posvalvesig";
+const char *GETPOSROUND="getposround";
+const char *POSROUND="posround";
+const char *GETPOSMSGS="getposmsgs";
+const char* POSFINALSIG = "posfinalsig";
+const char* POSFINPROOF = "posfinproof";
+const char* POSREVNOM = "posrevnom";
+const char* POSREVPREV = "posrevprev";
+const char* POSREVPREC = "posrevprec";
+const char* POSREVPOLKA = "posrevpolka";
+const char* POSCONFPRF = "posconfprf";
+const char* POSCONFSYNC = "posconfsync";
+const char* POSRNDCERT = "posrndcert";
+const char* POSEVIDENCE = "posevidence";
+const char* GETPOSEV = "getposev";
+const char* POSEVSYNC = "posevsync";
+const char* GETPOSCONF = "getposconf";
+const char* GETPOSFSIGS = "getposfsigs";
+const char* POSFSIGSYNC = "posfsigsync";
+const char* GETPOSHDRS = "getposhdrs";
+const char* POSHDRPAIR = "poshdrpair";
 } // namespace NetMsgType
 
 /** All known message types. Keep this in the same order as the list of
@@ -96,6 +120,30 @@ const static std::string allNetMessageTypes[] = {
     NetMsgType::POSSHARE,
     NetMsgType::POSCERT,
     NetMsgType::GETPOSCERT,
+    NetMsgType::POSPREVOTE,
+    NetMsgType::POSPRECOMMIT,
+    NetMsgType::POSNOMINATE,
+    NetMsgType::POSVALVESIG,
+    NetMsgType::GETPOSROUND,
+    NetMsgType::POSROUND,
+    NetMsgType::GETPOSMSGS,
+    NetMsgType::POSFINALSIG,
+    NetMsgType::POSFINPROOF,
+    NetMsgType::POSREVNOM,
+    NetMsgType::POSREVPREV,
+    NetMsgType::POSREVPREC,
+    NetMsgType::POSREVPOLKA,
+    NetMsgType::POSCONFPRF,
+    NetMsgType::POSCONFSYNC,
+    NetMsgType::POSRNDCERT,
+    NetMsgType::POSEVIDENCE,
+    NetMsgType::GETPOSEV,
+    NetMsgType::POSEVSYNC,
+    NetMsgType::GETPOSCONF,
+    NetMsgType::GETPOSFSIGS,
+    NetMsgType::POSFSIGSYNC,
+    NetMsgType::GETPOSHDRS,
+    NetMsgType::POSHDRPAIR,
 };
 const static std::vector<std::string> allNetMessageTypesVec(std::begin(allNetMessageTypes), std::end(allNetMessageTypes));
 

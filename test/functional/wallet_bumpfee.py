@@ -549,7 +549,7 @@ def test_unconfirmed_not_spendable(self, rbf_node, rbf_node_address):
 
 def test_bumpfee_metadata(self, rbf_node, dest_address):
     self.log.info('Test that bumped txn metadata persists to new txn record')
-    assert(rbf_node.getbalance()["bitcoin"] < 49)
+    assert (rbf_node.getbalance()["bitcoin"] < 49)
     self.generatetoaddress(rbf_node, 101, rbf_node.getnewaddress())
     rbfid = rbf_node.sendtoaddress(address=dest_address, amount=49, comment="comment value", comment_to="to value", fee_asset_label='bitcoin')
     bumped_tx = rbf_node.bumpfee(rbfid)

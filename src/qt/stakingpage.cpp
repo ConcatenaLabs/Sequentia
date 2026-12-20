@@ -16,6 +16,7 @@
 #include <qt/clientmodel.h>
 #include <validation.h>
 #include <qt/walletmodel.h>
+#include <wallet/coincontrol.h>
 
 #include <asset.h>
 #include <assetsdir.h>
@@ -23,18 +24,27 @@
 
 #include <interfaces/node.h>
 #include <key.h>
+#include <logging.h>
+#include <core_io.h>
+#include <policy/policy.h>
+#include <policy/settings.h>
 #include <key_io.h>
 #include <pos.h>
+#include <primitives/transaction.h>
 #include <util/strencodings.h>
 #include <util/system.h>
 
 #include <algorithm>
+#include <functional>
+#include <atomic>
 #include <cmath>
 #include <limits>
 
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
+#include <QCoreApplication>
+#include <QDialog>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QDoubleValidator>
@@ -54,34 +64,75 @@
 #include <QStringList>
 #include <QTableWidget>
 #include <QTime>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#include <condition_variable>
+#include <thread>
+#include <mutex>
 
 namespace {
 // Sequentia theme colours (see qt/res/css/sequentia.css).
 const QColor kAccent(0xf5, 0xb3, 0x01);
 const QColor kTrack(0x25, 0x25, 0x2c);
 
-//! Format a stake weight (atoms of the policy asset) as whole units, trimmed.
+//! Format a stake weight (atoms of the policy asset) as whole units, with the
+//! wallet's own amount formatter (its thousands separators), trailing zeros trimmed.
 QString FormatWeight(uint64_t atoms)
 {
-    QString s = QString::number((double)atoms / 100000000.0, 'f', 8);
+    QString s = BitcoinUnits::format(BitcoinUnits::BTC, (CAmount)atoms, false, BitcoinUnits::SeparatorStyle::ALWAYS);
     if (s.contains('.')) { while (s.endsWith('0')) s.chop(1); if (s.endsWith('.')) s.chop(1); }
     return s;
 }
+
+//! Read an amount typed (or filled) into a field: plain digits and one point,
+//! any spaces and thousands separators ignored. False when it is not an amount.
+bool ParseAmountField(QString text, CAmount& out)
+{
+    text.remove(QChar(' ')).remove(QChar(0x2009)).remove(QChar(0x202F)).remove(QChar(0x00A0)).remove(QChar(','));
+    if (text.isEmpty()) return false;
+    bool ok = false;
+    const double v = text.toDouble(&ok);
+    if (!ok || v < 0 || v > 1e15) return false;
+    out = (CAmount)std::llround(v * 100000000.0);
+    return true;
+}
+
+//! The plain number an editable amount field takes: no separators.
+QString FormatWeightPlain(uint64_t atoms)
+{
+    QString s = BitcoinUnits::format(BitcoinUnits::BTC, (CAmount)atoms, false, BitcoinUnits::SeparatorStyle::NEVER);
+    if (s.contains('.')) { while (s.endsWith('0')) s.chop(1); if (s.endsWith('.')) s.chop(1); }
+    return s;
+}
+
+//! Set once shutdown is requested: nothing of the idle-stake question may then
+//! start, and any question or confirmation still on screen closes.
+std::atomic<bool> g_idle_shutting_down{false};
 
 //! Ask a yes/no question in a dialog placed over the window the user is working
 //! in. Qt leaves the placement to the window manager, and some of them (WSLg's
 //! among them) park it at the top-left corner BEHIND the main window: a
 //! confirmation the user never sees is a confirmation that did not happen, and
 //! here it guards moving real funds.
-int AskCentred(QWidget* parent, const QString& title, const QString& text)
+int AskCentred(QWidget* parent, const QString& title, const QString& text, std::function<bool()> abort = {})
 {
     const QPointer<QWidget> top(parent ? parent->window() : nullptr);
     const QPointer<QMessageBox> guard = new QMessageBox(
         QMessageBox::Question, title, text,
         QMessageBox::Yes | QMessageBox::Cancel, top);
     guard->setDefaultButton(QMessageBox::Cancel);
+    // Shutdown hides the windows but cannot end this event loop: close the box
+    // then, so the program can exit, only when it is the topmost modal.
+    QTimer closer;
+    QObject::connect(&closer, &QTimer::timeout, guard, [guard, abort] {
+        if (guard && QApplication::activeModalWidget() == guard &&
+            (g_idle_shutting_down || (abort && abort()))) {
+            guard->done(QMessageBox::Cancel);
+        }
+    });
+    closer.start(250);
     // Only once exec() has laid the dialog out does it have a real size to
     // centre, so do it on the next turn of the event loop.
     QTimer::singleShot(0, guard, [guard, top] {
@@ -203,7 +254,7 @@ StakingPage::StakingPage(const PlatformStyle* platformStyle, QWidget* parent)
     // One-click enable: starts the autonomous producer at runtime (no restart) for the
     // staking keys this wallet controls, through the wallet (startstaking, so it works
     // for descriptor wallets too), and persists it so it resumes after a restart.
-    m_enable_button = new QPushButton(tr("Start producing blocks"), this);
+    m_enable_button = new QPushButton(tr("Start &producing blocks"), this);
     m_enable_button->setToolTip(tr("Turns block production on right now for the staking keys this wallet controls - "
                                    "no config editing, no restart. From then on the node produces a block whenever "
                                    "the committee elects it, collecting the fees, and resumes by itself after a restart."));
@@ -364,9 +415,9 @@ StakingPage::StakingPage(const PlatformStyle* platformStyle, QWidget* parent)
     // deliver tooltip events to a disabled widget — so the "why is this grey"
     // explanation has to hang on an enabled container around it.
     m_unstake_bump = new QPushButton(tr("Speed up (higher fee)"), unstakeGroup);
-    m_unstake_bump->setToolTip(tr("Re-send the withdrawal that is waiting to confirm, paying a higher network fee "
-                                  "so it is picked up sooner. It goes to the same place for the same amount, "
-                                  "less the extra fee."));
+    m_unstake_bump->setToolTip(tr("Re-send the withdrawal that is waiting to confirm with a higher network fee, "
+                                  "which can help it confirm sooner. It goes to the same place. The confirmation "
+                                  "shows the new fee and the amount that arrives."));
     m_unstake_bump->setVisible(false);
     m_unstake_button_holder = new QWidget(unstakeGroup);
     {
@@ -426,8 +477,8 @@ StakingPage::StakingPage(const PlatformStyle* platformStyle, QWidget* parent)
                                      "its own, or a wallet you would rather keep closed, still earns. There is no "
                                      "minimum to delegate: what counts for a pool is the total stake behind "
                                      "it, not what each delegator brings. Your coins never move and the pool can never spend them — it is only "
-                                     "lent the right to sign with your weight, and you can take that back at any "
-                                     "moment, without asking.\n\nPools are listed, with what each has committed "
+                                     "lent the right to sign with your weight. Leaving the pool returns what the "
+                                     "membership holds, less a network fee, and needs no one's permission.\n\nPools are listed, with what each has committed "
                                      "to paying and how reliably it produces, on the pool board at "
                                      "sequentiatestnet.com/pools/. Paste the signer key of the one you choose."),
                                   pool);
@@ -453,10 +504,11 @@ StakingPage::StakingPage(const PlatformStyle* platformStyle, QWidget* parent)
             m_deleg_amount->setValidator(v);
         }
         m_deleg_button = new QPushButton(tr("Delegate to this pool"), pool);
-        m_undeleg_button = new QPushButton(tr("Take my stake back"), pool);
+        m_undeleg_button = new QPushButton(tr("Leave this pool"), pool);
         m_undeleg_button->setToolTip(tr("Stop delegating: your stake's weight counts for you again from the next "
-                                        "confirmation. This does not unstake — your coins were never moved, and "
-                                        "are not moved now."));
+                                        "confirmation. Leaving returns what the membership holds, less a network "
+                                        "fee. It does not withdraw your stake: your coins were never moved, and are "
+                                        "not moved now."));
         m_collect_button = new QPushButton(tr("Collect my pool rewards"), pool);
         m_collect_button->setToolTip(tr("Your pool keeps what you earn in a shared pot until someone asks for "
                                         "it to be paid out. This pays you your share, straight into this "
@@ -808,17 +860,29 @@ void StakingPage::setModel(WalletModel* model)
 {
     m_wallet_model = model;
     if (m_wallet_model) {
+        // A wallet being closed waits for its model, and the model waits for any
+        // window over it: stop asking and close what is open, so it can go.
+        connect(m_wallet_model, &WalletModel::unload, this, [this] { m_unloading = true; });
         // An unbonding amount counts down in blocks, so the Withdraw card must
         // not go stale while the page is open. Only that card, and only once per
         // new tip: the rest of the page still refreshes on show or on request.
         connect(&m_wallet_model->clientModel(), &ClientModel::numBlocksChanged, this,
                 [this](int count, const QDateTime&, double, bool header, SynchronizationState sync_state) {
-                    if (header || sync_state != SynchronizationState::POST_INIT || !isVisible()) return;
+                    if (header || sync_state != SynchronizationState::POST_INIT) return;
+                    // The start-up question waits for a node that is synced; a
+                    // new tip is the moment to look again.
+                    if (m_startup_ask_pending) tryStartupIdleQuestion();
+                    if (!isVisible()) return;
                     if (count == m_unstake_seen_tip) return;
                     m_unstake_seen_tip = count;
                     refreshUnstakeInfo();
                 });
         refresh();
+        // Once at start-up (this is when a wallet is loaded), whichever page is
+        // showing. Deferred so the window is up before a question covers it.
+        m_startup_ask_pending = true;
+        QPointer<StakingPage> self(this);
+        QTimer::singleShot(0, this, [self] { if (self) self->tryStartupIdleQuestion(); });
     }
 }
 
@@ -828,7 +892,8 @@ std::string StakingPage::walletUri() const
     return "/wallet/" + m_wallet_model->getWalletName().toStdString();
 }
 
-UniValue StakingPage::callRpc(const std::string& method, const UniValue& params, bool& ok, QString& error, bool wallet)
+UniValue StakingPage::callRpc(const std::string& method, const UniValue& params, bool& ok, QString& error, bool wallet,
+                              UniValue* error_object)
 {
     ok = false;
     if (!m_wallet_model) { error = tr("No wallet loaded."); return UniValue(); }
@@ -837,6 +902,7 @@ UniValue StakingPage::callRpc(const std::string& method, const UniValue& params,
         ok = true;
         return r;
     } catch (const UniValue& e) {
+        if (error_object) *error_object = e;
         if (e.isObject() && e.exists("message")) error = QString::fromStdString(e["message"].get_str());
         else error = QString::fromStdString(e.write());
     } catch (const std::exception& e) {
@@ -899,22 +965,24 @@ void StakingPage::refresh()
                                           "automatically whenever the committee elects one of them. This resumes "
                                           "by itself after a restart.").arg(eligible));
             m_producer_status->setStyleSheet("QLabel{padding:8px;border-radius:4px;background:#e6f4ea;color:#1e7e34;}");
-            if (m_enable_button) m_enable_button->setVisible(false);
+            m_enable_default = false;
         } else if (configured && !wifs.empty()) {
             m_producer_status->setText(tr("Block production: ON, waiting for your stake to count. Your producer key(s) "
                                           "are not yet registered at or above the chain minimum, or the stake has not "
                                           "confirmed yet. Stake below; you'll start producing as soon as it confirms."));
             m_producer_status->setStyleSheet("QLabel{padding:8px;border-radius:4px;background:#fff3cd;color:#856404;}");
-            if (m_enable_button) m_enable_button->setVisible(false);
+            m_enable_default = false;
         } else {
             m_producer_status->setText(tr("Block production: off. Stake below and it turns on automatically, or, if you "
                                           "already have a stake, click \"Start producing blocks\". No config editing or "
                                           "restart needed."));
             m_producer_status->setStyleSheet("QLabel{padding:8px;border-radius:4px;background:#fff3cd;color:#856404;}");
             // Offer one-click enable when this wallet actually controls a registered stake.
-            if (m_enable_button) m_enable_button->setVisible(!walletStakerPubkeys().isEmpty());
+            m_enable_default = !walletStakerPubkeys().isEmpty();
         }
     }
+
+    updateEnableButton();
 
     if (!m_wallet_model) return;
     if (!haveReg) { m_summary->setText(tr("Stake registry unavailable: %1").arg(regErr)); return; }
@@ -926,9 +994,7 @@ void StakingPage::refresh()
         m_stakers->setItem(row, 0, new QTableWidgetItem(QString::fromStdString(keys[i])));
         // Stake weight is atoms of the policy asset; show it in SEQ (1 SEQ = 1e8 atoms).
         const int64_t w = reg[i].isNum() ? reg[i].get_int64() : 0;
-        QString seq = QString::number((double)w / 100000000.0, 'f', 8);
-        if (seq.contains('.')) { while (seq.endsWith('0')) seq.chop(1); if (seq.endsWith('.')) seq.chop(1); }
-        m_stakers->setItem(row, 1, new QTableWidgetItem(seq));
+        m_stakers->setItem(row, 1, new QTableWidgetItem(FormatWeight((uint64_t)std::max<int64_t>(w, 0))));
     }
     // Always stamp the update time: it is the only visible change when the
     // registry contents did not move between two refreshes.
@@ -940,6 +1006,12 @@ void StakingPage::refresh()
     if (m_registry_section) m_registry_section->setSummary(tr("%n block-signing key(s)", "", int(keys.size())));
 
     refreshOwnStake(reg);
+    // Which stakes earn nothing: read off the GUI thread, then shown in the
+    // stake card, the pool card and the production button.
+    {
+        QPointer<StakingPage> self(this);
+        readIdleStakesAsync([self](const IdleRead& r) { if (self) self->applyIdleReading(r); });
+    }
     refreshProducedBlocks();
     refreshWatchOnlyKey();
     refreshUnstakeInfo();
@@ -1272,22 +1344,10 @@ void StakingPage::refreshOwnStake(const UniValue& registry)
     }
     if (own < mine) own = mine; // keys the wallet signs with that hold no stake record of its own
     const double share = total > 0 ? (double)own / (double)total : 0.0;
-    if (m_my_stake) {
-        QString text;
-        if (own == 0) {
-            text = tr("none yet — stake below to start producing");
-        } else if (lent == 0) {
-            text = tr("%1 %2").arg(FormatWeight(own), BitcoinUnits::policyAssetTicker());
-        } else if (lent >= own) {
-            text = tr("%1 %2, lent to %n pool(s): the pool signs blocks with it", "", pools.size())
-                       .arg(FormatWeight(own), BitcoinUnits::policyAssetTicker());
-        } else {
-            text = tr("%1 %2: %3 signing on this node, %4 lent to %n pool(s)", "", pools.size())
-                       .arg(FormatWeight(own), BitcoinUnits::policyAssetTicker(),
-                            FormatWeight(own - lent), FormatWeight(lent));
-        }
-        m_my_stake->setText(text);
-    }
+    m_own_weight = own;
+    m_lent_weight = lent;
+    m_lent_pools = pools.size();
+    renderMyStake();
     if (m_my_share) {
         int delegations = 0;
         {
@@ -1464,6 +1524,10 @@ void StakingPage::showEvent(QShowEvent* event)
     // thread would block the new tab from painting and make the switch feel like a
     // stall. Defer it, and skip it entirely when nothing changed since last time.
     scheduleRefresh(/*force=*/false);
+    // And once on opening the page, after that refresh: the question about an
+    // idle stake that has not been answered yet.
+    QPointer<StakingPage> self(this);
+    QTimer::singleShot(0, this, [self] { if (self && self->isVisible()) self->askAboutIdleStakes(); });
 }
 
 void StakingPage::onRefreshClicked()
@@ -1486,26 +1550,231 @@ void StakingPage::onRefreshClicked()
     });
 }
 
+bool StakingPage::buildStep(const std::string& command, const UniValue& args, StakingStep::Built& built, QString& err)
+{
+    built = StakingStep::Built{};
+    if (stopping()) { err.clear(); return false; }
+    UniValue params(UniValue::VARR);
+    params.push_back(command);
+    params.push_back(args);
+    bool ok = false;
+    const UniValue answer = callRpc("buildonly", params, ok, err);
+    if (!ok) return false;
+    built = StakingStep::Parse(answer);
+    if (!built.ok) {
+        // Held all the same: let it go before saying so.
+        UniValue ids(UniValue::VARR);
+        for (size_t i = 0; answer["transactions"].isArray() && i < answer["transactions"].size(); ++i) {
+            ids.push_back(answer["transactions"][i]["txid"].getValStr());
+        }
+        UniValue dp(UniValue::VARR);
+        dp.push_back(ids);
+        bool dok = false; QString derr;
+        callRpc("dropbuilt", dp, dok, derr);
+        err = tr("the wallet's answer could not be read");
+        return false;
+    }
+    QStringList ids;
+    for (const StakingStep::Tx& tx : built.txs) ids << QString::fromStdString(tx.txid + "/" + tx.wtxid);
+    LogPrintf("Staking page: built %s: %s\n", command, ids.join(QLatin1Char(' ')).toStdString());
+    return true;
+}
+
+void StakingPage::dropStep(const StakingStep::Built& built)
+{
+    // Unloading or shutting down drops what the wallet holds with the wallet.
+    if (!built.ok || stopping()) return;
+    bool ok = false; QString err;
+    callRpc("dropbuilt", StakingStep::DropParams(built), ok, err);
+}
+
+StakingStep::Words StakingPage::words(bool name_wallet) const
+{
+    StakingStep::Words w;
+    w.ticker = BitcoinUnits::policyAssetTicker();
+    w.policy_asset = Params().GetConsensus().pegged_asset.GetHex();
+    w.wallet = name_wallet ? walletLabel() : QString();
+    w.parent_blocks = m_unbond_parent_blocks;
+    return w;
+}
+
+bool StakingPage::poolUnderAThird(const std::string& signer, const std::string& controller, int64_t bonding, QString& why)
+{
+    bool ok = false; QString err;
+    // What the key holds now, and whether the network's total already counts
+    // it: a stake that signs for itself does once it is eligible.
+    UniValue vp(UniValue::VARR);
+    vp.push_back(true);
+    vp.push_back(true);
+    const UniValue byc = callRpc("getstakerinfo", vp, ok, err, /*wallet=*/false);
+    if (!ok || !byc.isObject()) {
+        why = tr("the pool's share of all stake could not be read. Try again in a moment.");
+        return false;
+    }
+    const int64_t held = byc[controller].isObject() && byc[controller]["weight"].isNum() ? byc[controller]["weight"].get_int64() : 0;
+    const bool counted = g_pos_min_stake == 0 || (uint64_t)held >= g_pos_min_stake;
+    int64_t weight = -1, network = 0;
+    UniValue params(UniValue::VARR);
+    params.push_back(UniValue(UniValue::VNULL));
+    params.push_back(500);
+    const UniValue pools = callRpc("listpools", params, ok, err, /*wallet=*/false);
+    if (ok && pools.isObject() && pools["pools"].isArray() && pools["network_weight"].isNum()) {
+        network = pools["network_weight"].get_int64();
+        for (size_t i = 0; i < pools["pools"].size(); ++i) {
+            const UniValue& p = pools["pools"][i];
+            if (p["signer"].getValStr() == signer && p["weight"].isNum()) weight = p["weight"].get_int64();
+        }
+    }
+    if (weight < 0) {
+        // Not a declared pool: the signer's weight in the registry.
+        const UniValue reg = callRpc("getstakerinfo", UniValue(UniValue::VARR), ok, err, /*wallet=*/false);
+        if (!ok || !reg.isObject()) {
+            why = tr("the pool's share of all stake could not be read. Try again in a moment.");
+            return false;
+        }
+        weight = 0;
+        network = 0;
+        for (const std::string& pk : reg.getKeys()) {
+            if (!reg[pk].isNum()) continue;
+            network += reg[pk].get_int64();
+            if (pk == signer) weight = reg[pk].get_int64();
+        }
+    }
+    const int64_t added = held + std::max<int64_t>(bonding, 0);
+    const int64_t after = network + std::max<int64_t>(bonding, 0) + (counted ? 0 : held);
+    if (StakingStep::UnderAThird(weight, after, added, /*stake_counted=*/true)) return true;
+    why = tr("with this stake, %1 %2, pool %3 would hold a third or more of all stake. A signer that large can hold "
+             "up the network: choose a smaller pool.")
+              .arg(FormatWeight((uint64_t)added), BitcoinUnits::policyAssetTicker(), QString::fromStdString(signer));
+    return false;
+}
+
+StakingPage::StepResult StakingPage::runStep(const QString& title, WalletModel::UnlockContext& unlock,
+                                             const std::function<bool(StakingStep::Built&, QString&)>& build,
+                                             const std::function<QString(const StakingStep::Built&)>& render,
+                                             const std::function<bool(const StakingStep::Built&, QString&)>& at_yes,
+                                             StakingStep::Built& sent, QString& err, const QString& again,
+                                             bool renews_statements)
+{
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    bool relocked = false;
+    for (;;) {
+        if (!self || !wm || stopping()) { err.clear(); return StepResult::CANCELLED; }
+        // Building anew signs again: the passphrase is asked for again.
+        if (relocked) {
+            unlock = m_wallet_model->requestUnlock();
+            if (!self || !wm) { err.clear(); return StepResult::CANCELLED; }
+            if (!unlock.isValid()) {
+                err = tr("the wallet is still locked");
+                return stopping() ? StepResult::CANCELLED : StepResult::FAILED;
+            }
+        }
+        StakingStep::Built built;
+        const bool built_ok = build(built, err);
+        // Signed and held: sending needs no key, so the wallet is locked again
+        // while the confirmation is open.
+        unlock.relockNow();
+        relocked = true;
+        if (!built_ok) {
+            dropStep(built);
+            return stopping() ? StepResult::CANCELLED : StepResult::FAILED;
+        }
+        const QString text = render(built);
+        if (text.isEmpty()) {
+            dropStep(built);
+            err = tr("the wallet built something this page cannot describe, so nothing was sent");
+            return StepResult::FAILED;
+        }
+        const int confirmed = confirmBox(title, text);
+        if (!self || !wm) { err.clear(); return StepResult::CANCELLED; }
+        if (confirmed != QMessageBox::Yes || stopping()) {
+            dropStep(built);
+            err.clear();
+            return StepResult::CANCELLED;
+        }
+        if (at_yes && !at_yes(built, err)) {
+            dropStep(built);
+            return StepResult::FAILED;
+        }
+        bool ok = false;
+        QString message;
+        UniValue error(UniValue::VNULL);
+        callRpc("sendbuilt", StakingStep::SendParams(built), ok, message, true, &error);
+        if (ok) {
+            LogPrintf("Staking page: sent %s/%s\n", built.txs.front().txid, built.txs.front().wtxid);
+            sent = built;
+            return StepResult::SENT;
+        }
+        // sendbuilt lets the build go whatever happened. A refusal of what was
+        // built says, in fields of its own, what was sent (perhaps nothing),
+        // why, and the kind of the reason; anything else is an error to show.
+        if (!error.isObject() || !error["sent"].isArray() || !error["why"].isStr()) {
+            err = message;
+            return StepResult::FAILED;
+        }
+        const size_t n_sent = error["sent"].size();
+        const QString why = QString::fromStdString(error["why"].get_str());
+        if (n_sent > 0) {
+            LogPrintf("Staking page: %u of %u transactions of %s sent\n", (unsigned)n_sent, (unsigned)built.txs.size(),
+                      built.txs.front().txid);
+            err = StakingStep::PartialText(built, n_sent, why,
+                                           again.isEmpty() ? tr("do the same again: a new step is built.") : again,
+                                           words(false));
+            if (!err.isEmpty()) return StepResult::PARTIAL;
+            err = message;
+            return StepResult::FAILED;
+        }
+        if (stopping()) { err.clear(); return StepResult::CANCELLED; }
+        const StakingStep::Refusal kind = StakingStep::KindOf(error);
+        if (!StakingStep::OffersStartAgain(kind, renews_statements)) {
+            err = StakingStep::NoStartAgainText(why);
+            return StepResult::FAILED;
+        }
+        const int retry = confirmBox(tr("Nothing was sent"), StakingStep::StartAgainText(why, kind));
+        if (!self || !wm) { err.clear(); return StepResult::CANCELLED; }
+        if (retry != QMessageBox::Yes) {
+            err = tr("Nothing was sent: %1").arg(why);
+            return StepResult::FAILED;
+        }
+    }
+}
+
 void StakingPage::onStake()
 {
     if (!m_wallet_model) return;
     const QString amount = m_stake_amount->text().trimmed();
     if (amount.isEmpty()) { setCardResult(m_result, tr("Enter an amount of %1 to stake.").arg(BitcoinUnits::policyAssetTicker()), true); return; }
-    bool amtok = false; const double amtval = amount.toDouble(&amtok);
-    if (!amtok || amtval <= 0) { setCardResult(m_result, tr("Enter a positive %1 amount.").arg(BitcoinUnits::policyAssetTicker()), true); return; }
+    CAmount typed = 0;
+    if (!ParseAmountField(amount, typed) || typed <= 0) { setCardResult(m_result, tr("Enter a positive %1 amount.").arg(BitcoinUnits::policyAssetTicker()), true); return; }
+    const double amtval = (double)typed / 100000000.0;
     // Reject sub-floor stakes up front: the consensus rule (and registerstake) drop
     // anything below the chain minimum, so it would never count toward production.
     if (g_pos_min_stake > 0) {
         const int64_t amt_sats = (int64_t)std::llround(amtval * 100000000.0);
         if (amt_sats < (int64_t)g_pos_min_stake) {
             setCardResult(m_result, tr("Minimum stake on this network is %1 %2 - a smaller stake would never count.")
-                          .arg(QString::number((double)g_pos_min_stake / 100000000.0, 'f', 0), BitcoinUnits::policyAssetTicker()), true);
+                          .arg(FormatWeight(g_pos_min_stake), BitcoinUnits::policyAssetTicker()), true);
             return;
         }
     }
+    // The lock: the chain's minimum, as a time lock. The height form is judged
+    // as its block count times the slot interval, and where blocks come further
+    // apart than that (the testnet: 30-second slots, 60-second blocks) it lasts
+    // that much longer; a time lock lasts exactly what it names.
+    const int64_t required = PosRequiredUnbondingSeconds();
+    // A locked wallet is unlocked to build the step, which signs it, and locked
+    // again as soon as the step is held (runStep). Starting production after
+    // Yes needs the key once more, and asks for it then (enableProduction).
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!unlock.isValid()) {
+        setCardResult(m_result, tr("Nothing was done: the wallet is still locked."), true);
+        return;
+    }
+    if (stopping()) return;
     bool ok; QString err;
 
-    // 1) a fresh address whose key we'll stake with
+    // 1) a fresh address whose key we'll stake with: the step names it
     UniValue addrv = callRpc("getnewaddress", UniValue(UniValue::VARR), ok, err);
     if (!ok) { setCardResult(m_result, tr("Could not create a staking address: %1").arg(err), true); return; }
     const QString addr = QString::fromStdString(addrv.getValStr());
@@ -1516,18 +1785,35 @@ void StakingPage::onStake()
     if (!ok || !info.exists("pubkey")) { setCardResult(m_result, tr("Could not read the staking key: %1").arg(err), true); return; }
     const QString pubkey = QString::fromStdString(info["pubkey"].get_str());
 
-    // 3) register the stake (funds the staking output)
+    // 3) the stake: built once, shown from what was built, sent as built
     UniValue rsparams(UniValue::VARR);
     rsparams.push_back(pubkey.toStdString());
-    rsparams.push_back(UniValue(UniValue::VNUM, amount.toStdString()));
-    UniValue res = callRpc("registerstake", rsparams, ok, err);
-    if (!ok) { setCardResult(m_result, tr("Staking failed: %1").arg(err), true); return; }
-    const QString txid = res.exists("txid") ? QString::fromStdString(res["txid"].getValStr()) : QString();
+    rsparams.push_back(ValueFromAmount(typed));
+    rsparams.push_back(UniValue(UniValue::VNULL));   // csv_blocks: not the height form
+    rsparams.push_back(required);                    // csv_seconds: the chain's minimum
+    StakingStep::Built done;
+    const StepResult step = runStep(
+        tr("Stake now?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("registerstake", rsparams, b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::StakeText(b, words(false)); },
+        {}, done, err);
+    if (step == StepResult::CANCELLED) { if (!err.isEmpty()) setCardResult(m_result, err, true); return; }
+    if (step != StepResult::SENT) {
+        setCardResult(m_result, step == StepResult::PARTIAL ? err : tr("Staking failed: %1").arg(err), true);
+        return;
+    }
+    const UniValue& res = done.result;
+    const QString txid = QString::fromStdString(done.txs.front().txid);
     const qint64 unbond = res.exists("unbonding_seconds") ? (qint64)res["unbonding_seconds"].get_int64() : 0;
 
     const bool committee_ready = !res.exists("committee_ready") || res["committee_ready"].get_bool();
 
-    QString msg = tr("Staked %1 %4.\nRegistration txid: %2\nStaking public key: %3").arg(amount, txid, pubkey, BitcoinUnits::policyAssetTicker());
+    CAmount staked = 0;
+    for (const StakingStep::Output& o : done.txs.front().outputs) {
+        if (o.kind == "stake") staked += o.amount;
+    }
+    QString msg = tr("Staked %1 %4.\nRegistration txid: %2\nStaking public key: %3")
+                      .arg(FormatWeight((uint64_t)staked), txid, pubkey, BitcoinUnits::policyAssetTicker());
     if (!committee_ready) {
         // registerstake derives the committee key itself when the wallet holds
         // the staker key, so this only happens for a key the wallet does not own.
@@ -1536,8 +1822,8 @@ void StakingPage::onStake()
                    .arg(res.exists("note") ? QString::fromStdString(res["note"].get_str()) : tr("see registerstake"));
     }
     if (unbond > 0) {
-        msg += tr("\nUnbonding lock: ~%1 day(s) before you could withdraw; the stake earns all the while.")
-                   .arg(QString::number((double)unbond / 86400.0, 'f', 1));
+        msg += tr("\nIt stays locked for %1 from when it confirms; it earns all the while.")
+                   .arg(IdleStake::ApproxDuration(unbond));
     }
     // Turn on block production right now — no restart, no manual config, no key
     // export: the wallet hands the key to the producer itself. The choice is
@@ -1577,7 +1863,7 @@ void StakingPage::setIntro()
     QString wait;
     if (m_two_step && m_unbond_depth > 0) {
         wait = tr(" When you withdraw it, the %1 comes back to this wallet after %2 %3 (%4): the unbonding period.")
-                   .arg(ticker, QString::number(m_unbond_depth),
+                   .arg(ticker, IdleStake::Count(m_unbond_depth),
                         m_unbond_parent_blocks ? tr("Bitcoin blocks") : tr("blocks"), approxUnbondWait(m_unbond_depth));
     }
     m_intro->setText(tr("Stake %1 to become a block producer, or lend it to a pool. Your stake stays yours and "
@@ -1587,12 +1873,7 @@ void StakingPage::setIntro()
 
 QString StakingPage::approxUnbondWait(int64_t count) const
 {
-    // Bitcoin blocks come every ten minutes on average; Sequentia's every minute.
-    const double days = (double)count * (m_unbond_parent_blocks ? 600.0 : 60.0) / 86400.0;
-    if (days >= 2.0) return tr("about %1 days").arg(QString::number(days, 'f', 0));
-    const double hours = days * 24.0;
-    if (hours >= 2.0) return tr("about %1 hours").arg(QString::number(hours, 'f', 0));
-    return tr("about %1 minutes").arg(QString::number(std::max(1.0, hours * 60.0), 'f', 0));
+    return IdleStake::ApproxWait(count, m_unbond_parent_blocks);
 }
 
 void StakingPage::refreshUnbonding()
@@ -1645,12 +1926,12 @@ void StakingPage::refreshUnbonding()
     const CAmount waiting = total - claimable - pending;
     if (waiting > 0 && soonest >= 0) {
         parts << tr("%1 %2 is waiting; the next amount can be claimed in %3 %4 (%5).")
-                     .arg(FormatWeight((uint64_t)waiting), ticker, QString::number(soonest), unit,
+                     .arg(FormatWeight((uint64_t)waiting), ticker, IdleStake::Count(soonest), unit,
                           approxUnbondWait(soonest));
     }
     if (pending > 0) {
         parts << tr("%1 %2 starts its wait of %3 %4 (%5) when the withdrawal confirms.")
-                     .arg(FormatWeight((uint64_t)pending), ticker, QString::number(m_unbond_depth), unit,
+                     .arg(FormatWeight((uint64_t)pending), ticker, IdleStake::Count(m_unbond_depth), unit,
                           approxUnbondWait(m_unbond_depth));
     }
     m_unbond_info->setText(parts.join(QLatin1Char(' ')));
@@ -1666,23 +1947,31 @@ void StakingPage::onClaimUnbonded()
     const QPointer<StakingPage> self(this);
     const QPointer<WalletModel> wm(m_wallet_model);
     const QString ticker = BitcoinUnits::policyAssetTicker();
-    if (AskCentred(this, tr("Claim unbonded stake?"),
-                   tr("Every unbonding amount whose wait is over moves to a fresh address of this wallet, as a "
-                      "normal incoming payment, minus the network fee.")) != QMessageBox::Yes || !self || !wm) {
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
+    if (!unlock.isValid()) {
+        setCardResult(m_unstake_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
     }
     m_claim_button->setEnabled(false);
-    bool ok; QString err;
-    const UniValue res = callRpc("claimunbonded", UniValue(UniValue::VARR), ok, err);
-    if (!ok) {
-        m_claim_button->setEnabled(true);
-        setCardResult(m_unstake_result, tr("Could not claim: %1").arg(err), true);
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Claim unbonded stake?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("claimunbonded", UniValue(UniValue::VARR), b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::ClaimText(b, words(false)); },
+        {}, done, err);
+    if (!self || !wm) return;
+    if (m_claim_button) m_claim_button->setEnabled(true);
+    if (step != StepResult::SENT) {
+        if (!err.isEmpty()) setCardResult(m_unstake_result, tr("Nothing was claimed: %1").arg(err), true);
         return;
     }
+    const UniValue& res = done.result;
     const QString amt = QString::fromStdString(res["amount"].getValStr());
     const QString fee = QString::fromStdString(res["fee"].getValStr());
     const QString dest = QString::fromStdString(res["destination"].getValStr());
-    const QString txid = QString::fromStdString(res["txid"].getValStr());
+    const QString txid = QString::fromStdString(done.txs.front().txid);
     setCardResult(m_unstake_result, tr("Claimed %1 %2 to %3 (network fee %4 %2).\nTransaction: %5")
                                         .arg(amt, ticker, dest, fee, txid), false);
     setStatus(tr("Unbonded stake claimed. It is spendable once the transaction confirms."), false);
@@ -1760,7 +2049,7 @@ void StakingPage::refreshUnstakeInfo(const UniValue* prefetched)
     const QString unit = m_unbond_parent_blocks ? tr("Bitcoin blocks") : tr("blocks");
     if (m_two_step && mature > 0) {
         text += QLatin1Char(' ') + tr("A withdrawal then waits %1 %2 (%3) before it can be claimed.")
-                                       .arg(QString::number(m_unbond_depth), unit, approxUnbondWait(m_unbond_depth));
+                                       .arg(IdleStake::Count(m_unbond_depth), unit, approxUnbondWait(m_unbond_depth));
     }
     m_unstake_info->setText(text);
     if (m_unstake_amount) {
@@ -1768,7 +2057,7 @@ void StakingPage::refreshUnstakeInfo(const UniValue* prefetched)
             ? tr("What happens when you withdraw: the %1 stops counting as stake (and earning fees) when the "
                  "withdrawal confirms, and waits %2 %3 (%4) before you can claim it into this wallet with Claim. "
                  "The network fee is paid out of the withdrawn amount.")
-                  .arg(ticker, QString::number(m_unbond_depth), unit, approxUnbondWait(m_unbond_depth))
+                  .arg(ticker, IdleStake::Count(m_unbond_depth), unit, approxUnbondWait(m_unbond_depth))
             : tr("What happens when you withdraw: the %1 comes back to this wallet as a normal incoming payment, "
                  "spendable as soon as the withdrawal confirms, and your stake (and share of the fees) shrinks "
                  "by the withdrawn amount. The network fee is paid out of the withdrawn amount.").arg(ticker));
@@ -1784,7 +2073,7 @@ void StakingPage::refreshUnstakeInfo(const UniValue* prefetched)
         QString tip;
         if (mature > 0 && m_two_step) {
             tip = tr("Withdraw %1 %2: it leaves the stake when the withdrawal confirms and can be claimed %3 %4 "
-                     "later.").arg(FormatWeight((uint64_t)mature), ticker, QString::number(m_unbond_depth), unit);
+                     "later.").arg(FormatWeight((uint64_t)mature), ticker, IdleStake::Count(m_unbond_depth), unit);
         } else if (mature > 0) {
             tip = tr("Withdraw %1 %2 back to this wallet.").arg(FormatWeight((uint64_t)mature), ticker);
         } else if (immature > 0) {
@@ -1825,9 +2114,10 @@ void StakingPage::onStakeMax()
         try { available = AmountFromValue(bal); } catch (...) {}
     }
     // Leave headroom for the funding transaction's own fee. The exact fee is not
-    // known until the wallet has picked the inputs, so keep a small, generous
-    // margin rather than offer an amount that then fails to fund.
-    const CAmount headroom = 10000; // 0.0001 SEQ
+    // known until the wallet has picked the inputs, so keep the wallet's own fee
+    // for a size well above what a stake measures (about 560 vB) rather than
+    // offer an amount that then cannot be built.
+    const CAmount headroom = std::max<CAmount>(m_wallet_model->wallet().getMinimumFee(1000, wallet::CCoinControl(), nullptr, nullptr), 1);
     if (available <= headroom) {
         setCardResult(m_result, tr("Your balance (%1 %2) is not enough to stake and still pay the transaction fee.")
                                      .arg(FormatWeight((uint64_t)std::max<CAmount>(available, 0)),
@@ -1835,7 +2125,7 @@ void StakingPage::onStakeMax()
         return;
     }
     const CAmount most = available - headroom;
-    m_stake_amount->setText(FormatWeight((uint64_t)most));
+    m_stake_amount->setText(FormatWeightPlain((uint64_t)most));   // the plain number Stake reads
     // Always say what Max decided. Silently filling a field leaves the user
     // wondering whether the click registered, and the reserved fee headroom is
     // exactly the thing that is not obvious.
@@ -1871,7 +2161,7 @@ void StakingPage::onUnstakeMax()
         return;
     }
     const QString ticker = BitcoinUnits::policyAssetTicker();
-    m_unstake_amount->setText(FormatWeight((uint64_t)mature));
+    m_unstake_amount->setText(FormatWeightPlain((uint64_t)mature));   // the plain number Withdraw reads
     setCardResult(m_unstake_result, tr("Ready to withdraw %1 %2 — everything currently available. The network "
                                        "fee is taken out of this amount.")
                                         .arg(FormatWeight((uint64_t)mature), ticker), false);
@@ -1883,24 +2173,31 @@ void StakingPage::onUnstakeBump()
     const QPointer<StakingPage> self(this);
     const QPointer<WalletModel> wm(m_wallet_model);
     const QString ticker = BitcoinUnits::policyAssetTicker();
-    if (AskCentred(this, tr("Speed up the withdrawal?"),
-                   tr("The withdrawal waiting to confirm will be re-sent with a higher network fee, so it is "
-                      "picked up sooner.\n\nIt goes to the same place for the same amount, less the extra "
-                      "fee. The original is replaced, not repeated — only one of the two can ever confirm.")) != QMessageBox::Yes || !self || !wm) {
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
+    if (!unlock.isValid()) {
+        setCardResult(m_unstake_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
     }
     if (m_unstake_bump) m_unstake_bump->setEnabled(false);
-    bool ok; QString err;
-    UniValue res = callRpc("bumpwithdrawstakefee", UniValue(UniValue::VARR), ok, err);
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Speed up the withdrawal?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("bumpwithdrawstakefee", UniValue(UniValue::VARR), b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::SpeedUpText(b, words(false)); },
+        {}, done, err, QString(), /*renews_statements=*/false);
+    if (!self || !wm) return;
     if (m_unstake_bump) m_unstake_bump->setEnabled(true);
-    if (!ok) {
-        setCardResult(m_unstake_result, tr("Could not speed up the withdrawal: %1").arg(err), true);
+    if (step != StepResult::SENT) {
+        if (!err.isEmpty()) setCardResult(m_unstake_result, tr("Could not speed up the withdrawal: %1").arg(err), true);
         return;
     }
-    const QString txid = res.exists("txid") ? QString::fromStdString(res["txid"].getValStr()) : QString();
-    const QString oldf = res.exists("old_fee") ? QString::fromStdString(res["old_fee"].getValStr()) : QString();
-    const QString newf = res.exists("fee") ? QString::fromStdString(res["fee"].getValStr()) : QString();
-    const QString amt = res.exists("amount") ? QString::fromStdString(res["amount"].getValStr()) : QString();
+    const UniValue& res = done.result;
+    const QString txid = QString::fromStdString(done.txs.front().txid);
+    const QString oldf = QString::fromStdString(res["old_fee"].getValStr());
+    const QString newf = QString::fromStdString(res["fee"].getValStr());
+    const QString amt = QString::fromStdString(res["amount"].getValStr());
     if (m_unstake_result) {
         m_unstake_result->setStyleSheet(QString());
         m_unstake_result->setText((res["destination"].getValStr() == "unbonding"
@@ -1917,167 +2214,48 @@ void StakingPage::onUnstakeBump()
 void StakingPage::onUnstake()
 {
     if (!m_wallet_model) return;
-    bool ok; QString err;
-
-    // What the wallet has staked, and how much of it is withdrawable right now.
-    UniValue list = callRpc("liststakeutxos", UniValue(UniValue::VARR), ok, err);
-    if (!ok || !list.isArray()) { setCardResult(m_unstake_result, tr("Could not read the staked coins: %1").arg(err), true); return; }
-    CAmount mature_total = 0, immature_total = 0, withdrawing_total = 0;
-    QString next_unlock;
-    int64_t best_height = -1;
-    for (size_t i = 0; i < list.size(); ++i) {
-        const UniValue& o = list[i];
-        CAmount amt = 0;
-        try { amt = AmountFromValue(o["amount"]); } catch (...) { continue; }
-        // Already on its way out: neither withdrawable again nor something the
-        // user is waiting to unlock.
-        if (o["withdrawing"].isBool() && o["withdrawing"].get_bool()) {
-            withdrawing_total += amt;
-            continue;
-        }
-        if (o["withdrawable"].isBool() && o["withdrawable"].get_bool()) {
-            mature_total += amt;
-            continue;
-        }
-        immature_total += amt;
-        const int64_t h = o["spendable_height"].isNum() ? o["spendable_height"].get_int64()
-                                                        : std::numeric_limits<int64_t>::max();
-        if (best_height < 0 || h < best_height) {
-            best_height = h;
-            next_unlock = QString::fromStdString(o["status"].getValStr());
-        }
-    }
     const QString ticker = BitcoinUnits::policyAssetTicker();
-    // The card's summary line was rendered at the last refresh and the numbers
-    // move with every block; re-render it from the very list just fetched, so
-    // the card and any refusal below can never quote two different totals.
-    refreshUnstakeInfo(&list);
-    if (mature_total == 0 && immature_total == 0) {
-        setCardResult(m_unstake_result, withdrawing_total > 0
-            ? tr("A withdrawal of %1 %2 is already on its way; wait for it to confirm.")
-                  .arg(FormatWeight((uint64_t)withdrawing_total), ticker)
-            : tr("Nothing is staked from this wallet."), true);
-        return;
-    }
-    if (mature_total == 0) {
-        setCardResult(m_unstake_result, tr("Nothing can be withdrawn yet: %1.").arg(next_unlock), true);
-        return;
-    }
-
-    // The amount. Empty means everything that is withdrawable.
+    // The amount: empty means everything withdrawable now.
     const QString amount_text = m_unstake_amount ? m_unstake_amount->text().trimmed() : QString();
-    CAmount want = mature_total;
-    bool partial = false;
-    if (!amount_text.isEmpty()) {
-        bool amtok = false;
-        const double amtval = amount_text.toDouble(&amtok);
-        if (!amtok || amtval <= 0) {
-            setCardResult(m_unstake_result, tr("Enter a positive %1 amount, or leave the field empty to withdraw everything available.").arg(ticker), true);
-            return;
-        }
-        want = (CAmount)std::llround(amtval * 100000000.0);
-        if (want > mature_total) {
-            setCardResult(m_unstake_result, tr("Only %1 %2 can be withdrawn right now%3").arg(
-                          FormatWeight((uint64_t)mature_total), ticker,
-                          immature_total > 0 ? tr(" — the rest is still unbonding.") : QString(".")), true);
-            return;
-        }
-        partial = want < mature_total;
+    CAmount want = 0;
+    if (!amount_text.isEmpty() && (!ParseAmountField(amount_text, want) || want <= 0)) {
+        setCardResult(m_unstake_result, tr("Enter a positive %1 amount, or leave the field empty to withdraw "
+                                           "everything available.").arg(ticker), true);
+        return;
     }
-
-    // Numbers for the confirmation: our registered stake and the network total.
-    // Weights and coin amounts share the same unit (1e-8), so they compare directly.
-    const CAmount my_total = mature_total + immature_total;
-    // Lent to a pool? Then it is the pool's weight that drops, and a split pool
-    // stops owing anything to a delegator whose stake is gone.
-    QStringList lent_to;
-    bool lent_to_split = false;
-    {
-        UniValue rows = callRpc("listdelegations", UniValue(UniValue::VARR), ok, err);
-        for (size_t i = 0; ok && rows.isArray() && i < rows.size(); ++i) {
-            const UniValue& row = rows[i];
-            if (!row["delegated"].isBool() || !row["delegated"].get_bool()) continue;
-            const QString signer = QString::fromStdString(row["signer"].getValStr());
-            if (!lent_to.contains(signer)) lent_to << signer;
-            if (row["policy_in_force"].isObject() && row["policy_in_force"]["mode"].getValStr() == "split") lent_to_split = true;
-        }
-        ok = true;
-    }
-    double net_total = 0;
-    UniValue reg = callRpc("getstakerinfo", UniValue(UniValue::VARR), ok, err, /*wallet=*/false);
-    if (ok && reg.isObject()) {
-        for (const std::string& pk : reg.getKeys()) {
-            if (reg[pk].isNum()) net_total += (double)reg[pk].get_int64();
-        }
-    }
-    const double before = net_total > 0 ? (double)my_total / net_total : 0.0;
-    const double after_den = net_total - (double)want;
-    const double after = after_den > 0 ? (double)(my_total - want) / after_den : 0.0;
-
-    QString msg = tr("You are about to withdraw %1 %2 from your stake.")
-                      .arg(FormatWeight((uint64_t)want), ticker);
-    msg += "\n\n";
-    if (m_two_step) {
-        msg += tr("The %1 does not come back right away. When the withdrawal confirms it stops counting as "
-                  "stake and moves, minus the network fee, into an unbonding output that only this wallet can "
-                  "spend. It can be claimed into the wallet after %2 %3 (%4): that wait gives the network time "
-                  "to checkpoint the blocks this stake helped sign. Claim it with the Claim button on this card.")
-                   .arg(ticker, QString::number(m_unbond_depth),
-                        m_unbond_parent_blocks ? tr("Bitcoin blocks") : tr("blocks"), approxUnbondWait(m_unbond_depth));
-    } else {
-        msg += tr("The %1 returns to this wallet at a fresh receiving address, as a normal incoming payment, "
-                  "minus the network fee. It is spendable as soon as the withdrawal confirms: the unbonding "
-                  "wait started when you staked these coins, and it has already been served.")
-                   .arg(ticker);
-    }
-    msg += "\n\n";
-    msg += tr("When the withdrawal confirms, your registered stake drops from %1 to %2 %3")
-               .arg(FormatWeight((uint64_t)my_total), FormatWeight((uint64_t)(my_total - want)), ticker);
-    if (net_total > 0) {
-        msg += tr(", and your share of the network stake goes from %1% to about %2%.")
-                   .arg(FormatSharePct(before), FormatSharePct(after));
-        if (lent_to.isEmpty()) {
-            msg += tr(" You will be elected to produce blocks (and collect their fees) correspondingly less often.");
-        } else {
-            msg += tr(" This stake is lent to pool %1: the pool loses its weight, and you stop earning from the "
-                      "pool for it.").arg(lent_to.join(QStringLiteral(", ")));
-        }
-    } else {
-        msg += tr(".");
-    }
-    if (partial) {
-        msg += "\n\n";
-        msg += tr("The rest of your stake keeps staking. If a staked coin has to be split to withdraw this "
-                  "exact amount, the remainder is re-staked automatically and its unbonding clock restarts.");
-    }
-    if (lent_to_split) {
-        msg += "\n\n";
-        msg += tr("Collect your pool rewards first. The pool pays its delegators when someone collects, and "
-                  "whatever it owes you and has not paid when this withdrawal confirms is lost: use \"Collect my "
-                  "pool rewards\" on the pool card before withdrawing.");
-    }
+    refreshUnstakeInfo();
     const QPointer<StakingPage> self(this);
     const QPointer<WalletModel> wm(m_wallet_model);
-    if (AskCentred(this, tr("Withdraw stake?"), msg) != QMessageBox::Yes || !self || !wm) {
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
+    if (!unlock.isValid()) {
+        setCardResult(m_unstake_result, tr("Nothing was done: the wallet is still locked."), true);
         return;
     }
-
-    if (m_unstake_button) m_unstake_button->setEnabled(false);
     UniValue params(UniValue::VARR);
-    if (partial) {
-        // Any staker key may contribute (null pubkey): the RPC takes whole
-        // outputs largest-first, so at most one is split and its remainder is
-        // re-staked to that same key. The amount goes as typed, so the RPC
-        // parses it once and no double rounding creeps in.
-        params.push_back(UniValue(UniValue::VNULL));
-        params.push_back(UniValue(UniValue::VNUM, amount_text.toStdString()));
-    }
-    UniValue res = callRpc("withdrawstake", params, ok, err);
+    // Any staker key may contribute (null pubkey): the wallet takes whole outputs
+    // largest-first, so at most one is split, and the remainder is staked again
+    // to that same key with the chain's minimum time lock.
+    params.push_back(UniValue(UniValue::VNULL));
+    params.push_back(amount_text.isEmpty() ? UniValue(UniValue::VNULL) : ValueFromAmount(want));
+    params.push_back(UniValue(UniValue::VNULL));   // address: a fresh one of this wallet
+    params.push_back(UniValue(UniValue::VNULL));   // fee: out of the amount
+    params.push_back(PosRequiredUnbondingSeconds());
+    if (m_unstake_button) m_unstake_button->setEnabled(false);
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Withdraw stake?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("withdrawstake", params, b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::WithdrawText(b, words(false)); },
+        {}, done, err);
+    if (!self || !wm) return;
     if (m_unstake_button) m_unstake_button->setEnabled(true);
-    if (!ok) {
-        setCardResult(m_unstake_result, tr("The withdrawal failed: %1").arg(err), true);
+    if (step != StepResult::SENT) {
+        if (!err.isEmpty()) setCardResult(m_unstake_result, tr("Nothing was withdrawn: %1").arg(err), true);
         return;
     }
+    const UniValue& res = done.result;
 
     const QString txid = res.exists("txid") ? QString::fromStdString(res["txid"].getValStr()) : QString();
     const QString dest = res.exists("destination") ? QString::fromStdString(res["destination"].getValStr()) : QString();
@@ -2088,7 +2266,7 @@ void StakingPage::onUnstake()
         const int depth = res["unbond_depth"].isNum() ? res["unbond_depth"].get_int() : m_unbond_depth;
         out = tr("Withdrew %1 %2 into unbonding (network fee %3 %2). It can be claimed %4 %5 (%6) after the "
                  "withdrawal confirms.\nTransaction: %7")
-                  .arg(amt, ticker, fee, QString::number(depth),
+                  .arg(amt, ticker, fee, IdleStake::Count(depth),
                        m_unbond_parent_blocks ? tr("Bitcoin blocks") : tr("blocks"), approxUnbondWait(depth), txid);
     } else {
         out = tr("Withdrew %1 %2 to %3 (network fee %4 %2).\nTransaction: %5").arg(amt, ticker, dest, fee, txid);
@@ -2115,6 +2293,14 @@ void StakingPage::onUnstake()
 
 bool StakingPage::enableProduction(const QStringList& pubkeys, QString& err, int* keys)
 {
+    // Handing a key to the producer needs the key: an encrypted wallet asks for
+    // its passphrase here, and is locked again as soon as the producer holds it.
+    if (!m_wallet_model) { err = tr("No wallet loaded."); return false; }
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!unlock.isValid()) {
+        err = tr("the wallet stayed locked, so this computer could not take the key");
+        return false;
+    }
     UniValue params(UniValue::VARR);
     if (!pubkeys.isEmpty()) {
         UniValue arr(UniValue::VARR);
@@ -2180,10 +2366,10 @@ void StakingPage::refreshDelegation()
         if (!row["delegated"].isBool() || !row["delegated"].get_bool()) continue;
         ++delegated_rows;
         const QString signer = QString::fromStdString(row["signer"].getValStr());
-        const double weight = row["weight"].isNum() ? (double)row["weight"].get_int64() / 100000000.0 : 0.0;
+        const uint64_t weight = row["weight"].isNum() ? (uint64_t)std::max<int64_t>(row["weight"].get_int64(), 0) : 0;
         const double share = row["pool_share"].isNum() ? row["pool_share"].get_real() * 100.0 : 0.0;
         status += tr("Delegated: %1 %2 of your stake signs for pool %3, which is %4% of that pool's weight.\n")
-                      .arg(QString::number(weight, 'f', 2), BitcoinUnits::policyAssetTicker(),
+                      .arg(FormatWeight(weight), BitcoinUnits::policyAssetTicker(),
                            signer, QString::number(share, 'f', 2));
         if (row["policy_in_force"].isObject()) {
             const UniValue& p = row["policy_in_force"];
@@ -2205,11 +2391,12 @@ void StakingPage::refreshDelegation()
     }
     if (mine.empty()) {
         status = tr("No stake registered yet, so there is nothing to delegate. Stake above first.");
-    } else if (delegated_rows == 0) {
-        status = tr("Not delegating: your stake signs for itself, and this wallet must be online and producing "
-                    "to earn from it.");
     }
-    m_deleg_status->setText(status.trimmed());
+    // Not delegating: whether the stake signs for itself or earns nothing is
+    // known once the idle reading is in (renderDelegationStatus).
+    m_deleg_none = !mine.empty() && delegated_rows == 0;
+    m_deleg_status_text = status.trimmed();
+    renderDelegationStatus();
 
     // The watch, shouted rather than filed: a pool's announced change is only a
     // protection if the delegator sees it while there is still time to leave.
@@ -2244,45 +2431,75 @@ void StakingPage::onDelegate()
         return;
     }
 
-    // Say what is actually at stake before doing it. The one thing a delegator
-    // must understand is that the coins do not move and cannot be taken -- and
-    // the one thing they must check is what the pool has committed to.
-    const QPointer<StakingPage> self(this);
-    const QPointer<WalletModel> wm(m_wallet_model);
-    const QMessageBox::StandardButton confirmed = GUIUtil::ShowMessageBox(
-        this, QMessageBox::Question, tr("Delegate to this pool?"),
-        tr("Your stake's block-signing rights go to:\n\n%1\n\n"
-           "Your coins do NOT move, and this pool can never spend them — only this wallet can. "
-           "You can take the rights back at any time, immediately and without the pool's cooperation.\n\n"
-           "What you are trusting it for is the reward: check the \"Pays out\" column first. A pool that has "
-           "committed to nothing keeps everything the blocks it produces earn.\n\nDelegate now?").arg(signer),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (!self || !wm || confirmed != QMessageBox::Yes) return;
-
-    const QString amount = m_deleg_amount->text().trimmed();
-    bool ok = false; QString err;
-    UniValue params(UniValue::VARR);
-    params.push_back(signer.toStdString());
     // Empty means "lend what I already stake"; a figure means "stake this much
     // and lend it", which is the path for anyone who does not hold enough to
-    // stake alone.
-    if (amount.isEmpty()) params.push_back(UniValue(UniValue::VNULL));
-    else params.push_back(UniValue(UniValue::VNUM, amount.toStdString()));
-    UniValue res = callRpc("delegatestake", params, ok, err);
-    if (!ok) { setCardResult(m_deleg_result, tr("Delegating failed: %1").arg(err), true); return; }
-
-    const QString txid = QString::fromStdString(res["txid"].getValStr());
-    const double weight = res["delegated_weight"].isNum() ? (double)res["delegated_weight"].get_int64() / 100000000.0 : 0.0;
+    // stake alone. Read once: Yes sends exactly this.
+    const QString ticker = BitcoinUnits::policyAssetTicker();
+    const QString amount_text = m_deleg_amount->text().trimmed();
+    CAmount bond = 0;
+    if (!amount_text.isEmpty() && (!ParseAmountField(amount_text, bond) || bond <= 0)) {
+        setCardResult(m_deleg_result, tr("Enter a positive %1 amount, or leave the field empty to lend what you "
+                                         "already stake.").arg(ticker), true);
+        return;
+    }
+    // Bonded with the chain's minimum as a time lock, like the Stake button.
+    const int64_t required = PosRequiredUnbondingSeconds();
+    UniValue params(UniValue::VARR);
+    params.push_back(signer.toStdString());
+    if (bond > 0) {
+        params.push_back(ValueFromAmount(bond));
+        params.push_back(UniValue(UniValue::VNULL));   // controller: a fresh key, made when it is built
+        params.push_back(required);                    // csv_seconds: the chain's minimum
+    } else {
+        params.push_back(UniValue(UniValue::VNULL));
+    }
+    // A locked wallet is unlocked to build the step, which signs it, and locked
+    // again as soon as the step is held (runStep): sending needs no key.
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
+    if (!unlock.isValid()) {
+        setCardResult(m_deleg_result, tr("Nothing was done: the wallet is still locked."), true);
+        return;
+    }
+    // The pool, with this stake added, must stay under a third of all stake:
+    // judged when the step is built, and read again at Yes.
+    const auto third = [&](const StakingStep::Built& b, QString& why) {
+        return poolUnderAThird(signer.toStdString(), b.result["controller"].getValStr(), bond, why);
+    };
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Delegate to this pool?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("delegatestake", params, b, e) && third(b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(false), QString()); },
+        third, done, err, tr("press \"Delegate to this pool\" again. It builds the whole step anew, with a new "
+                             "payment, and shows it to you first."));
+    if (!self || !wm) return;
+    if (step == StepResult::PARTIAL) {
+        setCardResult(m_deleg_result, err, true);
+        refresh();
+        return;
+    }
+    if (step != StepResult::SENT) {
+        if (!err.isEmpty()) setCardResult(m_deleg_result, tr("Delegating failed: %1").arg(err), true);
+        return;
+    }
+    const UniValue& res = done.result;
+    const QString txid = QString::fromStdString(done.txs.back().txid);
+    const uint64_t weight = res["delegated_weight"].isNum() ? (uint64_t)std::max<int64_t>(res["delegated_weight"].get_int64(), 0) : 0;
     QString msg = res.exists("previous_signer")
         ? tr("Re-pointed %1 %2 of stake weight to %3.\nTransaction: %4")
-              .arg(QString::number(weight, 'f', 2), BitcoinUnits::policyAssetTicker(), signer, txid)
+              .arg(FormatWeight(weight), BitcoinUnits::policyAssetTicker(), signer, txid)
         : tr("Delegated %1 %2 of stake weight to %3.\nTransaction: %4")
-              .arg(QString::number(weight, 'f', 2), BitcoinUnits::policyAssetTicker(), signer, txid);
+              .arg(FormatWeight(weight), BitcoinUnits::policyAssetTicker(), signer, txid);
     if (res.exists("staked")) {
         msg += tr("\nStaked %1 %2 and lent it in the same transaction.")
                    .arg(QString::fromStdString(res["staked"].getValStr()), BitcoinUnits::policyAssetTicker());
     }
-    msg += tr("\nIt takes effect when this confirms. Your coins stay yours: leaving spends only the record.");
+    msg += tr("\nIt takes effect when this confirms. Your coins stay yours: leaving the pool returns what the "
+              "membership holds, less a network fee.");
     if (res.exists("authorization_txid")) {
         msg += tr("\nA small payment to your staking key went out first (%1): the record spends it, which is how "
                   "the network knows the delegation is yours.").arg(QString::fromStdString(res["authorization_txid"].getValStr()));
@@ -2299,22 +2516,30 @@ void StakingPage::onUndelegate()
     if (!m_wallet_model) return;
     const QPointer<StakingPage> self(this);
     const QPointer<WalletModel> wm(m_wallet_model);
-    const QMessageBox::StandardButton confirmed = GUIUtil::ShowMessageBox(
-        this, QMessageBox::Question, tr("Take your stake back?"),
-        tr("Your stake's weight will count for you again from the next confirmation, and the pool loses it.\n\n"
-           "This does NOT unstake: your coins were never moved by delegating and are not moved now. To unstake, "
-           "use \"Withdraw stake\" above.\n\nAfterwards this wallet must be online and producing to earn from "
-           "the stake itself.\n\nTake it back?"),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (!self || !wm || confirmed != QMessageBox::Yes) return;
-
-    bool ok = false; QString err;
-    UniValue res = callRpc("undelegatestake", UniValue(UniValue::VARR), ok, err);
-    if (!ok) { setCardResult(m_deleg_result, tr("Could not take the stake back: %1").arg(err), true); return; }
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
+    if (!unlock.isValid()) {
+        setCardResult(m_deleg_result, tr("Nothing was done: the wallet is still locked."), true);
+        return;
+    }
+    // Every membership this wallet holds: the built transaction spends exactly
+    // the records it shows, and nothing else.
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Leave this pool?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("undelegatestake", UniValue(UniValue::VARR), b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::LeaveText(b, words(false)); },
+        {}, done, err);
+    if (!self || !wm) return;
+    if (step != StepResult::SENT) {
+        if (!err.isEmpty()) setCardResult(m_deleg_result, tr("Could not leave the pool: %1").arg(err), true);
+        return;
+    }
     m_deleg_result->setStyleSheet(QString());
-    m_deleg_result->setText(tr("Reclaimed. Transaction: %1\nYour weight counts for you again once it confirms.")
-                                .arg(QString::fromStdString(res["txid"].getValStr())));
-    setStatus(tr("Stake reclaimed. It counts for you again once the transaction confirms."), false);
+    m_deleg_result->setText(tr("Left the pool. Transaction: %1\nYour weight counts for you again once it confirms.")
+                                .arg(QString::fromStdString(done.txs.front().txid)));
+    setStatus(tr("Left the pool. Your stake counts for you again once the transaction confirms."), false);
     refresh();
 }
 
@@ -2393,15 +2618,15 @@ void StakingPage::refreshPoolOperator()
             any_mine = true;
         mine_keys << QString::fromStdString(signer);
         const QString key = QString::fromStdString(signer);
-        const double weight = (double)p["weight"].get_int64() / 100000000.0;
-        const double lent = (double)p["delegated_weight"].get_int64() / 100000000.0;
+        const uint64_t weight = (uint64_t)std::max<int64_t>(p["weight"].get_int64(), 0);
+        const uint64_t lent = (uint64_t)std::max<int64_t>(p["delegated_weight"].get_int64(), 0);
         const int64_t delegators = p["delegators"].get_int64();
         status += tr("Your key %1 commands %2 %3 (%4% of the network), of which %5 was lent to you by %6 "
                      "delegator(s).\n")
-                      .arg(key.left(10) + QStringLiteral("…"), QString::number(weight, 'f', 2),
+                      .arg(key.left(10) + QStringLiteral("…"), FormatWeight(weight),
                            BitcoinUnits::policyAssetTicker(),
                            QString::number(p["network_share"].get_real() * 100.0, 'f', 2),
-                           QString::number(lent, 'f', 2), QString::number(delegators));
+                           FormatWeight(lent), IdleStake::Count(delegators));
         if (p["reliability"].isNum()) {
             const double rel = p["reliability"].get_real();
             status += tr("Recent production: %1 blocks against the %2 your weight was owed (%3).\n")
@@ -2556,37 +2781,6 @@ void StakingPage::onAnnouncePayout()
         }
     }
 
-    // Say plainly what is being signed up to, because it binds every future
-    // block and cannot be revoked in less than the notice period.
-    const QPointer<StakingPage> self(this);
-    const QPointer<WalletModel> wm(m_wallet_model);
-    const QMessageBox::StandardButton confirmed = GUIUtil::ShowMessageBox(
-        this, QMessageBox::Question, tr("Announce this payout policy?"),
-        (mode == QLatin1String("split")
-            ? tr("From the activation height on, every block you produce pays into your pool's pot, and anyone "
-                 "may trigger the payout that sends every delegator its exact proportional share. You keep %1% "
-                 "as commission. The chain enforces all of it: a block of yours that pays anywhere else is "
-                 "invalid, and so is a payout that shortchanges anyone.\n\n"
-                 "Your delegators are paid in groups of about 32, each group by whoever asks for its payout, so "
-                 "there is no limit on how many delegators your pool can have.\n\n")
-                  .arg(QString::number(commission_bp / 100.0, 'f', 2))
-        : mode == QLatin1String("lottery")
-            ? tr("From the activation height on, every block you produce must pay one of your delegators, drawn "
-                 "by stake weight, and you keep %1% of blocks as commission. The chain enforces this: a block of "
-                 "yours that pays anyone else is invalid.\n\n").arg(QString::number(commission_bp / 100.0, 'f', 2))
-            : (m_payout_preset->currentData().toString() == QLatin1String("custom")
-                ? tr("From the activation height on, every block you produce must pay the script you entered, "
-                     "byte for byte. The chain checks only that, so if those bytes cannot be spent by anyone, "
-                     "every reward this key earns is burned and the chain will enforce that just as "
-                     "faithfully.\n\n")
-                : tr("From the activation height on, every block you produce must pay the committed address. The "
-                     "chain enforces that, but it does not check the address shares anything with your delegators, "
-                     "and they can see that.\n\n")))
-        + tr("It cannot take effect immediately: the chain requires a notice period first, so your delegators "
-             "can read it and leave before it binds. Until then your current arrangement stands.\n\nAnnounce it?"),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (!self || !wm || confirmed != QMessageBox::Yes) return;
-
     UniValue params(UniValue::VARR);
     params.push_back(mode.toStdString());
     // Empty means "this wallet's staker key", which the RPC resolves when there
@@ -2617,12 +2811,38 @@ void StakingPage::onAnnouncePayout()
         }
     }
 
-    bool ok = false; QString err;
-    UniValue res = callRpc("announcepayout", params, ok, err);
-    if (!ok) { setCardResult(m_payout_result, tr("Could not announce: %1").arg(err), true); return; }
+    // Said plainly before it is sent, from what was built: it binds every
+    // future block and cannot be revoked in less than the notice period.
+    const QPointer<StakingPage> self(this);
+    const QPointer<WalletModel> wm(m_wallet_model);
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!self || !wm) return;
+    if (!unlock.isValid()) {
+        setCardResult(m_payout_result, tr("Nothing was done: the wallet is still locked."), true);
+        return;
+    }
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Announce this payout policy?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("announcepayout", params, b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::AnnounceText(b, words(false)); },
+        {}, done, err, tr("press \"Announce this policy\" again. It builds the whole step anew, with a new "
+                          "payment, and shows it to you first."));
+    if (!self || !wm) return;
+    if (step == StepResult::PARTIAL) {
+        setCardResult(m_payout_result, err, true);
+        refresh();
+        return;
+    }
+    if (step != StepResult::SENT) {
+        if (!err.isEmpty()) setCardResult(m_payout_result, tr("Could not announce: %1").arg(err), true);
+        return;
+    }
+    const UniValue& res = done.result;
 
     QString msg = tr("Announced. Transaction: %1\nIt binds at height %2 (the notice period is %3 blocks).")
-                      .arg(QString::fromStdString(res["txid"].getValStr()),
+                      .arg(QString::fromStdString(done.txs.back().txid),
                            QString::number(res["activation"].get_int64()),
                            QString::number(res["notice_blocks"].get_int64()));
     if (res.exists("address")) {
@@ -2643,16 +2863,892 @@ void StakingPage::onEnableProduction()
 {
     if (!m_wallet_model) return;
     if (m_enable_button) m_enable_button->setEnabled(false);
-    const QStringList pubkeys = walletStakerPubkeys();
+    QStringList pubkeys = walletStakerPubkeys();
     if (pubkeys.isEmpty()) {
         setStatus(tr("No staking keys controlled by this wallet were found. Stake first, then try again."), true);
         if (m_enable_button) m_enable_button->setEnabled(true);
         return;
     }
+    // A stake is set up to sign and this computer signs with it. The wallet is
+    // unlocked only while it signs: each set-up asks for the passphrase when it
+    // is built, and starting production asks for it once more at the end.
+    QStringList set_up;
+    // On a public-committee chain a stake that nothing signs with needs this
+    // computer set up as its signer first, or the blocks it leads can never be
+    // signed off. Each such stake gets its own confirmation, and one that is
+    // cancelled or fails is left out while the others start. Off the public
+    // committee nothing has to be set up: production starts as it always has.
+    QStringList left_out;
+    if (g_pos_public_committee) {
+        const IdleStake::Reading idle = readIdleStakes();
+        for (const IdleStake::Stake& st : idle.idle) {
+            const QString key = QString::fromStdString(st.pubkey);
+            if (!st.eligible || !pubkeys.contains(key)) continue;
+            QString msg;
+            if (!idleSignYourself(st, msg, /*start=*/false)) {
+                pubkeys.removeAll(key);
+                left_out << key;
+                continue;
+            }
+            IdleStake::Remember(chainId(), walletName(), st, IdleStake::Answer::Signing);
+            set_up << key;
+        }
+    }
+    if (pubkeys.isEmpty()) {
+        setStatus(tr("Block production was not started: no stake was set up to sign."), true);
+        if (m_enable_button) m_enable_button->setEnabled(true);
+        refresh();
+        return;
+    }
     QString err; int keys = 0;
     const bool enabled = enableProduction(pubkeys, err, &keys);
-    setStatus(enabled ? tr("Block production is on for %1 key(s). It resumes automatically after a restart.").arg(keys)
-                      : tr("Could not start block production: %1").arg(err), !enabled);
+    QString status = enabled ? tr("Block production is on for %1 key(s). It resumes automatically after a restart.").arg(keys)
+                             : set_up.isEmpty()
+                                   ? tr("Could not start block production: %1").arg(err)
+                                   : tr("Your stake is set up to sign, but this computer did not start signing with "
+                                        "it: %1. Click \"Start producing blocks\" to start it.").arg(err);
+    if (enabled && !left_out.isEmpty()) {
+        status += QLatin1Char(' ') + tr("%n stake(s) you did not set up were left as they are.", "", left_out.size());
+    }
+    setStatus(status, !enabled);
     if (m_enable_button) m_enable_button->setEnabled(true);
     refresh();
+}
+
+// --- The idle-stake question (Sequentia #446) ---------------------------------
+//
+// A stake this wallet can sign for, that counts as stake, and that nothing
+// produces blocks with earns nothing. The rules that decide which stakes those
+// are, which pools may be suggested and what is remembered live in
+// qt/idlestake.cpp, where the Qt tests reach them; this part reads the node,
+// draws the question and runs the page's own actions behind one confirmation
+// each, reading the stake again at the moment the confirmation is given.
+
+QString StakingPage::walletName() const
+{
+    return m_wallet_model ? m_wallet_model->getWalletName() : QString();
+}
+
+QString StakingPage::walletLabel() const
+{
+    const QString name = walletName();
+    return name.isEmpty() ? tr("the default wallet") : tr("the wallet \"%1\"").arg(name);
+}
+
+QString StakingPage::chainId()
+{
+    return QString::fromStdString(Params().GenesisBlock().GetHash().GetHex());
+}
+
+bool StakingPage::canReadStakeState() const
+{
+    if (!m_wallet_model) return false;
+    interfaces::Node& node = m_wallet_model->node();
+    // A node still catching up reports a stake state that is about to change:
+    // what looks idle may be delegated in a block it has not seen yet.
+    if (node.isInitialBlockDownload()) return false;
+    if (m_wallet_model->clientModel().getHeaderTipHeight() > node.getNumBlocks()) return false;
+    return true;
+}
+
+namespace {
+UniValue IdleRpc(interfaces::Node& node, const std::string& method, const UniValue& params, const std::string& uri,
+                 bool& ok)
+{
+    ok = false;
+    try {
+        UniValue r = node.executeRpc(method, params, uri);
+        ok = true;
+        return r;
+    } catch (...) {
+    }
+    return UniValue();
+}
+} // namespace
+
+StakingPage::IdleRead StakingPage::ReadIdle(interfaces::Node& node, const std::string& uri)
+{
+    IdleRead out;
+    if (!g_con_pos) return out;
+    bool ok = false;
+    const UniValue info = IdleRpc(node, "getwalletinfo", UniValue(UniValue::VARR), uri, ok);
+    if (!ok || !info.isObject()) return out;
+    // A rescan rebuilds the wallet's view of its own coins: wait for it.
+    if (info["scanning"].isObject()) return out;
+    const bool private_keys = info["private_keys_enabled"].isBool() && info["private_keys_enabled"].get_bool();
+    const UniValue utxos = IdleRpc(node, "liststakeutxos", UniValue(UniValue::VARR), uri, ok);
+    if (!ok) return out;
+    UniValue params(UniValue::VARR);
+    params.push_back(true);   // verbose: the committee signing key, if any
+    params.push_back(true);   // bycontroller: the owner's view, delegated or not
+    const UniValue controllers = IdleRpc(node, "getstakerinfo", params, std::string(), ok);
+    if (!ok) return out;
+    const UniValue delegations = IdleRpc(node, "listdelegations", UniValue(UniValue::VARR), uri, ok);
+    if (!ok) return out;
+    // The keys this node's producer signs with: off the public committee that is
+    // what signing means; on it, a key with a signing key in force that is not
+    // among them holds a seat nobody signs with.
+    std::set<std::string> producing;
+    {
+        const UniValue slot = IdleRpc(node, "getposslot", UniValue(UniValue::VARR), std::string(), ok);
+        if (!ok || !slot.isObject()) return out;
+        const UniValue& keys = slot["keys"];
+        for (size_t i = 0; keys.isArray() && i < keys.size(); ++i) producing.insert(keys[i]["pubkey"].getValStr());
+    }
+    const UniValue wallets = IdleRpc(node, "listwallets", UniValue(UniValue::VARR), std::string(), ok);
+    out.wallets = ok && wallets.isArray() ? (int)wallets.size() : 1;
+    out.reading = IdleStake::FindIdle(utxos, controllers, delegations, private_keys, g_pos_public_committee,
+                                      producing, g_pos_min_stake);
+    return out;
+}
+
+namespace {
+//! The pool the readings run on: its own, so shutdown can wait for exactly them.
+QThreadPool& IdleReadPool()
+{
+    static QThreadPool pool;
+    return pool;
+}
+} // namespace
+
+void StakingPage::WaitForIdleReads()
+{
+    g_idle_shutting_down = true;
+    // No time limit is taken for "drained": the node is torn down only once no
+    // reading runs. A reading can wait on the node's wallet-list lock, held by a
+    // wallet being loaded that in turn waits for this thread, so this thread
+    // serves its queued calls while it waits, and that wait can end. Serving
+    // them can itself block on a wallet's lock, so the line saying what it
+    // waits for is written by a thread of its own, every ten seconds, however
+    // long this one is held up.
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread note([&] {
+        std::unique_lock<std::mutex> lock(m);
+        while (!cv.wait_for(lock, std::chrono::seconds{10}, [&] { return done; })) {
+            LogPrintf("Shutdown: still waiting for %d staking page reading(s) to finish before the node stops\n",
+                      IdleReadPool().activeThreadCount());
+        }
+    });
+    while (!IdleReadPool().waitForDone(100)) {
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+    {
+        std::lock_guard<std::mutex> lock(m);
+        done = true;
+    }
+    cv.notify_all();
+    note.join();
+}
+
+bool StakingPage::stopping() const
+{
+    return g_idle_shutting_down || m_unloading || !m_wallet_model || m_wallet_model->node().shutdownRequested();
+}
+
+int StakingPage::confirmBox(const QString& title, const QString& text)
+{
+    QPointer<StakingPage> self(this);
+    const int answer = AskCentred(this, title, text, [self] { return !self || self->stopping(); });
+    if (self) self->handBackFocusIfUnloading();
+    return answer;
+}
+
+void StakingPage::handBackFocusIfUnloading()
+{
+    // The wallet's model is deleted, and the wallet released, on the first focus
+    // change with no window open over it (WalletController). Closing a window
+    // does not always move focus (with no window manager it does not), so hand
+    // it back to the main window, once the window is gone.
+    if (!m_unloading) return;
+    QPointer<QWidget> top(window());
+    QTimer::singleShot(0, top, [top] {
+        if (top && !QApplication::activeModalWidget()) top->activateWindow();
+    });
+}
+
+IdleStake::Reading StakingPage::readIdleStakes()
+{
+    if (!m_wallet_model) return {};
+    return ReadIdle(m_wallet_model->node(), walletUri()).reading;
+}
+
+void StakingPage::readIdleStakesAsync(std::function<void(const IdleRead&)> done)
+{
+    if (stopping()) return;
+    // Every read here takes the node's wallet list lock. A wallet being loaded
+    // holds that lock while it waits for this thread, so the read must never
+    // run here: it runs on a pool thread and hands its result back.
+    interfaces::Node* node = &m_wallet_model->node();
+    const std::string uri = walletUri();
+    IdleReadPool().start([node, uri, done] {
+        // Once shutdown is requested the node is about to be torn down: read nothing.
+        if (g_idle_shutting_down || node->shutdownRequested()) return;
+        IdleRead r = ReadIdle(*node, uri);
+        QMetaObject::invokeMethod(qApp, [r, done] { done(r); }, Qt::QueuedConnection);
+    });
+}
+
+void StakingPage::applyIdleReading(const IdleRead& r)
+{
+    if (stopping() || !r.reading.ok) return;
+    m_wallet_count = r.wallets;
+    m_idle_keys.clear();
+    m_idle_weight = 0;
+    m_idle_startable = false;
+    for (const IdleStake::Stake& st : r.reading.idle) {
+        m_idle_keys.insert(st.pubkey);
+        m_idle_weight += (uint64_t)std::max<int64_t>(st.weight, 0);
+        if (st.eligible) m_idle_startable = true;
+    }
+    m_unstarted = !r.reading.unstarted.empty();
+    for (const std::string& key : r.reading.settled) IdleStake::Forget(chainId(), walletName(), key);
+    renderMyStake();
+    renderDelegationStatus();
+    updateEnableButton();
+}
+
+void StakingPage::updateEnableButton()
+{
+    // Shown when production is off and there is a stake to produce with, and
+    // also while it is on, whenever a stake of this wallet could sign but does
+    // not: the button is how a second stake is set up.
+    if (m_enable_button) m_enable_button->setVisible(m_enable_default || m_idle_startable || m_unstarted);
+}
+
+void StakingPage::renderMyStake()
+{
+    if (!m_my_stake) return;
+    const QString ticker = BitcoinUnits::policyAssetTicker();
+    const uint64_t own = m_own_weight, lent = m_lent_weight;
+    const uint64_t idle = std::min(m_idle_weight, own > lent ? own - lent : 0);
+    const uint64_t signing = own > lent + idle ? own - lent - idle : 0;
+    QString text;
+    if (own == 0) {
+        text = tr("none yet — stake below to start producing");
+    } else if (lent == 0 && idle == 0) {
+        text = tr("%1 %2").arg(FormatWeight(own), ticker);
+    } else if (idle == 0 && lent >= own) {
+        text = tr("%1 %2, lent to %n pool(s): the pool signs blocks with it", "", m_lent_pools)
+                   .arg(FormatWeight(own), ticker);
+    } else {
+        QStringList parts;
+        if (signing > 0) parts << tr("%1 signing on this node").arg(FormatWeight(signing));
+        if (idle > 0) parts << tr("%1 earning nothing").arg(FormatWeight(idle));
+        if (lent > 0) parts << tr("%1 lent to %n pool(s)", "", m_lent_pools).arg(FormatWeight(lent));
+        text = tr("%1 %2: %3").arg(FormatWeight(own), ticker, parts.join(QStringLiteral(", ")));
+    }
+    m_my_stake->setText(text);
+}
+
+void StakingPage::renderDelegationStatus()
+{
+    if (!m_deleg_status) return;
+    QString text = m_deleg_status_text;
+    if (!m_idle_keys.empty()) {
+        // "It signs for itself" would be untrue: nothing signs with an idle
+        // stake. Point only at a button that is on the page.
+        const QString idle = m_idle_startable
+            ? tr("Nothing signs blocks with %1 %2 of your stake, so it earns nothing. Delegate it to a pool below, or "
+                 "click \"Start producing blocks\" at the top of this page to sign with it on this computer.")
+            : tr("Nothing signs blocks with %1 %2 of your stake, so it earns nothing. Delegate it to a pool below: a "
+                 "pool has no minimum.");
+        const QString line = idle.arg(FormatWeight(m_idle_weight), BitcoinUnits::policyAssetTicker());
+        text = m_deleg_none ? QString(tr("Not delegating.") + QLatin1Char(' ') + line)
+                            : QString(text + QStringLiteral("\n") + line);
+    } else if (m_deleg_none) {
+        text = tr("Not delegating: your stake signs for itself, and this wallet must be online and producing "
+                  "to earn from it.");
+    }
+    m_deleg_status->setText(text);
+}
+
+void StakingPage::tryStartupIdleQuestion()
+{
+    if (!m_startup_ask_pending || stopping()) return;
+    if (!canReadStakeState()) return;   // asked again at the next tip
+    m_startup_ask_pending = false;
+    askAboutIdleStakes();
+}
+
+IdleStake::Offer StakingPage::poolsToOffer(bool& ok, const IdleStake::Stake& stake)
+{
+    QString err;
+    ok = false;
+    // Every declared pool, with production measured over the last 500 blocks.
+    UniValue params(UniValue::VARR);
+    params.push_back(UniValue(UniValue::VNULL));
+    params.push_back(500);
+    const UniValue pools = callRpc("listpools", params, ok, err, /*wallet=*/false);
+    if (!ok || !pools.isObject()) { ok = false; return {}; }
+    // Never this wallet's own keys: lending a stake to yourself is signing with it.
+    std::set<std::string> exclude(m_my_pubkeys.begin(), m_my_pubkeys.end());
+    bool uok = false;
+    const UniValue utxos = callRpc("liststakeutxos", UniValue(UniValue::VARR), uok, err);
+    for (size_t i = 0; uok && utxos.isArray() && i < utxos.size(); ++i) exclude.insert(utxos[i]["pubkey"].getValStr());
+    // The network's total already counts an eligible stake that signs for itself;
+    // one below the minimum it does not.
+    return IdleStake::PoolsToOffer(pools, exclude, std::numeric_limits<size_t>::max(), stake.weight, stake.eligible);
+}
+
+QString StakingPage::describePayout(const IdleStake::Pool& pool) const
+{
+    const QString cut = QString::number(pool.commission_bp / 100.0, 'f', pool.commission_bp % 100 ? 2 : 0);
+    if (pool.mode == "split") {
+        return pool.commission_bp > 0
+            ? tr("It pays every member its exact share of the fees and keeps %1% for itself.").arg(cut)
+            : tr("It pays every member its exact share of the fees and keeps nothing for itself.");
+    }
+    return tr("Each block it signs pays one of its members, drawn by stake, so a member's share arrives over time in "
+              "lumps. It keeps %1% of blocks for itself.").arg(cut);
+}
+
+QString StakingPage::lockedUntil(const IdleStake::Stake& stake) const
+{
+    if (stake.unlock_height >= 0) {
+        const int64_t tip = m_wallet_model ? m_wallet_model->node().getNumBlocks() : 0;
+        return tr("until block %1, %2 from now")
+            .arg(IdleStake::Count(stake.unlock_height),
+                 IdleStake::ApproxWait(std::max<int64_t>(1, stake.unlock_height - tip), /*parent_blocks=*/false));
+    }
+    if (stake.unlock_time > 0) {
+        return tr("until %1").arg(QDateTime::fromSecsSinceEpoch(stake.unlock_time).toString("yyyy-MM-dd HH:mm"));
+    }
+    return tr("for now");
+}
+
+int64_t StakingPage::signRegistrationAtoms(const std::string& pubkey) const
+{
+    // The output that sets this computer up as the stake's signer is a staking
+    // output of the same key carrying its signing key. It has to relay, and
+    // nothing more: the stake is already large enough to sign.
+    const std::vector<unsigned char> raw = ParseHex(pubkey);
+    const CPubKey pk(raw.begin(), raw.end());
+    const CScript script = BuildStakeScript(pk, (uint32_t)g_pos_unbonding_period,
+                                            std::vector<unsigned char>(48, 0), std::vector<unsigned char>(96, 0), 0);
+    const CAmount floor = GetDustThreshold(CTxOut(Params().GetConsensus().pegged_asset, 0, script), ::dustRelayFee);
+    // Rounded up to a whole hundred atoms, so the amount the owner reads is short.
+    return std::max<int64_t>(100, ((floor + 99) / 100) * 100);
+}
+
+bool StakingPage::stillIdle(const std::string& pubkey, IdleStake::Stake& fresh, QString& why)
+{
+    if (stopping()) { why.clear(); return false; }
+    if (!canReadStakeState()) {
+        why = tr("The wallet is still catching up with the network, so nothing was done. Try again once it has.");
+        return false;
+    }
+    const IdleStake::Reading r = readIdleStakes();
+    if (!r.ok) {
+        why = tr("The wallet could not read this stake right now, so nothing was done. Try again in a moment.");
+        return false;
+    }
+    for (const IdleStake::Stake& s : r.idle) {
+        if (s.pubkey == pubkey) { fresh = s; return true; }
+    }
+    why = tr("Nothing to do: this stake no longer needs an answer. It has been delegated, set up to sign, or "
+             "is being withdrawn.");
+    return false;
+}
+
+bool StakingPage::idleDelegate(const IdleStake::Stake& stake, const std::string& signer, QString& msg)
+{
+    if (stopping()) { msg.clear(); return false; }
+    IdleStake::Stake fresh;
+    if (!stillIdle(stake.pubkey, fresh, msg)) return false;
+    // A locked wallet asks for its passphrase before anything is built.
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!unlock.isValid()) {
+        msg = tr("Nothing was done: the wallet is still locked.");
+        return false;
+    }
+    const QString key = QString::fromStdString(signer);
+    // The pool is judged with the stake the build lends: it must still be one
+    // to suggest, and stay under a third of all stake with it.
+    QString terms;
+    const auto suggested = [&](const StakingStep::Built& b, QString& why) {
+        const int64_t lent = b.result["delegated_weight"].isNum() ? b.result["delegated_weight"].get_int64() : 0;
+        IdleStake::Stake now = fresh;
+        now.weight = lent;
+        now.eligible = g_pos_min_stake == 0 || (uint64_t)lent >= g_pos_min_stake;
+        bool ok = false;
+        const IdleStake::Offer offer = poolsToOffer(ok, now);
+        for (const IdleStake::Pool& p : offer.pools) {
+            if (p.signer == signer) { terms = describePayout(p); return true; }
+        }
+        why = tr("that pool can no longer be suggested with your stake as it is now: it has stopped making blocks, "
+                 "announced a change of its terms, or would hold too much of all stake. Choose another.");
+        return false;
+    };
+    const auto third = [&](const StakingStep::Built& b, QString& why) {
+        return poolUnderAThird(signer, b.result["controller"].getValStr(), 0, why);
+    };
+    UniValue params(UniValue::VARR);
+    params.push_back(signer);
+    params.push_back(UniValue(UniValue::VNULL));   // lend what is already staked
+    params.push_back(stake.pubkey);                // this stake, whatever else the wallet holds
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Delegate this stake?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("delegatestake", params, b, e) && suggested(b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::DelegateText(b, words(true), terms); },
+        third, done, err, tr("press Delegate in this question again. It builds the whole step anew, with a new "
+                             "payment, and shows it to you first."));
+    if (step == StepResult::CANCELLED) { msg.clear(); return false; }
+    if (step == StepResult::PARTIAL || step == StepResult::FAILED) {
+        msg = step == StepResult::PARTIAL ? err : tr("Nothing was done: %1").arg(err);
+        setCardResult(m_deleg_result, msg, true);
+        return false;
+    }
+    msg = tr("Delegated. Your stake counts for pool %1 once the transaction confirms.\nTransaction: %2")
+              .arg(key, QString::fromStdString(done.txs.back().txid));
+    if (done.txs.size() > 1) {
+        msg += tr("\nThe payment to your stake's key it spends: %1").arg(QString::fromStdString(done.txs.front().txid));
+    }
+    setCardResult(m_deleg_result, msg, false);
+    return true;
+}
+
+bool StakingPage::idleSignYourself(const IdleStake::Stake& stake, QString& msg, bool start)
+{
+    if (stopping()) { msg.clear(); return false; }
+    const QString ticker = BitcoinUnits::policyAssetTicker();
+    IdleStake::Stake fresh;
+    if (!stillIdle(stake.pubkey, fresh, msg)) return false;
+    if (!fresh.eligible) {
+        msg = tr("Your stake is below the %1 %2 needed to sign alone, so nothing was done. Delegate it instead: "
+                 "a pool has no minimum.").arg(FormatWeight(g_pos_min_stake), ticker);
+        return false;
+    }
+    // Only a public-committee chain needs a signing key set up in the stake.
+    // Elsewhere signing with it is block production on this computer, and
+    // nothing is sent.
+    const bool register_key = g_pos_public_committee;
+    QString done_text, reg_txid;
+    if (register_key) {
+        // The key signs the set-up when it is built; starting production asks
+        // for it again below.
+        WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+        if (!unlock.isValid()) {
+            msg = tr("Nothing was done: the wallet is still locked.");
+            return false;
+        }
+        UniValue params(UniValue::VARR);
+        params.push_back(stake.pubkey);
+        params.push_back(ValueFromAmount(signRegistrationAtoms(stake.pubkey)));
+        params.push_back(UniValue(UniValue::VNULL));        // csv_blocks: not the height form
+        params.push_back(PosRequiredUnbondingSeconds());    // csv_seconds: the chain's minimum
+        StakingStep::Built done;
+        QString err;
+        const StepResult step = runStep(
+            tr("Sign blocks with this stake on this computer?"), unlock,
+            [&](StakingStep::Built& b, QString& e) { return buildStep("registerstake", params, b, e); },
+            [&](const StakingStep::Built& b) { return StakingStep::SignText(b, words(true)); },
+            {}, done, err);
+        if (step == StepResult::CANCELLED) { msg.clear(); return false; }
+        if (step != StepResult::SENT) {
+            msg = step == StepResult::PARTIAL ? err : tr("Nothing was done: %1").arg(err);
+            setCardResult(m_result, msg, true);
+            return false;
+        }
+        reg_txid = QString::fromStdString(done.txs.front().txid);
+        done_text = tr("Done. This computer signs blocks with your stake once the transaction confirms.\nTransaction: %1")
+                        .arg(reg_txid);
+    } else {
+        const QString text = tr("This computer will sign blocks with your stake of %1 %2 in %3 and collect their "
+                                "fees.\n\nKeep it on and connected. While it is off, your stake earns nothing.\n\n"
+                                "Nothing is sent and nothing is paid.\n\nStart producing blocks with it now?")
+                                 .arg(FormatWeight((uint64_t)fresh.weight), ticker, walletLabel());
+        if (confirmBox(tr("Sign blocks with this stake on this computer?"), text) != QMessageBox::Yes || stopping()) {
+            msg.clear();
+            return false;
+        }
+    }
+    if (start) {
+        QString enErr;
+        const bool producing = enableProduction(QStringList{QString::fromStdString(stake.pubkey)}, enErr);
+        if (!register_key) {
+            if (!producing) {
+                msg = tr("Block production could not be started: %1. Nothing was sent.")
+                          .arg(enErr.isEmpty() ? tr("no reason given") : enErr);
+                setCardResult(m_result, msg, true);
+                return false;
+            }
+            done_text = tr("Done. This computer now produces blocks with your stake. Nothing was sent.");
+        } else if (!producing) {
+            done_text = tr("Your stake is set up to sign, but this computer did not start signing with it: %1. Click "
+                           "\"Start producing blocks\" at the top of this page to start it.\nTransaction: %2")
+                            .arg(enErr.isEmpty() ? tr("no reason given") : enErr, reg_txid);
+        }
+    }
+    msg = done_text;
+    setCardResult(m_result, msg, false);
+    return true;
+}
+
+bool StakingPage::idleWithdraw(const IdleStake::Stake& stake, QString& msg)
+{
+    if (stopping()) { msg.clear(); return false; }
+    const QString ticker = BitcoinUnits::policyAssetTicker();
+    IdleStake::Stake fresh;
+    if (!stillIdle(stake.pubkey, fresh, msg)) return false;
+    refreshUnbonding();   // the chain's own numbers, as they are now
+    if (fresh.withdrawable <= 0) {
+        msg = tr("Nothing can be withdrawn yet: it is locked %1.").arg(lockedUntil(fresh));
+        return false;
+    }
+    WalletModel::UnlockContext unlock(m_wallet_model->requestUnlock());
+    if (!unlock.isValid()) {
+        msg = tr("Nothing was done: the wallet is still locked.");
+        return false;
+    }
+    // Everything of this key that can be withdrawn now: whole outputs, so no
+    // remainder is staked again.
+    UniValue params(UniValue::VARR);
+    params.push_back(stake.pubkey);
+    StakingStep::Built done;
+    QString err;
+    const StepResult step = runStep(
+        tr("Withdraw this stake?"), unlock,
+        [&](StakingStep::Built& b, QString& e) { return buildStep("withdrawstake", params, b, e); },
+        [&](const StakingStep::Built& b) { return StakingStep::WithdrawText(b, words(true)); },
+        {}, done, err);
+    if (step == StepResult::CANCELLED) { msg.clear(); return false; }
+    if (step != StepResult::SENT) {
+        msg = step == StepResult::PARTIAL ? err : tr("Nothing was done: %1").arg(err);
+        setCardResult(m_unstake_result, step == StepResult::PARTIAL ? err : tr("The withdrawal failed: %1").arg(err), true);
+        return false;
+    }
+    const UniValue& res = done.result;
+    const bool unbonding = res["unbonding"].isBool() && res["unbonding"].get_bool();
+    const int depth = res["unbond_depth"].isNum() ? res["unbond_depth"].get_int() : m_unbond_depth;
+    const auto amount_of = [&](const char* field) {
+        try { return FormatWeight((uint64_t)AmountFromValue(res[field])); } catch (...) { return QString::fromStdString(res[field].getValStr()); }
+    };
+    msg = unbonding
+        ? tr("Withdrawn: %1 %2 leaves your stake when the transaction confirms. You can claim it %3 later.\n"
+             "Transaction: %4")
+              .arg(amount_of("unstaked"), ticker, IdleStake::LockLength(depth, m_unbond_parent_blocks),
+                   QString::fromStdString(done.txs.front().txid))
+        : tr("Withdrawn: %1 %2 comes back to this wallet when the transaction confirms.\nTransaction: %3")
+              .arg(amount_of("amount"), ticker, QString::fromStdString(done.txs.front().txid));
+    setCardResult(m_unstake_result, msg, false);
+    return true;
+}
+
+namespace {
+//! One question on screen at a time, whichever wallet it is about: with several
+//! wallets open, a second one waits until the first is answered or closed.
+bool g_idle_question_open{false};
+} // namespace
+
+void StakingPage::askAboutIdleStakes()
+{
+    if (stopping() || m_idle_asking) return;
+    // Never from a state the wallet cannot read: "could not read" is not "idle".
+    if (!canReadStakeState()) return;
+    if (g_idle_question_open) {
+        QPointer<StakingPage> self(this);
+        QTimer::singleShot(1000, this, [self] { if (self) self->askAboutIdleStakes(); });
+        return;
+    }
+    m_idle_asking = true;
+    QPointer<StakingPage> self(this);
+    readIdleStakesAsync([self](const IdleRead& r) {
+        if (!self) return;
+        if (self->stopping()) { self->m_idle_asking = false; return; }
+        self->applyIdleReading(r);
+        if (!r.reading.ok) { self->m_idle_asking = false; return; }
+        if (g_idle_question_open) {
+            // Another wallet's question came up while this one was reading.
+            self->m_idle_asking = false;
+            QTimer::singleShot(1000, self, [self] { if (self) self->askAboutIdleStakes(); });
+            return;
+        }
+        const std::vector<IdleStake::Stake> ask = IdleStake::ToAsk(r.reading, chainId(), self->walletName());
+        g_idle_question_open = !ask.empty();
+        for (size_t i = 0; i < ask.size() && self && !self->stopping(); ++i) {
+            self->askAboutIdleStake(ask[i], (int)i + 1, (int)ask.size(), r.wallets);
+        }
+        g_idle_question_open = false;
+        if (!self) return;
+        self->m_idle_asking = false;
+        if (!ask.empty() && !self->stopping()) self->refresh();
+    });
+}
+
+void StakingPage::askAboutIdleStake(const IdleStake::Stake& stake, int index, int count, int wallets)
+{
+    const QString ticker = BitcoinUnits::policyAssetTicker();
+    // With more than one wallet open the question says which one it is about:
+    // every answer acts on this page's wallet, and only on it.
+    const bool name_wallet = wallets > 1;
+    const QPointer<StakingPage> self(this);
+    const QPointer<QWidget> top(window() != this ? window() : nullptr);
+    const QPointer<QDialog> dlg = new QDialog(top);
+    QString title = name_wallet ? tr("Your stake in %1 is earning nothing").arg(walletLabel())
+                                : tr("Your stake is earning nothing");
+    if (count > 1) title += QStringLiteral(" ") + tr("(%1 of %2)").arg(index).arg(count);
+    dlg->setWindowTitle(title);
+    dlg->setModal(true);
+    QVBoxLayout* outer = new QVBoxLayout(dlg);
+    // A small screen must still reach every answer: the body scrolls.
+    QScrollArea* scroll = new QScrollArea(dlg);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    QWidget* body = new QWidget(scroll);
+    scroll->setWidget(body);
+    outer->addWidget(scroll, 1);
+    QVBoxLayout* v = new QVBoxLayout(body);
+
+    const auto label = [&](const QString& text, bool bold = false) {
+        QLabel* l = new QLabel(text, body);
+        l->setWordWrap(true);
+        if (bold) { QFont f = l->font(); f.setBold(true); l->setFont(f); }
+        v->addWidget(l);
+        return l;
+    };
+    label(name_wallet
+        ? tr("In %1, your stake of %2 %3 earns nothing: no block is signed with it, and it is not lent to a pool. "
+             "What would you like to do with it?").arg(walletLabel(), FormatWeight((uint64_t)stake.weight), ticker)
+        : tr("Your stake of %1 %2 earns nothing: no block is signed with it, and it is not lent to a pool. "
+             "What would you like to do with it?").arg(FormatWeight((uint64_t)stake.weight), ticker));
+
+    // Delegate.
+    label(tr("Delegate it to a pool"), true);
+    label(tr("A pool signs blocks with your stake's weight and pays you a share of their fees. Your coins never "
+             "leave this wallet, and the pool can never spend them. Leaving the pool returns what the membership "
+             "holds, less a network fee, and needs no one's permission. The smallest pools come first."));
+    bool pools_ok = false;
+    const IdleStake::Offer offer = poolsToOffer(pools_ok, stake);
+    const std::vector<IdleStake::Pool>& pools = offer.pools;
+    QComboBox* pool_box = new QComboBox(body);
+    pool_box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    pool_box->setMinimumContentsLength(30);
+    for (size_t i = 0; i < pools.size() && i < 5; ++i) {
+        const IdleStake::Pool& p = pools[i];
+        const QString key = QString::fromStdString(p.signer);
+        const QString cut = QString::number(p.commission_bp / 100.0, 'f', p.commission_bp % 100 ? 2 : 0);
+        pool_box->addItem(p.mode == "split"
+                              ? tr("Pool %1…%2: shares by stake, keeps %3%").arg(key.left(8), key.right(4), cut)
+                              : tr("Pool %1…%2: one member a block, keeps %3%").arg(key.left(8), key.right(4), cut),
+                          key);
+    }
+    QLabel* pool_note = new QLabel(body);
+    pool_note->setWordWrap(true);
+    const auto describe_pool = [&, pool_note, pool_box] {
+        const int at = pool_box->currentIndex();
+        if (at < 0 || at >= (int)pools.size()) { pool_note->clear(); return; }
+        const IdleStake::Pool& p = pools[at];
+        pool_note->setText(tr("It holds %1% of the network's stake. Lately it signed %2 blocks, where its stake made "
+                              "it due about %3. %4")
+                               .arg(FormatSharePct(p.share), IdleStake::Count(p.produced),
+                                    QString::number(p.expected, 'f', 1), describePayout(p)));
+    };
+    QPushButton* delegate_button = new QPushButton(tr("&Delegate"), body);
+    {
+        QHBoxLayout* h = new QHBoxLayout();
+        h->addWidget(pool_box, 1);
+        h->addWidget(delegate_button);
+        v->addLayout(h);
+    }
+    v->addWidget(pool_note);
+    if (pools.empty()) {
+        pool_box->setVisible(false);
+        delegate_button->setEnabled(false);
+        pool_note->setText(!pools_ok
+            ? tr("The list of pools could not be read right now. You can delegate later from the Staking pool card.")
+            : offer.making_blocks > 0
+                ? tr("No pool can be suggested right now. The pools making blocks are too large already, have not "
+                     "committed to paying their members, or are about to change their terms. You can still choose "
+                     "one yourself on the Staking pool card.")
+                : tr("No pool is making blocks right now. You can delegate later from the Staking pool card."));
+    } else {
+        describe_pool();
+        connect(pool_box, QOverload<int>::of(&QComboBox::currentIndexChanged), dlg, [describe_pool](int) { describe_pool(); });
+    }
+
+    // Sign with it yourself.
+    label(tr("Sign with it yourself"), true);
+    QPushButton* sign_button = new QPushButton(tr("Start &producing blocks"), body);
+    if (!stake.eligible) {
+        label(tr("Your stake is below the %1 %2 needed to sign alone. Delegate it instead: a pool has no minimum.")
+                  .arg(FormatWeight(g_pos_min_stake), ticker));
+        sign_button->setEnabled(false);
+    } else if (g_pos_public_committee) {
+        label(tr("This computer signs blocks with your stake and collects their fees. It must stay on and "
+                 "connected all the time: while it is off, your stake earns nothing and the network is a signer "
+                 "short. Setting it up adds %1 %2 to your stake and pays a network fee.")
+                  .arg(FormatWeight((uint64_t)signRegistrationAtoms(stake.pubkey)), ticker));
+    } else {
+        label(tr("This computer signs blocks with your stake and collects their fees. It must stay on and "
+                 "connected all the time: while it is off, your stake earns nothing. Nothing is sent and nothing "
+                 "is paid."));
+    }
+    {
+        QHBoxLayout* h = new QHBoxLayout();
+        h->addStretch();
+        h->addWidget(sign_button);
+        v->addLayout(h);
+    }
+
+    // Withdraw.
+    label(tr("Withdraw it"), true);
+    refreshUnbonding();
+    const QString after = m_two_step
+        ? tr("Once a withdrawal confirms, the coins stay locked for %1 before you can claim them into this wallet.")
+              .arg(IdleStake::LockLength(m_unbond_depth, m_unbond_parent_blocks))
+        : tr("The coins come back to this wallet as soon as the withdrawal confirms.");
+    QPushButton* withdraw_button = new QPushButton(tr("&Withdraw"), body);
+    if (stake.withdrawable > 0 && stake.locked == 0) {
+        label(tr("It stops counting as stake and stops earning. %1").arg(after));
+    } else if (stake.withdrawable > 0) {
+        label(tr("%1 %2 can be withdrawn now. The other %3 %2 is still locked %4, and keeps counting. %5")
+                  .arg(FormatWeight((uint64_t)stake.withdrawable), ticker, FormatWeight((uint64_t)stake.locked),
+                       lockedUntil(stake), after));
+    } else {
+        label(tr("It is still locked %1, and cannot be withdrawn before then. %2").arg(lockedUntil(stake), after));
+        withdraw_button->setEnabled(false);
+    }
+    {
+        QHBoxLayout* h = new QHBoxLayout();
+        h->addStretch();
+        h->addWidget(withdraw_button);
+        v->addLayout(h);
+    }
+    v->addStretch();
+
+    // What happened, where the person is looking.
+    QLabel* result = new QLabel(dlg);
+    result->setWordWrap(true);
+    result->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    result->setVisible(false);
+    outer->addWidget(result);
+
+    QPushButton* not_now = new QPushButton(tr("&Not now"), dlg);
+    not_now->setToolTip(stake.eligible
+        ? tr("Do not ask about this stake again while it stays as it is. Every choice stays on this page: the "
+             "Staking pool card, \"Start producing blocks\" and the Withdraw stake card.")
+        : tr("Do not ask about this stake again while it stays as it is. Every choice stays on this page: the "
+             "Staking pool card and the Withdraw stake card."));
+    QPushButton* close = new QPushButton(tr("Close"), dlg);
+    close->setToolTip(tr("Close without answering. The question comes back the next time this page opens."));
+    {
+        QHBoxLayout* h = new QHBoxLayout();
+        h->addWidget(not_now);
+        h->addStretch();
+        h->addWidget(close);
+        outer->addLayout(h);
+    }
+    // No default button: Enter must not answer for the person.
+    for (QPushButton* b : {delegate_button, sign_button, withdraw_button, not_now, close}) {
+        b->setAutoDefault(false);
+        b->setDefault(false);
+    }
+
+    const auto show_result = [result](const QString& msg, bool error) {
+        if (msg.isEmpty()) return;   // a refused confirmation: nothing to say
+        result->setStyleSheet(error ? "QLabel{color:#ff6b6b;}" : "QLabel{color:#3ecf7a;}");
+        result->setText(msg);
+        result->setVisible(true);
+    };
+    const auto finish = [&, not_now, close](IdleStake::Answer answer) {
+        IdleStake::Remember(chainId(), walletName(), stake, answer);
+        for (QPushButton* b : {delegate_button, sign_button, withdraw_button}) b->setEnabled(false);
+        pool_box->setEnabled(false);
+        not_now->setVisible(false);
+        close->setToolTip(QString());
+        close->setFocus();
+    };
+    const auto no_longer_idle = [&] {
+        for (QPushButton* b : {delegate_button, sign_button, withdraw_button}) b->setEnabled(false);
+        pool_box->setEnabled(false);
+    };
+    const QString nothing_to_do = tr("Nothing to do:");
+
+    connect(delegate_button, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
+        const std::string signer = pool_box->currentData().toString().toStdString();
+        if (signer.empty()) return;
+        QString msg;
+        if (idleDelegate(stake, signer, msg)) {
+            if (!self || !dlg) return;
+            show_result(msg, false);
+            finish(IdleStake::Answer::Delegated);
+            setStatus(tr("Delegation sent. It takes effect once the transaction confirms."), false);
+        } else {
+            if (!self || !dlg) return;
+            show_result(msg, true);
+            if (msg.startsWith(nothing_to_do)) no_longer_idle();
+        }
+    });
+    connect(sign_button, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
+        QString msg;
+        if (idleSignYourself(stake, msg)) {
+            if (!self || !dlg) return;
+            show_result(msg, false);
+            finish(IdleStake::Answer::Signing);
+            setStatus(g_pos_public_committee
+                          ? tr("This computer signs blocks with your stake once the transaction confirms.")
+                          : tr("This computer now produces blocks with your stake."), false);
+        } else {
+            if (!self || !dlg) return;
+            show_result(msg, true);
+            if (msg.startsWith(nothing_to_do)) no_longer_idle();
+        }
+    });
+    connect(withdraw_button, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
+        QString msg;
+        if (idleWithdraw(stake, msg)) {
+            if (!self || !dlg) return;
+            show_result(msg, false);
+            finish(IdleStake::Answer::Withdrawn);
+            setStatus(tr("Withdrawal sent. Your stake updates when the transaction confirms."), false);
+        } else {
+            if (!self || !dlg) return;
+            show_result(msg, true);
+            if (msg.startsWith(nothing_to_do)) no_longer_idle();
+        }
+    });
+    connect(not_now, &QPushButton::clicked, dlg, [&] {
+        if (!self || !dlg) return;
+        IdleStake::Remember(chainId(), walletName(), stake, IdleStake::Answer::NotNow);
+        dlg->accept();
+    });
+    connect(close, &QPushButton::clicked, dlg, &QDialog::reject);
+    // Shutdown hides the windows but cannot end this event loop, and the wallet
+    // model may be deleted under it: close the question then, only when no
+    // nested modal (unlock or confirmation) sits on top of it.
+    QTimer closer;
+    connect(&closer, &QTimer::timeout, dlg, [self, dlg] {
+        if (dlg && (!self || self->stopping()) && QApplication::activeModalWidget() == dlg) dlg->reject();
+    });
+    closer.start(250);
+
+    // Wide enough to read, never taller than the screen it is on.
+    dlg->resize(620, 0);
+    if (QScreen* screen = top && top->screen() ? top->screen() : QGuiApplication::primaryScreen()) {
+        const QRect avail = screen->availableGeometry();
+        const int width = std::min(620, avail.width() - 40);
+        // The wrapped text's real height at this width, plus the result line and the buttons.
+        const int body_height = v->totalHeightForWidth(width - 40);
+        const int want = (body_height > 0 ? body_height : body->sizeHint().height()) + 110;
+        dlg->resize(width, std::min(want, avail.height() - 40));
+        if (top && top->isVisible()) {
+            QRect g = dlg->frameGeometry();
+            g.moveCenter(top->frameGeometry().center());
+            QPoint tl = g.topLeft();
+            tl.setX(qBound(avail.left(), tl.x(), qMax(avail.left(), avail.right() - g.width() + 1)));
+            tl.setY(qBound(avail.top(), tl.y(), qMax(avail.top(), avail.bottom() - g.height() + 1)));
+            dlg->move(tl);
+        }
+    }
+    dlg->exec();
+    delete dlg;
+    if (self) handBackFocusIfUnloading();
 }

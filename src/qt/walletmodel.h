@@ -131,6 +131,9 @@ public:
         ~UnlockContext();
 
         bool isValid() const { return valid; }
+        //! SEQUENTIA: lock the wallet again now, if this context unlocked it;
+        //! nothing is left to do when it ends.
+        void relockNow();
 
         // Copy constructor is disabled.
         UnlockContext(const UnlockContext&) = delete;

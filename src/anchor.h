@@ -15,6 +15,7 @@
 #ifndef BITCOIN_ANCHOR_H
 #define BITCOIN_ANCHOR_H
 
+#include <arith_uint256.h>
 #include <uint256.h>
 #include <primitives/bitcoin/block.h>
 #include <univalue.h>
@@ -29,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+class ArgsManager;
 class CBlockIndex;
 class ChainstateManager;
 
@@ -38,6 +40,18 @@ static const int DEFAULT_ANCHOR_MIN_CONF = 1;
 /** Default seconds between polls of the parent chain daemon for new blocks
  *  and reorganizations. */
 static const int DEFAULT_ANCHOR_POLL_INTERVAL = 5;
+/** The most parent-chain branch tips the anchor watcher reads in one tick
+ *  (-anchortipsmax); a daemon listing more counts as one that gave no list. */
+static const int64_t DEFAULT_ANCHOR_TIPS_MAX = 50000;
+/** Seconds after the anchor watcher read the daemon's branch tips at a tip
+ *  move before it compares them once more (-anchortipssettle): longer than
+ *  any caching proxy between it and the daemon keeps a reply (the testnet's
+ *  shared endpoint keeps one 10 s), so that the second reading was answered
+ *  after the move. */
+static const int64_t DEFAULT_ANCHOR_TIPS_SETTLE = 12;
+/** Moves the anchor watcher keeps waiting for their second reading at once;
+ *  past it, nothing is kept. */
+static const size_t ANCHOR_TIPS_PENDING_MAX = 8;
 /** Whether the block producer avoids anchoring a new block onto a parent-chain
  *  height that a competing branch is currently contesting (-anchoravoidcontested).
  *  Pure producer-side policy; see GetAnchorForNewBlock. */
@@ -122,9 +136,11 @@ enum class AnchorCheckResult {
 
 /** Check that the parent-chain block (height, hash) is on the parent chain's
  *  best chain. Definitive verdicts (OK, and off-the-best-chain — never
- *  NO_CONNECTION) are cached, and a cached verdict is discarded exactly when the
- *  parent chain does something that could have changed it: a reorganization at
- *  or below that height. A parent-chain extension changes no verdict and
+ *  NO_CONNECTION) are cached, and a cached verdict is discarded at the anchor
+ *  watcher's first tick after the parent chain did something that could have
+ *  changed it: a reorganization forking below that height, seen either in the
+ *  daemon's tip or in its branches (a branch the daemon moved onto and back
+ *  from between two ticks). A parent-chain extension changes no verdict and
  *  discards none, which is what keeps the watcher's every-tick, no-depth-floor
  *  walk from costing one RPC per anchor per parent block. See AnchorWatchTask
  *  and MainchainUnchangedHeight in anchor.cpp. */
@@ -144,6 +160,45 @@ AnchorCheckResult CheckMainchainAnchor(uint32_t height, const uint256& hash);
  *  every anchor not answered from the cache is NO_CONNECTION, and so is every
  *  call for the next `deadline_ms`, so that checks queued behind one that
  *  waited do not each wait again. Replies in the order of `anchors`. */
+/** The hash of the block at `ancestor_height` on the chain ending at the
+ *  parent-chain block `hash` (at `height`): a fact of the block tree whichever
+ *  chain is best. Reads `[chunk_low .. at]` in two batched round trips
+ *  (`getblockhash`, then `getblockheader` with `verbose=false`), verifies each
+ *  serialized header's double-SHA256 hash against the requested block hash, and
+ *  extracts every `previousblockhash` link directly from the verified header
+ *  bytes down to `ancestor_height`, caching only cryptographically verified
+ *  headers; off the best chain, or if any batched link fails (as across a
+ *  reorganization during the read), follows verified raw headers one parent at
+ *  a time (including verifying the final header at `ancestor_height`) until the
+ *  walk meets the best chain or reaches `ancestor_height`. Nothing when the
+ *  daemon does not know a header on the way, returns a malformed/tampered
+ *  header, or gives no answer within `deadline_ms` (what was verified is kept,
+ *  so the next call goes on from there). */
+std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms);
+
+/** Standing of an anchor on the parent chain's best chain from a direct RPC. */
+enum class AnchorStanding {
+    Standing, //!< Confirmed on the parent chain's best chain at the claimed height
+    Stale,    //!< Confirmed off the best chain (confirmations < 1, or unknown to a daemon synced to height)
+    Unknown,  //!< Daemon unreachable, timed out, warming up, behind height, or malformed/mismatched reply
+};
+
+/** Pure interpretation of one `getblockheader` reply for `CheckMainchainAnchorsStandingFresh`,
+ *  given `synced_blocks` from the accompanying `getblockchaininfo` reply (-1 if syncing/unknown). */
+AnchorStanding InterpretAnchorStandingReply(const UniValue& reply, uint32_t height, const uint256& hash, int synced_blocks);
+
+/** Ask the parent-chain daemon directly, within `deadline_ms` and without
+ *  reading `g_anchor_ok_cache`, for the current standing of each `(height, hash)`
+ *  in `anchors`. Wakes the anchor watcher if any anchor is confirmed `Stale`.
+ *  Returns `AnchorStanding::Unknown` on timeout, connection failure, warmup,
+ *  non-numeric confirmations, or malformed replies. */
+std::vector<AnchorStanding> CheckMainchainAnchorsStandingFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
+                                                               int64_t deadline_ms);
+
+/** Unit tests only: override `CheckMainchainAnchorsStandingFresh`. */
+void SetAnchorStandingJudgeForTesting(
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> judge);
+
 std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
                                                           int64_t deadline_ms);
 
@@ -158,11 +213,15 @@ struct MainchainSyncSnapshot {
 };
 MainchainSyncSnapshot GetMainchainSyncSnapshot();
 
-/** Called by the anchor watcher whenever it sees the parent chain reorganize,
- *  with the height below which nothing changed (the fork point), or -1 when it
- *  could not tell how the tip moved. A plain extension, where the old tip is
- *  still on the best chain, calls nothing: it replaced no block, even one newer
- *  than the watcher's last poll. Set once at the start; the signing check
+/** Called by the anchor watcher whenever it has evidence that the parent chain
+ *  moved off a block: a tip move that is not an extension, or a branch the
+ *  daemon may have stood on since the last tick where its tip moved
+ *  (ClassifyChangedBranches), with the height below which nothing changed (the
+ *  lowest fork point), or -1 when it could not tell how the tip moved. A plain
+ *  extension calls nothing: it replaced no block, even one newer than the
+ *  watcher's last poll. Nor does a branch merely observed, such as a
+ *  header-only fork with less work than the tip: nobody's best chain can have
+ *  been there. Set once at the start; the signing check
  *  (pos_signing_record.h) uses it to void the escape of a block whose anchor
  *  may have changed side. */
 void SetMainchainMoveListener(std::function<void(int unchanged_height)> listener);
@@ -171,6 +230,24 @@ void SetMainchainMoveListener(std::function<void(int unchanged_height)> listener
  *  at most every few seconds; -1 while it is unreachable or still syncing. For
  *  ranking committee proposals by anchor freshness, never a verdict. */
 int MainchainKnownHeight();
+/** The parent chain's tip as the anchor watcher last saw it (null before its
+ *  first poll): what a judgement made against Bitcoin's view is keyed by. */
+uint256 MainchainLastTip();
+/** The parent chain's current tip height and hash when the height was
+ *  affirmatively observed for that exact current tip hash (zero RPCs).
+ *  The optional generation changes on discontinuities or uncertain readings. */
+std::optional<std::pair<int, uint256>> MainchainValidatedTip(uint64_t* generation = nullptr);
+void SetMainchainValidatedTipForTesting(const uint256& best_tip, int validated_height, const uint256& validated_height_hash, bool continuous = false);
+/** SEQUENTIA: when the anchor watcher sent the poll its parent daemon last
+ *  answered (wall ms; 0: none since start-up). MainchainLastTip is that
+ *  answer's tip. An answer counts as a reading made after a moment only if its
+ *  query was sent after it: a poll in flight across an entry is no reading at
+ *  that entry, nor is a tip cached from before it. */
+struct MainchainAnswer {
+    int64_t asked_ms{0};   //!< when the answered poll was sent (0: none since start-up)
+    int64_t arrived_ms{0}; //!< when its answer was taken in
+};
+MainchainAnswer MainchainLastAnswer();
 
 /** A block whose anchor the daemon could not yet vouch for (NOT_FOUND, STALE or
  *  NO_CONNECTION) is rejected without being remembered, so that it can be taken
@@ -185,6 +262,58 @@ void NoteAnchorDeferredBlock(uint32_t anchor_height);
  *  Shared by the single-call and batched paths, so the two cannot reach
  *  different conclusions about the same reply. Pure: no network, no caches. */
 AnchorCheckResult InterpretAnchorHeaderReply(const UniValue& reply, uint32_t height);
+
+/** One branch tip of the parent chain, as the daemon's `getchaintips` lists it. */
+struct MainchainChainTip {
+    int height{-1};
+    int branchlen{0};     //!< blocks from the tip back to the daemon's active chain
+    std::string status;   //!< "active", "valid-fork", "valid-headers", "headers-only", "invalid", ...
+};
+using MainchainChainTips = std::map<uint256, MainchainChainTip>;
+
+/** Parse the result of a `getchaintips` call. False (and `out` untouched)
+ *  unless every entry is well formed: a tip that cannot be read is a branch
+ *  that cannot be judged. Pure. */
+bool ParseMainchainChainTips(const UniValue& result, MainchainChainTips& out);
+
+/** What the parent daemon's branch tips say happened between two readings of
+ *  them, taken on two ticks where its tip moved, the older tip being `old_tip`
+ *  (whose chainwork is `old_tip_work`, absent when unknown).
+ *
+ *  A branch the daemon stood on since the older reading shows in `current` in
+ *  one of three ways. If the branch's last block was connected, its tip is new
+ *  or its status changed, and the status says it was connected ("valid-fork").
+ *  If the branch then failed, its tip is new or changed, "invalid", and has
+ *  more chainwork than `old_tip`: the daemon switches only to more work, and a
+ *  block with valid proof of work and a bad body is marked failed without ever
+ *  being connected, so an invalid tip with no more work proves nothing. If its
+ *  last block was never connected (the daemon holds it as a header,
+ *  "headers-only", or holds its data without having connected it,
+ *  "valid-headers"), the part that was active had to outwork the old tip, so
+ *  the tip has more chainwork than `old_tip`, new or not. In the last two
+ *  cases the branch has a block above the fork besides its tip (branchlen of
+ *  at least 2): an unconnected or failed tip alone above the fork leaves
+ *  nothing of its branch that was ever connected.
+ *
+ *  `recheck_above`: the lowest fork height (height - branchlen) of every tip of
+ *  either kind, and of every other non-active tip that is new or changed: a
+ *  branch merely observed is a reason to ask again about what lies above it.
+ *  `moved_below`: the lowest fork height of the tips of the two kinds above
+ *  only, the evidence that Bitcoin moved off something. A header-only fork with
+ *  no more work than the old tip, which nobody's best chain can have been, is
+ *  never in it. Each is nullopt when nothing qualifies.
+ *
+ *  `work_of` gives a tip's chainwork, or nullopt when it cannot be had; an
+ *  unknown chainwork, here or for the old tip, counts as more. Called only for
+ *  tips that are not connected and invalid ones that are new or changed,
+ *  with a branchlen of at least 2. */
+struct ChangedBranches {
+    std::optional<int> recheck_above;
+    std::optional<int> moved_below;
+};
+ChangedBranches ClassifyChangedBranches(const MainchainChainTips& previous, const MainchainChainTips& current,
+                                        const std::optional<arith_uint256>& old_tip_work,
+                                        const std::function<std::optional<arith_uint256>(const uint256&)>& work_of);
 
 /** Fill the verdict caches for many anchors in a few round trips.
  *
@@ -250,6 +379,24 @@ extern std::atomic<bool> g_anchor_watch_wake;
 bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_anchor_hash,
                           uint32_t& anchor_height, uint256& anchor_hash,
                           bool* parent_anchor_replaced = nullptr);
+
+/** While one of these is alive on this thread with `at_tip` true,
+ *  GetAnchorForNewBlock anchors at the parent chain's best tip: neither
+ *  -anchorminconf nor the contest back-off steps it down. A leader uses it for
+ *  a rebuild at a height where it signed, or holds a certificate for, a block
+ *  whose anchor Bitcoin replaced: the fork block below it could share a history
+ *  with that block, and nobody bound by it can sign there. */
+class AnchorAtBestTipScope
+{
+public:
+    explicit AnchorAtBestTipScope(bool at_tip);
+    ~AnchorAtBestTipScope();
+    AnchorAtBestTipScope(const AnchorAtBestTipScope&) = delete;
+    AnchorAtBestTipScope& operator=(const AnchorAtBestTipScope&) = delete;
+
+private:
+    bool m_previous;
+};
 
 /** Scheduler task: poll the parent chain for new tips. On a parent chain
  *  reorganization, invalidate blocks of this chain whose anchors were
@@ -394,18 +541,28 @@ static const int64_t DEFAULT_POS_ESCAPE_STALL_MTP_GAP = 600;
 // break that tie, and each node's immediate-finality gate freezes it on the
 // side it finalized first. The reconciliation rule is the node-local release:
 // a node abandons its finalized point ONLY for a rival branch that
-//   (1) carries a full-quorum-certified block STRICTLY ABOVE the local
-//       finalized height (never a same-height certificate comparison, which
-//       would reopen the posterior-corruption channel),
-//   (2) is anchor-valid on the local parent best chain, with the certifying
-//       block anchored at/below the currently uncontested parent height (so a
+//   (1) carries a full-quorum-certified block, the evidence, at least
+//       -posreconcilemindepth ABOVE the local finalized height (never a
+//       same-height certificate comparison, which would reopen the
+//       posterior-corruption channel), that block and every block from the
+//       fork up to it having passed ConnectBlock here against the state its
+//       own parent leaves (PosVerifyRivalBranches), never read from a
+//       header's seat count, and the evidence out-ranking the local tip,
+//   (2) is anchor-valid on the local parent best chain, with the evidence
+//       anchored at/below the currently uncontested parent height (so a
 //       release can never fire into a live parent-chain fork),
-//   (3) forks no lower than the Bitcoin checkpoint floor (enforced at accept
-//       time by the checkpoint gates), and
+//   (3) forks no lower than the Bitcoin checkpoint floor as it stands at the
+//       release (a branch stored before the floor rose included), and
 //   (4) has provably superseded the local branch: no quorum-certified block
 //       has extended the local chain for -posreconcilepatience seconds.
-// Forging that evidence requires a committee quorum (a stake majority), which
-// already controls the chain going forward — no new attack surface. The
+// (2) is asked of the daemon first, with no lock held, and can go stale
+// before the release is set (the anchor watcher repairs that on its next
+// pass); (1), (3), (4) and the identity of the finalized block are then
+// evaluated together in the one cs_main hold that sets the release
+// (PosTryReconcileRelease). The monitor withdraws the release on every exit
+// from the call that set it.
+// Forging that evidence therefore requires a committee quorum (a stake
+// majority), which already controls the chain going forward. The
 // majority side never releases (a minority branch cannot quorum-advance), so
 // convergence is one-way. This is fork-choice/release behavior, not block
 // validity: local clocks are fine and nodes may release at different moments.
@@ -419,6 +576,15 @@ static const int64_t DEFAULT_POS_RECONCILE_PATIENCE = 600;
 /** The rival's certified block must be at least this many heights above the
  *  local finalized height (-posreconcilemindepth). */
 extern int g_pos_reconcile_min_depth;
+/** Test only: the walk takes at most this many steps per poll (0: no limit). */
+extern int g_pos_reconcile_steps_per_poll;
+/** Test only: milliseconds to wait between the Bitcoin checks and the release.
+ *  It sleeps the anchor watcher, so no anchor-driven invalidation runs meanwhile. */
+extern int64_t g_pos_reconcile_release_delay_ms;
+/** The two test-only reconciliation options are honoured on regtest and on
+ *  custom chains only. Returns the start-up error when either is set on a
+ *  named public chain (test, sequentia, main, signet, liquid*), else nothing. */
+std::optional<std::string> PosReconcileTestOptionsRefused(const ArgsManager& args, const std::string& chain);
 static const int DEFAULT_POS_RECONCILE_MIN_DEPTH = 3;
 
 /** Snapshot of the reconciliation monitor for getanchorstatus. */

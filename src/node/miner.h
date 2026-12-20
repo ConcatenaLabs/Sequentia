@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <set>
 #include <stdint.h>
 
@@ -169,9 +170,42 @@ private:
     //! Outpoints the privately submitted supervision records spend, which no
     //! mempool transaction in the same block may spend again.
     std::set<COutPoint> m_submission_spent;
+    //! SEQUENTIA: the anchor this block carries, chosen before its transactions
+    //! so bitcoin-payment claims and anchor floors are taken only when it meets them.
+    uint32_t m_anchor_height{0};
+    uint256 m_anchor_hash;
+    bool m_btcpay_active{false};
+    //! SEQUENTIA: the anchor height of the block BtcPayment::FLOOR_DEPTH below
+    //! this one, which an anchor floor is judged against; -1 when there is none.
+    int64_t m_floor_anchor_height{-1};
     //! Build a coinbase-only block: the fallback when a full template fails
     //! TestBlockValidity (CreateNewBlock).
     bool m_coinbase_only{false};
+    //! SEQUENTIA: claims of the early set whose proofs end at this block's anchor
+    //! (doc/sequentia/bitcoin-payment-proof.md 6.4), each followed by the
+    //! transactions spending it. Each is placed among the mempool's packages by
+    //! the best fee per vB of its next transactions (the claim alone counts, so
+    //! a dependent never lowers it); `start` is how many are already placed.
+    struct EarlyPackage {
+        std::vector<CTransactionRef> txs;
+        std::vector<CAmount> fees;     //!< value terms, at this node's rates now
+        std::vector<int64_t> sizes;
+        size_t start{0};
+        //! The best prefix from `start`: its length, fee value and vsize.
+        std::tuple<size_t, CAmount, int64_t> Best() const;
+        //! Best(), kept: computed when the package is made and again only when
+        //! `start` moves, since block assembly asks for it at every package.
+        std::tuple<size_t, CAmount, int64_t> best{0, 0, 1};
+    };
+    std::vector<EarlyPackage> m_early;
+    size_t m_early_added{0};
+    //! The coins as early transactions placed so far leave them, over the chain's.
+    std::unique_ptr<CCoinsViewCache> m_early_view;
+    //! Build the template without early claims: the first fallback when a
+    //! template that took some fails TestBlockValidity.
+    bool m_no_early{false};
+    //! Every coin the block's transactions spend so far.
+    std::set<COutPoint> m_block_spent;
 
     // Chain context for the block
     int nHeight;
@@ -198,6 +232,12 @@ public:
      *  that staker's slot. */
     std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, std::chrono::seconds min_tx_age = std::chrono::seconds(0), DynaFedParamEntry* = nullptr, const std::vector<CScript>* commit_scripts = nullptr, const CPubKey* pos_proposer = nullptr, const std::vector<unsigned char>* pos_vrf_proof = nullptr, const std::vector<CPubKey>* pos_vrf_committee = nullptr);
 
+    /** SEQUENTIA: the transactions this assembler would select for a block on
+     *  the active tip, in template order, as CreateNewBlock selects them, at the
+     *  tip's own anchor: no Bitcoin daemon, coinbase, signing or block validity
+     *  test. For the per-tip offer of bitcoin-payment claims (net_processing). */
+    std::vector<CTransactionRef> SelectForOffer();
+
     inline static std::optional<int64_t> m_last_block_num_txs{};
     inline static std::optional<int64_t> m_last_block_weight{};
 
@@ -205,6 +245,9 @@ private:
     // utility functions
     /** Clear the block's state and prepare for assembling a new block */
     void resetBlock();
+    /** SEQUENTIA: the selection's state and the reserved weight; see miner.cpp. */
+    bool PrepareSelection(const CBlockIndex* pindexPrev, CBlock& block, DynaFedParamEntry* proposed_entry)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Add a tx to the block */
     void AddToBlock(CTxMemPool::txiter iter);
 
@@ -217,6 +260,12 @@ private:
      *  its place to fee pressure and hand its target another block to escape in. */
     void addSupervisionSubmissions() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void addPackageTxs(int& nPackagesSelected, int& nDescendantsUpdated, std::chrono::seconds required_wait = std::chrono::seconds(0)) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool.cs);
+    /** SEQUENTIA: place the early packages whose fee per vB beats `fees` over
+     *  `size` (every remaining one above the block's minimum when `size` is 0). */
+    void addEarlyAbove(CAmount fees, uint64_t size) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** SEQUENTIA: check an early package for this block and add it; false, and
+     *  nothing added, when any of its transactions fails. */
+    bool TryEarlyPackage(const EarlyPackage& p, size_t len) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // helper functions for addPackageTxs()
     /** Remove confirmed (inBlock) entries from given set */

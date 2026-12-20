@@ -169,6 +169,22 @@ bool FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& nFeeRet,
  */
 std::optional<std::string> FeeRefusalUnderList(const CWallet& wallet, const CTransactionRef& tx);
 
+/**
+ * SEQUENTIA: classify a node mempool-accept refusal reason into a stable
+ * sendbuilt refusal kind ("statement-expired", "coin-spent", "fee-rules"), or
+ * an empty string when no specific kind applies.
+ */
+std::string SendbuiltRefusalKind(const std::string& reason);
+
+/**
+ * SEQUENTIA: record `tx` in `wallet.m_held_transactions` for `step` and lock
+ * all of its inputs. Fails without mutating the wallet or unlocking any
+ * pre-existing lock if `tx` is already held or any input is already locked.
+ */
+bool HoldTransactionInBuild(CWallet& wallet, const CTransactionRef& tx, uint64_t step, size_t position,
+                            CWallet::HeldTransaction::Send send, mapValue_t map_value,
+                            const BlindDetails* blind_details, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
+
 } // namespace wallet
 
 #endif // BITCOIN_WALLET_SPEND_H

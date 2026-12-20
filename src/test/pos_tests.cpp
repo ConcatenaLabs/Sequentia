@@ -1077,6 +1077,411 @@ BOOST_AUTO_TEST_CASE(pos_stake_bls_registration)
     reg.Clear();
 }
 
+// The staking key's authorization of a BLS registration: its codec, what it
+// commits to, and the rule that a staker's newest registering output decides.
+static constexpr uint32_t EXPIRY{1000};
+
+BOOST_AUTO_TEST_CASE(pos_record_authorization)
+{
+    CKey key, other;
+    key.MakeNewKey(/*fCompressed=*/true);
+    other.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey controller = key.GetPubKey(), signer = other.GetPubKey();
+    const CScript record = BuildDelegationScript(controller, signer);
+    const CScript other_record = BuildDelegationScript(controller, controller);
+    const uint256 genesis = uint256S("0x01"), other_genesis = uint256S("0x02");
+    const COutPoint first(uint256S("0x0a"), 3), other_first(uint256S("0x0a"), 4);
+
+    // The codec is canonical, and is not the BLS authorization's.
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(PosSignRecordAuth(key, genesis, record, first, EXPIRY, sig));
+    BOOST_REQUIRE_EQUAL(sig.size(), 64U);
+    const CScript auth = BuildRecordAuthScript(1, EXPIRY, sig);
+    BOOST_CHECK_EQUAL(auth.size(), 77U);
+    const auto parsed = ParseRecordAuthScript(auth);
+    BOOST_REQUIRE(parsed);
+    BOOST_CHECK_EQUAL(parsed->first, 1U);
+    BOOST_CHECK(parsed->second.sig == sig);
+    BOOST_CHECK(!ParseStakeAuthScript(auth));
+    BOOST_CHECK(!ParseRecordAuthScript(BuildStakeAuthScript(1, EXPIRY, sig)));
+    CScript padded = auth;
+    padded << OP_0;
+    BOOST_CHECK(!ParseRecordAuthScript(padded));
+
+    // The message commits to the chain, the record's bytes and the outpoint, and
+    // lives in its own domain.
+    const uint256 h = PosRecordAuthHash(genesis, record, first, EXPIRY);
+    BOOST_CHECK(h != PosRecordAuthHash(other_genesis, record, first, EXPIRY));
+    BOOST_CHECK(h != PosRecordAuthHash(genesis, other_record, first, EXPIRY));
+    BOOST_CHECK(h != PosRecordAuthHash(genesis, record, other_first, EXPIRY));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, record, first, EXPIRY)); // same shape, another tag
+
+    const auto tx_with = [&](const COutPoint& in, const CScript& rec, const CScript& a) {
+        CMutableTransaction m;
+        m.vin.emplace_back(in);
+        m.vout.emplace_back(CAsset(), 1, CScript() << OP_TRUE);
+        m.vout.emplace_back(CAsset(), 1, rec);
+        m.vout.emplace_back(CAsset(), 0, a);
+        return CTransaction(m);
+    };
+    {
+        const CTransaction tx = tx_with(first, record, auth);
+        const auto auths = PosRecordAuths(tx);
+        BOOST_REQUIRE(auths);
+        BOOST_CHECK(PosVerifyRecordAuth(tx, *auths, 1, controller, genesis, EXPIRY) == PosAuthCheck::VALID);
+        BOOST_CHECK(PosVerifyRecordAuth(tx, *auths, 1, signer, genesis, EXPIRY) != PosAuthCheck::VALID);         // the other key
+        BOOST_CHECK(PosVerifyRecordAuth(tx, *auths, 0, controller, genesis, EXPIRY) != PosAuthCheck::VALID);     // names another output
+        BOOST_CHECK(PosVerifyRecordAuth(tx, *auths, 9, controller, genesis, EXPIRY) != PosAuthCheck::VALID);     // past the end
+        BOOST_CHECK(PosVerifyRecordAuth(tx, *auths, 1, controller, other_genesis, EXPIRY) != PosAuthCheck::VALID); // another chain
+    }
+    {
+        // Copied to a transaction with another first input, or to another record.
+        const CTransaction moved = tx_with(other_first, record, auth);
+        BOOST_CHECK(PosVerifyRecordAuth(moved, *PosRecordAuths(moved), 1, controller, genesis, EXPIRY) != PosAuthCheck::VALID);
+        const CTransaction changed = tx_with(first, other_record, auth);
+        BOOST_CHECK(PosVerifyRecordAuth(changed, *PosRecordAuths(changed), 1, controller, genesis, EXPIRY) != PosAuthCheck::VALID);
+    }
+    {
+        // Two statements naming one output void them both.
+        CMutableTransaction m(tx_with(first, record, auth));
+        m.vout.emplace_back(CAsset(), 0, auth);
+        BOOST_CHECK(!PosRecordAuths(CTransaction(m)));
+    }
+    {
+        // A coinbase has no outpoint to bind to.
+        CMutableTransaction m(tx_with(COutPoint(), record, auth));
+        m.vin[0].prevout.SetNull();
+        const CTransaction cb(m);
+        BOOST_REQUIRE(cb.IsCoinBase());
+        BOOST_CHECK(PosVerifyRecordAuth(cb, *PosRecordAuths(cb), 1, controller, genesis, EXPIRY) != PosAuthCheck::VALID);
+    }
+    {
+        // A payout record: the signature covers every field.
+        PosPayoutPolicy policy;
+        policy.mode = PosPayoutMode::DIRECT;
+        policy.activation = 5000;
+        policy.script = CScript() << OP_TRUE;
+        PosPayoutPolicy redirected = policy;
+        redirected.script = CScript() << OP_FALSE;
+        const CScript payout = BuildPayoutScript(signer, policy);
+        std::vector<unsigned char> payout_sig;
+        BOOST_REQUIRE(PosSignRecordAuth(other, genesis, payout, first, EXPIRY, payout_sig));
+        const CScript payout_auth = BuildRecordAuthScript(1, EXPIRY, payout_sig);
+        const CTransaction ok = tx_with(first, payout, payout_auth);
+        BOOST_CHECK(PosVerifyRecordAuth(ok, *PosRecordAuths(ok), 1, signer, genesis, EXPIRY) == PosAuthCheck::VALID);
+        const CTransaction bad = tx_with(first, BuildPayoutScript(signer, redirected), payout_auth);
+        BOOST_CHECK(PosVerifyRecordAuth(bad, *PosRecordAuths(bad), 1, signer, genesis, EXPIRY) != PosAuthCheck::VALID);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(pos_stake_bls_authorization)
+{
+    CKey key, other;
+    key.MakeNewKey(/*fCompressed=*/true);
+    other.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey staker = key.GetPubKey();
+    const std::vector<unsigned char> bls(48, 0x11), bls2(48, 0x22), pop(96, 0x33);
+    const uint256 genesis = uint256S("0x01"), other_genesis = uint256S("0x02");
+    const COutPoint first(uint256S("0x0a"), 3), other_first(uint256S("0x0a"), 4);
+
+    const CScript stake_script = BuildStakeScript(staker, 10, bls, pop);
+
+    // The codec is canonical: one encoding, and nothing else parses.
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(PosSignStakeAuth(key, genesis, stake_script, first, EXPIRY, sig));
+    BOOST_REQUIRE_EQUAL(sig.size(), 64U);
+    for (uint32_t n : {0U, 1U, 16U, 17U, 300U}) {
+        const auto parsed = ParseStakeAuthScript(BuildStakeAuthScript(n, EXPIRY, sig));
+        BOOST_REQUIRE(parsed.has_value());
+        BOOST_CHECK_EQUAL(parsed->first, n);
+        BOOST_CHECK(parsed->second.sig == sig);
+    }
+    BOOST_CHECK(BuildStakeAuthScript(16, EXPIRY, sig).size() <= MAX_OP_RETURN_RELAY);
+    const std::vector<unsigned char> marker{'S', 'E', 'Q', 'B', 'L', 'S'};
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << std::vector<unsigned char>{1} << 1000 << sig)); // not minimal
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << 1000 << std::vector<unsigned char>(63, 1)));
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << 1000 << sig << OP_1));
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << marker << 1 << 1000 << sig));
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << -1 << 1000 << sig));
+
+    // The hash commits to every field, and to the whole output script: the
+    // staker, the BLS key, the unbonding delay and any vesting lock.
+    const uint256 h = PosStakeAuthHash(genesis, stake_script, first, EXPIRY);
+    BOOST_CHECK(h != PosStakeAuthHash(other_genesis, stake_script, first, EXPIRY));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, BuildStakeScript(other.GetPubKey(), 10, bls, pop), first, EXPIRY));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, BuildStakeScript(staker, 10, bls2, pop), first, EXPIRY));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, BuildStakeScript(staker, 11, bls, pop), first, EXPIRY));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, BuildStakeScript(staker, 10, bls, pop, 4000000000), first, EXPIRY));
+    BOOST_CHECK(h != PosStakeAuthHash(genesis, stake_script, other_first, EXPIRY));
+
+    ParsedStake parsed;
+    parsed.pubkey = staker;
+    parsed.bls_pubkey = bls;
+    parsed.bls_pop = pop;
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(first);
+    mtx.vout.emplace_back(Params().GetConsensus().pegged_asset, 1000, stake_script);
+    mtx.vout.emplace_back(Params().GetConsensus().pegged_asset, 0, BuildStakeAuthScript(0, EXPIRY, sig));
+    {
+        const CTransaction tx(mtx);
+        const auto auths = PosStakeAuths(tx);
+        BOOST_REQUIRE(auths.has_value());
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *auths, 0, parsed, genesis, EXPIRY) == PosAuthCheck::VALID);
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *auths, 1, parsed, genesis, EXPIRY) != PosAuthCheck::VALID);         // names another output
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *auths, 0, parsed, other_genesis, EXPIRY) != PosAuthCheck::VALID);   // another chain
+        ParsedStake other_key = parsed;
+        other_key.pubkey = other.GetPubKey();
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *auths, 0, other_key, genesis, EXPIRY) != PosAuthCheck::VALID);      // another staker
+    }
+    for (const CScript& changed : {BuildStakeScript(staker, 10, bls2, pop),         // another BLS key
+                                   BuildStakeScript(staker, 12, bls, pop),          // another unbonding delay
+                                   BuildStakeScript(staker, 10, bls, pop, 4000000000)}) { // a lock the statement does not name
+        CMutableTransaction m = mtx;
+        m.vout[0].scriptPubKey = changed;
+        const CTransaction tx(m);
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *PosStakeAuths(tx), 0, parsed, genesis, EXPIRY) == PosAuthCheck::INVALID);
+    }
+    {
+        CMutableTransaction moved = mtx;                                          // another first input
+        moved.vin[0].prevout = other_first;
+        const CTransaction tx(moved);
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *PosStakeAuths(tx), 0, parsed, genesis, EXPIRY) != PosAuthCheck::VALID);
+    }
+    {
+        CMutableTransaction twice = mtx;                                          // two naming one output
+        twice.vout.push_back(mtx.vout[1]);
+        BOOST_CHECK(!PosStakeAuths(CTransaction(twice)).has_value());
+    }
+    {
+        // A coinbase has no outpoint to bind to, even with a signature over its null one.
+        CMutableTransaction cb = mtx;
+        cb.vin[0].prevout.SetNull();
+        std::vector<unsigned char> cb_sig;
+        BOOST_REQUIRE(PosSignStakeAuth(key, genesis, stake_script, cb.vin[0].prevout, EXPIRY, cb_sig));
+        cb.vout[1].scriptPubKey = BuildStakeAuthScript(0, EXPIRY, cb_sig);
+        const CTransaction tx(cb);
+        BOOST_REQUIRE(tx.IsCoinBase());
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *PosStakeAuths(tx), 0, parsed, genesis, EXPIRY) != PosAuthCheck::VALID);
+    }
+
+    // The newest registering output decides, and a spend gives way to the next.
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    reg.AddUtxoStake(staker, 1000);
+    reg.AddUtxoStake(staker, 38, bls, /*height=*/10);       // an older registration
+    BOOST_CHECK(reg.GetBls(staker) == bls);
+    reg.AddUtxoStake(staker, 500, bls2, /*height=*/20);     // a newer one replaces it
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{20, 1}}) == bls);
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{10, 1}}) == bls2);
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{10, 1}, {20, 1}}).empty());
+    reg.AddUtxoStake(staker, 500, bls2, /*height=*/20);     // a second output at that height
+    BOOST_CHECK(reg.GetBlsWithout(staker, {{20, 1}}) == bls2);
+    reg.SubUtxoStake(staker, 500, 20, true);
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+    reg.SubUtxoStake(staker, 500, 20, true);                // the newest is gone
+    BOOST_CHECK(reg.GetBls(staker) == bls);
+    reg.AddUtxoStake(staker, 500, bls2, /*height=*/20);     // a reorg puts it back
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+
+    // A rebuild from the UTXO set agrees, whatever order the coins come in.
+    PosBlsByHeight by_height;
+    by_height[20] = {bls2, 1};
+    by_height[10] = {bls, 1};
+    std::map<CPubKey, PosBlsByHeight> rebuilt{{staker, by_height}};
+    std::map<CPubKey, uint64_t> weights{{staker, 2038}};
+    reg.Clear();
+    reg.SetUtxoStake(std::move(weights), {}, {}, {}, {}, {}, {}, std::move(rebuilt));
+    BOOST_CHECK(reg.GetBls(staker) == bls2);
+
+    // A configured key is the operator's and outranks every output.
+    reg.SetBls(staker, std::vector<unsigned char>(48, 0x44));
+    BOOST_CHECK(reg.GetBls(staker) == std::vector<unsigned char>(48, 0x44));
+    BOOST_CHECK(reg.GetConfigBls(staker) == std::vector<unsigned char>(48, 0x44));
+
+    reg.Clear();
+}
+
+// A statement is valid in a block at or below its signed expiry height, and only
+// a statement whose signature holds is ever reported as expired.
+BOOST_AUTO_TEST_CASE(pos_authorization_expiry)
+{
+    CKey key;
+    key.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey staker = key.GetPubKey();
+    const std::vector<unsigned char> bls(48, 0x11), pop(96, 0x33);
+    const uint256 genesis = uint256S("0x01");
+    const COutPoint first(uint256S("0x0a"), 3);
+    const uint32_t expiry = 500;
+    const CScript stake_script = BuildStakeScript(staker, 10, bls, pop);
+    BOOST_CHECK(PosStakeAuthHash(genesis, stake_script, first, expiry) != PosStakeAuthHash(genesis, stake_script, first, expiry + 1));
+    const CScript record = BuildDelegationScript(staker, staker);
+    BOOST_CHECK(PosRecordAuthHash(genesis, record, first, expiry) != PosRecordAuthHash(genesis, record, first, expiry + 1));
+
+    // Every width a height can take, and nothing else.
+    const std::vector<unsigned char> sig64(64, 7);
+    for (uint32_t e : {1U, 16U, 17U, 127U, 128U, 32767U, 32768U, 8388607U, 8388608U, 0x7fffffffU}) {
+        const CScript s = BuildStakeAuthScript(300, e, sig64);
+        const auto parsed = ParseStakeAuthScript(s);
+        BOOST_REQUIRE(parsed.has_value());
+        BOOST_CHECK_EQUAL(parsed->second.expiry, e);
+        BOOST_CHECK(s.size() <= MAX_OP_RETURN_RELAY);
+    }
+    const std::vector<unsigned char> marker{'S', 'E', 'Q', 'B', 'L', 'S'};
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << 0 << sig64));    // zero
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << -5 << sig64));   // negative
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << int64_t{0x80000000} << sig64)); // five bytes
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << std::vector<unsigned char>{5, 0} << sig64)); // not minimal
+    BOOST_CHECK(!ParseStakeAuthScript(CScript() << OP_RETURN << marker << 1 << sig64));         // absent
+
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(PosSignStakeAuth(key, genesis, stake_script, first, expiry, sig));
+    ParsedStake parsed;
+    parsed.pubkey = staker;
+    parsed.bls_pubkey = bls;
+    parsed.bls_pop = pop;
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(first);
+    mtx.vout.emplace_back(Params().GetConsensus().pegged_asset, 1000, stake_script);
+    mtx.vout.emplace_back(Params().GetConsensus().pegged_asset, 0, BuildStakeAuthScript(0, expiry, sig));
+    const CTransaction tx(mtx);
+    const auto auths = *PosStakeAuths(tx);
+    BOOST_CHECK(PosVerifyStakeAuth(tx, auths, 0, parsed, genesis, 1) == PosAuthCheck::VALID);
+    BOOST_CHECK(PosVerifyStakeAuth(tx, auths, 0, parsed, genesis, expiry) == PosAuthCheck::VALID);
+    BOOST_CHECK(PosVerifyStakeAuth(tx, auths, 0, parsed, genesis, expiry + 1) == PosAuthCheck::EXPIRED);
+
+    // The expiry is signed: moving it voids the statement, at any height.
+    CMutableTransaction moved = mtx;
+    moved.vout[1].scriptPubKey = BuildStakeAuthScript(0, expiry + 100, sig);
+    const CTransaction moved_tx(moved);
+    BOOST_CHECK(PosVerifyStakeAuth(moved_tx, *PosStakeAuths(moved_tx), 0, parsed, genesis, expiry) == PosAuthCheck::INVALID);
+    BOOST_CHECK(PosVerifyStakeAuth(moved_tx, *PosStakeAuths(moved_tx), 0, parsed, genesis, expiry + 200) == PosAuthCheck::INVALID);
+}
+
+// A fee bump carries a statement as it is or refuses. The function takes no key,
+// so nothing that reaches it can come out carrying a signature it did not bring.
+BOOST_AUTO_TEST_CASE(pos_fee_bump_carries_statements)
+{
+    CKey key;
+    key.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey staker = key.GetPubKey();
+    const std::vector<unsigned char> bls(48, 0x11), pop(96, 0x33);
+    const uint256 genesis = uint256S("0x01");
+    const COutPoint first(uint256S("0x0a"), 3), second(uint256S("0x0b"), 1);
+    const uint32_t expiry = 500;
+    const CAsset asset = Params().GetConsensus().pegged_asset;
+    const CScript stake_script = BuildStakeScript(staker, 10, bls, pop);
+    const CScript change = CScript() << OP_TRUE;
+    ParsedStake parsed;
+    parsed.pubkey = staker;
+    parsed.bls_pubkey = bls;
+    parsed.bls_pop = pop;
+    const auto sign = [&]() {
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(PosSignStakeAuth(key, genesis, stake_script, first, expiry, sig));
+        return sig;
+    };
+    const auto with_outputs = [&](const std::vector<COutPoint>& ins, const std::vector<CTxOut>& outs) {
+        CMutableTransaction m;
+        for (const COutPoint& in : ins) m.vin.emplace_back(in);
+        m.vout = outs;
+        return m;
+    };
+    const std::vector<unsigned char> sig = sign();
+    const CTxOut stake(asset, 1000, stake_script), pay(asset, 77, change);
+    const CTxOut auth(asset, 0, BuildStakeAuthScript(0, expiry, sig));
+    const CTransaction old_tx(with_outputs({first, second}, {stake, auth, pay}));
+    const auto refused = [&](const CTransaction& from, CMutableTransaction m, const std::string& why, int height = 100) {
+        const CMutableTransaction before = m;
+        const auto refusal = PosCarryAuthStatements(from, m, genesis, height);
+        BOOST_REQUIRE(refusal.has_value());
+        BOOST_CHECK(refusal->find(why) != std::string::npos);
+        BOOST_CHECK(refusal->find("issue the operation again") != std::string::npos);
+        // A refusal changes nothing.
+        BOOST_REQUIRE_EQUAL(m.vin.size(), before.vin.size());
+        for (size_t i = 0; i < m.vin.size(); ++i) BOOST_CHECK(m.vin[i].prevout == before.vin[i].prevout);
+        BOOST_CHECK(m.vout == before.vout);
+    };
+
+    {
+        // Shuffled: the first input returns to the front, the index follows its
+        // output, and the signature and expiry are the original bytes.
+        CMutableTransaction m = with_outputs({second, first}, {pay, auth, stake});
+        BOOST_CHECK(!PosCarryAuthStatements(old_tx, m, genesis, expiry));
+        BOOST_CHECK(m.vin[0].prevout == first);
+        BOOST_CHECK(m.vout[1].scriptPubKey == BuildStakeAuthScript(2, expiry, sig));
+        const CTransaction tx(m);
+        BOOST_CHECK(PosVerifyStakeAuth(tx, *PosStakeAuths(tx), 2, parsed, genesis, expiry) == PosAuthCheck::VALID);
+    }
+    refused(old_tx, with_outputs({first, second}, {stake, auth, pay}), "expired", expiry + 1);
+    refused(old_tx, with_outputs({second}, {stake, auth, pay}), "first input");
+    refused(old_tx, with_outputs({first}, {CTxOut(asset, 999, stake_script), auth, pay}), "output a stake statement names");
+    refused(old_tx, with_outputs({first}, {CTxOut(asset, 1000, change), auth, pay}), "output a stake statement names");
+    refused(old_tx, with_outputs({first}, {stake, pay}), "lost a stake statement");
+    {
+        // A shuffle cannot be undone once an output is blinded.
+        CMutableTransaction m = with_outputs({second, first}, {stake, auth, pay});
+        m.vout[2].nValue.vchCommitment = std::vector<unsigned char>(33, 0x08);
+        refused(old_tx, m, "first input");
+    }
+    {
+        // A placeholder in the transaction is never turned into a statement,
+        // whatever the layout.
+        const CTxOut fake(asset, 0, BuildStakeAuthScript(0, expiry, std::vector<unsigned char>(64, 0)));
+        const CTransaction placeholder(with_outputs({first}, {stake, fake, pay}));
+        refused(placeholder, with_outputs({first}, {stake, fake, pay}), "does not verify");
+        // Nor one naming an output that registers nothing.
+        const CTxOut stray(asset, 0, BuildStakeAuthScript(2, expiry, sig));
+        const CTransaction misnamed(with_outputs({first}, {stake, stray, pay}));
+        refused(misnamed, with_outputs({first}, {stake, stray, pay}), "does not verify");
+        // Nor two for one output.
+        const CTransaction doubled(with_outputs({first}, {stake, auth, auth, pay}));
+        refused(doubled, with_outputs({first}, {stake, auth, auth, pay}), "two stake statements");
+    }
+    {
+        // Twins: each statement follows its own output, by value where they differ...
+        const std::vector<unsigned char> a = sign(), b = sign();
+        BOOST_REQUIRE(a != b);
+        const CTxOut small(asset, 1000, stake_script), large(asset, 2000, stake_script);
+        const CTxOut auth_a(asset, 0, BuildStakeAuthScript(0, expiry, a)), auth_b(asset, 0, BuildStakeAuthScript(1, expiry, b));
+        const CTransaction twins(with_outputs({first}, {small, large, auth_a, auth_b}));
+        CMutableTransaction m = with_outputs({first}, {large, small, auth_b, auth_a});
+        BOOST_CHECK(!PosCarryAuthStatements(twins, m, genesis, expiry));
+        BOOST_CHECK(m.vout[2].scriptPubKey == BuildStakeAuthScript(0, expiry, b));
+        BOOST_CHECK(m.vout[3].scriptPubKey == BuildStakeAuthScript(1, expiry, a));
+        // ...and by order where they are identical, with no index used twice.
+        const CTransaction same(with_outputs({first}, {small, small, auth_a, auth_b}));
+        CMutableTransaction n = with_outputs({first}, {pay, small, small, auth_a, auth_b});
+        BOOST_CHECK(!PosCarryAuthStatements(same, n, genesis, expiry));
+        const CTransaction carried(n);
+        const auto auths = PosStakeAuths(carried);
+        BOOST_REQUIRE(auths.has_value());
+        BOOST_CHECK_EQUAL(auths->size(), 2U);
+        BOOST_CHECK(PosVerifyStakeAuth(carried, *auths, 1, parsed, genesis, expiry) == PosAuthCheck::VALID);
+        BOOST_CHECK(PosVerifyStakeAuth(carried, *auths, 2, parsed, genesis, expiry) == PosAuthCheck::VALID);
+    }
+    {
+        // A record's statement is carried the same way.
+        CKey other;
+        other.MakeNewKey(/*fCompressed=*/true);
+        const CScript record = BuildDelegationScript(staker, other.GetPubKey());
+        std::vector<unsigned char> record_sig;
+        BOOST_REQUIRE(PosSignRecordAuth(key, genesis, record, first, expiry, record_sig));
+        const CTxOut rec(asset, 500, record), rec_auth(asset, 0, BuildRecordAuthScript(0, expiry, record_sig));
+        const CTransaction with_record(with_outputs({first}, {rec, rec_auth, pay}));
+        CMutableTransaction m = with_outputs({first}, {pay, rec, rec_auth});
+        BOOST_CHECK(!PosCarryAuthStatements(with_record, m, genesis, expiry));
+        BOOST_CHECK(m.vout[2].scriptPubKey == BuildRecordAuthScript(1, expiry, record_sig));
+    }
+    {
+        // A transaction without a statement passes through untouched.
+        const CTransaction plain(with_outputs({first, second}, {pay}));
+        CMutableTransaction m = with_outputs({second, first}, {pay});
+        BOOST_CHECK(!PosCarryAuthStatements(plain, m, genesis, 100));
+        BOOST_CHECK(m.vin[0].prevout == second);
+    }
+}
+
 // The bitfield certificate codec (impl spec Option A phase 2): the signer
 // bitfield round-trips through a proof solution, indexes members by their
 // committee position, and rejects malformed solutions.
@@ -2618,6 +3023,419 @@ BOOST_AUTO_TEST_CASE(stake_registry_reads_scale_to_max_stakers)
     BOOST_CHECK(weights_s < 1.0);
     BOOST_CHECK(committee_s < 1.0);
     BOOST_CHECK(SameSeats(PosPublicCommitteeSeats(reg, seed, 100), PosPublicCommitteeSeatsUncached(reg, seed, 100)));
+}
+
+BOOST_AUTO_TEST_CASE(stake_registry_bls_uniqueness)
+{
+    CKey ka, kb, kc;
+    ka.MakeNewKey(true);
+    kb.MakeNewKey(true);
+    kc.MakeNewKey(true);
+    const CPubKey a = ka.GetPubKey();
+    const CPubKey b = kb.GetPubKey();
+    const CPubKey c = kc.GetPubKey();
+    const std::vector<unsigned char> bls1 = FakeBls(1);
+    const std::vector<unsigned char> bls2 = FakeBls(2);
+
+    StakeRegistry reg;
+    // Empty registry: no owner.
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls1).IsValid());
+
+    // Config-layer ownership: found for other stakers, ignored for `except`.
+    reg.SetBls(a, bls1);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls1, b) == a);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls1, a).IsValid());
+
+    // UTXO-layer ownership, rotation keeping older UTXO unspent, and spend cleanup.
+    reg.AddUtxoStake(b, 1000, bls2, 10);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, b).IsValid());
+
+    // Rotating staker b to a new key at a greater height while height-10 UTXO remains
+    // unspent MUST keep bls2 reserved to b so c cannot register bls2 and cause a
+    // dual-owner restoration when b later spends its height-11 output.
+    const std::vector<unsigned char> bls3 = FakeBls(3);
+    reg.AddUtxoStake(b, 1000, bls3, 11);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, b).IsValid());
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls3, c) == b);
+
+    // Startup reconstruction (SetUtxoStake) with both height-10 and height-11 unspent
+    // preserves reservation of both bls2 and bls3 for b.
+    {
+        StakeRegistry rebuilt_reg;
+        PosBlsByHeight b_hist;
+        b_hist[10] = {bls2, 1};
+        b_hist[11] = {bls3, 1};
+        std::map<CPubKey, PosBlsByHeight> by_h{{b, b_hist}};
+        std::map<CPubKey, uint64_t> w{{b, 2000}};
+        rebuilt_reg.SetUtxoStake(std::move(w), {}, {}, {}, {}, {}, {}, std::move(by_h));
+        BOOST_CHECK(rebuilt_reg.GetBls(b) == bls3);
+        BOOST_CHECK(rebuilt_reg.FindBlsKeyOwner(bls2, c) == b);
+        BOOST_CHECK(rebuilt_reg.FindBlsKeyOwner(bls3, c) == b);
+    }
+
+    // Spending the older height-10 output while keeping height-11 unspent frees bls2 for c.
+    reg.SubUtxoStake(b, 1000, 10, true);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, c).IsValid());
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls3, c) == b);
+
+    // Re-adding height-10 (as on block disconnect/revert) reserves bls2 again; spending
+    // height-11 restores bls2 as b's active key; spending height-10 frees bls2 completely.
+    reg.AddUtxoStake(b, 1000, bls2, 10);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
+    reg.SubUtxoStake(b, 1000, 11, true);
+    BOOST_CHECK(reg.FindBlsKeyOwner(bls2, c) == b);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls3, c).IsValid());
+    reg.SubUtxoStake(b, 1000, 10, true);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(bls2, c).IsValid());
+}
+
+BOOST_AUTO_TEST_CASE(stake_bls_pop_staker_binding_and_reject_order)
+{
+    struct Guard {
+        bool saved_pos{g_con_pos};
+        bool saved_pub{g_pos_public_committee};
+        uint32_t saved_csv{g_pos_unbonding_period};
+        ~Guard()
+        {
+            StakeRegistry::GetInstance().Clear();
+            g_con_pos = saved_pos;
+            g_pos_public_committee = saved_pub;
+            g_pos_unbonding_period = saved_csv;
+        }
+    } guard;
+
+    g_con_pos = true;
+    g_pos_public_committee = true;
+    g_pos_unbonding_period = 10;
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+
+    Consensus::Params params = Params().GetConsensus();
+    params.pos_stake_auth_height = 10;
+    const CAsset asset = params.pegged_asset;
+
+    CKey ka, kb;
+    ka.MakeNewKey(true);
+    kb.MakeNewKey(true);
+    const CPubKey pub_a = ka.GetPubKey();
+    const CPubKey pub_b = kb.GetPubKey();
+
+    const std::vector<unsigned char> seed_a = PosBlsSeedFromKey(ka);
+    const auto bls_a = BlsDerivePubKey(seed_a);
+    const auto unbound_pop_a = BlsProvePossession(seed_a);
+    BOOST_REQUIRE(bls_a.has_value() && unbound_pop_a.has_value());
+
+    const auto make_reg_tx = [&](const CKey& signer, const CPubKey& staker_pk,
+                                 const std::vector<unsigned char>& bls_pk,
+                                 const std::vector<unsigned char>& pop,
+                                 uint32_t vout_idx_seed, bool include_auth) {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.emplace_back(COutPoint(uint256S("0xabc1"), vout_idx_seed));
+        const CScript spk = BuildStakeScript(staker_pk, 10, bls_pk, pop);
+        mtx.vout.emplace_back(asset, 1000, spk);
+        if (include_auth) {
+            std::vector<unsigned char> sig;
+            BOOST_REQUIRE(PosSignStakeAuth(signer, params.hashGenesisBlock, spk, mtx.vin[0].prevout, 100, sig));
+            mtx.vout.emplace_back(asset, 0, BuildStakeAuthScript(0, 100, sig));
+        }
+        return CTransaction(mtx);
+    };
+
+    // 1. Pre-activation (height 9 < 10): unbound PoP is accepted.
+    {
+        PosRecordState st;
+        std::string reason, debug;
+        const CTransaction tx_pre = make_reg_tx(ka, pub_a, *bls_a, *unbound_pop_a, 0, /*include_auth=*/false);
+        BOOST_CHECK(PosCheckTxRecords(tx_pre, {Coin()}, /*height=*/9, params, st, reason, debug));
+    }
+
+    // 2. Post-activation (height 10 >= 10):
+    // - Staker-bound PoP for pub_a succeeds for pub_a.
+    // - Front-runner pub_b copying EITHER (bls_a, unbound_pop_a) OR (bls_a, bound_pop_for_a)
+    //   under pub_b's own valid Schnorr SEQBLS statement MUST fail with "bad-stake-bls-pop"!
+    const auto bound_pop_a = BlsProvePossessionForStaker(seed_a, pub_a);
+    BOOST_REQUIRE(bound_pop_a.has_value());
+    {
+        PosRecordState st;
+        std::string reason, debug;
+        const CTransaction tx_valid = make_reg_tx(ka, pub_a, *bls_a, *bound_pop_a, 10, /*include_auth=*/true);
+        BOOST_CHECK(PosCheckTxRecords(tx_valid, {Coin()}, /*height=*/10, params, st, reason, debug));
+    }
+    {
+        PosRecordState st;
+        std::string reason, debug;
+        const CTransaction tx_frontrun_unbound = make_reg_tx(kb, pub_b, *bls_a, *unbound_pop_a, 1, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_frontrun_unbound, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-pop");
+
+        const CTransaction tx_frontrun_stolen = make_reg_tx(kb, pub_b, *bls_a, *bound_pop_a, 11, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_frontrun_stolen, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-pop");
+    }
+
+    // 3. Reject-reason order parity: bad PoP -> "bad-stake-bls-conflict" -> "bad-stake-bls-duplicate".
+    {
+        const std::vector<unsigned char> seed_b = PosBlsSeedFromKey(kb);
+        const std::vector<unsigned char> other_bls = *BlsDerivePubKey(seed_b);
+        reg.SetBls(pub_a, other_bls); // triggers conflict on pub_a once PoP passes
+        reg.SetBls(pub_b, *bls_a);    // triggers duplicate on bls_a once conflict passes
+        PosRecordState st;
+        std::string reason, debug;
+        const std::vector<unsigned char> zero_pop(BLS_SIG_SIZE, 0);
+        const CTransaction tx_bad_pop = make_reg_tx(ka, pub_a, *bls_a, zero_pop, 2, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_bad_pop, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-pop");
+
+        // Valid staker-bound PoP hits "bad-stake-bls-conflict" next (before duplicate).
+        const CTransaction tx_conflict = make_reg_tx(ka, pub_a, *bls_a, *bound_pop_a, 3, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_conflict, {Coin()}, /*height=*/10, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-conflict");
+
+        // Clear pub_a's config conflict while pub_a holds an unspent UTXO for bls_a rotated to other_bls;
+        // pub_b (holding bls_a's secret key) trying to register bls_a hits "bad-stake-bls-duplicate"
+        // until pub_a's older bls_a UTXO is actually spent.
+        reg.Clear();
+        reg.AddUtxoStake(pub_a, 1000, *bls_a, /*height=*/10);
+        reg.AddUtxoStake(pub_a, 1000, other_bls, /*height=*/11);
+        const auto bound_pop_a_for_b = BlsProvePossessionForStaker(seed_a, pub_b);
+        BOOST_REQUIRE(bound_pop_a_for_b.has_value());
+        const CTransaction tx_dup = make_reg_tx(kb, pub_b, *bls_a, *bound_pop_a_for_b, 4, /*include_auth=*/true);
+        BOOST_CHECK(!PosCheckTxRecords(tx_dup, {Coin()}, /*height=*/12, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-duplicate");
+
+        // Once pub_a spends its older height-10 UTXO, pub_b may register bls_a.
+        reg.SubUtxoStake(pub_a, 1000, /*height=*/10, /*carried_bls=*/true);
+        BOOST_CHECK(PosCheckTxRecords(tx_dup, {Coin()}, /*height=*/13, params, st, reason, debug));
+        reg.Clear();
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(find_bls_key_owner_config_overlay_and_mixed_invalid_reject_precedence, TestingSetup)
+{
+    struct Guard {
+        bool saved_pos{g_con_pos};
+        bool saved_vrf{g_pos_vrf};
+        bool saved_bls{g_pos_bls};
+        bool saved_pub{g_pos_public_committee};
+        int saved_comm{g_pos_committee_size};
+        uint64_t saved_min{g_pos_min_stake};
+        uint32_t saved_csv{g_pos_unbonding_period};
+        int saved_hardening{g_pos_hardening_height};
+        ~Guard()
+        {
+            StakeRegistry::GetInstance().Clear();
+            g_con_pos = saved_pos;
+            g_pos_vrf = saved_vrf;
+            g_pos_bls = saved_bls;
+            g_pos_public_committee = saved_pub;
+            g_pos_committee_size = saved_comm;
+            g_pos_min_stake = saved_min;
+            g_pos_unbonding_period = saved_csv;
+            g_pos_hardening_height = saved_hardening;
+        }
+    } guard;
+
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 5;
+    g_pos_min_stake = 0;
+    g_pos_unbonding_period = 10;
+    g_pos_hardening_height = 1;
+
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+
+    // 1. FindBlsKeyOwner MUST still report a staker's older unspent UTXO BLS key even when
+    // that staker ALSO has a different BLS key in the local config overlay (m_bls)!
+    CKey ka, kb;
+    ka.MakeNewKey(true);
+    kb.MakeNewKey(true);
+    const CPubKey pub_a = ka.GetPubKey();
+    const CPubKey pub_b = kb.GetPubKey();
+
+    const std::vector<unsigned char> seed_old = PosBlsSeedFromKey(ka);
+    const std::vector<unsigned char> seed_cfg = PosBlsSeedFromKey(kb);
+    const auto bls_old = BlsDerivePubKey(seed_old);
+    const auto bls_cfg = BlsDerivePubKey(seed_cfg);
+    BOOST_REQUIRE(bls_old.has_value() && bls_cfg.has_value() && *bls_old != *bls_cfg);
+
+    reg.AddUtxoStake(pub_a, 1000, *bls_old, /*height=*/4);
+    reg.SetBls(pub_a, *bls_cfg);
+    BOOST_CHECK(reg.FindBlsKeyOwner(*bls_old, pub_b) == pub_a);
+    BOOST_CHECK(!reg.FindBlsKeyOwner(*bls_old, pub_a).IsValid());
+
+    Consensus::Params params = Params().GetConsensus();
+    params.pos_stake_auth_height = 5;
+    params.pos_hardening_height = 1;
+    const auto bound_old_for_b = BlsProvePossessionForStaker(seed_old, pub_b);
+    BOOST_REQUIRE(bound_old_for_b.has_value());
+    {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.emplace_back(COutPoint(uint256S("0xdd01"), 0));
+        const CScript spk = BuildStakeScript(pub_b, 10, *bls_old, *bound_old_for_b);
+        mtx.vout.emplace_back(params.pegged_asset, 1000, spk);
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(PosSignStakeAuth(kb, params.hashGenesisBlock, spk, mtx.vin[0].prevout, 50, sig));
+        mtx.vout.emplace_back(params.pegged_asset, 0, BuildStakeAuthScript(0, 50, sig));
+        PosRecordState st;
+        std::string reason, debug;
+        BOOST_CHECK(!PosCheckTxRecords(CTransaction(mtx), {Coin()}, /*height=*/6, params, st, reason, debug));
+        BOOST_CHECK_EQUAL(reason, "bad-stake-bls-duplicate");
+    }
+
+    // 2. Mixed-invalid output (uncompressed staking key + unauthorized/invalid BLS registration)
+    // MUST produce identical reject reason ("bad-stake-uncompressed-key") in mempool and block checks!
+    reg.Clear();
+    reg.SetStake(pub_a, 5000);
+    reg.SetBls(pub_a, *bls_old);
+
+    CChainState& cs = m_node.chainman->ActiveChainstate();
+    Consensus::Params& chain_cons = const_cast<Consensus::Params&>(cs.m_params.GetConsensus());
+    const int saved_auth_h = chain_cons.pos_stake_auth_height;
+    const int saved_hard_h = chain_cons.pos_hardening_height;
+    const bool saved_no_retarget = chain_cons.fPowNoRetargeting;
+    const CAsset saved_policy = ::policyAsset;
+    chain_cons.pos_stake_auth_height = 1;
+    chain_cons.pos_hardening_height = 1;
+    chain_cons.fPowNoRetargeting = true;
+    ::policyAsset = chain_cons.pegged_asset;
+
+    COutPoint fund_op(InsecureRand256(), 0);
+    {
+        LOCK(cs_main);
+        cs.CoinsTip().AddCoin(
+            fund_op, Coin(CTxOut(chain_cons.pegged_asset, 10000, CScript() << OP_TRUE), /*nHeightIn=*/0, /*fCoinBaseIn=*/false), false);
+    }
+    struct RestoreChainCons {
+        CChainState* chainstate;
+        Consensus::Params* cons;
+        int auth_h;
+        int hard_h;
+        bool no_retarget;
+        CAsset pol;
+        COutPoint op;
+        ~RestoreChainCons()
+        {
+            {
+                LOCK(cs_main);
+                Coin spent;
+                chainstate->CoinsTip().SpendCoin(op, &spent);
+            }
+            cons->pos_stake_auth_height = auth_h;
+            cons->pos_hardening_height = hard_h;
+            cons->fPowNoRetargeting = no_retarget;
+            ::policyAsset = pol;
+        }
+    } restore_chain_cons{&cs, &chain_cons, saved_auth_h, saved_hard_h, saved_no_retarget, saved_policy, fund_op};
+
+    CKey uncomp_key;
+    uncomp_key.MakeNewKey(/*fCompressed=*/false);
+    const CPubKey uncomp_pub = uncomp_key.GetPubKey();
+    BOOST_REQUIRE(!uncomp_pub.IsCompressed());
+
+    const std::vector<unsigned char> bogus_pop(BLS_SIG_SIZE, 0);
+    const CScript mixed_bad_spk = BuildStakeScript(uncomp_pub, 10, *bls_cfg, bogus_pop);
+
+    CMutableTransaction bad_mtx;
+    bad_mtx.nVersion = 2;
+    bad_mtx.vin.emplace_back(fund_op);
+    bad_mtx.vout.emplace_back(chain_cons.pegged_asset, 9000, mixed_bad_spk);
+    bad_mtx.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript());
+    const CTransactionRef bad_tx = MakeTransactionRef(std::move(bad_mtx));
+
+    PosRecordState rec_st;
+    std::string mempool_reason, mempool_debug;
+    BOOST_CHECK(!PosCheckTxRecords(*bad_tx, {Coin(CTxOut(chain_cons.pegged_asset, 10000, CScript() << OP_TRUE), 0, false)},
+                                   /*height=*/1, chain_cons, rec_st, mempool_reason, mempool_debug));
+    BOOST_CHECK_EQUAL(mempool_reason, "bad-stake-uncompressed-key");
+
+    CBlock blk;
+    {
+        LOCK(cs_main);
+        CBlockIndex* tip = cs.m_chain.Tip();
+        BOOST_REQUIRE(tip != nullptr);
+        blk.nVersion = 0x20000000;
+        blk.hashPrevBlock = tip->GetBlockHash();
+        blk.nTime = tip->GetBlockTime() + 60;
+        blk.nBits = tip->nBits;
+        blk.proof.challenge = BuildPosBlsChallenge(pub_a);
+
+        CMutableTransaction cb;
+        cb.nVersion = 2;
+        cb.vin.emplace_back(COutPoint(), CScript() << 1 << OP_0);
+        cb.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript() << OP_TRUE);
+        blk.vtx.push_back(MakeTransactionRef(std::move(cb)));
+        blk.vtx.push_back(bad_tx);
+
+        BlockValidationState bstate;
+        BOOST_CHECK(!TestBlockValidity(bstate, Params(), cs, blk, tip, /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false));
+        BOOST_CHECK_EQUAL(bstate.GetRejectReason(), mempool_reason);
+    }
+
+    // 3. Two-output mixed-invalid transactions: BOTH output orderings MUST produce identical reject reasons
+    // in mempool (PosCheckTxRecords) and block validation (CheckPosStakeRules / TestBlockValidity)!
+    // Output A: compressed staking key + valid SEQBLS auth + bogus PoP -> "bad-stake-bls-pop".
+    // Output B: uncompressed staking key (no BLS) -> "bad-stake-uncompressed-key".
+    const CScript bad_pop_spk = BuildStakeScript(pub_b, 10, *bls_cfg, bogus_pop);
+    const CScript uncomp_only_spk = BuildStakeScript(uncomp_pub, 10);
+
+    auto check_two_output_parity = [&](bool pop_first, const std::string& expected_reason) {
+        CMutableTransaction mtx;
+        mtx.nVersion = 2;
+        mtx.vin.emplace_back(fund_op);
+        if (pop_first) {
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, bad_pop_spk);
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, uncomp_only_spk);
+            std::vector<unsigned char> sig;
+            BOOST_REQUIRE(PosSignStakeAuth(kb, chain_cons.hashGenesisBlock, bad_pop_spk, fund_op, 50, sig));
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 0, BuildStakeAuthScript(0, 50, sig));
+        } else {
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, uncomp_only_spk);
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 4500, bad_pop_spk);
+            std::vector<unsigned char> sig;
+            BOOST_REQUIRE(PosSignStakeAuth(kb, chain_cons.hashGenesisBlock, bad_pop_spk, fund_op, 50, sig));
+            mtx.vout.emplace_back(chain_cons.pegged_asset, 0, BuildStakeAuthScript(1, 50, sig));
+        }
+        mtx.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript());
+        const CTransactionRef tx = MakeTransactionRef(std::move(mtx));
+
+        PosRecordState st;
+        std::string mp_reason, mp_debug;
+        BOOST_CHECK(!PosCheckTxRecords(*tx, {Coin(CTxOut(chain_cons.pegged_asset, 10000, CScript() << OP_TRUE), 0, false)},
+                                       /*height=*/1, chain_cons, st, mp_reason, mp_debug));
+        BOOST_CHECK_EQUAL(mp_reason, expected_reason);
+
+        CBlock b;
+        LOCK(cs_main);
+        CBlockIndex* tip = cs.m_chain.Tip();
+        BOOST_REQUIRE(tip != nullptr);
+        b.nVersion = 0x20000000;
+        b.hashPrevBlock = tip->GetBlockHash();
+        b.nTime = tip->GetBlockTime() + 60;
+        b.nBits = tip->nBits;
+        b.proof.challenge = BuildPosBlsChallenge(pub_a);
+
+        CMutableTransaction cb;
+        cb.nVersion = 2;
+        cb.vin.emplace_back(COutPoint(), CScript() << 1 << OP_0);
+        cb.vout.emplace_back(chain_cons.pegged_asset, 1000, CScript() << OP_TRUE);
+        b.vtx.push_back(MakeTransactionRef(std::move(cb)));
+        b.vtx.push_back(tx);
+
+        BlockValidationState bst;
+        BOOST_CHECK(!TestBlockValidity(bst, Params(), cs, b, tip, /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false));
+        BOOST_CHECK_EQUAL(bst.GetRejectReason(), expected_reason);
+        BOOST_CHECK_EQUAL(bst.GetRejectReason(), mp_reason);
+    };
+
+    check_two_output_parity(/*pop_first=*/true, "bad-stake-bls-pop");
+    check_two_output_parity(/*pop_first=*/false, "bad-stake-uncompressed-key");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -24,8 +24,13 @@
 
 #include <span.h>
 
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
+
+struct BlsDecodedPubKey;
+class CPubKey;
 
 /** Canonical compressed encodings. */
 static const size_t BLS_SK_SIZE = 32;   //!< secret key material (IKM)
@@ -76,5 +81,59 @@ std::optional<std::vector<unsigned char>> BlsProvePossession(Span<const unsigned
 
 /** Verify a 96-byte proof-of-possession `pop` for the 48-byte public key `pk`. */
 bool BlsVerifyPossession(Span<const unsigned char> pk, Span<const unsigned char> pop);
+
+/** Produce a 96-byte staker-bound proof-of-possession for `sk` bound to
+ *  `staker_pk`: signs `(pk || staker_pk)` under the staker-bound PoP domain tag
+ *  so another staker cannot copy `(pk, pop)` into an output under its own
+ *  staking key. nullopt on failure. */
+std::optional<std::vector<unsigned char>> BlsProvePossessionForStaker(Span<const unsigned char> sk,
+                                                                      const CPubKey& staker_pk);
+
+/** Verify a 96-byte staker-bound proof-of-possession `pop` for `(pk, staker_pk)`. */
+bool BlsVerifyPossessionForStaker(Span<const unsigned char> pk,
+                                  const CPubKey& staker_pk,
+                                  Span<const unsigned char> pop);
+
+/** Pre-decode a 48-byte compressed G1 public key for repeated fast aggregate
+ *  verifications within an immutable election snapshot; nullptr if malformed. */
+std::shared_ptr<const BlsDecodedPubKey> BlsDecodePubKey(Span<const unsigned char> pk);
+
+/** Verify a 96-byte aggregate signature `aggsig` over `msg32` against already
+ *  decoded G1 public keys `pks`. */
+bool BlsFastAggregateVerifyDecoded(const std::vector<const BlsDecodedPubKey*>& pks,
+                                   Span<const unsigned char> msg32,
+                                   Span<const unsigned char> aggsig);
+
+/** SEQUENTIA: the signature domains of the round-bound committee (a
+ *  certificate is a quorum of precommits of one round). Each kind of committee
+ *  vote is signed under its own domain separation tag, so a signature of one
+ *  kind never verifies as another kind or as a legacy share (which keeps the
+ *  IETF POP tag that BlsSign uses). The digests a vote signs are tagged as well
+ *  (pos.h PosPrevoteDigest and its siblings); the tags here are defence in
+ *  depth on top of them. */
+enum class BlsDomain : uint8_t {
+    PREVOTE,    //!< SEQ_PREVOTE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+    PRECOMMIT,  //!< SEQ_PRECOMMIT_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+    VALVE,      //!< SEQ_VALVE_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_
+    FINAL,
+    REVOTE_PREVOTE,
+    REVOTE_PRECOMMIT,
+};
+
+/** The domain separation tag of `domain`. */
+const char* BlsDomainTag(BlsDomain domain);
+
+/** BlsSign under `domain`'s tag instead of the legacy share's. */
+std::optional<std::vector<unsigned char>> BlsSignIn(BlsDomain domain, Span<const unsigned char> sk,
+                                                    Span<const unsigned char> msg32);
+
+/** BlsVerify under `domain`'s tag. */
+bool BlsVerifyIn(BlsDomain domain, Span<const unsigned char> pk, Span<const unsigned char> msg32,
+                 Span<const unsigned char> sig);
+
+/** BlsFastAggregateVerify under `domain`'s tag: holds iff every listed key
+ *  signed exactly `msg32` in that domain. */
+bool BlsFastAggregateVerifyIn(BlsDomain domain, const std::vector<std::vector<unsigned char>>& pks,
+                              Span<const unsigned char> msg32, Span<const unsigned char> aggsig);
 
 #endif // BITCOIN_BLS_H

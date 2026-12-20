@@ -4,9 +4,13 @@
 
 #include <anchor.h>
 
+#include <arith_uint256.h>
 #include <chain.h>
+#include <chainparams.h>
+#include <chainparamsbase.h>
 #include <clientversion.h>
 #include <fs.h>
+#include <hash.h>
 #include <logging.h>
 #include <mainchainrpc.h>
 #include <pos.h>
@@ -25,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -103,8 +108,13 @@ int g_pos_finalized_height GUARDED_BY(g_anchor_mutex) = -1;
 uint256 g_pos_finalized_hash GUARDED_BY(g_anchor_mutex);
 //! Last parent-chain block already scanned for checkpoints.
 uint256 g_last_checkpoint_scan_tip GUARDED_BY(g_anchor_mutex);
-//! Last known parent-chain tip height (for finality updates on quiet ticks).
+uint256 g_checkpoint_scan_retry_tip GUARDED_BY(g_anchor_mutex);
+int64_t g_checkpoint_scan_next_retry_ms GUARDED_BY(g_anchor_mutex) = 0;
+int g_checkpoint_scan_failures GUARDED_BY(g_anchor_mutex) = 0;
+//! Last known parent-chain tip height (for finality updates on quiet ticks),
+//! paired with the exact tip hash that height was observed for.
 int g_last_btc_tip_height GUARDED_BY(g_anchor_mutex) = -1;
+uint256 g_last_btc_tip_height_hash GUARDED_BY(g_anchor_mutex);
 //! Buried, parent-canonical checkpoints whose block is NOT on our active
 //! chain even though our chain has reached the claimed height — the signature
 //! of being on the losing side of a long-range fork (or of a bogus
@@ -125,10 +135,12 @@ std::set<std::pair<uint32_t, uint256>> g_anchor_ok_cache GUARDED_BY(g_anchor_mut
 //! re-hitting bitcoind for the same permanently-orphaned anchors, avoiding a
 //! self-inflicted RPC storm.
 //!
-//! Both caches are invalidated by DropAnchorCachesAbove when the parent tip
-//! moves: only the part that the move could have changed, never the whole set
-//! (see MainchainUnchangedHeight for why that is sound, and for what it costs
-//! when it is not).
+//! Both caches are invalidated by DropAnchorCachesAbove at each watcher tick
+//! that finds the parent tip moved, as far down as the move or a parent branch
+//! the daemon may have stood on since requires: only the part that the change
+//! could have touched, never the whole set (see
+//! MainchainUnchangedHeight and AnchorWatchTask for why that is sound, and for
+//! what it costs when it is not).
 std::set<std::pair<uint32_t, uint256>> g_anchor_stale_cache GUARDED_BY(g_anchor_mutex);
 //! Anchors a fully synced daemon said it does not know, with when it said so.
 //! Kept briefly, and dropped on any parent tip move, so a peer replaying one
@@ -141,6 +153,8 @@ std::map<std::pair<uint32_t, uint256>, int64_t> g_anchor_unknown GUARDED_BY(g_an
 //! the watcher dropped the caches for it would otherwise be stored as current
 //! and outlive that reorganization until the next one at or below it.
 uint64_t g_anchor_cache_generation GUARDED_BY(g_anchor_mutex){0};
+// Finality tracks continuity separately from the in-flight legacy cache guard.
+uint64_t g_finality_anchor_generation GUARDED_BY(g_anchor_mutex){0};
 constexpr int64_t ANCHOR_UNKNOWN_TTL_SECONDS = 60;
 constexpr size_t ANCHOR_UNKNOWN_MAX = 10000;
 //! Ceiling on the OK cache. It is no longer emptied every parent tip change, so
@@ -157,6 +171,8 @@ constexpr size_t ANCHOR_OK_CACHE_MAX = 1u << 20;
 std::set<uint256> g_anchor_invalidated GUARDED_BY(g_anchor_mutex);
 //! Last seen parent chain tip.
 uint256 g_last_mainchain_tip GUARDED_BY(g_anchor_mutex);
+int64_t g_last_mainchain_answer_ms GUARDED_BY(g_anchor_mutex){0};
+int64_t g_last_mainchain_arrived_ms GUARDED_BY(g_anchor_mutex){0};
 //! Median-time-past of parent-chain blocks, keyed by block hash. A block's MTP
 //! is a pure function of the hash (its own and its ancestors' timestamps), so
 //! entries are immutable and the cache is never invalidated — only size-capped.
@@ -329,6 +345,7 @@ struct MainchainHeaderInfo {
     int height{-1};
     bool on_best_chain{false};
     uint256 prev; //!< predecessor's hash; null at the genesis block
+    std::optional<arith_uint256> chainwork; //!< absent when the reply has none
 };
 
 //! Fetch a parent-chain block header. Deliberately does NOT go through
@@ -355,6 +372,9 @@ bool GetMainchainHeaderInfo(const uint256& hash, MainchainHeaderInfo& out)
         out.height = height.get_int();
         out.on_best_chain = confirmations.get_int64() >= 1;
         out.prev = prev.isStr() ? uint256S(prev.get_str()) : uint256();
+        const UniValue chainwork = find_value(result.get_obj(), "chainwork");
+        out.chainwork.reset();
+        if (chainwork.isStr() && IsHex(chainwork.get_str())) out.chainwork = UintToArith256(uint256S(chainwork.get_str()));
         return true;
     } catch (const std::exception& e) {
         LogPrint(BCLog::NET, "Could not reach mainchain daemon for header %s: %s\n", hash.ToString(), e.what());
@@ -387,6 +407,12 @@ bool GetMainchainHeaderInfo(const uint256& hash, MainchainHeaderInfo& out)
 //! every tick. This drops re-VERIFICATION of what cannot have changed; it never
 //! introduces a depth below which anchors stop being checked.
 //!
+//! What this covers. The argument is about verdicts that were true of the
+//! chain holding `old_tip`. A verdict taken while the daemon stood on some
+//! other branch between two ticks is not one of them, and comparing two tips
+//! cannot see that branch; AnchorWatchTask finds it in the daemon's chain tips
+//! instead and drops above its fork point as well.
+//!
 //! Finding Y. If `old_tip` itself is still on the parent's best chain, the move
 //! was a plain extension — the common case, one Bitcoin block every ~10 minutes
 //! against a chain that produces a block every 30 seconds — and Y is the old
@@ -394,10 +420,12 @@ bool GetMainchainHeaderInfo(const uint256& hash, MainchainHeaderInfo& out)
 //! Otherwise the parent reorganized, and Y is the fork point: walk back from the
 //! old tip until a block that is on the best chain again, one RPC per block of
 //! reorg depth. `extension`, when given, is set to whether the move was a plain
-//! extension.
-int MainchainUnchangedHeight(const uint256& old_tip, bool* extension)
+//! extension; `old_tip_work`, when given, to the old tip's chainwork, read by
+//! the same call (absent when the daemon did not say).
+int MainchainUnchangedHeight(const uint256& old_tip, bool* extension, std::optional<arith_uint256>* old_tip_work)
 {
     if (extension) *extension = false;
+    if (old_tip_work) old_tip_work->reset();
     // First tick after startup (or after a failed classification): there is no
     // old tip to reason from. The caches are re-derived from the parent daemon,
     // which is exactly right — nothing about Bitcoin should be believed across
@@ -417,6 +445,7 @@ int MainchainUnchangedHeight(const uint256& old_tip, bool* extension)
             LogPrint(BCLog::NET, "Anchor: could not classify the parent chain tip move at %s; re-checking every anchor\n", cursor.ToString());
             return -1;
         }
+        if (depth == 0 && old_tip_work) *old_tip_work = info.chainwork;
         if (info.on_best_chain) {
             if (extension) *extension = depth == 0;
             if (depth > 0) {
@@ -437,9 +466,10 @@ int MainchainUnchangedHeight(const uint256& old_tip, bool* extension)
 //! those strictly above `unchanged_height`. A negative value discards both
 //! caches entirely — the behaviour this file had for every tip change, now the
 //! fallback for the moves that could not be classified.
-void DropAnchorCachesAbove(int unchanged_height) EXCLUSIVE_LOCKS_REQUIRED(g_anchor_mutex)
+void DropAnchorCachesAbove(int unchanged_height, bool continuous = false) EXCLUSIVE_LOCKS_REQUIRED(g_anchor_mutex)
 {
     ++g_anchor_cache_generation;
+    if (!continuous) ++g_finality_anchor_generation;
     // The daemon may have learned any block at all: forget every "unknown".
     g_anchor_unknown.clear();
     if (unchanged_height < 0) {
@@ -602,6 +632,44 @@ void LoadPosCheckpointState() EXCLUSIVE_LOCKS_REQUIRED(!g_anchor_mutex)
 
 } // namespace
 
+uint256 MainchainLastTip()
+{
+    LOCK(g_anchor_mutex);
+    return g_last_mainchain_tip;
+}
+
+MainchainAnswer MainchainLastAnswer()
+{
+    LOCK(g_anchor_mutex);
+    return MainchainAnswer{g_last_mainchain_answer_ms, g_last_mainchain_arrived_ms};
+}
+
+std::optional<std::pair<int, uint256>> MainchainValidatedTip(uint64_t* generation)
+{
+    LOCK(g_anchor_mutex);
+    if (generation) *generation = g_finality_anchor_generation;
+    if (g_last_btc_tip_height < 0 || g_last_btc_tip_height_hash.IsNull() ||
+        g_last_btc_tip_height_hash != g_last_mainchain_tip) {
+        return std::nullopt;
+    }
+    return std::make_pair(g_last_btc_tip_height, g_last_btc_tip_height_hash);
+}
+
+void SetMainchainValidatedTipForTesting(const uint256& best_tip, int validated_height, const uint256& validated_height_hash, bool continuous)
+{
+    LOCK(g_anchor_mutex);
+    if (!continuous && best_tip != g_last_mainchain_tip) ++g_finality_anchor_generation;
+    g_last_mainchain_tip = best_tip;
+    g_last_btc_tip_height = validated_height;
+    g_last_btc_tip_height_hash = validated_height_hash;
+    if (best_tip.IsNull()) {
+        g_last_checkpoint_scan_tip.SetNull();
+        g_checkpoint_scan_retry_tip.SetNull();
+        g_checkpoint_scan_next_retry_ms = 0;
+        g_checkpoint_scan_failures = 0;
+    }
+}
+
 int MainchainKnownHeight()
 {
     if (!MainchainSyncedTo(0)) return -1;
@@ -630,6 +698,20 @@ int64_t g_pos_escape_stall_mtp_gap = DEFAULT_POS_ESCAPE_STALL_MTP_GAP;
 bool g_pos_reconcile = true;
 int64_t g_pos_reconcile_patience = DEFAULT_POS_RECONCILE_PATIENCE;
 int g_pos_reconcile_min_depth = DEFAULT_POS_RECONCILE_MIN_DEPTH;
+int g_pos_reconcile_steps_per_poll = 0;
+int64_t g_pos_reconcile_release_delay_ms = 0;
+
+std::optional<std::string> PosReconcileTestOptionsRefused(const ArgsManager& args, const std::string& chain)
+{
+    static const std::set<std::string> named{CBaseChainParams::MAIN, CBaseChainParams::SEQUENTIA, CBaseChainParams::TESTNET,
+                                             CBaseChainParams::SIGNET, CBaseChainParams::LIQUID1, CBaseChainParams::LIQUID1TEST,
+                                             CBaseChainParams::LIQUIDTESTNET};
+    if (!named.count(chain)) return std::nullopt;
+    for (const char* option : {"-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
+        if (args.IsArgSet(option)) return strprintf("%s is for tests on regtest and custom chains; it is not allowed on the %s chain", option, chain);
+    }
+    return std::nullopt;
+}
 
 EscapeStallTimeVerdict CheckEscapingStallMtpGap(const uint256& parent_anchor_hash,
                                                 const uint256& block_anchor_hash,
@@ -737,14 +819,131 @@ AnchorCheckResult InterpretAnchorHeaderReply(const UniValue& reply, uint32_t hei
     const UniValue result = find_value(reply, "result");
     if (!result.isObject()) return AnchorCheckResult::NO_CONNECTION;
     const UniValue confirmations = find_value(result.get_obj(), "confirmations");
+    if (!confirmations.isNum()) return AnchorCheckResult::NO_CONNECTION;
     // confirmations == -1 means the block is not on the best chain
-    if (!confirmations.isNum() || confirmations.get_int64() < 1) return AnchorCheckResult::STALE;
+    if (confirmations.get_int64() < 1) return AnchorCheckResult::STALE;
     const UniValue blockheight = find_value(result.get_obj(), "height");
     if (!blockheight.isNum() || blockheight.get_int64() != (int64_t)height) {
         return AnchorCheckResult::HEIGHT_MISMATCH;
     }
     return AnchorCheckResult::OK;
 }
+
+bool ParseMainchainChainTips(const UniValue& result, MainchainChainTips& out)
+{
+    if (!result.isArray()) return false;
+    MainchainChainTips tips;
+    for (size_t i = 0; i < result.size(); ++i) {
+        const UniValue& tip = result[i];
+        if (!tip.isObject()) return false;
+        const UniValue& hash = find_value(tip, "hash");
+        const UniValue& height = find_value(tip, "height");
+        const UniValue& branchlen = find_value(tip, "branchlen");
+        const UniValue& status = find_value(tip, "status");
+        if (!hash.isStr() || !IsHex(hash.get_str()) || hash.get_str().size() != 64) return false;
+        if (!height.isNum() || !branchlen.isNum() || !status.isStr()) return false;
+        if (height.get_int64() < 0 || branchlen.get_int64() < 0 || branchlen.get_int64() > height.get_int64()) return false;
+        MainchainChainTip& entry = tips[uint256S(hash.get_str())];
+        entry.height = height.get_int();
+        entry.branchlen = branchlen.get_int();
+        entry.status = status.get_str();
+    }
+    out = std::move(tips);
+    return true;
+}
+
+ChangedBranches ClassifyChangedBranches(const MainchainChainTips& previous, const MainchainChainTips& current,
+                                        const std::optional<arith_uint256>& old_tip_work,
+                                        const std::function<std::optional<arith_uint256>(const uint256&)>& work_of)
+{
+    ChangedBranches out;
+    const auto lower = [](std::optional<int>& to, int fork) { if (!to || fork < *to) to = fork; };
+    for (const auto& [hash, tip] : current) {
+        // The active tip is the watcher's own concern: its move from the last
+        // tip is classified by MainchainUnchangedHeight.
+        if (tip.status == "active") continue;
+        const int fork = tip.height - tip.branchlen;
+        const auto was = previous.find(hash);
+        const bool changed = was == previous.end() || was->second.status != tip.status;
+        if (tip.status == "headers-only" || tip.status == "valid-headers") {
+            // Never connected. Its branch can have been the daemon's best
+            // chain since the older reading only through a connected part
+            // that outworked the old tip, so only a tip with more work than
+            // the old tip is evidence, and it is evidence new or not.
+            // With nothing above the fork but itself (branchlen 1), nothing of
+            // the branch was ever connected: no evidence, whatever its work.
+            const std::optional<arith_uint256> work = old_tip_work && tip.branchlen >= 2 ? work_of(hash) : std::nullopt;
+            if (tip.branchlen >= 2 && (!old_tip_work || !work || *work > *old_tip_work)) {
+                lower(out.recheck_above, fork);
+                lower(out.moved_below, fork);
+            } else if (changed) {
+                lower(out.recheck_above, fork);
+            }
+        } else if (changed && tip.status == "invalid") {
+            // Failed, perhaps without ever being connected: a block with
+            // valid proof of work and a bad body is marked failed when it
+            // arrives. If the daemon stood on the branch and it then failed,
+            // the failed tip carries at least the old tip's work in its
+            // connected part, plus its own: only more work than the old tip
+            // is evidence.
+            // A failed block alone above the fork was never connected either.
+            lower(out.recheck_above, fork);
+            if (tip.branchlen >= 2) {
+                const std::optional<arith_uint256> work = old_tip_work ? work_of(hash) : std::nullopt;
+                if (!old_tip_work || !work || *work > *old_tip_work) lower(out.moved_below, fork);
+            }
+        } else if (changed) {
+            // "valid-fork": connected once. Any other status is read the
+            // same way.
+            lower(out.recheck_above, fork);
+            lower(out.moved_below, fork);
+        }
+    }
+    return out;
+}
+
+namespace {
+//! How a reading of the daemon's branch tips ended.
+enum class ChainTipsRead {
+    OK,
+    FAILED,   //!< no answer, or not a list of tips
+    TOO_MANY, //!< more tips, or a longer reply, than the watcher reads
+};
+
+//! The most tips the watcher reads (-anchortipsmax): what one tick may cost,
+//! whatever the daemon's index holds. A longer list is a failed reading.
+int64_t AnchorTipsMax()
+{
+    return std::max<int64_t>(1, gArgs.GetIntArg("-anchortipsmax", DEFAULT_ANCHOR_TIPS_MAX));
+}
+
+//! The wait before a move's reading of the tips is compared once more
+//! (-anchortipssettle), in milliseconds.
+int64_t AnchorTipsSettleMs()
+{
+    return std::max<int64_t>(1, gArgs.GetIntArg("-anchortipssettle", DEFAULT_ANCHOR_TIPS_SETTLE)) * 1000;
+}
+
+//! The daemon's branch tips (getchaintips), read with the reply bounded by
+//! AnchorTipsMax before it is parsed: about 135 bytes a tip, allowed 256.
+ChainTipsRead GetMainchainChainTips(MainchainChainTips& out)
+{
+    const int64_t max_tips = AnchorTipsMax();
+    try {
+        const UniValue reply = CallMainChainRPC("getchaintips", UniValue(UniValue::VARR),
+                                                (size_t)max_tips * 256 + 4096);
+        if (!find_value(reply, "error").isNull()) return ChainTipsRead::FAILED;
+        const UniValue& result = find_value(reply, "result");
+        if (result.isArray() && (int64_t)result.size() > max_tips) return ChainTipsRead::TOO_MANY;
+        return ParseMainchainChainTips(result, out) ? ChainTipsRead::OK : ChainTipsRead::FAILED;
+    } catch (const MainchainReplyTooLarge&) {
+        return ChainTipsRead::TOO_MANY;
+    } catch (const std::exception& e) {
+        LogPrint(BCLog::NET, "Could not reach mainchain daemon for getchaintips: %s\n", e.what());
+        return ChainTipsRead::FAILED;
+    }
+}
+} // namespace
 
 void PrefetchAnchorVerdicts(const std::vector<std::pair<uint32_t, uint256>>& refs)
 {
@@ -815,8 +1014,10 @@ AnchorCheckResult CheckMainchainAnchor(uint32_t height, const uint256& hash)
         if (g_anchor_ok_cache.count({height, hash})) return AnchorCheckResult::OK;
         // Negative cache: a definitively-off-best-chain anchor stays off until a
         // parent reorganization forking below it puts it back on the best chain,
-        // and such a reorganization drops this entry (DropAnchorCachesAbove), so
-        // while the entry is here it is still true and needs no RPC.
+        // and the watcher's next tick after such a reorganization drops this
+        // entry (DropAnchorCachesAbove), whether it saw the reorganization in
+        // the daemon's tip or in its branches. So the entry is served without an
+        // RPC, and is at most one tick behind the daemon.
         if (g_anchor_stale_cache.count({height, hash})) return AnchorCheckResult::STALE;
         auto unknown = g_anchor_unknown.find({height, hash});
         if (unknown != g_anchor_unknown.end()) {
@@ -935,6 +1136,330 @@ std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std:
     return out;
 }
 
+static bool IsHexHash64(const UniValue& v)
+{
+    if (!v.isStr()) return false;
+    const std::string& s = v.get_str();
+    return s.size() == 64 && IsHex(s);
+}
+
+static int64_t SteadyAnchorMillis()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+static std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)>
+    g_anchor_standing_judge_for_testing GUARDED_BY(g_anchor_mutex);
+
+void SetAnchorStandingJudgeForTesting(
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> judge)
+{
+    LOCK(g_anchor_mutex);
+    g_anchor_standing_judge_for_testing = std::move(judge);
+}
+
+AnchorStanding InterpretAnchorStandingReply(const UniValue& reply, uint32_t height, const uint256& hash, int synced_blocks)
+{
+    const UniValue errval = find_value(reply, "error");
+    if (!errval.isNull()) {
+        const UniValue code = errval.isObject() ? find_value(errval.get_obj(), "code") : UniValue();
+        if (code.isNum() && code.get_int() == RPC_INVALID_ADDRESS_OR_KEY) {
+            return (synced_blocks >= 0 && (int64_t)height <= synced_blocks)
+                       ? AnchorStanding::Stale
+                       : AnchorStanding::Unknown;
+        }
+        return AnchorStanding::Unknown;
+    }
+    const UniValue result = find_value(reply, "result");
+    if (!result.isObject()) return AnchorStanding::Unknown;
+    const UniValue rh = find_value(result.get_obj(), "hash");
+    const UniValue rheight = find_value(result.get_obj(), "height");
+    const UniValue confirmations = find_value(result.get_obj(), "confirmations");
+    if (!IsHexHash64(rh) || uint256S(rh.get_str()) != hash) return AnchorStanding::Unknown;
+    if (!rheight.isNum() || rheight.get_int64() != (int64_t)height) return AnchorStanding::Unknown;
+    if (!confirmations.isNum()) return AnchorStanding::Unknown;
+    return confirmations.get_int64() < 1 ? AnchorStanding::Stale : AnchorStanding::Standing;
+}
+
+std::vector<AnchorStanding> CheckMainchainAnchorsStandingFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
+                                                               int64_t deadline_ms)
+{
+    std::function<std::vector<AnchorStanding>(const std::vector<std::pair<uint32_t, uint256>>&)> test_judge;
+    {
+        LOCK(g_anchor_mutex);
+        test_judge = g_anchor_standing_judge_for_testing;
+    }
+    if (test_judge) return test_judge(anchors);
+
+    std::vector<AnchorStanding> out(anchors.size(), AnchorStanding::Unknown);
+    if (anchors.empty() || deadline_ms <= 0) return out;
+    std::vector<std::pair<std::string, UniValue>> calls;
+    calls.reserve(1 + anchors.size());
+    calls.emplace_back("getblockchaininfo", UniValue(UniValue::VARR));
+    for (const auto& [height, hash] : anchors) {
+        UniValue params(UniValue::VARR);
+        params.push_back(hash.GetHex());
+        calls.emplace_back("getblockheader", std::move(params));
+    }
+    bool any_stale = false;
+    try {
+        const std::vector<UniValue> replies = CallMainChainRPCCalls(calls, deadline_ms);
+        if (replies.size() != 1 + anchors.size()) return out;
+        int synced_blocks = -1;
+        {
+            const UniValue info = find_value(replies[0], "result");
+            if (find_value(replies[0], "error").isNull() && info.isObject()) {
+                const UniValue ibd = find_value(info.get_obj(), "initialblockdownload");
+                const UniValue count = find_value(info.get_obj(), "blocks");
+                if (ibd.isBool() && !ibd.get_bool() && count.isNum()) synced_blocks = count.get_int();
+            }
+        }
+        for (size_t i = 0; i < anchors.size(); ++i) {
+            out[i] = InterpretAnchorStandingReply(replies[1 + i], anchors[i].first, anchors[i].second, synced_blocks);
+            if (out[i] == AnchorStanding::Stale) any_stale = true;
+        }
+    } catch (const std::exception&) {
+        return out;
+    }
+    if (any_stale) g_anchor_watch_wake = true;
+    return out;
+}
+
+static bool VerifyRawParentHeader(const UniValue& reply, const uint256& expected_hash,
+                                  bool allow_elements_standin, uint256& prev_hash_out)
+{
+    if (!find_value(reply, "error").isNull()) return false;
+    const UniValue res = find_value(reply, "result");
+    if (!res.isStr()) return false;
+    const std::string& hex = res.get_str();
+    if (hex.size() == 160) {
+        if (!IsHex(hex)) return false;
+        const std::vector<unsigned char> raw = ParseHex(hex);
+        if (raw.size() != 80 || Hash(raw) != expected_hash) return false;
+        prev_hash_out = uint256(raw.data() + 4, 32);
+        return true;
+    }
+    if (!allow_elements_standin || hex.size() < 156 || (hex.size() % 2) != 0 || !IsHex(hex)) {
+        return false;
+    }
+    // Custom-chain functional tests stand in an Elements-mode daemon for
+    // bitcoind (see g_parent_blocks_are_bitcoin below): verify its serialized
+    // header's double-SHA256 preimage against `expected_hash` and extract
+    // `hashPrevBlock` from bytes [4..36] of that verified preimage.
+    const std::vector<unsigned char> raw = ParseHex(hex);
+    if (raw.size() < 78) return false;
+    // Unsigned Elements stand-in daemon (-con_signed_blocks=0 with block_height
+    // in header: 76-byte prefix + 4-byte nBits + 4-byte nNonce = 84 bytes).
+    if (raw.size() == 84 && Hash(raw) == expected_hash) {
+        prev_hash_out = uint256(raw.data() + 4, 32);
+        return true;
+    }
+    try {
+        const bool is_dyna = (raw[3] & 0x80) != 0;
+        CDataStream ss(Span<const uint8_t>(raw.data() + 76, raw.size() - 76), SER_NETWORK, PROTOCOL_VERSION);
+        size_t hashed_len = 0;
+        if (is_dyna) {
+            DynaFedParams dyna;
+            ss >> dyna;
+            hashed_len = raw.size() - ss.size();
+            std::vector<std::vector<unsigned char>> witness_stack;
+            ss >> witness_stack;
+        } else {
+            CScript challenge, solution;
+            ss >> *(CScriptBase*)(&challenge);
+            hashed_len = raw.size() - ss.size();
+            ss >> *(CScriptBase*)(&solution);
+        }
+        if (!ss.empty()) return false;
+        if (Hash(Span<const unsigned char>(raw.data(), hashed_len)) != expected_hash) return false;
+        prev_hash_out = uint256(raw.data() + 4, 32);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& hash, uint32_t ancestor_height, int64_t deadline_ms)
+{
+    if (hash.IsNull() || ancestor_height > height) return std::nullopt;
+    if (ancestor_height == height) return hash;
+    // What was walked, per starting block. Ancestry never changes, so nothing
+    // cryptographically verified here can go stale; a long walk finishes over
+    // several calls.
+    static Mutex s_mutex;
+    static std::map<uint256, std::map<uint32_t, uint256>> s_walks GUARDED_BY(s_mutex);
+    uint32_t at = height;
+    uint256 cursor = hash;
+    {
+        LOCK(s_mutex);
+        const auto walk = s_walks.find(hash);
+        if (walk != s_walks.end()) {
+            const auto known = walk->second.lower_bound(ancestor_height);
+            if (known != walk->second.end()) {
+                if (known->first == ancestor_height) return known->second;
+                at = known->first;
+                cursor = known->second;
+            }
+        }
+    }
+    const bool allow_elements_standin =
+        Params().NetworkIDString() != CBaseChainParams::SEQUENTIA &&
+        Params().NetworkIDString() != CBaseChainParams::TESTNET;
+    const int64_t deadline = SteadyAnchorMillis() + deadline_ms;
+    const auto remember = [&](uint32_t h, const uint256& b) {
+        LOCK(s_mutex);
+        if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
+        s_walks[hash][h] = b;
+    };
+    constexpr uint32_t BATCH = 256;
+    bool try_best_chain = true;
+    while (at > ancestor_height) {
+        int64_t left = deadline - SteadyAnchorMillis();
+        if (left <= 0) return std::nullopt;
+
+        // Content-addressed batched read while `cursor` may lie on the daemon's
+        // active chain: fetch `[chunk_low .. at]` via `getblockhash` and then
+        // raw `getblockheader(..., false)`, walking backward from `cursor`
+        // (`at`) down to `chunk_low`, hashing every 80-byte header with
+        // double-SHA256, and extracting `previousblockhash` from bytes [4..36].
+        // Nothing is accepted on tip coincidence or unhashed JSON fields, and
+        // nothing from an incomplete or mismatched batch is ever cached.
+        if (try_best_chain && at - ancestor_height > 1) {
+            const uint32_t chunk_low = (at - ancestor_height > BATCH) ? (at - BATCH) : ancestor_height;
+            const size_t count = static_cast<size_t>(at - chunk_low) + 1;
+            std::vector<std::pair<std::string, UniValue>> hash_calls;
+            hash_calls.reserve(count);
+            for (size_t k = 0; k < count; ++k) {
+                UniValue p(UniValue::VARR);
+                p.push_back((int64_t)(chunk_low + static_cast<uint32_t>(k)));
+                hash_calls.emplace_back("getblockhash", std::move(p));
+            }
+            bool batch_verified = false;
+            std::vector<uint256> hashes(count);
+            try {
+                const std::vector<UniValue> hash_replies = CallMainChainRPCCalls(hash_calls, left);
+                bool hashes_ok = (hash_replies.size() == count);
+                for (size_t k = 0; hashes_ok && k < count; ++k) {
+                    const UniValue res = find_value(hash_replies[k], "result");
+                    if (!find_value(hash_replies[k], "error").isNull() || !IsHexHash64(res)) {
+                        hashes_ok = false;
+                        break;
+                    }
+                    hashes[k] = uint256S(res.get_str());
+                }
+                if (hashes_ok && hashes.back() == cursor) {
+                    left = deadline - SteadyAnchorMillis();
+                    if (left <= 0) return std::nullopt;
+                    std::vector<std::pair<std::string, UniValue>> hdr_calls;
+                    hdr_calls.reserve(count);
+                    for (size_t k = 0; k < count; ++k) {
+                        UniValue p(UniValue::VARR);
+                        p.push_back(hashes[k].GetHex());
+                        p.push_back(false);
+                        hdr_calls.emplace_back("getblockheader", std::move(p));
+                    }
+                    const std::vector<UniValue> hdr_replies = CallMainChainRPCCalls(hdr_calls, left);
+                    bool links_ok = (hdr_replies.size() == count);
+                    for (size_t step = 0; links_ok && step < count; ++step) {
+                        const size_t k = count - 1 - step;
+                        uint256 prev_hash;
+                        if (!VerifyRawParentHeader(hdr_replies[k], hashes[k], allow_elements_standin, prev_hash)) {
+                            links_ok = false;
+                            break;
+                        }
+                        if (k > 0 && prev_hash != hashes[k - 1]) {
+                            links_ok = false;
+                            break;
+                        }
+                        if (k == 0 && chunk_low == 0 && !prev_hash.IsNull()) {
+                            links_ok = false;
+                            break;
+                        }
+                    }
+                    batch_verified = links_ok;
+                }
+            } catch (const std::exception&) {
+                // Fall through to the single-header parent step if budget remains.
+            }
+            if (batch_verified) {
+                {
+                    LOCK(s_mutex);
+                    if (s_walks.size() > 16 && !s_walks.count(hash)) s_walks.clear();
+                    auto& w = s_walks[hash];
+                    for (size_t k = 0; k < count; ++k) {
+                        const uint32_t h = chunk_low + static_cast<uint32_t>(k);
+                        if (h < height) w[h] = hashes[k];
+                    }
+                }
+                at = chunk_low;
+                cursor = hashes[0];
+                continue;
+            }
+            try_best_chain = false;
+            left = deadline - SteadyAnchorMillis();
+            if (left <= 0) return std::nullopt;
+        }
+
+        // Single-header parent walk: verifies `cursor`'s raw serialized header
+        // and follows bytes [4..36] (`previousblockhash`) one block at a time,
+        // then also fetches and cryptographically verifies the final header at
+        // `ancestor_height` before caching or returning it.
+        UniValue header_params(UniValue::VARR);
+        header_params.push_back(cursor.GetHex());
+        header_params.push_back(false);
+        uint256 previous;
+        try {
+            if (at - 1 > ancestor_height) {
+                UniValue hash_params(UniValue::VARR);
+                hash_params.push_back((int64_t)(at - 1));
+                const std::vector<UniValue> replies = CallMainChainRPCCalls(
+                    {{"getblockheader", std::move(header_params)}, {"getblockhash", std::move(hash_params)}},
+                    left);
+                if (replies.size() != 2 ||
+                    !VerifyRawParentHeader(replies[0], cursor, allow_elements_standin, previous)) {
+                    return std::nullopt;
+                }
+                if (at < height) remember(at, cursor);
+                if (find_value(replies[1], "error").isNull()) {
+                    const UniValue best_prev = find_value(replies[1], "result");
+                    if (IsHexHash64(best_prev) && uint256S(best_prev.get_str()) == previous) {
+                        try_best_chain = true;
+                    }
+                }
+            } else {
+                const std::vector<UniValue> replies = CallMainChainRPCCalls(
+                    {{"getblockheader", std::move(header_params)}}, left);
+                if (replies.size() != 1 ||
+                    !VerifyRawParentHeader(replies[0], cursor, allow_elements_standin, previous)) {
+                    return std::nullopt;
+                }
+                if (at < height) remember(at, cursor);
+                left = deadline - SteadyAnchorMillis();
+                if (left <= 0) return std::nullopt;
+                UniValue final_params(UniValue::VARR);
+                final_params.push_back(previous.GetHex());
+                final_params.push_back(false);
+                const std::vector<UniValue> final_replies = CallMainChainRPCCalls(
+                    {{"getblockheader", std::move(final_params)}}, left);
+                uint256 final_prev;
+                if (final_replies.size() != 1 ||
+                    !VerifyRawParentHeader(final_replies[0], previous, allow_elements_standin, final_prev)) {
+                    return std::nullopt;
+                }
+                if (ancestor_height == 0 && !final_prev.IsNull()) return std::nullopt;
+            }
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        --at;
+        cursor = previous;
+        if (at == ancestor_height) remember(at, cursor);
+    }
+    return cursor;
+}
+
 int AnchorUncontestedHeight(int active_tip_height, int window,
                             const std::vector<std::pair<int, int>>& competing_branches,
                             int committed_height)
@@ -953,11 +1478,21 @@ int AnchorUncontestedHeight(int active_tip_height, int window,
 
 std::atomic<bool> g_anchor_watch_wake{false};
 
+static thread_local bool g_anchor_at_best_tip{false};
+
+AnchorAtBestTipScope::AnchorAtBestTipScope(bool at_tip) : m_previous(g_anchor_at_best_tip)
+{
+    g_anchor_at_best_tip = g_anchor_at_best_tip || at_tip;
+}
+
+AnchorAtBestTipScope::~AnchorAtBestTipScope() { g_anchor_at_best_tip = m_previous; }
+
 bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_anchor_hash,
                           uint32_t& anchor_height, uint256& anchor_hash, bool* parent_anchor_replaced)
 {
     if (parent_anchor_replaced) *parent_anchor_replaced = false;
-    const int min_conf = std::max<int64_t>(1, gArgs.GetIntArg("-anchorminconf", DEFAULT_ANCHOR_MIN_CONF));
+    const bool at_best_tip = g_anchor_at_best_tip;
+    const int min_conf = at_best_tip ? 1 : std::max<int64_t>(1, gArgs.GetIntArg("-anchorminconf", DEFAULT_ANCHOR_MIN_CONF));
     int count = 0;
     // Set when the daemon answered but the target it yielded is not above this
     // block's parent anchor, so monotonicity forbids moving onto it. The
@@ -1004,7 +1539,7 @@ bool GetAnchorForNewBlock(uint32_t prev_anchor_height, const uint256& prev_ancho
         // the branch it is committed to for as long as that branch is the
         // parent chain's best chain: the parent anchor must still be the
         // daemon's block at its height, otherwise every rival counts as before.
-        if (gArgs.GetBoolArg("-anchoravoidcontested", DEFAULT_ANCHOR_AVOID_CONTESTED)) {
+        if (!at_best_tip && gArgs.GetBoolArg("-anchoravoidcontested", DEFAULT_ANCHOR_AVOID_CONTESTED)) {
             int committed = -1;
             if (have_prev && active_at_prev == prev_anchor_hash) {
                 committed = (int)prev_anchor_height;
@@ -1229,44 +1764,73 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
             if (!pf || (pf->nStatus & BLOCK_FAILED_MASK) || !chainman.ActiveChain().Contains(pf)) {
                 inactive = true; // the Bitcoin valve (sections 1-2) owns this case
             } else {
+                // What the best header's branch claims, for the status only:
+                // the seat count in a header proves nothing.
                 const CBlockIndex* best = pindexBestHeader;
-                if (!best || best->nHeight <= final_height) {
-                    inactive = true;
-                } else {
-                    const CBlockIndex* anc = best->GetAncestor(final_height);
-                    if (anc && anc->GetBlockHash() == final_hash) {
-                        inactive = true; // best known header extends our own finalized chain
-                    } else {
-                        // Rival branch: its highest quorum-certified, non-failed
-                        // block strictly above our finalized height, each judged
-                        // against its own parent's quorum, as finality judges.
-                        for (const CBlockIndex* p = best; p && p->nHeight > final_height; p = p->pprev) {
-                            if ((p->nStatus & BLOCK_FAILED_MASK) || !p->PosCarriesQuorum()) continue;
-                            cert_height = p->nHeight;
-                            cert_hash = p->GetBlockHash();
-                            cert_anchor_height = p->m_anchor_height;
-                            cert_anchor_hash = p->m_anchor_hash;
-                            break;
-                        }
+                if (best && best->nHeight > final_height && best->GetAncestor(final_height) != pf) {
+                    for (const CBlockIndex* p = best; p && p->nHeight > final_height; p = p->pprev) {
+                        if ((p->nStatus & BLOCK_FAILED_MASK) || !p->PosCarriesQuorum()) continue;
+                        cert_height = p->nHeight;
+                        cert_hash = p->GetBlockHash();
+                        break;
                     }
                 }
             }
         }
     }
-    if (inactive || cert_height < final_height + g_pos_reconcile_min_depth) {
+    if (inactive) {
         set_status("inactive", -1, uint256(), 0);
         return;
     }
+    const bool claimed = cert_height >= final_height + g_pos_reconcile_min_depth;
     // Condition 4: our branch is provably abandoned — no quorum-certified
     // block has extended it for the whole patience window.
     const int64_t elapsed = steady_now() - PosGetFinalAdvanceSteadyTime();
     if (elapsed < g_pos_reconcile_patience) {
-        set_status("tracking", cert_height, cert_hash, g_pos_reconcile_patience - elapsed);
+        if (claimed) {
+            set_status("tracking", cert_height, cert_hash, g_pos_reconcile_patience - elapsed);
+        } else {
+            set_status("inactive", -1, uint256(), 0);
+        }
         return;
     }
-    // Condition 2, outside cs_main: the rival's certifying block must be
-    // anchored on OUR parent best chain, at/below the currently uncontested
-    // parent height — a release can never fire into a live parent-chain fork.
+    // Condition 1: a full-quorum certificate at the required depth, verified
+    // here with the rules that accept blocks, against the stake state its own
+    // parent leaves. The best header is not where to look: a forged branch can
+    // be made the best header, or to extend our own block, for as long as a
+    // peer likes.
+    const PosRivalVerdict verdict = PosVerifyRivalBranches(chainman, final_height, final_hash,
+                                                           final_height + g_pos_reconcile_min_depth, POS_RECONCILE_TICK_MS);
+    if (!verdict.certified) {
+        static std::string s_logged;
+        if (!verdict.why.empty() && verdict.why != s_logged) {
+            s_logged = verdict.why;
+            LogPrintf("PoS finality reconciliation: no verified rival certificate yet: %s\n", verdict.why);
+        }
+        if (verdict.rival_seen || claimed) {
+            set_status("tracking", cert_height, cert_hash, 0);
+        } else {
+            set_status("inactive", -1, uint256(), 0);
+        }
+        return;
+    }
+    {
+        LOCK(cs_main);
+        cert_height = verdict.certified->nHeight;
+        cert_hash = verdict.certified->GetBlockHash();
+        cert_anchor_height = verdict.certified->m_anchor_height;
+        cert_anchor_hash = verdict.certified->m_anchor_hash;
+    }
+    // Condition 2, outside cs_main, about the evidence's own anchor (fixed by
+    // its hash): anchored on OUR parent best chain, at/below the currently
+    // uncontested parent height. Judged on the evidence, the block the release
+    // rests on; blocks above it may anchor at contested heights and then answer
+    // to ordinary fork choice and the anchor watcher. These answers are read
+    // BEFORE the hold that sets the release, and Bitcoin can reorganize in
+    // between. The node then leaves its finalized block for the evidence on a
+    // stale answer and may end final on a rival block; the anchor watcher's
+    // next pass, on this thread once this call returns, drops whatever lost
+    // its anchor.
     if (CheckMainchainAnchor(cert_anchor_height, cert_anchor_hash) != AnchorCheckResult::OK) {
         set_status("tracking", cert_height, cert_hash, 0);
         return;
@@ -1287,17 +1851,46 @@ static void MaybeReconcileFinality(ChainstateManager& chainman)
         set_status("tracking", cert_height, cert_hash, 0);
         return;
     }
+    // Test only (-posreconcilereleasedelayms): widen the gap between the
+    // answers above and the release, as a slow daemon would.
+    if (g_pos_reconcile_release_delay_ms > 0) UninterruptibleSleep(std::chrono::milliseconds{g_pos_reconcile_release_delay_ms});
+    // Every other condition, again, from current state, in the one cs_main hold
+    // that sets the release (PosTryReconcileRelease).
+    std::string refused;
+    if (!WITH_LOCK(cs_main, return PosTryReconcileRelease(chainman, final_hash, verdict, refused))) {
+        static std::string s_refused;
+        if (refused != s_refused) {
+            s_refused = refused;
+            LogPrintf("PoS finality reconciliation: not releasing for %s (height %d): %s\n", cert_hash.ToString(), cert_height, refused);
+        }
+        set_status("tracking", cert_height, cert_hash, 0);
+        return;
+    }
+    // The release must not outlive this call on any exit, an exception
+    // included: withdraw it when the scope ends (a no-op once consumed or
+    // withdrawn below).
+    struct WithdrawOnExit {
+        ChainstateManager& m_chainman;
+        ~WithdrawOnExit() { WITH_LOCK(cs_main, PosReconcileReleaseUnfinished(m_chainman)); }
+    } withdraw_on_exit{chainman};
     LogPrintf("PoS finality reconciliation: local finalized branch (height %d, %s) received no quorum-certified extension for %d s while a rival quorum-certified branch reached height %d (%s) with settled anchors; releasing local finality for the rival branch\n",
               final_height, final_hash.ToString(), (int)elapsed, cert_height, cert_hash.ToString());
-    {
-        LOCK(cs_main);
-        PosSetReconcileRelease(cert_height, cert_hash);
-        chainman.ActiveChainstate().ReaddBlockIndexCandidates();
-    }
     set_status("released", cert_height, cert_hash, 0);
     BlockValidationState state;
     if (!chainman.ActiveChainstate().ActivateBestChain(state)) {
         LogPrintf("WARNING: ActivateBestChain failed after finality reconciliation release: %s\n", state.ToString());
+    }
+    // The release outlives PosTryReconcileRelease, which set it, but not this
+    // call. If the activation did not reach the evidence (a stall, a failure on
+    // the way), withdraw it now and let fork choice settle again under the
+    // restored gate (PosReconcileReleaseUnfinished says where that can leave
+    // the node); the next poll decides afresh.
+    if (WITH_LOCK(cs_main, return PosReconcileReleaseUnfinished(chainman))) {
+        set_status("tracking", cert_height, cert_hash, 0);
+        BlockValidationState back;
+        if (!chainman.ActiveChainstate().ActivateBestChain(back)) {
+            LogPrintf("WARNING: ActivateBestChain failed after withdrawing a finality reconciliation release: %s\n", back.ToString());
+        }
     }
 }
 
@@ -1413,7 +2006,18 @@ void AnchorWatchTask(ChainstateManager& chainman)
     // make a block left aside meanwhile verifiable even with the tip unchanged.
     static bool s_daemon_was_unreachable{false};
     uint256 best;
+    // When this poll's query is sent: its answer is a reading made after that
+    // moment, never before it (§8's fresh answer, KR188 H6).
+    const int64_t asked_ms = GetTimeMillis();
     if (!GetMainchainBestBlockHash(best)) {
+        // Preserve the last observed hash for reorg detection, but withdraw
+        // validation even if Bitcoin later returns at exactly that hash.
+        LOCK(g_anchor_mutex);
+        if (!s_daemon_was_unreachable) {
+            g_last_btc_tip_height = -1;
+            g_last_btc_tip_height_hash.SetNull();
+            DropAnchorCachesAbove(-1);
+        }
         s_daemon_was_unreachable = true;
         g_mainchain_failed_since_refetch = true;
         return;
@@ -1426,6 +2030,196 @@ void AnchorWatchTask(ChainstateManager& chainman)
         old_tip = g_last_mainchain_tip;
         tip_changed = best != old_tip;
     }
+    // Why the tip alone is not enough. A cached verdict says what the daemon's
+    // best chain held at the moment it answered. Comparing the last tip with
+    // this one tells what changed between those two readings, and nothing
+    // about a branch the daemon moved onto and back from in between: a tip
+    // that left and came back reads as a plain extension, and a verdict taken
+    // while the daemon stood on the other branch (that a block anchored on the
+    // returning tip is off the best chain, or that one anchored on the
+    // replacing branch is on it) would survive the tick for good.
+    //
+    // The daemon keeps a record of every branch in its block index, and
+    // getchaintips lists each branch tip with its height, its distance from
+    // the active chain (branchlen) and the status of its last block. It is read
+    // on the ticks where the tip moved, with no lock held (this file never
+    // calls the parent daemon while holding g_anchor_mutex or cs_main), and
+    // compared with the list read before. Under the consensus rules, a return
+    // from a branch moves the tip: leaving the old tip took a branch with more
+    // work, and leaving that branch takes more work again, which the old tip
+    // does not have. A branch the daemon stood on between the two readings
+    // then shows in one of three ways (ClassifyChangedBranches): a tip that is
+    // new, or whose status changed, that says it was connected ("valid-fork");
+    // one that says it failed ("invalid") and has more work than the old tip,
+    // since the daemon switches only to more work and a block with valid
+    // proof of work and a bad body is marked failed without ever being
+    // connected; or, when the daemon holds the branch's last block only as a
+    // header or has not connected it ("headers-only", "valid-headers"), a tip
+    // with more work than the old tip, new or not, since the part of it that
+    // was active had to outwork the old tip. A branch the daemon may have
+    // stood on drops the verdicts above its fork point (height - branchlen)
+    // and tells the move listener that Bitcoin moved off something. Any other
+    // new tip, such as a header-only fork with less work than the old tip,
+    // only drops the verdicts above its fork point, so that they are asked
+    // again: nobody's best chain can have been there.
+    //
+    // A proxy that caches the daemon's replies can answer a move's reading
+    // with a list from before a branch it hides. So each move is compared
+    // once more, exactly as it was (its own list before, and the work of the
+    // tip it moved from), with a reading begun more than -anchortipssettle
+    // after the move's reading ended, longer than such a proxy keeps a reply:
+    // one call more per Bitcoin block. A later move keeps its own record and
+    // takes nothing from an earlier one's.
+    //
+    // The cost is bounded. A reading takes at most -anchortipsmax tips, the
+    // reply bounded as it is read; a longer list counts as no list. Chainwork
+    // is kept only for the tips listed. And it takes a valid header at about
+    // the tip's difficulty to put a tip in the daemon's index: Bitcoin Core
+    // stores a header fork only if its chain has nearly the tip's work (within
+    // 144 blocks of it, GetAntiDoSWorkThreshold in its net_processing.cpp).
+    // Each new tip costs this node one re-check of the anchors above its fork,
+    // once, plus one header read for its chainwork when that is needed.
+    //
+    // What this cannot see: a round trip that leaves the tip where it was.
+    // The daemon's operator can make one, with invalidateblock and
+    // reconsiderblock, or preciousblock. Under the consensus rules there is one
+    // such path, and it cannot be observed: on its way to a branch, the daemon
+    // connects a block with no more work than the old tip, the next block
+    // fails, and it returns to the old tip, all within one hold of its
+    // cs_main, which every answer it gives also takes. And between two ticks
+    // where the tip moves, a verdict taken on a branch the daemon then left is
+    // used until the next such tick, which drops it.
+    static MainchainChainTips s_chain_tips;
+    static bool s_have_chain_tips{false};
+    static bool s_chain_tips_refused{false};
+    //! Chainwork of tips never connected: fixed per hash, so asked once each.
+    static std::map<uint256, arith_uint256> s_tip_work;
+
+    //! Verdicts above this height are dropped this tick; nullopt drops none.
+    std::optional<int> keep_up_to;
+    //! The lowest height above which Bitcoin is known to have replaced a block
+    //! since the last such tick: a tip move that is not an extension, or a
+    //! branch the daemon may have stood on. nullopt when there is no evidence.
+    std::optional<int> moved_below;
+    //! A move whose reading of the tips a caching proxy may have answered from
+    //! before it: the list that move compared against, the chainwork of the
+    //! tip it moved from (the old-tip work belonging to that list), and when a
+    //! reading must be newer than any cached reply of the move's (the
+    //! completion of the move's reading plus -anchortipssettle, on the steady
+    //! clock). Oldest first. Each is compared once more, against a reading
+    //! begun after that time, exactly as the move was: a later move adds its
+    //! own and takes nothing from it. Only what the move's own reading did not
+    //! show is compared again: the rest was judged then, against the same pair.
+    struct PendingSettle {
+        MainchainChainTips baseline;
+        std::optional<arith_uint256> work;
+        MainchainChainTips seen;
+        int64_t due_ms;
+    };
+    static std::deque<PendingSettle> s_pending;
+    static bool s_tips_too_many{false};
+    const auto steady_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const int64_t tick_start_steady_ms = steady_ms();
+
+    // One reading of the daemon's tips. False, with every verdict to be
+    // dropped and nothing kept to compare with, when it gives none: a daemon
+    // that cannot show its branches cannot show one it stood on since the last
+    // reading, so nothing it said before this tick can be kept; every verdict
+    // is asked again, at every tick where the tip moves, for as long as it
+    // lasts, which is why it is said once, loudly. The next list it gives
+    // starts afresh: what happened while it gave none is unknown.
+    const auto read_tips = [&](MainchainChainTips& out, int64_t& started_ms) -> bool {
+        started_ms = steady_ms();
+        const ChainTipsRead read = GetMainchainChainTips(out);
+        if (read != ChainTipsRead::OK) {
+            if (read == ChainTipsRead::TOO_MANY) {
+                if (!std::exchange(s_tips_too_many, true)) {
+                    LogPrintf("WARNING: the parent chain daemon's branch tips exceed what this node reads in one tick (-anchortipsmax=%d: that many tips, and a reply of %d bytes); until they fit, every anchor verdict is asked again whenever its tip moves (one call per distinct anchor on the chain)\n",
+                              (int)AnchorTipsMax(), (int)(AnchorTipsMax() * 256 + 4096));
+                }
+            } else if (!std::exchange(s_chain_tips_refused, true)) {
+                LogPrintf("WARNING: the parent chain daemon does not answer getchaintips, so this node cannot see a Bitcoin branch it moved onto and back from between two anchor watcher ticks; until it does, every anchor verdict is asked again whenever its tip moves (one call per distinct anchor on the chain), which is heavy for that daemon\n");
+            }
+            keep_up_to = -1;
+            s_have_chain_tips = false;
+            s_pending.clear();
+            return false;
+        }
+        if (std::exchange(s_chain_tips_refused, false) | std::exchange(s_tips_too_many, false)) {
+            LogPrintf("Anchor: the parent chain daemon gives its branch tips again; anchor verdicts are kept across ticks again\n");
+        }
+        // Chainwork is kept only for tips still listed: bounded by the list.
+        for (auto it = s_tip_work.begin(); it != s_tip_work.end();) {
+            it = out.count(it->first) ? std::next(it) : s_tip_work.erase(it);
+        }
+        return true;
+    };
+
+    // Compare a reading with a list read before, `base_work` being the
+    // chainwork of the tip the daemon moved from when that list was taken,
+    // and record what it shows in keep_up_to and moved_below.
+    const auto compare = [&](const MainchainChainTips& baseline, const MainchainChainTips& chain_tips,
+                             const std::optional<arith_uint256>& base_work) {
+        // The chainwork the comparison needs (tips never connected, and
+        // invalid ones), in one round trip for those not asked before; a
+        // daemon that refuses batches gets one call each, from work_of.
+        std::vector<uint256> unknown;
+        for (const auto& [hash, tip] : chain_tips) {
+            if (s_tip_work.count(hash) || tip.branchlen < 2) continue;
+            if (tip.status == "headers-only" || tip.status == "valid-headers" || tip.status == "invalid") {
+                unknown.push_back(hash);
+            }
+        }
+        if (base_work && unknown.size() >= 2) {
+            std::vector<UniValue> params_list;
+            for (const uint256& hash : unknown) {
+                UniValue params(UniValue::VARR);
+                params.push_back(hash.GetHex());
+                params_list.push_back(params);
+            }
+            try {
+                const std::vector<UniValue> replies = CallMainChainRPCBatch("getblockheader", params_list);
+                for (size_t i = 0; i < unknown.size(); ++i) {
+                    const UniValue& result = find_value(replies[i], "result");
+                    if (!find_value(replies[i], "error").isNull() || !result.isObject()) continue;
+                    const UniValue& work = find_value(result.get_obj(), "chainwork");
+                    if (work.isStr() && IsHex(work.get_str())) s_tip_work.emplace(unknown[i], UintToArith256(uint256S(work.get_str())));
+                }
+            } catch (const std::exception&) {
+                // Asked one at a time by work_of.
+            }
+        }
+        const auto work_of = [](const uint256& hash) -> std::optional<arith_uint256> {
+            const auto it = s_tip_work.find(hash);
+            if (it != s_tip_work.end()) return it->second;
+            MainchainHeaderInfo info;
+            if (!GetMainchainHeaderInfo(hash, info) || !info.chainwork) return std::nullopt;
+            s_tip_work.emplace(hash, *info.chainwork);
+            return info.chainwork;
+        };
+        const ChangedBranches changed = ClassifyChangedBranches(baseline, chain_tips, base_work, work_of);
+        if (changed.moved_below) {
+            LogPrint(BCLog::VALIDATION, "Anchor: the parent chain daemon may have stood on a branch forking at height %d since its tips were read before; anchor verdicts above it are re-checked and the signing record is told\n",
+                     *changed.moved_below);
+            if (!moved_below || *changed.moved_below < *moved_below) moved_below = changed.moved_below;
+        }
+        if (changed.recheck_above && (!keep_up_to || *changed.recheck_above < *keep_up_to)) {
+            if (!changed.moved_below || *changed.moved_below != *changed.recheck_above) {
+                LogPrint(BCLog::VALIDATION, "Anchor: the parent chain daemon has a branch forking at height %d that is new since its tips were read before; anchor verdicts above it are re-checked\n",
+                         *changed.recheck_above);
+            }
+            keep_up_to = changed.recheck_above;
+        }
+    };
+
+    //! This tick's reading of the tips, if it made one, and when it began.
+    MainchainChainTips reading;
+    bool have_reading = false;
+    int64_t reading_started_ms = 0;
+    bool extension = false;
+
     if (tip_changed) {
         // The parent chain moved, so some anchor verdicts may be stale: anchors
         // confirmed canonical may have been reorganized away, and orphaned ones
@@ -1447,44 +2241,142 @@ void AnchorWatchTask(ChainstateManager& chainman)
         // and keeps the verdicts the move provably cannot have touched; see
         // there for why that is sound, and note it drops re-verification only —
         // section 2 below still descends to height 1 every tick.
-        //
-        // The RPC is issued with no lock held: this file never calls the parent
-        // daemon while holding g_anchor_mutex (or cs_main).
-        bool extension = false;
-        const int unchanged_height = MainchainUnchangedHeight(old_tip, &extension);
+        std::optional<arith_uint256> old_tip_work;
+        keep_up_to = MainchainUnchangedHeight(old_tip, &extension, &old_tip_work);
+        if (!extension) moved_below = keep_up_to;
+
+        if (read_tips(reading, reading_started_ms)) {
+            have_reading = true;
+            if (!s_have_chain_tips) {
+                // No list to compare with: the first one since start, or since
+                // the daemon last failed to give one. Nothing is kept.
+                keep_up_to = -1;
+            } else {
+                compare(s_chain_tips, reading, old_tip_work);
+                // A caching proxy may have answered this reading from before
+                // the move: compare once more, later, against the same pair.
+                if (s_pending.size() >= ANCHOR_TIPS_PENDING_MAX) {
+                    // Moves faster than the settle time for long: what they
+                    // may hide cannot all be kept apart, so nothing is kept.
+                    keep_up_to = -1;
+                    s_pending.clear();
+                } else {
+                    s_pending.push_back({s_chain_tips, old_tip_work, reading, steady_ms() + AnchorTipsSettleMs()});
+                }
+            }
+            s_chain_tips = reading;
+            s_have_chain_tips = true;
+        }
+    }
+    // The moves whose settle time has passed are compared once more, each
+    // against its own list and old-tip work, with a reading begun after that
+    // time: this tick's own, or one made for them.
+    if (!s_pending.empty() && s_pending.front().due_ms < tick_start_steady_ms) {
+        bool settle_only = false;
+        if (!have_reading || reading_started_ms <= s_pending.front().due_ms) {
+            if (read_tips(reading, reading_started_ms)) {
+                have_reading = true;
+                settle_only = !tip_changed;
+            }
+        }
+        while (have_reading && !s_pending.empty() && s_pending.front().due_ms < reading_started_ms) {
+            const PendingSettle& due = s_pending.front();
+            MainchainChainTips unseen;
+            for (const auto& [hash, tip] : reading) {
+                const auto was = due.seen.find(hash);
+                if (was == due.seen.end() || was->second.status != tip.status) unseen.emplace(hash, tip);
+            }
+            compare(due.baseline, unseen, due.work);
+            s_pending.pop_front();
+        }
+        // A reading newer than every move's cache is the better list to
+        // compare the next move with.
+        if (settle_only && s_pending.empty()) s_chain_tips = reading;
+    }
+    if (keep_up_to) {
         std::function<void(int)> listener;
         {
             LOCK(g_anchor_mutex);
+            // MainchainUnchangedHeight confirms the old tip is still on the
+            // best chain. A new branch or an uncertain reading can invalidate
+            // earlier verdicts even when that tip remains standing.
+            const bool continuous = extension && !moved_below &&
+                g_last_btc_tip_height >= 0 && *keep_up_to >= g_last_btc_tip_height;
             g_last_mainchain_tip = best;
-            DropAnchorCachesAbove(unchanged_height);
+            DropAnchorCachesAbove(*keep_up_to, continuous);
             listener = g_mainchain_move_listener;
         }
-        // A plain extension replaced nothing this watcher has seen, even an
-        // anchor newer than its last poll: no escape is void.
-        if (listener && !extension) listener(unchanged_height);
+        // Only evidence that Bitcoin moved off something voids an escape: a
+        // plain extension replaced nothing this watcher has seen, even an
+        // anchor newer than its last poll, and a branch merely observed is a
+        // reason to ask again and nothing more.
+        if (listener && moved_below) listener(*moved_below);
     }
     if (tip_changed || answered_again) {
         // The daemon moved, or answers again: the next check of its sync must
         // ask it rather than trust a snapshot saying it is behind or unreachable.
         WITH_LOCK(g_anchor_mutex, g_mainchain_sync_checked = 0);
     }
+    // The daemon answered a query sent at asked_ms, and g_last_mainchain_tip is
+    // that answer's tip.
+    {
+        LOCK(g_anchor_mutex);
+        g_last_mainchain_answer_ms = asked_ms;
+        g_last_mainchain_arrived_ms = GetTimeMillis();
+    }
     RefetchDeferredBlocks(best);
 
+    int observed_tip_height = -1;
+    if (have_reading) {
+        const auto active_it = reading.find(best);
+        if (active_it != reading.end() && active_it->second.height >= 0) {
+            observed_tip_height = active_it->second.height;
+            LOCK(g_anchor_mutex);
+            g_last_btc_tip_height = observed_tip_height;
+            g_last_btc_tip_height_hash = best;
+        }
+    }
+
     // PoS checkpoints (paper §11): scan new parent blocks for committed
-    // Sequentia checkpoints when the parent moves, and re-evaluate
-    // finality/conflicts on *every* tick — our own chain may have changed
-    // (e.g. new blocks, a peer-fed fork) even when the parent has not.
+    // Sequentia checkpoints when the parent moves (or retry an incomplete scan
+    // on subsequent quiet ticks with bounded backoff, tracked independently of
+    // g_last_btc_tip_height_hash), and re-evaluate finality/conflicts on *every*
+    // tick — our own chain may have changed even when the parent has not.
     if (g_con_pos) {
-        if (tip_changed) {
-            ScanNewMainchainBlocks(chainman, best);
-        } else {
-            int last_height;
-            {
-                LOCK(g_anchor_mutex);
+        const int64_t now_ms = GetTime<std::chrono::milliseconds>().count();
+        bool need_scan = false;
+        int last_height = -1;
+        {
+            LOCK(g_anchor_mutex);
+            if (g_last_btc_tip_height_hash == best) {
                 last_height = g_last_btc_tip_height;
             }
-            if (last_height >= 0) UpdatePosFinality(chainman, last_height);
+            const bool scan_incomplete = (g_last_checkpoint_scan_tip != best) || (last_height < 0);
+            if (tip_changed) {
+                need_scan = true;
+            } else if (scan_incomplete) {
+                need_scan = (g_checkpoint_scan_retry_tip != best) ||
+                            (g_checkpoint_scan_next_retry_ms <= 0) ||
+                            (now_ms >= g_checkpoint_scan_next_retry_ms) ||
+                            (now_ms + 1000 < g_checkpoint_scan_next_retry_ms - 60000);
+            }
         }
+        if (need_scan) {
+            ScanNewMainchainBlocks(chainman, best);
+        } else if (last_height >= 0) {
+            UpdatePosFinality(chainman, last_height);
+        }
+    }
+    if (observed_tip_height < 0) {
+        LOCK(g_anchor_mutex);
+        if (g_last_btc_tip_height_hash == best) {
+            observed_tip_height = g_last_btc_tip_height;
+        }
+    }
+    if (observed_tip_height >= 0) {
+        BtcPayEarlyNoteMainchainTip(chainman, observed_tip_height, best, tip_changed ? old_tip : best, !tip_changed || extension);
+    } else if (tip_changed) {
+        BtcPayEarlyNoteUnclassifiedTipMove(old_tip, extension);
     }
     // 1) Reconsider blocks we invalidated earlier whose anchors are canonical
     //    again (the parent chain reorganized back — a reorg-of-reorg, common on
@@ -1679,9 +2571,10 @@ void AnchorWatchTask(ChainstateManager& chainman)
     //        MainchainUnchangedHeight). Only verdicts a parent reorganization
     //        could actually have changed are dropped and re-fetched.
     //
-    //    So a steady-state tick costs no parent-chain RPC at all, and a tick on
-    //    which the parent appended a block costs one. What it used to cost was
-    //    one RPC per distinct anchor on the whole chain, every time the parent
+    //    So a steady-state tick costs no parent-chain RPC at all beyond its
+    //    getbestblockhash, and a tick on which the parent appended a block
+    //    costs one more, besides the tick's getchaintips. What it used to cost
+    //    was one RPC per distinct anchor on the whole chain, every time the parent
     //    moved — thousands, growing linearly with the age of the chain, all of
     //    them re-asking about Bitcoin history that had not changed.
     //
@@ -1754,11 +2647,13 @@ void AnchorWatchTask(ChainstateManager& chainman)
         // question is whether it can hide a now-orphaned anchor from this walk.
         // It cannot. For an anchor at parent height h to stop being canonical,
         // the parent's best chain AT height h must change, which is a parent
-        // reorganization forking strictly BELOW h — so the fork height computed
-        // on the tip change is < h and DropAnchorCachesAbove removes that entry,
-        // leaving the walk to re-ask the daemon. When the move cannot be
-        // classified at all the whole cache goes. In every case a stale low
-        // block reaches this loop as a live RPC.
+        // reorganization forking strictly BELOW h — so the height the tick
+        // keeps (the tip move's fork point, or the fork point of a daemon
+        // branch new since the last tick, whichever is lower) is < h and
+        // DropAnchorCachesAbove removes that entry, leaving the walk to re-ask
+        // the daemon. When the change cannot be classified at all the whole
+        // cache goes. In every case a stale low block reaches this loop as a
+        // live RPC.
         //
         // NO_CONNECTION partway is indeterminate, not a verdict, so we stop
         // descending (cannot judge the NO_CONNECTION block or anything below it).
@@ -2352,7 +3247,30 @@ void ScanNewMainchainBlocks(ChainstateManager& chainman, const uint256& new_tip)
     } catch (const std::exception& e) {
         LogPrintf("WARNING: could not read the height of parent tip %s: %s\n", new_tip.ToString(), e.what());
     }
-    if (tip_height < 0) return;   // cannot place the window; try again next tick
+    auto note_scan_incomplete = [&]() EXCLUSIVE_LOCKS_REQUIRED(g_anchor_mutex) {
+        const int64_t now_ms = GetTime<std::chrono::milliseconds>().count();
+        if (g_checkpoint_scan_retry_tip != new_tip) {
+            g_checkpoint_scan_retry_tip = new_tip;
+            g_checkpoint_scan_failures = 0;
+        }
+        ++g_checkpoint_scan_failures;
+        const int shift = std::min(g_checkpoint_scan_failures - 1, 6);
+        const int64_t delay_ms = std::min<int64_t>(60000, 1000LL << shift);
+        g_checkpoint_scan_next_retry_ms = now_ms + delay_ms;
+    };
+
+    if (tip_height < 0) {
+        int known_height = -1;
+        {
+            LOCK(g_anchor_mutex);
+            note_scan_incomplete();
+            if (g_last_btc_tip_height_hash == new_tip) {
+                known_height = g_last_btc_tip_height;
+            }
+        }
+        if (known_height >= 0) UpdatePosFinality(chainman, known_height);
+        return; // cannot place the window; retry after backoff
+    }
 
     const WindowScan outcome = ScanWindowSequential(new_tip, tip_height, window, last_scanned);
 
@@ -2364,8 +3282,16 @@ void ScanNewMainchainBlocks(ChainstateManager& chainman, const uint256& new_tip)
         // blocks it never reached are recorded as read and their checkpoints
         // are lost: the next tick starts at the new tip and stops here. The
         // cost of being wrong in the other direction is merely rescanning.
-        if (outcome == WindowScan::Complete) g_last_checkpoint_scan_tip = new_tip;
+        if (outcome == WindowScan::Complete) {
+            g_last_checkpoint_scan_tip = new_tip;
+            g_checkpoint_scan_retry_tip.SetNull();
+            g_checkpoint_scan_next_retry_ms = 0;
+            g_checkpoint_scan_failures = 0;
+        } else {
+            note_scan_incomplete();
+        }
         g_last_btc_tip_height = tip_height;
+        g_last_btc_tip_height_hash = new_tip;
     }
     if (outcome == WindowScan::Complete) SavePosCheckpointState();
     UpdatePosFinality(chainman, tip_height);

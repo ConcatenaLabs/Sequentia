@@ -12,11 +12,16 @@
 // is ALLOWED to send -- which are not the ones it usually does.
 
 #include <anchor.h>
+#include <chainparamsbase.h>
 #include <mainchainrpc.h>
+#include <util/system.h>
 
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
+
+#include <map>
+#include <set>
 
 BOOST_FIXTURE_TEST_SUITE(anchor_batch_tests, BasicTestingSetup)
 
@@ -155,13 +160,25 @@ BOOST_AUTO_TEST_CASE(one_headers_reply_yields_one_verdict)
     empty.pushKV("error", NullUniValue);
     BOOST_CHECK(InterpretAnchorHeaderReply(empty, 800000) == AnchorCheckResult::NO_CONNECTION);
 
-    // Missing fields must not read as canonical either.
+    // Missing or non-numeric confirmations are malformed replies from the
+    // daemon (indeterminate NO_CONNECTION), never a definitive STALE verdict
+    // that tears down valid anchored history.
     UniValue no_conf(UniValue::VOBJ);
     UniValue h(UniValue::VOBJ);
     h.pushKV("height", (int64_t)800000);
     no_conf.pushKV("result", h);
     no_conf.pushKV("error", NullUniValue);
-    BOOST_CHECK(InterpretAnchorHeaderReply(no_conf, 800000) == AnchorCheckResult::STALE);
+    BOOST_CHECK(InterpretAnchorHeaderReply(no_conf, 800000) == AnchorCheckResult::NO_CONNECTION);
+
+    for (const UniValue& bad_conf : {UniValue("6"), UniValue(true), NullUniValue, UniValue(UniValue::VOBJ), UniValue(UniValue::VARR)}) {
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("height", (int64_t)800000);
+        obj.pushKV("confirmations", bad_conf);
+        UniValue rep(UniValue::VOBJ);
+        rep.pushKV("result", obj);
+        rep.pushKV("error", NullUniValue);
+        BOOST_CHECK(InterpretAnchorHeaderReply(rep, 800000) == AnchorCheckResult::NO_CONNECTION);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(an_answer_asked_before_a_parent_move_is_not_cached_after_it)
@@ -176,6 +193,257 @@ BOOST_AUTO_TEST_CASE(an_answer_asked_before_a_parent_move_is_not_cached_after_it
     // Asked after the drop: kept.
     DropAnchorCachesForTesting(799990);
     BOOST_CHECK(CacheAnchorOkForTesting(800000, anchor, [] {}));
+}
+
+BOOST_AUTO_TEST_CASE(anchor_standing_reply_distinguishes_standing_stale_and_unknown)
+{
+    const uint256 hash = uint256S("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
+    const auto make_reply = [&](const std::string& h_str, int64_t height, const UniValue& conf) {
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("hash", h_str);
+        obj.pushKV("height", height);
+        if (!conf.isNull()) obj.pushKV("confirmations", conf);
+        UniValue rep(UniValue::VOBJ);
+        rep.pushKV("result", obj);
+        rep.pushKV("error", NullUniValue);
+        return rep;
+    };
+
+    // Standing: matching hash and height, confirmations >= 1.
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 500, 1), 500, hash, 505) == AnchorStanding::Standing);
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 500, 6), 500, hash, -1) == AnchorStanding::Standing);
+
+    // Stale: matching hash and height with confirmations < 1, or -5 on a synced daemon past height.
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 500, -1), 500, hash, 505) == AnchorStanding::Stale);
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 500, 0), 500, hash, 505) == AnchorStanding::Stale);
+
+    UniValue not_found(UniValue::VOBJ);
+    UniValue nf_err(UniValue::VOBJ);
+    nf_err.pushKV("code", -5);
+    nf_err.pushKV("message", "Block not found");
+    not_found.pushKV("result", NullUniValue);
+    not_found.pushKV("error", nf_err);
+    BOOST_CHECK(InterpretAnchorStandingReply(not_found, 500, hash, 500) == AnchorStanding::Stale);
+    BOOST_CHECK(InterpretAnchorStandingReply(not_found, 500, hash, 600) == AnchorStanding::Stale);
+    // Lagging or syncing daemon cannot declare an unseen block above its tip stale.
+    BOOST_CHECK(InterpretAnchorStandingReply(not_found, 500, hash, 499) == AnchorStanding::Unknown);
+    BOOST_CHECK(InterpretAnchorStandingReply(not_found, 500, hash, -1) == AnchorStanding::Unknown);
+
+    // Warmup, missing/non-numeric confirmations, and mismatched hash/height are all Unknown.
+    UniValue warmup(UniValue::VOBJ);
+    UniValue w_err(UniValue::VOBJ);
+    w_err.pushKV("code", -28);
+    w_err.pushKV("message", "Loading block index...");
+    warmup.pushKV("result", NullUniValue);
+    warmup.pushKV("error", w_err);
+    BOOST_CHECK(InterpretAnchorStandingReply(warmup, 500, hash, 600) == AnchorStanding::Unknown);
+
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 500, NullUniValue), 500, hash, 600) == AnchorStanding::Unknown);
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 500, UniValue("1")), 500, hash, 600) == AnchorStanding::Unknown);
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(hash.GetHex(), 499, 3), 500, hash, 600) == AnchorStanding::Unknown);
+    BOOST_CHECK(InterpretAnchorStandingReply(make_reply(uint256S("bb").GetHex(), 500, 3), 500, hash, 600) == AnchorStanding::Unknown);
+}
+
+// The reconciliation's two test-only options start a node only on regtest and
+// custom chains: the release delay sleeps the anchor watcher, and a real chain
+// must never run without it. This is the check init makes before reading them.
+BOOST_AUTO_TEST_CASE(reconcile_test_options_refused_on_real_chains)
+{
+    for (const char* option : {"-posreconcilestepsperpoll", "-posreconcilereleasedelayms"}) {
+        ArgsManager args;
+        args.ForceSetArg(option, "1");
+        for (const std::string& chain : {CBaseChainParams::TESTNET, CBaseChainParams::SEQUENTIA, CBaseChainParams::MAIN,
+                                         CBaseChainParams::SIGNET, CBaseChainParams::LIQUID1, CBaseChainParams::LIQUID1TEST,
+                                         CBaseChainParams::LIQUIDTESTNET}) {
+            const auto refused = PosReconcileTestOptionsRefused(args, chain);
+            BOOST_REQUIRE(refused);
+            BOOST_CHECK(refused->find(option) != std::string::npos);
+        }
+        for (const std::string chain : {"regtest", "elementsregtest", "anyothercustomchain"}) {
+            BOOST_CHECK(!PosReconcileTestOptionsRefused(args, chain));
+        }
+    }
+    // Unset, every chain starts.
+    ArgsManager none;
+    BOOST_CHECK(!PosReconcileTestOptionsRefused(none, CBaseChainParams::TESTNET));
+    BOOST_CHECK(!PosReconcileTestOptionsRefused(none, CBaseChainParams::SEQUENTIA));
+}
+
+namespace {
+UniValue Tip(const std::string& hash, int height, int branchlen, const std::string& status)
+{
+    UniValue o(UniValue::VOBJ);
+    o.pushKV("height", height);
+    o.pushKV("hash", hash);
+    o.pushKV("branchlen", branchlen);
+    o.pushKV("status", status);
+    return o;
+}
+const std::string H_A2 = std::string(63, '0') + "1"; // the active tip
+const std::string H_B1 = std::string(63, '0') + "2"; // a branch forking at 99
+const std::string H_B2 = std::string(63, '0') + "3"; // B1 extended by one block
+const std::string H_C = std::string(63, '0') + "4";  // an old fork at 50
+} // namespace
+
+BOOST_AUTO_TEST_CASE(chain_tips_parse_only_whole_replies)
+{
+    UniValue arr(UniValue::VARR);
+    arr.push_back(Tip(H_A2, 101, 0, "active"));
+    arr.push_back(Tip(H_B1, 100, 1, "valid-fork"));
+    MainchainChainTips tips;
+    BOOST_CHECK(ParseMainchainChainTips(arr, tips));
+    BOOST_CHECK_EQUAL(tips.size(), 2U);
+    BOOST_CHECK_EQUAL(tips[uint256S(H_B1)].height - tips[uint256S(H_B1)].branchlen, 99);
+
+    // One unreadable tip makes the whole reply unreadable: a branch that cannot
+    // be judged must not be passed over as if it were not there.
+    MainchainChainTips untouched;
+    UniValue bad = arr;
+    bad.push_back(Tip("zz", 100, 1, "valid-fork"));
+    BOOST_CHECK(!ParseMainchainChainTips(bad, untouched));
+    BOOST_CHECK(untouched.empty());
+    UniValue too_long(UniValue::VARR);
+    too_long.push_back(Tip(H_B1, 5, 6, "valid-fork"));
+    BOOST_CHECK(!ParseMainchainChainTips(too_long, untouched));
+    UniValue no_status(UniValue::VARR);
+    UniValue o(UniValue::VOBJ);
+    o.pushKV("height", 100);
+    o.pushKV("hash", H_B1);
+    o.pushKV("branchlen", 1);
+    no_status.push_back(o);
+    BOOST_CHECK(!ParseMainchainChainTips(no_status, untouched));
+    BOOST_CHECK(!ParseMainchainChainTips(UniValue(UniValue::VOBJ), untouched));
+    BOOST_CHECK(untouched.empty());
+}
+
+BOOST_AUTO_TEST_CASE(a_branch_the_daemon_may_have_stood_on_is_evidence_and_a_mere_fork_is_not)
+{
+    // The old tip has chainwork 100. Tips never connected are judged by theirs.
+    const std::optional<arith_uint256> old_work = arith_uint256(100);
+    std::map<uint256, arith_uint256> work;
+    std::set<uint256> asked;
+    const auto work_of = [&](const uint256& h) -> std::optional<arith_uint256> {
+        asked.insert(h);
+        const auto it = work.find(h);
+        if (it == work.end()) return std::nullopt;
+        return it->second;
+    };
+
+    MainchainChainTips before;
+    before[uint256S(H_A2)] = {100, 0, "active"};
+    before[uint256S(H_C)] = {60, 10, "valid-fork"};
+
+    // Nothing new: the old fork at 50 was there already, and the active tip
+    // moved on (that move is the tip comparison's to judge).
+    MainchainChainTips same = before;
+    same[uint256S(H_A2)] = {101, 0, "active"};
+    ChangedBranches c = ClassifyChangedBranches(before, same, old_work, work_of);
+    BOOST_CHECK(!c.recheck_above && !c.moved_below);
+
+    // A branch the daemon stood on and left: re-check above its fork, and it
+    // is evidence that Bitcoin moved off something.
+    MainchainChainTips flipped = same;
+    flipped[uint256S(H_B1)] = {100, 1, "valid-fork"};
+    c = ClassifyChangedBranches(before, flipped, old_work, work_of);
+    BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 99);
+    BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 99);
+
+    // A tip already there whose status changed: an old branch revisited.
+    MainchainChainTips revisited = same;
+    revisited[uint256S(H_C)] = {60, 10, "invalid"};
+    c = ClassifyChangedBranches(before, revisited, old_work, work_of);
+    BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 50);
+    BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 50);
+
+    // The same branch grown by a block never connected, with more work than
+    // the old tip: evidence, whether its tip is new or was there already (the
+    // daemon held its last block as a header before the branch went active).
+    for (const char* status : {"valid-headers", "headers-only"}) {
+        work[uint256S(H_B2)] = arith_uint256(150);
+        MainchainChainTips grown = same;
+        grown[uint256S(H_B2)] = {101, 2, status};
+        c = ClassifyChangedBranches(before, grown, old_work, work_of);
+        BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 99);
+        BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 99);
+        MainchainChainTips held_before = before;
+        held_before[uint256S(H_B2)] = {101, 2, status};
+        c = ClassifyChangedBranches(held_before, grown, old_work, work_of);
+        BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 99);
+        BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 99);
+    }
+
+    // A header-only fork with no more work than the old tip: nobody's best
+    // chain was there. New, it is asked about again and is no evidence; seen
+    // before, it is nothing at all.
+    work[uint256S(H_B2)] = arith_uint256(100);
+    MainchainChainTips light = same;
+    light[uint256S(H_B2)] = {101, 2, "headers-only"};
+    c = ClassifyChangedBranches(before, light, old_work, work_of);
+    BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 99);
+    BOOST_CHECK(!c.moved_below);
+    MainchainChainTips light_before = before;
+    light_before[uint256S(H_B2)] = {101, 2, "headers-only"};
+    c = ClassifyChangedBranches(light_before, light, old_work, work_of);
+    BOOST_CHECK(!c.recheck_above && !c.moved_below);
+
+    // An unknown chainwork, the tip's or the old tip's, counts as more.
+    work.erase(uint256S(H_B2));
+    c = ClassifyChangedBranches(light_before, light, old_work, work_of);
+    BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 99);
+    work[uint256S(H_B2)] = arith_uint256(1);
+    c = ClassifyChangedBranches(light_before, light, std::nullopt, work_of);
+    BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 99);
+
+    // The lowest of several.
+    MainchainChainTips both = flipped;
+    both[uint256S(H_C)] = {60, 10, "invalid"};
+    c = ClassifyChangedBranches(before, both, old_work, work_of);
+    BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 50);
+    BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 50);
+
+    // An invalid tip with no more work than the old tip proves no move: a
+    // block with valid proof of work and a bad body is marked failed without
+    // ever being connected. It is asked about again, and voids nothing; with
+    // more work it is evidence.
+    work[uint256S(H_C)] = arith_uint256(100);
+    c = ClassifyChangedBranches(before, revisited, old_work, work_of);
+    BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 50);
+    BOOST_CHECK(!c.moved_below);
+    work[uint256S(H_C)] = arith_uint256(101);
+    c = ClassifyChangedBranches(before, revisited, old_work, work_of);
+    BOOST_CHECK_EQUAL(c.moved_below.value_or(-2), 50);
+
+    // A tip alone above the fork (branchlen 1) that was never connected, or
+    // that failed, leaves nothing of its branch that was ever the daemon's
+    // tip: it is asked about again when new, and is never evidence, however
+    // much work it carries; its chainwork is not even asked.
+    const std::string H_S = std::string(63, '0') + "5";
+    work[uint256S(H_S)] = arith_uint256(1000);
+    for (const char* status : {"headers-only", "valid-headers", "invalid"}) {
+        MainchainChainTips lone = same;
+        lone[uint256S(H_S)] = {101, 1, status};
+        asked.clear();
+        c = ClassifyChangedBranches(before, lone, old_work, work_of);
+        BOOST_CHECK_EQUAL(c.recheck_above.value_or(-2), 100);
+        BOOST_CHECK(!c.moved_below);
+        BOOST_CHECK(!asked.count(uint256S(H_S)));
+        MainchainChainTips lone_before = before;
+        lone_before[uint256S(H_S)] = {101, 1, status};
+        c = ClassifyChangedBranches(lone_before, lone, old_work, work_of);
+        BOOST_CHECK(!c.recheck_above && !c.moved_below);
+    }
+    asked.clear();
+    c = ClassifyChangedBranches(before, revisited, old_work, work_of);
+
+    // Chainwork is asked of tips never connected and of new invalid ones only,
+    // and the active tip is never a branch, whatever it was before.
+    BOOST_CHECK(!asked.count(uint256S(H_B1)) && asked.count(uint256S(H_C)));
+    MainchainChainTips was_fork;
+    was_fork[uint256S(H_C)] = {60, 10, "valid-fork"};
+    MainchainChainTips returned;
+    returned[uint256S(H_C)] = {60, 0, "active"};
+    c = ClassifyChangedBranches(was_fork, returned, old_work, work_of);
+    BOOST_CHECK(!c.recheck_above && !c.moved_below);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

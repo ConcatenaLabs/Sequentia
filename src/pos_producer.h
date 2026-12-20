@@ -23,21 +23,28 @@
 
 #include <key.h>
 #include <primitives/block.h>
+#include <pos_round_engine.h>
+#include <pos_round_nominate.h>
+#include <pos_round_voter.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <serialize.h>
 #include <uint256.h>
+#include <util/hasher.h>
 #include <validationinterface.h>
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -172,9 +179,30 @@ int PosRecertifyBlock(ChainstateManager& chainman, CBlock& block, const CKey& le
  *  best-ranked of its keys as leader and produces a block once that leader's
  *  slot opens (never faster than one slot interval since the parent — the
  *  paper's soft lower-bound cadence floor). */
+class PosRoundEngine;
+class ProducerRoundEnv;
+
+/** §12's second arm at the child of `tip` (RV141 M1: the lookup and the
+ *  releases in one function a case can drive): the block this member signed at
+ *  the parent's height, other than the parent, that still binds, when none of
+ *  the arm's releases holds; nullopt when the member may vote and lead.
+ *  `parent_final`: the parent is immediately final here; `evidence`: it
+ *  carries the escaping-stall evidence (both asked only when they decide). */
+/** The record parts of an own vote's sink from its signing gate (RV145 L2:
+ *  one function a case can drive): the check is the gate's, the record its
+ *  append, and a vote recorded but not sent gets the gate's withheld mark. */
+PosRoundOwnVoteParts PosRoundGateParts(PosSigningGate& gate, int height, uint32_t round, PosVoteKind kind);
+
+std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t now_ms, int64_t round_ms, bool anchoring,
+                                              const std::function<bool()>& parent_final, const std::function<bool()>& evidence);
+
 class PosProducer final : public CValidationInterface, public std::enable_shared_from_this<PosProducer>
 {
 public:
+    /** The round engine (pos_round_engine.h): it works only at heights where
+     *  the round-bound certificates are the rule, and holds nothing elsewhere. */
+    PosRoundEngine& RoundEngine() { return *m_round; }
+
     PosProducer(ChainstateManager& chainman, CTxMemPool& mempool,
                 const CChainParams& chainparams, CConnman* connman, std::vector<CKey> keys);
     ~PosProducer();
@@ -222,6 +250,15 @@ public:
     //! block is completed and connected on the spot. Returns the relay/penalty
     //! action; the caller fetches the body via getposproposal when we lack it.
     PosGossipAction OnCertificate(const CBlockHeader& header);
+    //! Record an already-verified full-quorum certificate delivered by
+    //! PosCertificateService, attempt immediate completion from any held
+    //! proposal body, and wake the producer loop.
+    void OnVerifiedCertificate(const CBlockHeader& header, int height, int signer_count);
+    //! Reset proposal-fetch completion state for `hash` after its stored block
+    //! body was discarded or revived lacking data, and trigger a fresh fetch.
+    void RearmProposalFetch(const uint256& hash);
+    //! Wake the producer thread when external certificate or pin state changes.
+    void WakeFromCertService() { Wake(); }
     //! The certificate (certified header) we hold for `hash`, to answer a
     //! peer's getposcert, or nullopt. Served from the recent-certificate
     //! cache, which keeps certificates we verified OR assembled ourselves.
@@ -236,16 +273,23 @@ public:
     //! (each at most once per POS_PROPOSAL_FETCH_RETRY_SECONDS), unless the body
     //! is in or a request made less than AnswerMs() ago is
     //! still unanswered.
-    void FetchProposal(const uint256& hash);
+    void FetchProposal(const uint256& hash, int64_t now_ms_override = -1);
     //! The body `peer` sent for `hash` was refused: ask the next announcer now.
     void ProposalFetchFailed(const uint256& hash, int64_t peer);
     //! `peer` disconnected: it is no source any more, and a request pending on it
     //! moves on to the next announcer.
     void ForgetProposalPeer(int64_t peer);
+    //! A round vote or nomination from `peer` named `block`: it is a source of
+    //! the body, which is fetched through the same book if this node lacks it.
+    void NoteRoundBodySource(const uint256& block, const uint256& parent, int64_t peer);
 
 protected:
     void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork,
                          bool fInitialDownload) override;
+    //! A block left the active chain: also where no UpdatedBlockTip follows
+    //! (invalidateblock, and the anchor watcher's invalidation of blocks whose
+    //! Bitcoin anchor was reorganized away), the round engine follows the tip.
+    void BlockDisconnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* pindex) override;
 
 private:
     void ThreadLoop();
@@ -266,10 +310,37 @@ private:
     //! the committee converges on the next-lowest-VRF leader (paper P6 §9).
     //! Returns the poll interval (short while a round is in progress).
     int64_t DriveRound();
+    //! SEQUENTIA, from the round-certificate height: this node's part in the
+    //! rounds (pos_round_engine.h): prevote, precommit, nominate, assemble.
+    //! Returns how long to sleep (ms).
+    int64_t DriveRoundEngine(const CBlockIndex* tip);
+    //! Whether `block` (a candidate at the tip's child) is valid on this
+    //! node's view; cached per (tip, block). m_gossip_mutex not held.
+    bool RoundBlockValid(const CBlock& block);
+    std::map<std::tuple<uint256, uint256, uint256>, bool> m_round_valid; //!< (tip, block, Bitcoin tip seen) -> valid
+    std::set<uint256> m_round_assembled;                      //!< blocks this node assembled a certificate for
+    std::map<uint256, int64_t> m_round_assembly_tried;        //!< block -> when an assembly of it was last refused
+    std::map<std::pair<int, uint256>, uint32_t> m_escape_seen;   //!< (h, p) -> the round the condition was first seen in
+    std::map<std::pair<int, uint256>, int64_t> m_escape_entry;   //!< (h, p) -> the entry (wall ms) the state below belongs to
+    std::map<std::pair<int, uint256>, PosDaemonAnswer> m_escape_answer; //!< (h, p) -> the daemon's first answer to a query sent after that entry
+    std::set<std::pair<std::pair<int, uint256>, uint64_t>> m_escape_logged; //!< stops already logged
+    std::tuple<int, uint32_t, uint256> m_nominate_logged;        //!< the round whose nomination was last logged
+    std::pair<int, uint256> m_arm_logged;                          //!< the (height, parent) the second arm was last logged at
+    //! §12, the second arm at a round height: whether this member must not
+    //! vote, escape-sign or lead at the tip's child.
+    bool RoundArmHolds(const CBlockIndex* tip, int64_t now_ms);
+    std::map<std::pair<int, uint256>, uint64_t> m_escape_resume; //!< (h, p) -> round the rounds resume at, once withdrawn (past the top: never)
+    std::map<uint256, std::pair<int, int>> m_escape_assembled;   //!< block -> {height, seats} of the escape certificate assembled here
+    std::set<std::tuple<uint32_t, uint256, uint32_t>> m_round_nominated; //!< (height, parent, round) nominated here
+    std::tuple<int, uint32_t, int> m_round_logged{-1, 0, 0}; //!< the last (height, round, step) logged
     //! Record a proposal as a round candidate (resetting on a new height). The
     //! first block seen from a given leader wins, so an equivocating leader's
     //! later blocks are dropped. m_gossip_mutex held.
     void RecordCandidate(const std::shared_ptr<const CBlock>& block, const CPubKey& leader, const uint256& leader_beta, int height);
+    //! Remove `leader` from m_candidates, keeping its schedule origin in
+    //! m_empty_origin_ms if the collection now has no candidates left so the
+    //! collection still runs out and restarts. m_gossip_mutex held.
+    void DropCandidate(const CPubKey& leader);
 
 public:
     //! Make `block` a round candidate without the checks OnProposal applies, so
@@ -278,6 +349,64 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         RecordCandidate(block, leader, uint256(), 1);
+    }
+    int64_t StepForTesting() { return Step(); }
+    int64_t DriveRoundForTesting() { return DriveRound(); }
+    bool ProposeGossipForTesting(const CKey& leader_key) { return ProposeGossip(leader_key); }
+    void SetByzantineForTesting(bool equivocate, int fake_anchor, bool invalid)
+    {
+        m_byzantine_equivocate = equivocate;
+        m_byzantine_fake_anchor = fake_anchor;
+        m_byzantine_invalid = invalid;
+    }
+    int ProposedHeightForTesting()
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_proposed_height;
+    }
+    void RetryProposalFetchesForTesting(int64_t now_ms_override = -1) { RetryProposalFetches(now_ms_override); }
+    bool IsProposalFetchDoneForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        const auto it = m_fetches.find(hash);
+        return it != m_fetches.end() && it->second.done;
+    }
+    bool IsProposalFetchPendingForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        const auto it = m_fetches.find(hash);
+        return it != m_fetches.end() && it->second.pending.has_value();
+    }
+    static constexpr size_t POS_MAX_CACHED_CERTS = 100;
+    static constexpr size_t POS_MAX_CERTS_PER_HEIGHT = 16;
+    static constexpr size_t POS_MAX_SEEN_CERTS = 20000;
+    static constexpr size_t POS_MAX_SEEN_INVALID_CERTS = 4096;
+    static constexpr int64_t POS_CERT_CONNECT_RETRY_MS = 5000;
+
+    void RecordCertifiedForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
+    void RememberRecentCertForTesting(const CBlockHeader& header, int height, int active_tip_height = -1);
+    bool SubmitAssembledForTesting(const std::shared_ptr<CBlock>& final_block,
+                                   int height,
+                                   int round_index,
+                                   size_t members_n,
+                                   int signer_units,
+                                   bool carries_quorum);
+    bool CheckCertCacheConsistencyForTesting();
+    bool HasCertifiedForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_certified.count(hash) > 0;
+    }
+    bool HasRecentCertForTesting(const uint256& hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_recent_certs.count(hash) > 0;
+    }
+    std::set<uint256> CertifiedAtHeightForTesting(int height)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        const auto it = m_certified_heights.find(height);
+        return it != m_certified_heights.end() ? it->second : std::set<uint256>{};
     }
 
 private:
@@ -322,6 +451,31 @@ private:
     //! regtest equivocation fault-injection to split the committee.
     void FloodProposalSplit(const CBlock& a, const CBlock& b);
     void FloodShare(const PosShare& share);
+    //! The seats (off the public committee: members) holding a collected share.
+    int CollectedSeats(const CBlockIndex* tip, int height) const;
+    //! `backed` with a certificate from the collected shares, or nullptr.
+    std::shared_ptr<CBlock> AssembleCollected(const CBlock& backed, const CBlockIndex* tip, int height, size_t& members_n);
+    //! Submit an assembled block and, when it satisfies full quorum, flood its
+    //! certificate. Whether the block was accepted.
+    bool SubmitAssembled(const std::shared_ptr<CBlock>& final_block,
+                         int height,
+                         int round_index,
+                         size_t members_n,
+                         int signer_units,
+                         bool carries_quorum);
+    //! Clear the round state of the height being collected, as after a parent-
+    //! chain rollback; the signing record is untouched. m_gossip_mutex held.
+    void ResetRound();
+    //! The round in which this member signed `block` has ended without a
+    //! quorum: assemble it below quorum if the stall release allows it. Returns
+    //! true if the block was accepted. Refused because its anchor is confirmed
+    //! off Bitcoin's best chain (`anchor-stale`), the height's round is reset
+    //! so that this member proposes again on Bitcoin's chain as it now is.
+    //! Takes m_gossip_mutex internally.
+    bool AssembleEndedRound(const std::shared_ptr<const CBlock>& block, const CBlockIndex* tip, int height, int round_index);
+    //! `backed` assembled at quorum from the collected shares and submitted, if
+    //! they reach one. Whether a block was submitted. Takes m_gossip_mutex.
+    bool AssembleAtQuorum(const CBlock& backed, const CBlockIndex* tip, int height, int round_index);
     //! Flood a certified block's header (the certificate) to all peers.
     void BroadcastCertificate(const CBlockHeader& header);
     //! If we hold both a certificate and the proposal body for the same block,
@@ -373,6 +527,23 @@ private:
     //! share before handling it, to stop a node with its message handler inside
     //! the producer. Always 0 on a real node.
     int64_t m_debug_share_delay_ms{0};
+    //! Regtest only (-posdebugsigndelayms): how far into a round DriveRound
+    //! signs at the earliest, as a slow signing check would. Always 0 on a
+    //! real node.
+    int64_t m_debug_sign_delay_ms{0};
+    //! Test-only gossip switches (-posgossipnobodycheck / -posgossipstaleonce);
+    //! always false on the named Sequentia networks.
+    bool m_gossip_no_body_check{false};
+    bool m_gossip_stale_once{false};
+    // Test-only round faults (refused on the named networks): each makes this
+    // producer misbehave only as a dishonest member could.
+    int64_t m_test_late_prevote_ms{0};                   //!< -posroundtestlateprevotems
+    bool m_test_split_nomination{false};                 //!< -posroundtestsplitnomination
+    int m_test_future_flood{0};                          //!< -posroundtestfutureflood
+    bool m_test_relabel{false};                          //!< -posroundtestrelabel
+    std::vector<std::pair<int64_t, PosVote>> m_late_votes; //!< own prevotes held back: (send at, vote)
+    std::set<std::tuple<int, uint256, uint32_t>> m_flooded; //!< rounds the future flood was sent in
+    std::set<uint256> m_relabelled;                      //!< votes and shares already re-sent
 
     //! One round candidate: a validated proposal and its leader's VRF.
     struct RoundCandidate {
@@ -394,9 +565,20 @@ private:
     // the same failed leaders in lockstep. The leader ships its block signature
     // in the proposal, so any node that gathers a quorum assembles.
     std::mutex m_gossip_mutex;
+    uint64_t m_collection_seq{0};                      //!< monotonic counter across collection resets/restarts
     int m_round_height{0};                             //!< height we are running rounds for
     std::map<CPubKey, RoundCandidate> m_candidates;    //!< leader -> its validated proposal this round
+    std::optional<int64_t> m_empty_origin_ms;          //!< collection origin kept when its last candidate is dropped
+    //! From the round-certificate height (§6): proposals per (leader, anchor),
+    //! by block hash, with their leader; the store bounds them per leader.
+    std::map<uint256, std::pair<CPubKey, RoundCandidate>> m_round_candidates;
+    PosProposalStore m_round_store;
+    //! This node's own round proposals by (height, parent, anchor): re-sent
+    //! when its daemon returns to an anchor it already proposed on.
+    std::map<std::tuple<int, uint256, uint256>, std::shared_ptr<const CBlock>> m_own_round_proposals;
+    uint256 m_round_proposed_tip; //!< the daemon's tip when this node last proposed at a round height
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
+    std::map<std::pair<int, CPubKey>, size_t> m_stale_proposals; //!< per-(height, leader) stale-anchor proposals ignored, capping parent RPCs
     //! Leaders whose proposal this height could not be validated YET because
     //! its anchor is not (yet) on this node's view of the parent chain
     //! (anchor-unknown, -stale, -unverifiable), mapped to the parent-chain
@@ -409,8 +591,15 @@ private:
     int m_parent_tip_seen{-1};
     std::map<CPubKey, PosShare> m_collected;           //!< shares for the currently-backed proposal
     uint256 m_backed_hash;                             //!< hash of the proposal we are signing/collecting for
+    std::shared_ptr<const CBlock> m_backed_block;      //!< body of m_backed_hash, kept even if m_candidates changes
     int m_signed_round{-1};                            //!< highest round index we have signed for
+    int64_t m_signed_ms{0};                            //!< when we signed in m_signed_round (steady clock, ms)
+    int m_refusal_logged_height{0};                    //!< the last refusal by the signing check logged in
+    int m_refusal_logged_round{-1};                    //!< DriveRound: at most one line per height and round
     int m_proposed_height{0};                          //!< height we have already proposed our own block at
+    int m_disk_proposal_checked_height{0};             //!< highest height whose prior recorded proposal from disk was settled
+    int m_disk_proposal_logged_height{0};              //!< height whose kept prior disk proposal was logged
+    bool m_holding_disk_proposal{false};               //!< true while m_proposed_height is held by a prior recorded proposal
     int m_proposal_refused_height{-1};                 //!< height whose proposal refusal by the signing check was logged
     int m_propose_at_height{0};                        //!< height m_propose_at_ms is for
     //! The tip this producer last scheduled from, and when it first saw it
@@ -426,6 +615,7 @@ private:
         std::map<int64_t, int64_t> asked;              //!< announcer -> when asked (seconds)
         std::optional<int64_t> pending;                //!< the announcer asked last, while unanswered
         int64_t pending_ms{0};
+        bool wanted{false};                            //!< FetchProposal requested the full body
         bool done{false};                              //!< a body that passed the header check is in
         uint256 parent;                                //!< the block the proposal builds on
     };
@@ -437,8 +627,10 @@ private:
     //! Whether a request pending on `peer` for `hash` was dropped with the mark,
     //! so that the caller asks the next announcer. m_gossip_mutex held.
     bool DropProposalMark(int64_t peer, const uint256& hash);
-    //! Ask the due announcers again whose answers are late (the thread loop).
-    void RetryProposalFetches();
+    //! Ask the due announcers again whose answers are late or out of cooldown (the thread loop).
+    void RetryProposalFetches(int64_t now_ms_override = -1);
+    void RecordCertifiedLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height);
+    void RememberRecentCertLocked(const uint256& hash, int height, const CBlockHeader& header, int active_tip_height);
     std::set<uint256> m_seen_shares;                   //!< share dedup, by hash of the whole share
 
     // Certificate gossip (honest-splits fix 3A, Tier 1). A verified quorum
@@ -450,13 +642,20 @@ private:
     // body is deliberately withheld degrades into a bounded pause, never a
     // deadlock: the share-lock (Tier 2) is where the stronger guarantee
     // lands. State under m_gossip_mutex.
-    std::set<uint256> m_seen_certs;                    //!< certificate dedup, by block hash AND certificate
-    std::map<uint256, CBlockHeader> m_certified;       //!< block hash -> certified header (the certificate)
-    std::map<int, uint256> m_certified_heights;        //!< height -> certified block hash
-    int m_cert_hold_height{0};                         //!< height the current hold is for
-    int64_t m_cert_hold_since_ms{0};                   //!< when the hold started
+    std::unordered_set<uint256, SaltedTxidHasher> m_seen_certs;         //!< verified certificate dedup, by block hash AND certificate
+    std::deque<uint256> m_seen_certs_order;                             //!< FIFO eviction order for m_seen_certs
+    std::unordered_set<uint256, SaltedTxidHasher> m_seen_invalid_certs; //!< invalid certificate dedup (isolated from m_seen_certs)
+    std::deque<uint256> m_seen_invalid_certs_order;                     //!< FIFO eviction order for m_seen_invalid_certs
+    std::map<uint256, int64_t> m_connect_attempted_certs;   //!< content id -> steady ms of last TryConnectCertified attempt
+    std::map<uint256, CBlockHeader> m_certified;            //!< block hash -> certified header (the certificate)
+    std::map<int, std::set<uint256>> m_certified_heights;   //!< height -> certified block hashes
+    std::map<uint256, int> m_certified_height_of;           //!< hash -> height in m_certified_heights
+    int m_cert_hold_height{0};                              //!< height the current hold was logged for
+    int64_t m_cert_hold_since_ms{0};                        //!< when the hold started
     bool m_cert_hold_logged{false};
-    std::map<uint256, CBlockHeader> m_recent_certs;    //!< certificates verified or assembled (serves getposcert; not height-pruned)
+    std::map<uint256, CBlockHeader> m_recent_certs;         //!< certificates verified or assembled (serves getposcert; per-height capped, stale heights evicted first)
+    std::map<int, std::set<uint256>> m_recent_cert_heights; //!< height -> hashes in m_recent_certs
+    std::map<uint256, int> m_recent_cert_height_of;         //!< hash -> height in m_recent_cert_heights
     std::set<uint256> m_pop_verified;                  //!< H(bls_pubkey||pop) pairs that verified: a member's PoP is identical every block, so cache the pairing (registry-held BLS keys retire this entirely)
 
     // Share-lock (honest-splits fix 3B + the 3A residual). Having share-signed
@@ -492,6 +691,11 @@ private:
     int64_t m_window_override_ms{0};
     int64_t m_round_override_ms{0};
 
+    //! The node as the round engine sees it, and the engine (declared in this
+    //! order, so the engine goes first).
+    std::unique_ptr<ProducerRoundEnv> m_round_env;
+    std::unique_ptr<PosRoundEngine> m_round;
+
     int64_t m_recovery_wait_ms{30000};
     uint256 m_recovery_hold_tip;                       //!< tip the current hold started under
     int64_t m_recovery_hold_since_ms{0};
@@ -517,11 +721,21 @@ static constexpr int64_t POS_PROPOSAL_FETCH_ANSWER_MAX_MS = 1000;
  *  and certificate) was already judged, so it is not verified again. */
 bool PosCertificateSeenBefore(const CBlockHeader& header);
 
+/** SEQUENTIA: which committee judges a round certificate (§12). A parent that
+ *  is the tip: the registry, which is that parent's state, whether the block is
+ *  held or not. Another parent: its committee record, written when a child of
+ *  it was checked; none, and nothing judges it (ignored). A held child of the
+ *  tip exists only between a disconnect and the next ActivateBestChain, so the
+ *  choice must not turn on whether the block happens to be held. */
+enum class PosCertJudge { REGISTRY, RECORD, SKIP };
+PosCertJudge PosCertificateJudge(bool parent_is_tip, bool held, bool record_present);
+
 PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManager& chainman,
                                      const Consensus::Params& consensus, int& height_out);
 
 /** The running producer (for net_processing to deliver gossip to), or nullptr.
  *  The caller holds a reference for as long as it uses the producer. */
 std::shared_ptr<PosProducer> GetActivePosProducer();
+void SetActivePosProducerForTesting(std::shared_ptr<PosProducer> producer);
 
 #endif // BITCOIN_POS_PRODUCER_H

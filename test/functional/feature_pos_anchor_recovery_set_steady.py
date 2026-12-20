@@ -21,7 +21,11 @@ real parent-chain reorg and back, and what clears it (a restart: the block no
 longer carries the watcher's failure marker, so nothing re-seeds it).
 
 Topology: node0 = parent ("Bitcoin"); node1 = a validator holding three
-unit-weight stakers at committee size 3, minting quorum-certified blocks by RPC.
+unit-weight stakers at committee size 3, minting quorum-certified blocks by RPC;
+node2 = a validator with the same keys that never saw branch A. It builds the
+chain that carries on below A's anchor: node1 signed A, and a member refuses to
+sign a block that could share a Bitcoin history with a block it signed, as one
+anchored on an ancestor of A's anchor can.
 """
 
 import time
@@ -46,7 +50,7 @@ def make_staker():
 class PosAnchorRecoverySetSteadyTest(BitcoinTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
-        self.num_nodes = 2
+        self.num_nodes = 3
         self.stakers = [make_staker() for _ in range(3)]
 
     def skip_test_if_missing_module(self):
@@ -64,20 +68,23 @@ class PosAnchorRecoverySetSteadyTest(BitcoinTestFramework):
         self.start_node(0)
         parentgenesis = self.nodes[0].getblockhash(0)
         rpc_u, rpc_p = get_auth_cookie(get_datadir_path(self.options.tmpdir, 0), chain)
-        args = [
-            "-validatepegin=0", "-anyonecanspendaremine=1", "-signblockscript=51",
-            "-con_pos=1", "-posvrf=1", "-posbls=1",
-            "-poscommitteesize=3", "-posslotinterval=1",
-            "-con_max_block_sig_size=4000",
-            "-con_blocksubsidy=5000000000",
-            "-con_bitcoin_anchor=1", "-validateanchor=1", "-anchorpollinterval=1", "-anchorminconf=1",
-            "-mainchainrpchost=127.0.0.1", "-mainchainrpcport=%d" % rpc_port(0),
-            "-mainchainrpcuser=%s" % rpc_u, "-mainchainrpcpassword=%s" % rpc_p,
-            "-parentgenesisblockhash=%s" % parentgenesis,
-            "-port=%d" % p2p_port(1), "-rpcport=%d" % rpc_port(1),
-        ] + ["-staker=%s:1" % pub for _, pub in self.stakers]
-        self.add_nodes(1, [args], chain=[chain])
+
+        def validator_args(i):
+            return [
+                "-validatepegin=0", "-anyonecanspendaremine=1", "-signblockscript=51",
+                "-con_pos=1", "-posvrf=1", "-posbls=1",
+                "-poscommitteesize=3", "-posslotinterval=1",
+                "-con_max_block_sig_size=4000",
+                "-con_blocksubsidy=5000000000",
+                "-con_bitcoin_anchor=1", "-validateanchor=1", "-anchorpollinterval=1", "-anchorminconf=1",
+                "-mainchainrpchost=127.0.0.1", "-mainchainrpcport=%d" % rpc_port(0),
+                "-mainchainrpcuser=%s" % rpc_u, "-mainchainrpcpassword=%s" % rpc_p,
+                "-parentgenesisblockhash=%s" % parentgenesis,
+                "-port=%d" % p2p_port(i), "-rpcport=%d" % rpc_port(i),
+            ] + ["-staker=%s:1" % pub for _, pub in self.stakers]
+        self.add_nodes(2, [validator_args(1), validator_args(2)], chain=[chain, chain])
         self.start_node(1)
+        self.start_node(2)
         self.nodes[0].createwallet(wallet_name="w", descriptors=True)
 
     def mint_certified(self, node):
@@ -94,7 +101,7 @@ class PosAnchorRecoverySetSteadyTest(BitcoinTestFramework):
         raise AssertionError("no staker could mint a certified block: %s" % last_err)
 
     def run_test(self):
-        parent, node = self.nodes
+        parent, node, other = self.nodes
 
         def anchor_of(height):
             return node.getblock(node.getblockhash(height))["anchorheight"]
@@ -108,6 +115,9 @@ class PosAnchorRecoverySetSteadyTest(BitcoinTestFramework):
         keep_h = node.getblockcount()
         keep_anchor = anchor_of(keep_h)
         assert_equal(node.getanchorstatus()["recoveryset"], [])
+        self.connect_nodes(1, 2)
+        self.sync_blocks([node, other])
+        self.disconnect_nodes(1, 2)
 
         # Branch A: a certified block anchored above the keep-point, and two more.
         mine_parent(2)
@@ -129,8 +139,11 @@ class PosAnchorRecoverySetSteadyTest(BitcoinTestFramework):
         # The chain carries on meanwhile, on ground every parent branch shares
         # (the parent's tip is the keep-point's anchor itself), and outgrows A.
         for _ in range(5):
-            self.mint_certified(node)
-        b_tip = node.getbestblockhash()
+            self.mint_certified(other)
+        b_tip = other.getbestblockhash()
+        self.connect_nodes(1, 2)
+        self.wait_until(lambda: node.getbestblockhash() == b_tip, timeout=60)
+        self.disconnect_nodes(1, 2)
         assert anchor_of(node.getblockcount()) <= keep_anchor
 
         # The parent chain returns to A. The watcher finds the anchor canonical

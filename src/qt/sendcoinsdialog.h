@@ -153,6 +153,7 @@ private:
         there is no honest total, only a rate. */
     unsigned int m_tx_vsize{0};
     QTimer* m_size_timer{nullptr};
+    QMetaObject::Connection m_size_timer_model_conn;
 
     /** Size the transaction as composed, so the totals can be real rather than
         assumed. Debounced: it runs coin selection. */

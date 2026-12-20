@@ -453,6 +453,17 @@ struct Params {
     {
         return pos_records_v2_height > 0 && height >= pos_records_v2_height;
     }
+    //! SEQUENTIA: from this height a staking output's BLS registration needs the
+    //! staking key's own authorization (PosStakeAuthHash), and a staker's newest
+    //! registering output decides its key, so an authorized registration
+    //! replaces the key an older output carries. From the same height a
+    //! delegation or payout record needs its key's own statement
+    //! (PosRecordAuthHash) and must be an explicit output. 0 = off.
+    int pos_stake_auth_height{0};
+    bool PosStakeAuthActiveAt(int height) const
+    {
+        return pos_stake_auth_height > 0 && height >= pos_stake_auth_height;
+    }
     //! SEQUENTIA: the one-time UTXO-set rewrite this chain applies, if any.
     //! Empty (height 0) on every chain but the one it was written for -- see the
     //! UtxoRecovery comment above and CTestNetParams in chainparams.cpp.
@@ -500,6 +511,20 @@ struct Params {
         if (simplicity_budget4_chain_genesis != hashGenesisBlock) return true;
         return height >= simplicity_budget4_height;
     }
+    //! SEQUENTIA: the proof of a bitcoin payment and the anchor floor
+    //! (doc/sequentia/bitcoin-payment-proof.md): opcodes 0xe5-0xe7 and the
+    //! records of a non-peg-in input's witness slot. A tightening, so gated:
+    //! 0 = active from genesis (every fresh chain); a running chain names a
+    //! height bound to its genesis hash, chosen by its operators. A null genesis
+    //! (custom chains, -con_btc_payment_height) applies the height as it is.
+    int btc_payment_height{0};
+    uint256 btc_payment_chain_genesis;
+    bool BtcPaymentActiveAt(int height) const
+    {
+        if (btc_payment_height == 0) return true;
+        if (!btc_payment_chain_genesis.IsNull() && btc_payment_chain_genesis != hashGenesisBlock) return true;
+        return height >= btc_payment_height;
+    }
     //! SEQUENTIA: flag day for the SPLIT payout mode (pos.h PosPayoutMode),
     //! under which a pool's coinbase pays a claimable pot instead of one drawn
     //! winner, and a new consensus rule constrains any transaction spending a
@@ -533,6 +558,24 @@ struct Params {
         if (!split_payout_chain_genesis.IsNull() && split_payout_chain_genesis != hashGenesisBlock) return true;
         return height >= split_payout_height;
     }
+    //! SEQUENTIA: the height from which a block's committee certificate is a
+    //! quorum of precommits of one round, or an escape certificate, instead of
+    //! the bitfield certificate over the bare block hash (pos.h PosRoundCert).
+    //! It changes what a valid certificate is, so it is a hard fork with a
+    //! flag day: every node, not only the committee, must run a binary that
+    //! knows the new forms before the height, and below it the bitfield
+    //! certificate stays the rule for good (a block is judged by the rule of
+    //! its own height, also after a reorganization back below it).
+    //! std::numeric_limits<int>::max() (pos.h POS_ROUND_CERTS_NEVER): not
+    //! scheduled. 0: from the first block, the shape for a fresh chain.
+    //! Mirrored into pos.h's g_pos_round_certs_* by SelectParams; read it
+    //! through PosRoundCertsActiveAt.
+    int pos_finality_height{0}; //!< Explicit finality and archive rules, zero disables.
+    int pos_round_certs_height{std::numeric_limits<int>::max()};
+    //! Genesis hash of the chain the height above was written for (null: none).
+    //! On another chain the height does not apply and the rule holds from that
+    //! chain's first block.
+    uint256 pos_round_certs_chain_genesis;
     CAmount genesis_subsidy;
     //! SEQUENTIA: per-chain maximum block weight (BIP141 weight units). 0 means
     //! "use the global MAX_BLOCK_WEIGHT". Sequentia sets this to 400,000 (a

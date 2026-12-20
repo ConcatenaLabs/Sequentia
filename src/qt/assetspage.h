@@ -5,6 +5,7 @@
 #ifndef BITCOIN_QT_ASSETSPAGE_H
 #define BITCOIN_QT_ASSETSPAGE_H
 
+#include <QPointer>
 #include <QWidget>
 
 #include <univalue.h>
@@ -56,7 +57,9 @@ private Q_SLOTS:
     void onRegister();
 
 private:
-    WalletModel* m_wallet_model{nullptr};
+    //! Guarded: a timer or deferred call can run after shutdown has deleted
+    //! the wallet's model and before this page is gone.
+    QPointer<WalletModel> m_wallet_model;
     const PlatformStyle* m_platform_style;
 
     QTableWidget* m_issuances{nullptr};

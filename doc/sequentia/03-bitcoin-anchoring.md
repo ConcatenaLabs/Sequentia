@@ -4,6 +4,10 @@ Every Sequentia block references a Bitcoin block. The referenced Bitcoin height
 is monotonically non-decreasing along the Sequentia chain, and the chain
 reorganizes *if and only if* Bitcoin reorganizes away a referenced block.
 Outside of that one condition, a committee-certified Sequentia block is final.
+The one exception is local to a node the committee has left behind: finality
+reconciliation ([`04-proof-of-stake.md`](04-proof-of-stake.md) §6) lets such a
+node give up its finalized branch for a rival branch it has validated itself,
+walking at most one announced tip branch per connected peer per pass.
 Binding Sequentia's reorg risk to Bitcoin's in this way is what makes real-time
 cross-chain atomic swaps against native BTC possible with no extra
 reorg-protection timelock. This chapter specifies the anchor commitment, how
@@ -90,6 +94,12 @@ it, the producer reuses the parent's anchor instead, so monotonicity is never at
 risk. The selection arithmetic is the pure function `AnchorUncontestedHeight`,
 unit-tested without a Bitcoin daemon. This is block-producer policy and not a
 consensus rule; §5 covers what it costs and why it is worth paying.
+
+**One case skips the back-off, and `-anchorminconf`, and anchors at Bitcoin's
+best tip:** a leader that signed, or holds a certificate for, a block at this
+height whose anchor Bitcoin replaced. The fork block is exactly the anchor its
+signers must refuse, because a block there and the replaced block could both
+stand if Bitcoin returned.
 
 **Whether the anchor keeps moving during a contest depends on the rivals**, and
 both regimes occur. `AnchorUncontestedHeight` takes the lowest fork point among
@@ -191,7 +201,13 @@ out. A collection lasts one round per seat of the committee cap, so on the
 testnet, with its cap of 250 seats and 9.45 s rounds, that is about 39.5
 minutes after the collection began, whatever the number of members. The run-out,
 not Bitcoin's next block, ends the silence; making the run-out short is
-tracked in #418.
+tracked in #418. One case does not wait for the run-out: once the round in which a member signed
+a block has ended without a quorum and a full round has passed since its own
+signature, the member tries to assemble below quorum; if that block is refused
+because Bitcoin replaced its anchor meanwhile, the member starts the height
+again without waiting for the collection to run out and proposes on Bitcoin's
+active branch, and peers still holding the stale proposal join the fresh
+collection once they confirm its anchor left Bitcoin's best chain.
 
 ### The reorg-following watcher
 
@@ -234,7 +250,9 @@ Bitcoin's best chain is the shared oracle. The only sanctioned reason to discard
 a certified Sequentia block is its anchor being reorged away on Bitcoin. As long
 as Bitcoin does not reorganize a referenced block, no Sequentia reorg is
 possible: committee certification gives immediate finality (see
-[`04-proof-of-stake.md`](04-proof-of-stake.md)).
+[`04-proof-of-stake.md`](04-proof-of-stake.md)). The exception is finality
+reconciliation, on a node whose finalized branch the committee has abandoned
+(same document, §6).
 
 ### What the watcher costs the Bitcoin daemon
 
@@ -252,34 +270,152 @@ of which there is roughly one per Bitcoin block the chain spans.
 
 **Verdicts survive what cannot invalidate them.** Each distinct anchor's verdict
 — canonical, or definitively off the best chain — is cached, and a cached verdict
-is discarded exactly when Bitcoin does something that could have changed it.
-Extending Bitcoin cannot: appending blocks leaves the best chain below the old
-tip untouched, so every verdict already held is still correct. A reorganization
-can, but only above its fork point. So on each Bitcoin tip change the watcher
-spends one `getblockheader` asking whether its previous Bitcoin tip is still on
-the best chain: if it is, the move was an extension and nothing is re-checked; if
-it is not, it walks back to the fork point (one call per block of reorg depth)
-and drops only the verdicts above it.
+is discarded at the first tick after Bitcoin did something that could have
+changed it. Extending Bitcoin cannot: appending blocks leaves the best chain
+below the old tip untouched, so every verdict already held is still correct. A
+reorganization can, but only above its fork point. So on each Bitcoin tip
+change the watcher spends one `getblockheader` asking whether its previous
+Bitcoin tip is still on the best chain: if it is, the move was an extension and
+nothing is re-checked; if it is not, it walks back to the fork point (one call
+per block of reorg depth) and drops only the verdicts above it.
 
-The result: a tick where Bitcoin stood still costs one `getbestblockhash`, and a
-tick where Bitcoin produced a block costs a small constant more — regardless of
-whether the chain is a day or a decade old.
+**Branches Bitcoin left between two ticks.** Comparing two tips cannot show a
+branch the daemon moved onto and back from between them: a tip that was
+replaced and then restored reads as an extension. A verdict taken during the
+replacement describes the replacing branch, and would otherwise outlive it: the
+node would refuse every block anchored on the restored Bitcoin block, or keep a
+block anchored on the branch Bitcoin left. So on each tick where the tip moved,
+the watcher also reads the daemon's `getchaintips` and compares it with the
+list it read last. Under the consensus rules a return from
+a branch moves the tip: leaving the old tip took a branch with more work, and
+leaving that branch takes more again.
+
+A branch the daemon stood on in between shows in the list in one of three
+ways. The status `getchaintips` gives describes only a branch's last block, so
+it decides which:
+
+- its last block was connected: its tip is new, or its status changed, and the
+  status says so (`valid-fork`);
+- the branch then failed: its tip is new or changed, `invalid`, and has more
+  chainwork than the old tip. The daemon switches only to more work, and a
+  block with valid proof of work and a bad body is marked failed when it
+  arrives, without ever being connected, so an invalid tip with no more work
+  than the old tip proves nothing;
+- its last block never was, because the daemon holds it only as a header
+  (`headers-only`) or holds its data without having connected it
+  (`valid-headers`): the part that was active had to outwork the old tip, so
+  the tip has more chainwork than the old tip. This holds whether the tip is
+  new or not. A branch whose last block was known as a header before the
+  daemon stood on it leaves the list exactly as it was.
+
+In the last two cases the branch has a block above its fork point besides the
+tip (`branchlen` of at least 2). A failed or unconnected tip alone above the
+fork leaves nothing of its branch that was ever connected, so it proves nothing
+whatever its work.
+
+In each case the verdicts above the branch's fork point (`height - branchlen`)
+are dropped, and the signing record is told that Bitcoin moved off something
+(see "The signing record" in [`04-proof-of-stake.md`](04-proof-of-stake.md)).
+Any other new tip, such as a header-only fork with less work than the old tip,
+is a branch nobody's best chain was on. It only has the verdicts above its fork
+point asked again, and it voids no escape.
+
+A proxy that caches the daemon's replies, as the testnet's shared endpoint does
+for 10 seconds, can answer a move's reading with a list from before a branch it
+hides. So each move is compared once more, exactly as it was (the same list
+before it and the same old tip), for whatever its own reading did not show,
+against a reading that begins more than
+`-anchortipssettle` seconds (12 by default) after the move's reading ended, on
+a clock that only runs forward. That setting must be longer than any caching
+proxy between the node and its daemon keeps a reply; the reply is then newer
+than the move. A move that follows before the first one's time adds its own
+comparison and takes nothing from the first.
+
+What that costs:
+
+- one `getchaintips` per tick where the tip moved, and one more for that move
+  at the first tick past its settle time (one reading can serve several
+  moves);
+- one header read for the chainwork of each tip that was never connected, and
+  of each new invalid tip, kept for as long as the tip is listed;
+- for each new tip, one re-check of the anchors above its fork point, once.
+  Several new tips in one tick cost what the lowest of them costs.
+
+Bitcoin Core stores a header fork only if its chain carries nearly as much work
+as the tip (within 144 blocks of it: `GetAntiDoSWorkThreshold` in its
+`net_processing.cpp`). So on Bitcoin a new tip costs whoever announces it a
+valid header at about the tip's difficulty, and its fork is at most about 144
+blocks down. On testnet4, minimum-difficulty blocks make a new tip nearly free.
+Tips stay in the daemon's list for good, and each makes every `getchaintips`
+reply about 135 bytes longer and about 7 µs slower, at every tick that reads
+it; a tick where the tip stands still, other than the one past a move's settle
+time, never reads the list.
+
+The watcher reads at most 50,000 tips (`-anchortipsmax`), with the reply bounded
+while it is read, at 256 bytes a tip. A daemon listing more is treated as one
+that gave no list, below. That bounds what any tick costs this node, at the
+price of a lever: whoever fills the daemon's index past the bound makes the
+node re-ask every anchor at each Bitcoin block, at the move and again at its
+settle reading. The node logs a warning naming the bound the first time.
+
+A Bitcoin endpoint that answers `getbestblockhash` but refuses `getchaintips`
+cannot show those branches, so nothing it said can be kept across a tip move:
+every such tick re-asks every distinct anchor on the chain, one call each, and
+the node logs a warning naming `getchaintips` the first time. On the testnet's
+settings that is one call per testnet4 block since the chain's genesis at every
+testnet4 block, so such an endpoint is not fit to serve a node. After a reply
+that fails, the next list the daemon gives starts afresh, and nothing is kept
+across that tick either.
+
+Three limits remain:
+
+- A round trip that leaves the tip where it was is invisible. The daemon's own
+  operator can make one, with `invalidateblock` and `reconsiderblock` or with
+  `preciousblock`. Under the consensus rules there is one more such path, and
+  it cannot be observed: on its way to a branch, the daemon connects a block
+  with no more work than the old tip, the next block fails, and it returns to
+  the old tip, all within one hold of the lock that every answer it gives also
+  takes.
+- Between two readings of the list, a verdict taken on a branch the daemon then
+  left is used until the next reading: the next tip move, or a move's settle
+  reading. For that long a block anchored on the restored block can be
+  refused, or one anchored on the branch Bitcoin left can be kept; that
+  reading then corrects both.
+- A proxy that caches the daemon's replies can hand the node a header verdict
+  older than the tick that would have dropped it (#468).
+
+The result, measured on regtest:
+
+- a tick where Bitcoin stood still costs one `getbestblockhash`, and the first
+  one past a move's settle time one `getchaintips` more;
+- a tick where Bitcoin produced a block adds two `getblockheader` (the extension
+  check, and the checkpoint scan's read of the new block), one `getblock` and
+  one `getchaintips`;
+- a question the cache answers costs nothing.
+
+None of these grows with the number of anchors on the chain. What grows with
+the daemon's number of tips is the `getchaintips` reply and the work to compare
+it, at the two readings per Bitcoin block, up to the bound above.
 
 This matters more than it looks. Every call opens a **fresh TCP connection**
 (`mainchainrpc.cpp` sends `Connection: close`), and on testnet every node that
-has not configured `-mainchainrpchost` points at the same shared gateway. Before
-this was fixed the watcher discarded all its verdicts on every Bitcoin block,
-extension included, and re-asked about every distinct anchor on the chain: some
-three thousand calls per Bitcoin block on a chain a few weeks old, growing with
-every day the chain lived, from every node, forever.
+has not configured `-mainchainrpchost` points at the same shared gateway. A
+watcher that discarded its verdicts on every Bitcoin block, extension included,
+would re-ask about every distinct anchor on the chain each time: thousands of
+calls per Bitcoin block on a chain a few weeks old, growing with every day the
+chain lives, from every node.
 
 `getmainchainrpcstats` reports the calls this node has made to the Bitcoin
 daemon since startup, in total and per method. Sample it twice around a known
 interval to see the standing load; `getbestblockhash` is issued once per watcher
-tick and by nothing else, so its count is also the tick count and the difference
-between the two is everything the anchor walk actually cost.
-`feature_anchor_rpc_cost.py` asserts that difference does not grow with the
-number of distinct anchors on the chain.
+tick and by nothing else, so its count is also the tick count, and what the
+anchor walk cost is everything else less one `getchaintips` per tick where the
+tip moved and one at the tick past its settle time (a block producer also calls
+`getchaintips` when it chooses an anchor).
+`feature_anchor_rpc_cost.py` asserts that this cost does not grow with the
+number of distinct anchors on the chain, and
+`feature_bitcoin_anchoring_unseen_branch.py` that a branch left between two
+ticks leaves no verdict behind.
 
 ### `validateanchor=0` is a master switch, not a single check
 
@@ -462,7 +598,8 @@ rooted in the two kinds of timelock a cross-chain swap carries:
 Sequentia drops #2 to zero. A Sequentia block committing Bitcoin anchor height
 `A` is final **if and only if** Bitcoin block `A` survives - Sequentia carries no
 independent reorg risk of its own, because reorg-following ties its only reorg
-condition to Bitcoin's. So there is no second chain reorganizing on its own
+condition to Bitcoin's. (A node the committee has left behind on another branch
+is the exception: finality reconciliation moves it to the committee's branch.) So there is no second chain reorganizing on its own
 schedule, and no buffer is needed to absorb it.
 
 **"Real-time" therefore denotes: no extra reorg-protection timelock beyond

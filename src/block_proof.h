@@ -9,6 +9,7 @@
 #include <consensus/params.h>
 
 #include <stdint.h>
+#include <vector>
 
 class CBlockHeader;
 class CBlockIndex;
@@ -21,5 +22,14 @@ class CScript;
 bool CheckProof(const CBlockHeader& block, const Consensus::Params&);
 bool CheckProofSignedParent(const CBlockHeader& block, const Consensus::Params&);
 bool CheckChallenge(const CBlockHeader& block, const CBlockIndex& indexLast, const Consensus::Params&);
+
+/** SEQUENTIA: whether `sig` is a leader signature the round-bound certificate
+ *  forms accept: strict DER with a low S (one encoding per certificate). */
+bool PosRoundLeaderSigCanonical(const std::vector<unsigned char>& sig);
+/** SEQUENTIA: whether `block`, at a round-certificate height its header states,
+ *  carries a round-bound certificate whose leader signature is not canonical.
+ *  CheckProof refuses such a header; CheckBlockHeader asks first, to name the
+ *  reason (bad-posround-leader-sig-noncanonical). Pure: no registry needed. */
+bool PosRoundLeaderSigRefused(const CBlockHeader& block, const Consensus::Params& params);
 
 #endif // BITCOIN_BLOCK_PROOF_H

@@ -13,7 +13,10 @@
 #include <banman.h>
 #include <anchor.h>
 #include <pos.h>
+#include <pos_finality_engine.h>
+#include <pos_finality_net.h>
 #include <supervision.h>
+#include <pos_cert_service.h>
 #include <pos_producer.h>
 #include <pos_signing_record.h>
 #include <key_io.h>
@@ -252,10 +255,12 @@ void Shutdown(NodeContext& node)
         node.pos_producer->Stop();
         node.pos_producer.reset();
     }
+    PosCertificateService::GetInstance().Stop();
     // The signing check's links to the network and the parent chain go before
     // the connection manager does.
     PosSigningSetNetwork(nullptr, nullptr);
     PosSigningSetAnchorJudge(nullptr);
+    PosSigningSetAncestorReader(nullptr);
     PosSigningSetIndexJudge(nullptr);
     SetMainchainMoveListener(nullptr);
 
@@ -272,10 +277,12 @@ void Shutdown(NodeContext& node)
     // before chainman is torn down below. ShutdownRequested() is already set by the
     // time we reach Shutdown(), so the watcher's poll loop exits promptly.
     if (node.anchor_watch_thread.joinable()) node.anchor_watch_thread.join();
+    if (node.btcpay_attach_thread.joinable()) node.btcpay_attach_thread.join();
     if (node.anchor_retry_thread.joinable()) node.anchor_retry_thread.join();
     if (node.chainman && node.chainman->m_load_block.joinable()) node.chainman->m_load_block.join();
     // SEQUENTIA: the feeds' thread: a request in flight ends at once, since
     // shutdown has been requested (plainhttp.h).
+    if (node.finality_anchor_scheduler) node.finality_anchor_scheduler->stop();
     if (node.feeds_scheduler) node.feeds_scheduler->stop();
     StopFeePriceServer();
     if (node.scheduler) node.scheduler->stop();
@@ -284,6 +291,7 @@ void Shutdown(NodeContext& node)
 
     // After the threads that potentially access these pointers have been stopped,
     // destruct and reset all to nullptr.
+    SetBtcPayRelay(nullptr);
     node.peerman.reset();
     node.connman.reset();
     node.banman.reset();
@@ -337,6 +345,7 @@ void Shutdown(NodeContext& node)
             }
         }
     }
+    PosSigningRecordStop();
     for (const auto& client : node.chain_clients) {
         client->stop();
     }
@@ -359,6 +368,7 @@ void Shutdown(NodeContext& node)
     node.scheduler.reset();
     node.reverification_scheduler.reset();
     node.feeds_scheduler.reset();
+    node.finality_anchor_scheduler.reset();
 
     try {
         if (!fs::remove(GetPidFile(*node.args))) {
@@ -468,6 +478,12 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-dbcache=<n>", strprintf("Maximum database cache size <n> MiB (%d to %d, default: %d). In addition, unused mempool memory is shared for this cache (see -maxmempool).", nMinDbCache, nMaxDbCache, nDefaultDbCache), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-includeconf=<file>", "Specify additional configuration file, relative to the -datadir path (only useable from configuration file, not command line)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-loadblock=<file>", "Imports blocks from external file on startup", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-btcpayearlymaxcount=<n>", "Hold at most <n> transactions in the early set of bitcoin-payment claims (default: twice the smallest claims a block can carry)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlymaxbytes=<n>", "Hold at most <n> accounted bytes of checked claims in the early set of bitcoin-payment claims (default: twice the block weight, plus 256 a transaction)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlyexpiry=<n>", "Drop a claim from the early set <n> seconds after it was held (default: ten block spacings)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlynoholdcheck", "Hold bitcoin-payment claims in the early set without the mempool's checks (tests that block assembly stands behind them)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpayearlynocheck", "Block assembly takes early claims without checking them first (tests the template's own recovery)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-btcpaymaxwaiting=<n>", "Hold at most <n> bitcoin-payment claims for re-attachment (default: what the blocks disconnected by a 10-block Bitcoin reorganization can carry)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-maxmempool=<n>", strprintf("Keep the transaction memory pool below <n> megabytes (default: %u)", DEFAULT_MAX_MEMPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-maxorphantx=<n>", strprintf("Keep at most <n> unconnectable transactions in memory (default: %u)", DEFAULT_MAX_ORPHAN_TRANSACTIONS), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-mempoolexpiry=<n>", strprintf("Do not keep transactions in the mempool longer than <n> hours (default: %u)", DEFAULT_MEMPOOL_EXPIRY), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
@@ -673,7 +689,7 @@ void SetupServerArgs(ArgsManager& argsman)
     // Elements-specific arguments.
     //
 
-    std::vector<std::string> elements_hidden_args = {"-con_fpowallowmindifficultyblocks", "-con_fpownoretargeting", "-con_nsubsidyhalvinginterval", "-con_bip16exception", "-con_bip34height", "-con_bip65height", "-con_bip66height", "-con_npowtargettimespan", "-con_npowtargetspacing", "-con_nrulechangeactivationthreshold", "-con_nminerconfirmationwindow", "-con_powlimit", "-con_bip34hash", "-con_nminimumchainwork", "-con_defaultassumevalid", "-npruneafterheight", "-fdefaultconsistencychecks", "-fmineblocksondemand", "-fallback_fee_enabled", "-pchmessagestart", "-con_splitpayoutheight", "-con_coinbase_maturity", "-con_coinbase_maturity_height", "-con_utxo_recovery_height", "-con_utxo_recovery_retire", "-con_utxo_recovery_create"};
+    std::vector<std::string> elements_hidden_args = {"-con_fpowallowmindifficultyblocks", "-con_fpownoretargeting", "-con_nsubsidyhalvinginterval", "-con_bip16exception", "-con_bip34height", "-con_bip65height", "-con_bip66height", "-con_npowtargettimespan", "-con_npowtargetspacing", "-con_nrulechangeactivationthreshold", "-con_nminerconfirmationwindow", "-con_powlimit", "-con_bip34hash", "-con_nminimumchainwork", "-con_defaultassumevalid", "-npruneafterheight", "-fdefaultconsistencychecks", "-fmineblocksondemand", "-fallback_fee_enabled", "-pchmessagestart", "-con_splitpayoutheight", "-con_coinbase_maturity", "-con_coinbase_maturity_height", "-con_utxo_recovery_height", "-con_utxo_recovery_retire", "-con_utxo_recovery_create", "-con_pos_round_certs_height", "-con_pos_finality_height"};
 
     argsman.AddArg("-initialfreecoins", strprintf("The amount of OP_TRUE coins created in the genesis block. Primarily for testing. (default: %d)", 0), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-validatepegin", "Validate peg-in claims. An RPC connection will be attempted to the trusted mainchain daemon using the `mainchain*` settings below. All functionaries must run this enabled. (default: 1 if chain has federated peg)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
@@ -708,7 +724,7 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-anchorcontestwindow=<n>", strprintf("SEQUENTIA: with -anchoravoidcontested, treat a competing parent-chain branch as a live contest only when its tip is within <n> blocks of the active tip (branches further behind are losing the race and ignored, so old resolved forks never lower the anchor). Only used when con_bitcoin_anchor is enabled. (default: %d)", DEFAULT_ANCHOR_CONTEST_WINDOW), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-poscheckpointdepth=<n>", strprintf("SEQUENTIA: parent-chain confirmations a SEQCKPT checkpoint commitment needs before the checkpointed block (if on this node's active chain) is treated as finalized, rejecting forks below it. 0 disables checkpoint processing. Only used with con_pos + con_bitcoin_anchor. (default: %d)", DEFAULT_POS_CHECKPOINT_DEPTH), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-poscheckpointscan=<n>", strprintf("SEQUENTIA: how many parent-chain blocks to scan backwards for checkpoints on the first pass. (default: %d)", DEFAULT_POS_CHECKPOINT_SCAN), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
-    argsman.AddArg("-poscheckpoint=<height:blockhash>", "SEQUENTIA: an operator-configured static checkpoint pinning the block at <height> to <blockhash> (a long-range-attack backstop for fresh sync: a block presented at this height must carry this hash, else it and any branch on it are rejected). May be specified multiple times. Only on custom chains with con_pos set; refused on main and test, whose long-range defense is the parent-chain checkpoints.", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-poscheckpoint=<height:blockhash>", "SEQUENTIA: an operator-configured static checkpoint pinning the block at <height> to <blockhash> (a long-range-attack backstop for fresh sync: a block presented at this height must carry this hash, else it and any branch on it are rejected). May be specified multiple times. Applies on Sequentia mainnet, testnet and custom PoS chains.", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posproducer", "SEQUENTIA: run the autonomous Proof-of-Stake block producer, electing this node's staking keys each round and producing blocks with no external coordinator. Requires at least one -posproducerkey. Only used when con_pos is set. (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posgossipnobodycheck", "Take a full PoS proposal without first checking its body against its header (tests the round's own handling of an altered body)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-posgossipstaleonce", "Judge the first PoS proposal this node is about to sign as though its parent had just stopped being the tip (tests the round's handling of a stale proposal)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
@@ -716,20 +732,32 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-posbyzantineequivocate", "SEQUENTIA TEST ONLY: make the autonomous producer act as a Byzantine leader — when elected it equivocates (proposes two different blocks to disjoint halves of the committee) and contributes no signature shares. Used to test that the committee's round-robin routes around a faulty leader. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posbyzantinefakeanchor=<n>", "SEQUENTIA TEST ONLY: make the autonomous producer, when elected, propose a block whose anchor claims n parent-chain blocks above the real one, at a hash the parent chain does not have, to test that such a claim gains no rank. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posbyzantinebackdate=<n>", "SEQUENTIA TEST ONLY: make the autonomous producer, when elected, stamp its proposal n seconds before its parent's stamp, earlier than consensus allows, to test that such a stamp cannot move the round schedule. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posroundtestlateprevotems=<n>", "SEQUENTIA TEST ONLY: from the round-certificate height, send this producer's own prevotes n ms after recording them, to test a key that shows its prevotes late. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posroundtestsplitnomination", "SEQUENTIA TEST ONLY: from the round-certificate height, when this producer nominates, send two different nominations, one to each half of its peers, to test a split by a round proposer. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posroundtestfutureflood=<n>", "SEQUENTIA TEST ONLY: from the round-certificate height, sign and send, unrecorded, prevotes for the next n rounds every round, to test that later rounds' messages move no member. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posroundtestrelabel", "SEQUENTIA TEST ONLY: re-send, under this producer's own member, the votes (and, below the round height, the shares) of another member registered with the same BLS key, and send no votes of its own, to test that a vote counts its BLS key's holder once. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posbyzantinestampfloor=<n>", "SEQUENTIA TEST ONLY: make the autonomous producer, when elected, stamp its proposal n seconds from the earliest time consensus allows it (-1: one second below, 0: at it), to test the edge of the stamp floor. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posbyzantineinvalid", "SEQUENTIA TEST ONLY: make the autonomous producer propose a consensus-invalid block when elected, to test that lazy validation excludes the leader and the committee routes to the next valid one. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posdebugsharedelayms", "SEQUENTIA TEST ONLY: hold every received proof-of-stake share this many milliseconds before handling it, so a test can stop the node while its message handler is inside the producer. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posdebugsigndelayms", "SEQUENTIA TEST ONLY: make the autonomous producer sign no earlier than this many milliseconds into each gossip round, as a slow signing check would, so a test can make a member sign late in its round. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posdebugroundskewms", "SEQUENTIA TEST ONLY: add this many milliseconds of clock skew to the autonomous producer's gossip round scheduler, to measure how much inter-node synchrony loss the round anchor tolerates before rounds desync. Never set this on a real node.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posanchorrecoverywait=<n>", "SEQUENTIA: seconds the autonomous producer refuses to treat a height as vacant while a quorum-certified block at that height awaits anchor-reorg recovery (committee-equivocation prevention: it neither proposes nor countersigns a rival there). The hold ends early when the block is restored or its anchor is confirmed off the parent chain's best chain; 0 disables the guard. (default: 30)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posescapestallmtpgap=<n>", strprintf("SEQUENTIA: seconds of parent-chain (Bitcoin) median-time-past that must separate a sub-quorum (escaping-stall) block's anchor from its parent's anchor, in addition to the consensus anchor-height gap. Real-time stall evidence: during a parent-chain block-storm heights advance in seconds, so the height gap alone can be met with the chain fully alive (the 2026-07-17 finality partition). 0 disables. Skipped with -validateanchor=0. (default: %d)", (int)DEFAULT_POS_ESCAPE_STALL_MTP_GAP), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posfinalitywait=<n>", "Seconds of continuous finality eligibility before signing (default 15)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posrevotewait=<n>", "Seconds to settle a conflict before revoting (default 15)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posexclusionheights=<n>", "Height window for archived evidence and carry-over (default 100)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posfinalitydelayms=<n>", strprintf("SEQUENTIA: finality observation window in milliseconds. A quorum-certified block becomes immediately final only after it has been on the active chain this long without a competing quorum-certified block at the same height; if one appears (provable equivocation by committee members), every node converges on the same block via the deterministic fork-choice comparator. Local fork-choice timing, not a consensus rule. 0 = final on connection. (default: %d)", DEFAULT_POS_FINALITY_DELAY_MS), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posfinalityholdms=<n>", strprintf("SEQUENTIA: longest this node keeps a height undecided after verifying a competing quorum certificate for it whose block it has not yet received and judged. Local fork-choice timing, not a consensus rule. (default: %d)", DEFAULT_POS_FINALITY_HOLD_MS), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posreconcile", "SEQUENTIA: enable the finality reconciliation monitor. When this node's finalized branch has received no quorum-certified block for -posreconcilepatience seconds while a rival branch carries quorum certificates strictly above the local finalized height with anchors settled on the parent best chain, release the local finalized point and adopt the network's branch (heals a finality partition; the local blocks are not invalidated, they become inactive history). Requires -validateanchor. (default: true)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posreconcilepatience=<n>", strprintf("SEQUENTIA: seconds without a quorum-certified extension of the local chain before the local finalized branch counts as abandoned by the committee (the reconciliation monitor's patience; local steady-clock, not consensus). (default: %d)", (int)DEFAULT_POS_RECONCILE_PATIENCE), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posreconcilemindepth=<n>", strprintf("SEQUENTIA: the rival branch's quorum-certified block must be at least this many heights above the local finalized height before reconciliation may release it. (default: %d)", DEFAULT_POS_RECONCILE_MIN_DEPTH), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
-    argsman.AddArg("-poswindowms=<n>", "SEQUENTIA: gossip proposal-collection window in milliseconds, overriding the per-member formula (500 + 25/member). A LOCAL liveness timing, not a consensus rule: an operator on weak hardware or a slow link can lengthen it freely; a node tuned differently from its peers only risks contributing its own shares late. 0 = formula. (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posreconcilestepsperpoll=<n>", "Test only, regtest and custom chains: the reconciliation walk takes at most n steps per watcher poll (0: no limit)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-posreconcilereleasedelayms=<n>", "Test only, regtest and custom chains: wait n ms between the reconciliation's Bitcoin checks and its release (the anchor watcher sleeps meanwhile)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-poswindowms=<n>", "SEQUENTIA: gossip proposal-collection window in milliseconds, overriding the per-member formula (500 + 25/member). Below the round-certificate height a LOCAL liveness timing: a node tuned differently from its peers only risks contributing its own shares late. From that height it is round 0's window, which places every later step edge, so it must be the same on every node: on test and sequentia it has no effect there (the chain's 500 + 25 x the committee cap applies); on a custom chain it is that chain's configuration, and every node of the chain must set the same value. 0 = formula. (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posroundms=<n>", "SEQUENTIA: gossip round length in milliseconds (how long one leader gets to be certified before the committee moves to the next), overriding the per-member formula (700 + 35/member). A LOCAL liveness timing, like -poswindowms. 0 = formula. (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-anchorpollinterval=<n>", strprintf("Seconds between polls of the mainchain daemon for new blocks and reorganizations. Only used when con_bitcoin_anchor is enabled. (default: %d)", DEFAULT_ANCHOR_POLL_INTERVAL), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-anchortipssettle=<n>", strprintf("Seconds after the anchor watcher read the mainchain daemon's branch tips at a tip move before it compares them once more; must be longer than any caching proxy between this node and the daemon keeps a reply (default: %d)", DEFAULT_ANCHOR_TIPS_SETTLE), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-anchortipsmax=<n>", strprintf("The most branch tips of the mainchain daemon the anchor watcher reads in one tick; a daemon listing more is treated as one that gave no list, and every anchor is checked again at each of its moves (default: %d)", DEFAULT_ANCHOR_TIPS_MAX), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-acceptdiscountct", "Accept discounted fees for Confidential Transactions (default: 1 in liquidtestnet and liquidv1, 0 otherwise)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-creatediscountct", "Create Confidential Transactions with discounted fees (default: 0). Setting this to 1 will also set 'acceptdiscountct' to 1.", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
 
@@ -996,6 +1024,14 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 {
     const CChainParams& chainparams = Params();
     // ********************************************************* Step 2: parameter interactions
+    // SelectParams() runs before InitSettings(), so re-verify test-only PoS
+    // fault switches here once settings.json has been loaded into `args`.
+    {
+        std::string fault_error;
+        if (!CheckPosFaultSwitches(args, chainparams.NetworkIDString(), fault_error)) {
+            return InitError(Untranslated(fault_error));
+        }
+    }
 
     // SEQUENTIA: refuse to run real mainnet on the PLACEHOLDER genesis. The
     // -chain=sequentia genesis assigns the entire 400M SEQ supply to a founder
@@ -1107,6 +1143,9 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 
     if (nMaxConnections < nUserMaxConnections)
         InitWarning(strprintf(_("Reducing -maxconnections from %d to %d, because of system limitations."), nUserMaxConnections, nMaxConnections));
+    // SEQUENTIA: the early set's unchecked bound covers a share for every
+    // connection this node can have at once (doc/sequentia/bitcoin-payment-proof.md 6.4).
+    BtcPayEarlySetSources((int64_t)nMaxConnections + MAX_ADDNODE_CONNECTIONS + MAX_FEELER_CONNECTIONS);
 
     // ********************************************************* Step 3: parameter-to-internal-flags
     init::SetLoggingCategories(args);
@@ -1420,6 +1459,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 {
     const ArgsManager& args = *Assert(node.args);
     const CChainParams& chainparams = Params();
+    {
+        std::string fault_error;
+        if (!CheckPosFaultSwitches(args, chainparams.NetworkIDString(), fault_error)) {
+            return InitError(Untranslated(fault_error));
+        }
+    }
 
     CBlockIndex::SetNodeContext(&node);
     auto opt_max_upload = ParseByteUnits(args.GetArg("-maxuploadtarget", DEFAULT_MAX_UPLOAD_TARGET), ByteUnit::M);
@@ -1650,6 +1695,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     node.peerman = PeerManager::make(chainparams, *node.connman, *node.addrman, node.banman.get(),
                                      chainman, *node.mempool, ignores_incoming_txs);
     RegisterValidationInterface(node.peerman.get());
+    // SEQUENTIA: what the bitcoin-payment re-attach thread puts back in the
+    // mempool, and what the early set checks or moves into it, is announced to
+    // every peer (doc/sequentia/bitcoin-payment-proof.md 6.3, 6.4).
+    SetBtcPayRelay([peerman = node.peerman.get()](const std::vector<CTransactionRef>& txs) {
+        for (const CTransactionRef& tx : txs) peerman->RelayTransaction(tx->GetHash(), tx->GetWitnessHash(), /*reannounce=*/true);
+    });
 
     // sanitize comments per BIP-0014, format user agent and check total size
     std::vector<std::string> uacomments;
@@ -1774,6 +1825,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     g_pos_escape_stall_mtp_gap = std::clamp<int64_t>(
         gArgs.GetIntArg("-posescapestallmtpgap", DEFAULT_POS_ESCAPE_STALL_MTP_GAP), 0, 7200);
     g_pos_reconcile = gArgs.GetBoolArg("-posreconcile", true);
+    g_pos_finality_wait = gArgs.GetIntArg("-posfinalitywait",15);
+    g_pos_revote_wait = gArgs.GetIntArg("-posrevotewait",15);
+    g_pos_exclusion_heights = gArgs.GetIntArg("-posexclusionheights",100);
     g_pos_finality_hold_ms = std::clamp<int64_t>(
         gArgs.GetIntArg("-posfinalityholdms", DEFAULT_POS_FINALITY_HOLD_MS), 0, 600000);
     g_pos_finality_delay_ms = std::clamp<int64_t>(
@@ -1782,6 +1836,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         gArgs.GetIntArg("-posreconcilepatience", DEFAULT_POS_RECONCILE_PATIENCE), 60, 86400);
     g_pos_reconcile_min_depth = (int)std::clamp<int64_t>(
         gArgs.GetIntArg("-posreconcilemindepth", DEFAULT_POS_RECONCILE_MIN_DEPTH), 1, 1000);
+    if (const auto refused = PosReconcileTestOptionsRefused(args, chainparams.NetworkIDString())) {
+        return InitError(Untranslated(*refused));
+    }
+    g_pos_reconcile_steps_per_poll = (int)std::clamp<int64_t>(args.GetIntArg("-posreconcilestepsperpoll", 0), 0, 1000000);
+    g_pos_reconcile_release_delay_ms = std::clamp<int64_t>(args.GetIntArg("-posreconcilereleasedelayms", 0), 0, 600000);
 
     // SEQUENTIA: the signing record (pos_signing_record.h), read before any
     // signing path can run: the share-lock it rebuilds holds from the first
@@ -1794,8 +1853,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // The signing check judges each signed block's Bitcoin anchor, on a
         // node that watches Bitcoin (g_validate_anchor can be turned off later
         // in the start, so it is read at each judgement). A replaced anchor
-        // releases at once, so it is believed only from the daemon's answer in
-        // this check (CheckMainchainAnchorsFresh), within the check's bound.
+        // releases at once, for a block on another Bitcoin branch, so it is
+        // believed only from the daemon's answer in this check
+        // (CheckMainchainAnchorsFresh), within the check's bound.
         PosSigningSetAnchorJudge([](const std::vector<std::pair<uint32_t, uint256>>& anchors)
                                      -> std::optional<std::vector<PosAnchorStanding>> {
             if (!g_validate_anchor) return std::nullopt;
@@ -1812,6 +1872,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                 }
             }
             return out;
+        });
+        PosSigningSetAncestorReader([](uint32_t height, const uint256& hash, uint32_t ancestor_height) {
+            return GetMainchainAncestorHash(height, hash, ancestor_height, PosSigningDaemonBudgetMs());
         });
         SetMainchainMoveListener(PosSigningParentMoved);
         // The certificate query lives with the check, so that every signing
@@ -2386,8 +2449,16 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return InitError(_("Failed to rebuild the stake registry from the UTXO set"));
         }
         const StakeRegistry& reg = StakeRegistry::GetInstance();
+        const int activation = chainparams.GetConsensus().pos_finality_height;
+        if (activation && !PosRestoreFinality(chainman)) {
+            return InitError(_("Cannot restore the local finality signing records"));
+        }
         LogPrintf("PoS: stake registry loaded: %u staker(s), total weight %llu\n",
                   (unsigned)reg.Size(), (unsigned long long)PosTotalWeight(reg));
+    }
+    if (g_con_pos) {
+        PosCertificateService::GetInstance().Start(chainman, chainparams, node.connman.get(), node.peerman.get());
+        PosCertificateService::GetInstance().SeedStartupTip();
     }
 
     // SEQUENTIA PoS: start the autonomous block producer if configured. With
@@ -2540,6 +2611,24 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                     }
                 }
             });
+            // Bitcoin-payment proof re-attachment, beside the watcher and never
+            // on its path: an anchor-driven reorganization never waits for it.
+            node.btcpay_attach_thread = std::thread(&util::TraceThread, "btcpayattach", [anchor_chainman, anchor_poll] {
+                while (!ShutdownRequested()) {
+                    try {
+                        BtcPaymentReattachTick(*anchor_chainman);
+                    } catch (const std::exception& e) {
+                        LogPrintf("WARNING: bitcoin-payment re-attachment tick failed, retrying next interval: %s\n", e.what());
+                    } catch (...) {
+                        LogPrintf("WARNING: bitcoin-payment re-attachment tick failed, retrying next interval\n");
+                    }
+                    // A new tip, or a claim held early whose Bitcoin block the
+                    // last read of the daemon did not reach, wakes it at once.
+                    for (int64_t i = 0; i < anchor_poll * 10 && !ShutdownRequested() && !g_btcpay_attach_wake.exchange(false); ++i) {
+                        UninterruptibleSleep(std::chrono::milliseconds{100});
+                    }
+                }
+            });
         }
     }
 
@@ -2552,6 +2641,15 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     //     no further blocks arriving for us to validate.
     // Unfortunately, this unusual case happens in the functional test suite.
     ChainstateManager *pchainman = node.chainman.get();
+    if (g_con_pos && g_pos_finality_height) {
+        node.finality_anchor_scheduler = std::make_unique<CScheduler>();
+        node.finality_anchor_scheduler->m_service_thread = std::thread(util::TraceThread, "finality-anchor", [&] {
+            node.finality_anchor_scheduler->serviceQueue();
+        });
+        node.finality_anchor_scheduler->scheduleEvery([pchainman]{
+            PosRefreshAnchors(*pchainman);
+        }, std::chrono::milliseconds{200});
+    }
     node.reverification_scheduler->scheduleEvery([pchainman]{
         BlockValidationState state;
         if (!pchainman->ActiveChainstate().ActivateBestChain(state)) {

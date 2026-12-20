@@ -77,9 +77,11 @@ Three liveness and safety rules sit alongside the happy path:
   signer, when the Bitcoin anchor has advanced at least
   `POS_ESCAPING_STALL_ANCHOR_GAP` (3) past the parent's anchor *and* the two
   anchors are separated by at least `-posescapestallmtpgap` seconds of Bitcoin
-  median-time-past (default 600). The producer lowers its own minimum to one
-  signer whenever both hold for the proposal it is backing; a node that holds a
-  certificate for the height does not use the valve.
+  median-time-past (default 600). The producer uses it only for a block it
+  signed whose round has ended without a quorum, a full round after its own
+  signature, with both still holding: a block never goes out below quorum in
+  the round in which it was signed. A node that holds a certificate for the
+  height does not use the valve.
 - **A quorum cannot make an invalid block valid.** Every node validates every
   block, so a block that breaks a rule is rejected whoever signed it. The
   paper's *enforce-consensus* procedure - certifying an alternative block with a
@@ -200,7 +202,10 @@ a rival at that height until the round has ended, it has asked its peers for a
 certificate on X (`getposcert`), and one further `ROUND_MS` has passed in
 silence. It also does not sign or lead at the next height on a parent that is a
 rival of X until that parent is final on this node, or the escaping-stall
-evidence holds for it. The
+evidence holds for it. If Bitcoin replaced X's anchor, both arms free the member
+at once, but only for a block that cannot stand on a Bitcoin history where X
+stands; a member whose own rebuild is held this way anchors it at Bitcoin's
+best tip, past `-anchorminconf` and the contest back-off. The
 arithmetic that makes this safe, and what it cannot bind, are in
 [`../04-proof-of-stake.md`](../04-proof-of-stake.md) §9.
 
@@ -220,10 +225,19 @@ unreachable Bitcoin daemon cannot deadlock production.
 node that gathers a quorum of shares can assemble the certificate and submit
 the block. Competing assemblies share the block hash and duplicates are
 dropped. A leader that proposes and then withholds or crashes is covered by
-whichever node completes the quorum first.
+whichever node completes the quorum first. A node collects shares only for the
+block it signed, so only a node that signed a block can assemble it, at quorum
+or, once its round has ended and a full round has passed since its signature,
+below it.
 
 **Exhaustion.** If the round index runs past the last candidate, collection
-restarts and the node re-arms its own proposal.
+restarts and the node re-arms its own proposal. A node whose block, assembled
+below quorum after that full-round wait, is refused because Bitcoin replaced
+its anchor meanwhile restarts the collection without waiting for it to run
+out; a peer that receives the leader's re-proposal while still in the old
+collection checks the prior proposal's anchor against the Bitcoin daemon and,
+once confirmed off Bitcoin's best chain, restarts the collection instead of
+treating the re-proposal as equivocation.
 
 ## 4. P2P messages
 
@@ -362,8 +376,9 @@ A staker registers its BLS key on-chain, once, inside its staking output:
 ```
 
 The proof of possession closes the rogue-key attack and is verified when the
-output is connected (`bad-stake-bls-pop`); a staker has one BLS key
-(`bad-stake-bls-conflict`). Both values are derived deterministically from the
+output is connected (`bad-stake-bls-pop`); a staker has one BLS key in force
+and the registration needs the staking key's authorization (`04-proof-of-stake.md`,
+section 2). Both values are derived deterministically from the
 staking key, so a staker manages one key (`getblsregistration`).
 
 Because the keys are in the registry, the certificate on the bundled chains
@@ -561,7 +576,9 @@ The committee is built from four layers, each independently testable.
      a majority quorum. The alternative, two-thirds, is rejected for the
      liveness reason above: it would force anchor-gated escaping-stalls
      whenever participation dipped toward two-thirds. Beyond this, a finalized
-     block changes only if Bitcoin reorganizes its anchor.
+     block changes only if Bitcoin reorganizes its anchor, or, on a node the
+     committee has left behind, through finality reconciliation on a rival
+     branch validated per peer (doc 04 §6).
 
    The margin against a dishonest coalition comes from the size of the
    committee rather than from the quorum fraction: the committee is a

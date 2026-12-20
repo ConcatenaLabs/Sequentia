@@ -29,6 +29,7 @@ class QLineEdit;
 class QMenu;
 class QModelIndex;
 class QTableWidget;
+class QTimer;
 class QTreeView;
 QT_END_NAMESPACE
 
@@ -120,6 +121,9 @@ private:
     /** Assets present in the wallet, in drop-down order. Held as assets rather
      *  than as names so the filter keeps working across a registry update. */
     std::vector<CAsset> m_assets_present;
+    QTimer* m_asset_refresh{nullptr};
+    QTimer* m_asset_name_refresh{nullptr};
+    std::vector<QMetaObject::Connection> m_asset_timer_conns;
 
     /** SEQUENTIA: the Bitcoin (parent-chain) section under the transaction list — a
      *  title plus a small table of the unspent outputs the periodic scan found at this

@@ -305,6 +305,13 @@ void TransactionView::setupHeader()
 
 void TransactionView::setModel(WalletModel *_model)
 {
+    for (const QMetaObject::Connection& conn : m_asset_timer_conns) {
+        disconnect(conn);
+    }
+    m_asset_timer_conns.clear();
+    if (m_asset_refresh) m_asset_refresh->stop();
+    if (m_asset_name_refresh) m_asset_name_refresh->stop();
+
     this->model = _model;
     if(_model)
     {
@@ -346,14 +353,17 @@ void TransactionView::setModel(WalletModel *_model)
         // Coalesce bursts (e.g. a rescan inserting many rows) behind a short timer
         // so the O(n) rebuild runs once per batch, not once per inserted row.
         updateAssetFilterChoices();
-        QTimer* asset_refresh = new QTimer(this);
-        asset_refresh->setSingleShot(true);
-        asset_refresh->setInterval(300);
-        connect(asset_refresh, &QTimer::timeout, this, &TransactionView::updateAssetFilterChoices);
-        connect(_model->getTransactionTableModel(), &QAbstractItemModel::rowsInserted,
-                asset_refresh, qOverload<>(&QTimer::start));
-        connect(_model->getTransactionTableModel(), &QAbstractItemModel::modelReset,
-                asset_refresh, qOverload<>(&QTimer::start));
+        if (!m_asset_refresh) {
+            m_asset_refresh = new QTimer(this);
+            m_asset_refresh->setObjectName("assetRefreshTimer");
+            m_asset_refresh->setSingleShot(true);
+            m_asset_refresh->setInterval(300);
+            connect(m_asset_refresh, &QTimer::timeout, this, &TransactionView::updateAssetFilterChoices);
+        }
+        m_asset_timer_conns.push_back(connect(_model->getTransactionTableModel(), &QAbstractItemModel::rowsInserted,
+                m_asset_refresh, qOverload<>(&QTimer::start)));
+        m_asset_timer_conns.push_back(connect(_model->getTransactionTableModel(), &QAbstractItemModel::modelReset,
+                m_asset_refresh, qOverload<>(&QTimer::start)));
         // Asset tickers come from the registry, which the node fetches a few seconds
         // after startup and re-polls thereafter. The set of assets in the drop-down
         // only changes when rows arrive, but their *names* can change at any time —
@@ -361,10 +371,16 @@ void TransactionView::setModel(WalletModel *_model)
         // hex ids for assets that do have a name. Re-resolve the labels on a timer;
         // this is a handful of map lookups, and touches the widget only when a name
         // actually changed.
-        QTimer* asset_name_refresh = new QTimer(this);
-        asset_name_refresh->setInterval(3000);
-        connect(asset_name_refresh, &QTimer::timeout, this, &TransactionView::refreshAssetFilterNames);
-        asset_name_refresh->start();
+        if (!m_asset_name_refresh) {
+            m_asset_name_refresh = new QTimer(this);
+            m_asset_name_refresh->setObjectName("assetNameRefreshTimer");
+            m_asset_name_refresh->setInterval(3000);
+            connect(m_asset_name_refresh, &QTimer::timeout, this, &TransactionView::refreshAssetFilterNames);
+        }
+        m_asset_name_refresh->start();
+        // Neither timer outlives the model it reads.
+        m_asset_timer_conns.push_back(connect(_model, &QObject::destroyed, m_asset_refresh, &QTimer::stop));
+        m_asset_timer_conns.push_back(connect(_model, &QObject::destroyed, m_asset_name_refresh, &QTimer::stop));
         // Newly inserted payments carry their fee child nested; keep it expanded.
         connect(transactionProxyModel, &QAbstractItemModel::rowsInserted, this,
                 [this](const QModelIndex& parent, int first, int last) {
