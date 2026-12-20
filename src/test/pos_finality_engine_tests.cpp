@@ -474,10 +474,10 @@ BOOST_AUTO_TEST_CASE(settle_jump_and_exhaustion)
     PosRevoteClock clock;
     PosRoundSchedule ordinary;
     BOOST_CHECK(!clock.Start(0,0,ordinary,12));
-    BOOST_CHECK(!clock.Start(0,14999,ordinary,12));
-    BOOST_CHECK(!clock.Jump(14999,15,true,true,4,2));
-    BOOST_REQUIRE(clock.Start(0,15000,ordinary,12));
-    BOOST_CHECK_EQUAL(clock.schedule.At(15000).round,13U);
+    BOOST_CHECK(!clock.Start(0,29999,ordinary,12));
+    BOOST_CHECK(!clock.Jump(29999,15,true,true,4,2));
+    BOOST_REQUIRE(clock.Start(0,30000,ordinary,12));
+    BOOST_CHECK_EQUAL(clock.schedule.At(30000).round,13U);
     const auto edge = clock.schedule.origin_ms + (clock.schedule.StartUs(14)+999)/1000 - 7000;
     BOOST_CHECK(!clock.Jump(edge-1,14,true,false,1,2));
     BOOST_CHECK(clock.Jump(edge,14,true,false,1,2));
@@ -525,8 +525,8 @@ BOOST_AUTO_TEST_CASE(assembly_grace_hold_and_restart)
     BOOST_REQUIRE(engine.Certificate(s,Cert(y)));
     PosRoundSchedule schedule;
     auto& clock = engine.Clock(s,15000,schedule);
-    engine.Clock(s,30000,schedule);
-    BOOST_CHECK(engine.MayVote(s,id,1,clock.schedule.At(30000).round,30000));
+    engine.Clock(s,45000,schedule);
+    BOOST_CHECK(engine.MayVote(s,id,1,clock.schedule.At(45000).round,45000));
     PosAssembly a;
     BOOST_CHECK(a.Ready(0,4,4,3));
     PosAssembly partial;
@@ -709,17 +709,17 @@ BOOST_AUTO_TEST_CASE(cross_generation_hold_and_pruning)
     for (int i = 0; i < 3; ++i) {
         v.member = i;
         v.sig = Share(i,BlsDomain::PRECOMMIT,PosPrecommitDigest(genesis,1,s.key.second,12,v.block));
-        BOOST_REQUIRE(engine.Precommit(s,v,0,i==0));
+        BOOST_REQUIRE(engine.Precommit(s,v,15000,i==0));
     }
     // The conflict is on two other blocks. Neither releases the hold on X.
     BOOST_REQUIRE(engine.Certificate(s,Cert(y)));
     BOOST_REQUIRE(engine.Certificate(s,Cert(Add(base))));
     auto& clock = engine.Clock(s,0,{});
-    BOOST_REQUIRE(clock.Start(0,15000,{},11));
-    BOOST_REQUIRE_EQUAL(clock.schedule.At(15000).round,12U);
-    BOOST_CHECK(!engine.MayVote(s,id,1,12,15000));
+    BOOST_REQUIRE(clock.Start(0,30000,{},11));
+    BOOST_REQUIRE_EQUAL(clock.schedule.At(30000).round,12U);
+    BOOST_CHECK(!engine.MayVote(s,id,1,12,30000));
     clock.schedule.origin_ms += 14000;
-    BOOST_CHECK(engine.MayVote(s,id,1,12,29000));
+    BOOST_CHECK(engine.MayVote(s,id,1,12,44000));
     PosDecision d;
     d.candidates[v.block].cert = PosCoordinate{1,12};
     BOOST_CHECK(!engine.Waited(*x,d,view));
@@ -1585,9 +1585,9 @@ BOOST_AUTO_TEST_CASE(revote_signed_round)
     BOOST_REQUIRE(proof);
     const auto root = proof->Key(genesis).second;
     auto& clock = engine.Clock(s,0,{});
-    engine.Clock(s,15000,{});
+    engine.Clock(s,30000,{});
     BOOST_REQUIRE(clock.running);
-    const auto round = clock.schedule.At(15000).round;
+    const auto round = clock.schedule.At(30000).round;
     PosRevoteNomination n;
     static_cast<PosRevote&>(n) = {1,s.key.second,1,round,*d.Winner(),root};
     n.member = s.Leader(genesis,1,round);

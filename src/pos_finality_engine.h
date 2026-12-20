@@ -42,6 +42,10 @@ struct PosLiveScope {
     int Leader(const uint256& genesis, uint32_t gen, uint32_t round) const;
 };
 
+static constexpr int DEFAULT_POS_REVOTE_WAIT = 30;
+static constexpr int64_t POS_REVOTE_VOTER_HOLD_MS = 29000;
+static_assert(DEFAULT_POS_REVOTE_WAIT * 1000 > POS_REVOTE_VOTER_HOLD_MS);
+
 extern int g_pos_finality_wait, g_pos_revote_wait;
 using PosPredicate = std::function<bool(const CBlockIndex&)>;
 struct PosLock {
