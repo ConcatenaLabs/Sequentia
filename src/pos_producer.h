@@ -727,7 +727,7 @@ bool PosCertificateSeenBefore(const CBlockHeader& header);
  *  it was checked; none, and nothing judges it (ignored). A held child of the
  *  tip exists only between a disconnect and the next ActivateBestChain, so the
  *  choice must not turn on whether the block happens to be held. */
-enum class PosCertJudge { REGISTRY, RECORD, IGNORE };
+enum class PosCertJudge { REGISTRY, RECORD, SKIP };
 PosCertJudge PosCertificateJudge(bool parent_is_tip, bool held, bool record_present);
 
 PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManager& chainman,

@@ -1660,8 +1660,8 @@ BOOST_AUTO_TEST_CASE(round_certificate_judge)
     BOOST_CHECK(PosCertificateJudge(true, true, true) == J::REGISTRY);
     BOOST_CHECK(PosCertificateJudge(false, false, true) == J::RECORD);
     BOOST_CHECK(PosCertificateJudge(false, true, true) == J::RECORD);
-    BOOST_CHECK(PosCertificateJudge(false, false, false) == J::IGNORE);
-    BOOST_CHECK(PosCertificateJudge(false, true, false) == J::IGNORE);
+    BOOST_CHECK(PosCertificateJudge(false, false, false) == J::SKIP);
+    BOOST_CHECK(PosCertificateJudge(false, true, false) == J::SKIP);
 }
 
 // KR190 M3: a demoted connection never earns standing again before it

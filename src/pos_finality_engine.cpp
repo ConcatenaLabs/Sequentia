@@ -211,7 +211,9 @@ PosDecision PosFinalityEngine::Decision(const PosLiveScope& s) const
             else ++it;
         }
     }
-    for (auto& [block,b] : result.candidates) {
+    for (auto& entry : result.candidates) {
+        const auto& block = entry.first;
+        auto& b = entry.second;
         Each<PosCoordinate,PosBytes>(stores.db,Key('C',block),[&](const auto&, const auto& bytes) {
             auto msg = PosDecode<PosRoundCertMsg>(bytes);
             if (s.Live(msg.cert.bitfield) >= s.committee.quorum) Raise(b.cert,msg.cert.gen,msg.cert.round);

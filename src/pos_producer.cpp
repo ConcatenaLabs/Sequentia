@@ -4340,7 +4340,7 @@ PosCertJudge PosCertificateJudge(bool parent_is_tip, bool held, bool record_pres
     // connects it), and the parent's state is the same either way.
     (void)held;
     if (parent_is_tip) return PosCertJudge::REGISTRY;
-    return record_present ? PosCertJudge::RECORD : PosCertJudge::IGNORE;
+    return record_present ? PosCertJudge::RECORD : PosCertJudge::SKIP;
 }
 
 PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManager& chainman,
@@ -4397,7 +4397,7 @@ PosGossipAction PosVerifyCertificate(const CBlockHeader& header, ChainstateManag
             }
         }
         const PosCertJudge judge = PosCertificateJudge(parent_is_tip, already_have, record.has_value());
-        if (judge == PosCertJudge::IGNORE) return PosGossipAction::Ignore;
+        if (judge == PosCertJudge::SKIP) return PosGossipAction::Ignore;
         if (judge == PosCertJudge::RECORD) {
             // A parent that is not the tip: judged by the committee its state
             // leaves, from the record written when a child of it was checked
