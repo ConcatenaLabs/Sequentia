@@ -46,15 +46,14 @@ build() {
   local dir; dir="$(prepare_checkout extension "$PRODUCT_REPO" "origin/$br")"
   cd "$dir" || return 1
 
-  # What a user installs must not carry our development scaffolding: CLAUDE.md
-  # is instructions to an agent, doc/ and test material are noise, and .git would
-  # multiply the download size for nothing.
+  # What a user installs must not carry development scaffolding: doc/ and test
+  # material are noise, and .git would multiply the download size for nothing.
   # This script names the artifact, not the extension repository: the zip is made
   # here, out of the checkout. Mirrors the Android spelling, ambra-<version>-...
   local zipfile="$out/ambra-$version-chromium.zip"
   nice -n "$NICE" zip -q -r "$zipfile" . \
     -x '.git/*' '.github/*' 'doc/*' 'docs/*' 'test/*' 'tests/*' \
-       'CLAUDE.md' '*.md.bak' '.gitignore' '*.zip'
+       '*.md.bak' '.gitignore' '*.zip'
 
   [ -s "$zipfile" ] || { log "[extension] zip produced nothing"; return 1; }
   # A manifest that does not parse means an extension that will not load.
