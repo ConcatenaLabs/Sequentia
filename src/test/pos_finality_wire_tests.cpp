@@ -74,7 +74,15 @@ BOOST_AUTO_TEST_CASE(commands_and_network_gates)
     for (auto network : {CBaseChainParams::TESTNET, CBaseChainParams::SEQUENTIA}) {
         ArgsManager args;
         args.ForceSetArg("-poscheckpoint", "4:" + uint256::ONE.GetHex());
-        BOOST_CHECK_EQUAL(CreateChainParams(args, network)->GetConsensus().pos_finality_height, 0);
+        const auto params = CreateChainParams(args, network);
+        const auto& c = params->GetConsensus();
+        const int expected_finality = network == CBaseChainParams::TESTNET ? 265500 : 0;
+        BOOST_CHECK_EQUAL(c.pos_finality_height, expected_finality);
+        if (network == CBaseChainParams::TESTNET) {
+            BOOST_CHECK_EQUAL(c.pos_stake_auth_height, 265500);
+            BOOST_CHECK_EQUAL(c.btc_payment_height, 265500);
+            BOOST_CHECK_EQUAL(c.pos_round_certs_height, POS_ROUND_CERTS_NEVER);
+        }
         BOOST_CHECK(GetConfiguredPosCheckpoints().at(4) == uint256::ONE);
         args.ForceSetArg("-poscheckpoint", "4:aa");
         BOOST_CHECK_THROW(CreateChainParams(args, network), std::runtime_error);

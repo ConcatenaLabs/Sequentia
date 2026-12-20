@@ -985,10 +985,11 @@ public:
         // the audit hardening: one upgrade, one height, for all of it.
         consensus.pos_records_v2_height = 163000;
         g_pos_records_v2_height = consensus.pos_records_v2_height;
-        // A BLS registration needs its staking key's authorization (params.h).
-        // Off here until a height is agreed for this chain; this class asserts
+        // A BLS registration needs its staking key's authorization (params.h),
+        // scheduled on the unified public testnet activation at height 265,500
+        // (~72 hours from tip 261,176 at 2026-12-20T00:08Z); this class asserts
         // its genesis hash below, so the height can only ever bind this chain.
-        consensus.pos_stake_auth_height = 0;
+        consensus.pos_stake_auth_height = 265500;
         g_pos_split_epoch = DEFAULT_POS_SPLIT_EPOCH;
         g_coinbase_maturity = consensus.coinbase_maturity;
         g_coinbase_maturity_height = consensus.coinbase_maturity_height;
@@ -1353,10 +1354,11 @@ public:
         consensus.simplicity_budget4_height = 101810;
         consensus.simplicity_budget4_chain_genesis = expected_genesis;
 
-        // SEQUENTIA: the proof of a bitcoin payment is not active on this
-        // running chain until its operators choose a flag day. Bound to the
-        // genesis so a re-genesis gets it from block 0.
-        consensus.btc_payment_height = std::numeric_limits<int>::max();
+        // SEQUENTIA: the proof of a bitcoin payment activates on the running
+        // public testnet at height 265,500 (~72 hours from tip 261,176 at
+        // 2026-12-20T00:08Z), bound to the genesis so a re-genesis gets it
+        // from block 0.
+        consensus.btc_payment_height = 265500;
         consensus.btc_payment_chain_genesis = expected_genesis;
 
         // SEQUENTIA: flag day for the SPLIT payout mode (proportional pool
@@ -1379,14 +1381,17 @@ public:
         g_split_payout_height = consensus.split_payout_height;
 
         // SEQUENTIA: round-bound certificates (params.h pos_round_certs_height)
-        // are NOT scheduled on this chain. The height is a flag day for every
-        // node of the running testnet, so it is set by the owner and the
-        // co-founder, with runway agreed with the operators, and only once a
-        // released binary carries the round engine and every node runs it. It
-        // is bound to this chain's genesis hash already, so a re-genesis drops
-        // whatever height is written here.
+        // stay POS_ROUND_CERTS_NEVER because pos_finality_height activates
+        // round-bound certificates together with explicit finality.
         consensus.pos_round_certs_height = POS_ROUND_CERTS_NEVER;
         consensus.pos_round_certs_chain_genesis = expected_genesis;
+
+        // SEQUENTIA: explicit finality and archival rules (Design 6 Draft 2.6)
+        // activate on the public testnet at height 265,500 (~72 hours from tip
+        // 261,176 at 2026-12-20T00:08Z), riding the unified cutover alongside
+        // pos_stake_auth_height and btc_payment_height. Bound to this chain's
+        // genesis hash by the assertion above.
+        consensus.pos_finality_height = 265500;
 
         // SEQUENTIA: ONE-TIME treasury UTXO recovery. Read this before touching it.
         //
