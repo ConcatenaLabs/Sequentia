@@ -4856,7 +4856,7 @@ static RPCHelpMan getcheckpointpayload()
 static RPCHelpMan getposfinality()
 {
     return RPCHelpMan{"getposfinality",
-        "At explicit finality activation, report the active tip's proof, anchor, conflict and operational status.\n"
+        "At explicit finality activation, report the active tip's finality proof, anchor, conflict and operational status.\n"
         "Below activation, report the immediate-finality point and what holds the next one. A\n"
         "quorum-certified block becomes final after -posfinalitydelayms on the active chain, and not while a\n"
         "competing quorum certificate at its height awaits its block (at most -posfinalityholdms).\n",
