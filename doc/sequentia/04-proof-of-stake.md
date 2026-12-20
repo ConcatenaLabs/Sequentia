@@ -923,7 +923,7 @@ aggregate forms above are the paper-scale path.)
 On custom PoS chains, `-con_pos_finality_height=N` selects the first height
 with finality certificates and archive commitments. Zero disables activation.
 The public networks pin the height to zero. The format requires header heights
-and a public BLS committee. The finality, revote prevote and revote precommit
+and a public BLS committee. The finality, revote prevote and revote certify vote
 domains are separate. Each revote leader draw uses the anchor of the nearest
 non-escape ancestor and samples a seat in committee order.
 
@@ -956,7 +956,7 @@ reconciles pins with the persisted chain. Without a pin the lowest admitted
 evidence identifier wins, with one replacement per sender per ten seconds.
 Each pagination handle freezes its projection for five minutes. After expiry
 the caller starts again from the zero cursor. All four walks (evidence,
-conflict ranges, targeted conflict dependencies and finality signatures)
+conflict ranges, targeted conflict dependencies and final votes)
 pace snapshot starts across tip changes. Unreserved inbound peers share
 start budgets by address and subnet across connections. A non-routable
 proxy address has an aggregate allowance of eight connection windows. Non-identical
@@ -975,18 +975,18 @@ descends from the other. An undecided verdict leaves the obligation in force.
 The legacy signing path stops at activation. At startup the node verifies
 its own journal against committee history and restores missing local shares.
 Unavailable rival blocks leave restoration pending for a periodic retry.
-A rival share awaits any anchor-dependent equivocation adjudication before
-entering the signature pool. Escape retries retain the exact signed body
+A rival final vote awaits any anchor-dependent equivocation adjudication before
+entering the final-vote pool. Escape retries retain the exact signed body
 for the same parent and Bitcoin anchor.
 After initial download, outbound connections walk evidence, conflict proofs
-and signatures in order. A page must answer the outstanding request on the
+and final votes in order. A page must answer the outstanding request on the
 same connection within 15 seconds. At the activation parent the first
 walk waits three seconds for the block announcement.
 Public networks require two completed
 outbound peers with distinct network addresses. A private network with one
 configured peer requires one. A walk completes after its pending dependencies
-resolve, including evidence derived from its finality shares. A locally retained
-block remains available to verify historical citations and shares after an
+resolve, including evidence derived from its final votes. A locally retained
+block remains available to verify historical citations and final votes after an
 anchor failure. Live evidence
 continues to be adjudicated independently. Normal Bitcoin extensions retain
 known anchor verdicts and increase their standing depths. The cache retains
@@ -995,9 +995,9 @@ anchors. A discontinuity
 requires fresh verdicts on a dedicated scheduler. A failed Bitcoin tip
 poll withdraws the validated tip even when the next poll returns the same
 hash. Until validation resumes, activated anchors are undecided and
-finality signing pauses. Incomplete anchor paths
+final voting pauses. Incomplete anchor paths
 hold startup completion and producer finality processing. Full nodes prune
-old signature, header and polka rows as the standing active finality height
+old final-vote, header and endorsement rows as the standing active finality height
 advances.
 Losing the required peers suspends signing.
 
@@ -1910,18 +1910,18 @@ A replacement certificate can therefore require a revote. Disconnected
 blocks remain available for checking signing obligations and citations.
 Ordinary signing ends at the first conflict in that scope.
 
-The finality wait and the revote settle interval are each 15 seconds.
-A leader collects matching precommits for 15 seconds after quorum unless
-every eligible seat has voted. A precommitter observing quorum holds higher
+The finality wait is 15 seconds; the revote settle interval is 30 seconds.
+A leader collects matching certify votes for 15 seconds after quorum unless
+every eligible seat has voted. A certify voter observing quorum holds higher
 rounds for up to 29 seconds or until a valid certificate arrives. Public
-networks fix `-posfinalitywait=15`, `-posrevotewait=15` and
+networks fix `-posfinalitywait=15`, `-posrevotewait=30` and
 `-posexclusionheights=100`. A private network uses the same exclusion
 window on every node for both archival validation and live carry-over.
 
 An activated producer waits for initial block download to finish, checks
 the committee history and synchronizes with two outbound peers. A private
 chain configured with one peer requires that peer. Each connection walks
-evidence, conflict proofs and individual finality signatures through their
+evidence, conflict proofs and individual final votes through their
 terminal pages. Losing the required peers suspends signing. A restart
 restores the local signatures and starts the waits again after resync.
 The clock sample affects operational status independently of signing.
@@ -1948,11 +1948,11 @@ chain lock. A failed child leaves the verified prefix eligible. A checkpoint
 change invalidates cached proof selection. A standing proof supplies the minimum branch
 even when no eligible child exists.
 
-At capacity, precommit collections prioritize local votes, active scopes,
+At capacity, certify vote collections prioritize local votes, active scopes,
 quorum, live seats, generation, height and earlier rounds, in that order.
-A rejected polka cannot affect selection. For each accepted choice the
+A rejected endorsement cannot affect selection. For each accepted choice the
 durable record changes only when the live weight improves. Pruning drops
-polkas more than 16 heights behind finality.
+endorsements more than 16 heights behind finality.
 
 Above the boundary, `getposfinality` describes the active tip.
 `getblock` and `getblockheader` describe the requested block.

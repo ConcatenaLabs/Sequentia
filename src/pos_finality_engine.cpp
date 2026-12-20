@@ -737,7 +737,7 @@ bool PosFinalityEngine::Polka(const PosLiveScope& s, const PosRevotePolka& p, Po
     return KeepPolka(s,p);
 }
 
-int g_pos_finality_wait{15}, g_pos_revote_wait{15};
+int g_pos_finality_wait{15}, g_pos_revote_wait{DEFAULT_POS_REVOTE_WAIT};
 
 std::optional<uint256> PosTransition::Choose()
 {
@@ -829,7 +829,7 @@ bool PosFinalityEngine::MayVote(const PosLiveScope& s, const CPubKey& id, uint32
                 const auto cert = stores.certs.Best(k.second.second,gen,round);
                 certified = cert && s.Live(cert->cert.bitfield) >= s.committee.quorum;
             }
-            if (now - it->second >= 29000 || certified) {
+            if (now - it->second >= POS_REVOTE_VOTER_HOLD_MS || certified) {
                 if (!stores.db.Erase(Key('v',k),true)) return false;
                 it = holds.erase(it);
                 continue;
