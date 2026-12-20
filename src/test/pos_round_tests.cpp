@@ -720,14 +720,14 @@ BOOST_AUTO_TEST_CASE(round_adoption_judged_by_recorded_committee)
     BOOST_CHECK(!PosRoundCommitteeOf(parent));
     // The outer bound, with nothing final.
     PosRecordRoundCommittee(at_parent);
-    PosRoundCommitteeRecord far = at_parent;
-    far.parent = Bytes(0x55);
-    far.height = at_parent.height + 1441;
-    PosRecordRoundCommittee(far);
+    PosRoundCommitteeRecord distant = at_parent;
+    distant.parent = Bytes(0x55);
+    distant.height = at_parent.height + 1441;
+    PosRecordRoundCommittee(distant);
     BOOST_CHECK(PosRoundCommitteesFlush(-1, nullptr));
     BOOST_CHECK(!PosRoundCommitteeOf(parent));
-    BOOST_CHECK(PosRoundCommitteeOf(far.parent));
-    BOOST_CHECK(PosRoundCommitteesFlush(far.height, nullptr));
+    BOOST_CHECK(PosRoundCommitteeOf(distant.parent));
+    BOOST_CHECK(PosRoundCommitteesFlush(distant.height, nullptr));
     // G4: a save that cannot be written fails the flush, and the entry stays
     // to be written by the next one (here the temporary file's name is taken
     // by a directory).
