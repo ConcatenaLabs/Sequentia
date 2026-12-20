@@ -975,18 +975,18 @@ descends from the other. An undecided verdict leaves the obligation in force.
 The legacy signing path stops at activation. At startup the node verifies
 its own journal against committee history and restores missing local shares.
 Unavailable rival blocks leave restoration pending for a periodic retry.
-A rival share awaits any anchor-dependent equivocation adjudication before
-entering the signature pool. Escape retries retain the exact signed body
+A rival final vote awaits any anchor-dependent equivocation adjudication before
+entering the final-vote pool. Escape retries retain the exact signed body
 for the same parent and Bitcoin anchor.
 After initial download, outbound connections walk evidence, conflict proofs
-and signatures in order. A page must answer the outstanding request on the
+and final votes in order. A page must answer the outstanding request on the
 same connection within 15 seconds. At the activation parent the first
 walk waits three seconds for the block announcement.
 Public networks require two completed
 outbound peers with distinct network addresses. A private network with one
 configured peer requires one. A walk completes after its pending dependencies
-resolve, including evidence derived from its finality shares. A locally retained
-block remains available to verify historical citations and shares after an
+resolve, including evidence derived from its final votes. A locally retained
+block remains available to verify historical citations and final votes after an
 anchor failure. Live evidence
 continues to be adjudicated independently. Normal Bitcoin extensions retain
 known anchor verdicts and increase their standing depths. The cache retains
@@ -995,9 +995,9 @@ anchors. A discontinuity
 requires fresh verdicts on a dedicated scheduler. A failed Bitcoin tip
 poll withdraws the validated tip even when the next poll returns the same
 hash. Until validation resumes, activated anchors are undecided and
-finality signing pauses. Incomplete anchor paths
+final voting pauses. Incomplete anchor paths
 hold startup completion and producer finality processing. Full nodes prune
-old signature, header and endorsement rows as the standing active finality height
+old final-vote, header and endorsement rows as the standing active finality height
 advances.
 Losing the required peers suspends signing.
 
