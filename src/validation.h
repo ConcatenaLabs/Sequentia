@@ -98,6 +98,11 @@ static const int DEFAULT_STOPATHEIGHT = 0;
 static const unsigned int MIN_BLOCKS_TO_KEEP = 288;
 static const signed int DEFAULT_CHECKBLOCKS = 6;
 static constexpr int DEFAULT_CHECKLEVEL{3};
+/** SEQUENTIA: how many blocks the validation-interface queue may hold
+ *  (CMainSignals::BlockCallbacksPending) before connecting or disconnecting
+ *  another block waits for its subscribers to take them. Serialized, 32 blocks
+ *  are 128 MB at most (MAX_BLOCK_SERIALIZED_SIZE). */
+static constexpr size_t MAX_BLOCKS_IN_VALIDATION_QUEUE{32};
 // Require that user allocate at least 550 MiB for block & undo files (blk???.dat and rev???.dat)
 // At 1MB per block, 288 blocks = 288MB.
 // Add 15% for Undo data = 331MB
