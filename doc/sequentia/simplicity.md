@@ -148,7 +148,10 @@ counted in the budget like any other witness byte.
   Bit Machine refuses can be valid on chain, and a signature it produced can be
   refused. Compute `sig_all_hash` yourself if you attach an annex to a signed
   spend.
-- Relay weight is capped at 400,000 (`MAX_STANDARD_TX_WEIGHT`). Budget beyond
+- Relay weight is capped at 200,000 (`MAX_STANDARD_TX_WEIGHT`), half a block,
+  so that every transaction the network relays fits in a block a producer
+  builds. A spend with a 100,000-byte annex weighs about 100,000 and fits; two
+  such inputs in one transaction do not. Budget beyond
   what a 100,000-byte annex buys has to come from the other witness bytes: the
   program and witness data it consumes, since a witness with bytes the program
   does not read is refused.

@@ -52,3 +52,30 @@ are queued for the subscribers. That bound keeps a slow subscriber from filling
 memory during a reindex or a deep reorganization; transaction notifications do
 not count toward it. A drop also no longer waits once its last block is
 disconnected.
+
+## A standard transaction weighs at most half a block
+
+The Sequentia chains cap a block at 400,000 weight, but a node relayed and
+pooled transactions of up to 400,000, Bitcoin's standard limit. A block
+template holds at most 359,992 beside its coinbase and its proof, so a
+transaction between that and 400,000 waited in every mempool until it expired,
+with a fee no producer could collect. The standard limit
+(`MAX_STANDARD_TX_WEIGHT`) is now 200,000, half a block. A transaction above it
+is refused as `tx-size`.
+
+`claimpoolrewards` built a single claim from everything a pool had accrued, with
+no bound on its weight: a pool left unclaimed for a few days built a claim no
+node relays, and every retry built the same one. A claim now stays within the
+standard weight. A new round sweeps at most the oldest 609 pots of its epoch,
+and the epoch's other pots make another round in a later claim. Rounds that do
+not fit wait for the next claim. A first-generation claim counts the payments
+its pots make along with the pots themselves, since a pot from before the
+hardening height can owe any number of delegators, and sweeps fewer pots when
+they owe many.
+
+Taking the oldest pots first must not leave value stuck behind dust. When the
+oldest pots cannot pay for a claim, because no share clears the minimum payout
+or the fee is more than they may give up, the claim sweeps the pots worth the
+most instead. When rounds in assets the node does not accept for fees fill a
+claim and leave out every round it could pay its fee from, the claim takes such
+a round first and fits the others beside it.

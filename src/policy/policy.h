@@ -24,8 +24,28 @@ extern CAsset policyAsset;
 static const unsigned int DEFAULT_BLOCK_MAX_WEIGHT = MAX_BLOCK_WEIGHT - 4000;
 /** Default for -blockmintxfee, which sets the minimum feerate for a transaction in blocks created by mining code **/
 static const unsigned int DEFAULT_BLOCK_MIN_TX_FEE = 100;
-/** The maximum weight for transactions we're willing to relay/mine */
-static const unsigned int MAX_STANDARD_TX_WEIGHT = 400000;
+/** The maximum weight for transactions we're willing to relay/mine.
+ *
+ * SEQUENTIA: half the 400,000-weight block of the Sequentia chains
+ * (consensus.nMaxBlockWeight, src/chainparams.cpp), not upstream's 400,000,
+ * which is a tenth of Bitcoin's block. A default block template
+ * (src/node/miner.cpp) fills up to nMaxBlockWeight - 4,000 = 396,000, starts
+ * from COINBASE_RESERVED_WEIGHT (4,000) plus the block proof's reservation
+ * (32,004 under the BLS committee certificate: 300 * MAX_POS_AGG_COMMITTEE_SIZE
+ * + 2,000, and the signblockscript), and TestPackage refuses a package that
+ * reaches the limit, counting 4 * vsize. The largest transaction such a block
+ * can include therefore weighs 359,992; a standard one above that is relayed
+ * and pooled until it expires, with a fee no producer can collect.
+ *
+ * Half a block leaves room for what a staking block may carry besides
+ * (finality archives, bitcoin-payment claims, supervision submissions), and
+ * still holds the largest legitimate transactions: about 40 confidential
+ * outputs at ~4,700 weight each (a 4,174-byte rangeproof and a surjection
+ * proof), or a Simplicity spend with a MAX_STANDARD_SIMPLICITY_ANNEX_SIZE annex
+ * (100,000 witness bytes, so 100,000 weight) and its program. The
+ * sigop-adjusted size of a standard transaction (MAX_STANDARD_TX_SIGOPS_COST *
+ * DEFAULT_BYTES_PER_SIGOP = 320,000) fits as well. */
+static const unsigned int MAX_STANDARD_TX_WEIGHT = 200000;
 /** The minimum non-witness size for transactions we're willing to relay/mine (1 segwit input + 1 P2WPKH output = 82 bytes) */
 static const unsigned int MIN_STANDARD_TX_NONWITNESS_SIZE = 82;
 /** Maximum number of signature check operations in an IsStandard() P2SH script */

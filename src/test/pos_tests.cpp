@@ -3269,6 +3269,807 @@ BOOST_AUTO_TEST_CASE(pos_split_round_closing_take)
     g_pos_split_epoch = saved_epoch;
 }
 
+// The size of the claims claimpoolrewards builds (#454): a claim is one
+// transaction that every node has to relay, so it stays within
+// MAX_STANDARD_TX_WEIGHT. A new round takes at most the oldest
+// PosClaimMaxPots() pots, and the rounds are chosen within the weight together
+// with the fee asset and the dust rule of #486 (PosSelectClaimRounds). Claims
+// built that way are checked against the rule every validator runs.
+BOOST_AUTO_TEST_CASE(pos_claim_weight_cap)
+{
+    // Transactions serialize as on the Sequentia chains (an output carries its
+    // asset, value and nonce), and every global this test sets is restored
+    // however it ends.
+    struct Restore {
+        const bool elementsmode{g_con_elementsmode};
+        const int v2{g_pos_records_v2_height};
+        const int epoch{g_pos_split_epoch};
+        ~Restore()
+        {
+            StakeRegistry::GetInstance().Clear();
+            g_con_elementsmode = elementsmode;
+            g_pos_records_v2_height = v2;
+            g_pos_split_epoch = epoch;
+        }
+    } restore;
+    g_con_elementsmode = true;
+
+    const CAsset asset(uint256S("22")), other(uint256S("33"));
+    CKey pool_key, member_key;
+    pool_key.MakeNewKey(true);
+    member_key.MakeNewKey(true);
+    const CPubKey pool = pool_key.GetPubKey(), member = member_key.GetPubKey();
+    const CScript pot_script = BuildPotScript(pool);
+    const CScript to_pool = GetScriptForDestination(WitnessV0KeyHash(pool.GetID()));
+    const CScript to_member = GetScriptForDestination(WitnessV0KeyHash(member.GetID()));
+    // The largest margin script there is (a taproot output).
+    const CScript margin_script = CScript() << OP_1 << std::vector<unsigned char>(WITNESS_V1_TAPROOT_SIZE, 0x01);
+
+    // Each part weighs, in a transaction, what the counts say.
+    {
+        CMutableTransaction tx;
+        const int64_t empty = GetTransactionWeight(CTransaction(tx));
+        tx.vin.emplace_back(COutPoint(uint256S("a1"), 7));
+        const int64_t one_input = GetTransactionWeight(CTransaction(tx));
+        BOOST_CHECK_EQUAL(one_input - empty, PosClaimInputWeight());
+        BOOST_CHECK_EQUAL(PosClaimInputWeight(), 164);
+        tx.vout.emplace_back(asset, 2100000000000000, to_member);
+        BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(tx)) - one_input, PosClaimOutputWeight(asset, to_member));
+        BOOST_CHECK_EQUAL(PosClaimOutputWeight(asset, to_member), 264);
+        // A round output weighs by its script, whatever its value.
+        PosRound round;
+        round.buckets = 2048;
+        round.paid.assign(256, 0xff);
+        const CScript round_script = BuildRoundScript(pool, round);
+        const int64_t before = GetTransactionWeight(CTransaction(tx));
+        tx.vout.emplace_back(other, 1, round_script);
+        BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(tx)) - before, PosClaimOutputWeight(other, round_script));
+        // What every claim carries: the header, a fee and a margin output.
+        CMutableTransaction fixed;
+        fixed.vout.emplace_back(asset, 1, margin_script);
+        fixed.vout.emplace_back(asset, 300, CScript());
+        BOOST_CHECK(CTransaction(fixed).vout[1].IsFee());
+        BOOST_CHECK_EQUAL(PosClaimFixedWeight(), GetTransactionWeight(CTransaction(fixed)) + 4 * WITNESS_SCALE_FACTOR);
+    }
+
+    // The pot cap: half the standard weight, at 164 a pot.
+    BOOST_CHECK_EQUAL(MAX_STANDARD_TX_WEIGHT, 200000U);
+    BOOST_CHECK_EQUAL(PosClaimMaxPots(MAX_STANDARD_TX_WEIGHT), 609U);
+    BOOST_CHECK(609 * PosClaimInputWeight() <= MAX_STANDARD_TX_WEIGHT / 2);
+    BOOST_CHECK(610 * PosClaimInputWeight() > MAX_STANDARD_TX_WEIGHT / 2);
+    BOOST_CHECK_EQUAL(PosClaimMaxPots(0), 0U);
+    BOOST_CHECK_EQUAL(PosClaimMaxPots(-1), 0U);
+
+    // The oldest pots, by height and then outpoint: 700 pots, two per height,
+    // in no order.
+    {
+        using Pots = std::vector<std::pair<COutPoint, PosPotRef>>;
+        const auto key = [](const std::pair<COutPoint, PosPotRef>& p) { return std::make_tuple(p.second.height, p.first); };
+        Pots all;
+        for (int i = 0; i < 700; ++i) {
+            PosPotRef ref;
+            ref.asset = asset;
+            ref.value = 1000 + i;
+            ref.height = 1000 + (i * 7919) % 350;
+            all.emplace_back(COutPoint(uint256S(strprintf("%x", (i * 31) % 700 + 1)), 0), ref);
+        }
+        Pots kept = all;
+        PosKeepOldestPots(kept, 609);
+        BOOST_REQUIRE_EQUAL(kept.size(), 609U);
+        for (size_t i = 1; i < kept.size(); ++i) BOOST_CHECK(key(kept[i - 1]) < key(kept[i]));
+        std::set<COutPoint> in_claim;
+        for (const auto& p : kept) in_claim.insert(p.first);
+        BOOST_CHECK_EQUAL(in_claim.size(), 609U);
+        for (const auto& p : all) {
+            if (!in_claim.count(p.first)) BOOST_CHECK(key(kept.back()) < key(p));
+        }
+        // Fewer than the cap: all of them, oldest first.
+        Pots few(all.begin(), all.begin() + 5);
+        PosKeepOldestPots(few, 609);
+        BOOST_REQUIRE_EQUAL(few.size(), 5U);
+        for (size_t i = 1; i < few.size(); ++i) BOOST_CHECK(key(few[i - 1]) < key(few[i]));
+    }
+
+    // The rounds one claim pays. `closing` rounds share their asset's pot
+    // output; the others continue in a round output of their own.
+    PosRound continuing;
+    continuing.buckets = 2;
+    continuing.paid.assign(1, 1);
+    const CScript round_script = BuildRoundScript(pool, continuing);
+    const auto claim_round = [&](const CAsset& a, int64_t paid, size_t inputs, bool closes, bool relays,
+                           std::vector<CScript> payees) {
+        PosClaimRound r;
+        r.asset = a;
+        r.paid = paid;
+        r.relays = relays;
+        r.inputs = inputs;
+        for (const CScript& s : payees) r.shared.emplace_back(a, s);
+        if (closes) r.shared.emplace_back(a, pot_script);
+        else r.own.emplace_back(a, round_script);
+        return r;
+    };
+    // The claim those rounds make, with the largest margin and a fee output:
+    // its weight is at most the counted one, and at most 16 below it (the
+    // input and output counts, counted at three bytes each).
+    const auto weigh = [&](const std::vector<PosClaimRound>& rounds, const PosClaimSelection& sel) {
+        CMutableTransaction tx;
+        std::set<std::pair<CAsset, CScript>> shared;
+        for (const size_t i : sel.taken) {
+            for (size_t n = 0; n < rounds[i].inputs; ++n) tx.vin.emplace_back(COutPoint(uint256S(strprintf("%x", i + 1)), n));
+            for (const auto& out : rounds[i].shared) {
+                if (shared.insert(out).second) tx.vout.emplace_back(out.first, 1, out.second);
+            }
+            for (const auto& out : rounds[i].own) tx.vout.emplace_back(out.first, 1, out.second);
+        }
+        tx.vout.emplace_back(asset, 1, margin_script);
+        tx.vout.emplace_back(asset, 1, CScript());
+        const int64_t weight = GetTransactionWeight(CTransaction(tx));
+        BOOST_CHECK(weight <= sel.weight);
+        BOOST_CHECK(sel.weight - weight <= 4 * WITNESS_SCALE_FACTOR);
+        BOOST_CHECK(sel.weight <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+        return weight;
+    };
+    const std::set<CAsset> both{asset, other};
+    {
+        // Two new rounds of 609 pots do not fit in one claim; the second waits,
+        // and a small round after it still fits.
+        const std::vector<PosClaimRound> rounds{claim_round(asset, 1000000, 609, true, true, {to_pool, to_member}),
+                                                claim_round(asset, 1000000, 609, true, true, {to_pool, to_member}),
+                                                claim_round(asset, 1000000, 1, false, true, {to_member})};
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.taken == std::vector<size_t>({0, 2}));
+        BOOST_CHECK_EQUAL(sel.left_out, 1U);
+        BOOST_CHECK_EQUAL(sel.held_back, 0U);
+        BOOST_CHECK(sel.fee_asset == asset);
+        BOOST_CHECK_EQUAL(sel.delivered.at(asset), 2000000);
+        BOOST_CHECK_EQUAL(sel.fee_room, 2000000 / POS_SPLIT_WITHHOLD_RATIO);
+        weigh(rounds, sel);
+        // Alone, either fits.
+        BOOST_CHECK_EQUAL(PosSelectClaimRounds({rounds[1]}, both, MAX_STANDARD_TX_WEIGHT, 50).taken.size(), 1U);
+    }
+    {
+        // A payment to one controller in one asset, and the pot output of one
+        // asset, are one output however many rounds share them.
+        const std::vector<PosClaimRound> rounds{claim_round(asset, 5000, 3, true, true, {to_member}),
+                                                claim_round(asset, 5000, 2, true, true, {to_member}),
+                                                claim_round(other, 5000, 1, true, true, {to_member})};
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK_EQUAL(sel.taken.size(), 3U);
+        BOOST_CHECK_EQUAL(sel.weight, PosClaimFixedWeight() + 6 * PosClaimInputWeight() +
+                                          2 * PosClaimOutputWeight(asset, to_member) + 2 * PosClaimOutputWeight(asset, pot_script));
+        weigh(rounds, sel);
+        // Counted once, they fit a limit that would not hold them twice.
+        const int64_t tight = sel.weight;
+        BOOST_CHECK_EQUAL(PosSelectClaimRounds(rounds, both, tight, 50).taken.size(), 3U);
+        BOOST_CHECK_EQUAL(PosSelectClaimRounds(rounds, both, tight - 1, 50).taken.size(), 2U);
+    }
+    {
+        // At most `max_rounds` rounds; the rest wait.
+        std::vector<PosClaimRound> rounds;
+        for (int i = 0; i < 60; ++i) rounds.push_back(claim_round(asset, 100000, 1, false, true, {to_member}));
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK_EQUAL(sel.taken.size(), 50U);
+        BOOST_CHECK_EQUAL(sel.taken.back(), 49U);
+        BOOST_CHECK_EQUAL(sel.left_out, 10U);
+        weigh(rounds, sel);
+    }
+    {
+        // A round larger than any claim, however many inputs it names, is
+        // left out without overflow; nothing fits a limit below the fixed part.
+        const std::vector<PosClaimRound> rounds{claim_round(asset, 1000, 2000, true, true, {to_member}),
+                                                claim_round(asset, 1000, std::numeric_limits<size_t>::max(), true, true, {to_member})};
+        PosClaimSelection sel = PosSelectClaimRounds(rounds, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.taken.empty());
+        BOOST_CHECK_EQUAL(sel.left_out, 2U);
+        BOOST_CHECK(!sel.fee_asset);
+        sel = PosSelectClaimRounds({claim_round(asset, 1000, 0, true, true, {})}, both, PosClaimFixedWeight() - 1, 50);
+        BOOST_CHECK(sel.taken.empty());
+        BOOST_CHECK_EQUAL(sel.left_out, 1U);
+        // No rounds, no claim.
+        sel = PosSelectClaimRounds({}, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.taken.empty());
+        BOOST_CHECK_EQUAL(sel.left_out + sel.held_back, 0U);
+    }
+    {
+        // #486 beside the cap: a round that would continue in the fee asset
+        // below its dust threshold is held back, and the room it took goes to
+        // a round that was left out for it. Without that, neither is paid, by
+        // this claim or by any retry.
+        const std::vector<PosClaimRound> rounds{claim_round(asset, 1000000, 609, false, false, {to_pool, to_member}),
+                                                claim_round(asset, 1000000, 609, true, true, {to_pool, to_member})};
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.taken == std::vector<size_t>({1}));
+        BOOST_CHECK_EQUAL(sel.held_back, 1U);
+        BOOST_CHECK_EQUAL(sel.left_out, 0U);
+        BOOST_CHECK(sel.fee_asset == asset);
+        BOOST_CHECK_EQUAL(sel.delivered.size(), 1U);
+        BOOST_CHECK_EQUAL(sel.delivered.at(asset), 1000000);
+        weigh(rounds, sel);
+        // Only a round that does not relay: nothing is paid, and it is held
+        // back rather than left out for room.
+        const PosClaimSelection alone = PosSelectClaimRounds({rounds[0]}, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(alone.taken.empty());
+        BOOST_CHECK_EQUAL(alone.held_back, 1U);
+        BOOST_CHECK_EQUAL(alone.left_out, 0U);
+    }
+    {
+        // The fee asset is chosen again without the round held back, which
+        // stays held back.
+        const std::vector<PosClaimRound> rounds{claim_round(asset, 1000000000, 1, false, false, {to_member}),
+                                                claim_round(other, 1000000, 1, false, true, {to_member})};
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.taken == std::vector<size_t>({1}));
+        BOOST_CHECK(sel.fee_asset == other);
+        BOOST_CHECK_EQUAL(sel.fee_room, 1000000 / POS_SPLIT_WITHHOLD_RATIO);
+        BOOST_CHECK_EQUAL(sel.held_back, 1U);
+        // Relay holds only the fee asset to dust: in another asset the round
+        // is paid.
+        const std::vector<PosClaimRound> mixed{claim_round(other, 1000000, 1, false, false, {to_member}),
+                                               claim_round(asset, 1000000000, 1, false, true, {to_member})};
+        const PosClaimSelection kept = PosSelectClaimRounds(mixed, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(kept.taken == std::vector<size_t>({0, 1}));
+        BOOST_CHECK(kept.fee_asset == asset);
+        BOOST_CHECK_EQUAL(kept.held_back, 0U);
+        // Only an accepted asset pays the fee.
+        const std::vector<PosClaimRound> paying{claim_round(other, 1000000, 1, false, true, {to_member}),
+                                                claim_round(asset, 1000000000, 1, false, true, {to_member})};
+        BOOST_CHECK(PosSelectClaimRounds(paying, {other}, MAX_STANDARD_TX_WEIGHT, 50).fee_asset == other);
+        const PosClaimSelection none = PosSelectClaimRounds(paying, {}, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK_EQUAL(none.taken.size(), 2U);
+        BOOST_CHECK(!none.fee_asset);
+        BOOST_CHECK_EQUAL(none.fee_room, -1);
+        // A round held back in the only accepted asset leaves the claim
+        // without a fee asset.
+        const PosClaimSelection stuck = PosSelectClaimRounds(mixed, {other}, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(stuck.taken == std::vector<size_t>({1}));
+        BOOST_CHECK_EQUAL(stuck.held_back, 1U);
+        BOOST_CHECK(!stuck.fee_asset);
+    }
+    {
+        // The room is 1/99 of what the asset delivers, and at most that share
+        // of each round's payment summed.
+        const std::vector<PosClaimRound> rounds{claim_round(asset, 98, 1, true, true, {to_member}),
+                                                claim_round(asset, 98, 1, true, true, {to_member})};
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, both, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.fee_asset == asset);
+        BOOST_CHECK_EQUAL(sel.fee_room, 0);
+    }
+
+    // Against the rule every validator runs: a pool of two (weights 100 and
+    // 50), so every new round has one bucket and its claim closes it.
+    StakeRegistry& registry = StakeRegistry::GetInstance();
+    registry.Clear();
+    registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
+    registry.AddUtxoStake(member, 50, {}, /*height=*/10);
+    registry.AddUtxoDelegation(member, pool, /*height=*/12);
+    const int64_t fee = 3000, margin_dust = 14, pot_dust = 24;
+    struct Built {
+        CMutableTransaction tx;
+        std::vector<Coin> coins;
+        PosClaimSelection sel;
+    };
+
+    // Second generation. The pool produced every block of an epoch of the
+    // real chains' 1,440: one claim of all of its pots is valid but weighs
+    // more than a node relays. Claims of the oldest PosClaimMaxPots() make a
+    // round each, of the same epoch, and every one is valid and relays.
+    {
+        g_pos_records_v2_height = 100;
+        g_pos_split_epoch = 1440;
+        using Pot = std::pair<COutPoint, PosPotRef>;
+        std::vector<Pot> pots;
+        for (int i = 0; i < 1440; ++i) {
+            PosPotRef ref;
+            ref.asset = asset;
+            ref.value = 100000000 + 7 * i;
+            ref.height = 1440 + i;
+            ref.coinbase = true;
+            pots.emplace_back(COutPoint(uint256S(strprintf("%x", 0x10000 + i)), 0), ref);
+        }
+        // The claim of `taken`, a new round of epoch 1, as claimpoolrewards
+        // builds it.
+        const auto build = [&](const std::vector<Pot>& taken) {
+            Built b;
+            PosRound round;
+            round.epoch = 1;
+            round.weight = 150;
+            round.signer_weight = 100;
+            round.buckets = 1;
+            round.paid.assign(1, 0);
+            std::vector<COutPoint> outpoints;
+            for (const auto& [outpoint, ref] : taken) {
+                b.tx.vin.emplace_back(outpoint);
+                b.coins.emplace_back(CTxOut(ref.asset, ref.value, pot_script), ref.height, ref.coinbase);
+                round.distributable += ref.value;
+                outpoints.push_back(outpoint);
+            }
+            std::sort(outpoints.begin(), outpoints.end());
+            round.salt = PosRoundSalt(outpoints);
+            const auto owed = PosRoundBucketOwed(pool, round, 0);
+            PosClaimRound shape;
+            shape.asset = asset;
+            shape.inputs = taken.size();
+            for (const auto& [controller, cut] : owed) {
+                shape.paid += cut;
+                const CScript script = GetScriptForDestination(WitnessV0KeyHash(controller.GetID()));
+                shape.shared.emplace_back(asset, script);
+                b.tx.vout.emplace_back(asset, cut, script);
+            }
+            shape.shared.emplace_back(asset, pot_script);
+            b.sel = PosSelectClaimRounds({shape}, {asset}, std::numeric_limits<int64_t>::max(), 50);
+            const int64_t unpaid = round.distributable - shape.paid;
+            const auto take = PosPlanClaimTake(fee, b.sel.fee_room, margin_dust, 0, unpaid, shape.paid / POS_SPLIT_WITHHOLD_RATIO, pot_dust);
+            BOOST_REQUIRE(take);
+            const int64_t left = unpaid - take->from_pot;
+            BOOST_CHECK(left == 0 || left >= pot_dust);
+            BOOST_CHECK(take->margin == 0 || take->margin >= margin_dust);
+            if (left > 0) b.tx.vout.emplace_back(asset, left, pot_script);
+            if (take->margin > 0) b.tx.vout.emplace_back(asset, take->margin, margin_script);
+            b.tx.vout.emplace_back(asset, take->fee, CScript());
+            BOOST_CHECK(GetTransactionWeight(CTransaction(b.tx)) <= b.sel.weight);
+            return b;
+        };
+        const auto valid = [&](const Built& b) {
+            std::string reason;
+            const bool ok = CheckPosPotClaim(CTransaction(b.tx), b.coins, /*spend_height=*/5000, reason);
+            BOOST_CHECK_MESSAGE(ok, reason);
+            return ok;
+        };
+        const Built whole = build(pots);
+        BOOST_CHECK(valid(whole));
+        BOOST_CHECK(GetTransactionWeight(CTransaction(whole.tx)) > (int64_t)MAX_STANDARD_TX_WEIGHT);
+
+        std::vector<Pot> left = pots;
+        std::set<COutPoint> claimed;
+        std::set<uint256> salts;
+        std::vector<size_t> sizes;
+        while (!left.empty()) {
+            std::vector<Pot> taken = left;
+            PosKeepOldestPots(taken, PosClaimMaxPots(MAX_STANDARD_TX_WEIGHT));
+            const Built b = build(taken);
+            BOOST_CHECK(valid(b));
+            BOOST_CHECK(b.sel.weight <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+            BOOST_CHECK(GetTransactionWeight(CTransaction(b.tx)) <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+            std::vector<COutPoint> outpoints;
+            for (const auto& p : taken) {
+                BOOST_CHECK(claimed.insert(p.first).second);
+                outpoints.push_back(p.first);
+            }
+            std::sort(outpoints.begin(), outpoints.end());
+            salts.insert(PosRoundSalt(outpoints));
+            sizes.push_back(taken.size());
+            std::vector<Pot> rest;
+            for (const auto& p : left) {
+                if (!claimed.count(p.first)) rest.push_back(p);
+            }
+            left = std::move(rest);
+        }
+        BOOST_CHECK(sizes == std::vector<size_t>({609, 609, 222}));
+        BOOST_CHECK_EQUAL(claimed.size(), 1440U);
+        BOOST_CHECK_EQUAL(salts.size(), 3U);
+    }
+
+    // First generation (no records-v2 height): 1,300 pots, more than one
+    // claim relays. Claims of the oldest PosClaimMaxPots() are valid and relay.
+    {
+        g_pos_records_v2_height = 0;
+        std::vector<std::tuple<CAsset, int64_t, int>> pots;
+        for (int i = 0; i < 1300; ++i) pots.emplace_back(asset, 100000000 + 13 * i, 20 + i);
+        const auto build_v1 = [&](size_t from, size_t count) {
+            Built b;
+            std::vector<std::tuple<CAsset, int64_t, int>> taken(pots.begin() + from, pots.begin() + from + count);
+            for (size_t i = 0; i < taken.size(); ++i) {
+                b.tx.vin.emplace_back(COutPoint(uint256S(strprintf("%x", 0x20000 + from + i)), 0));
+                b.coins.emplace_back(CTxOut(asset, std::get<1>(taken[i]), pot_script), std::get<2>(taken[i]), false);
+            }
+            const PosPotShares shares = PosComputePotShares(pool, taken);
+            int64_t paid = 0;
+            for (const auto& [controller, by_asset] : shares.owed) {
+                const int64_t cut = by_asset.at(asset);
+                if (cut < POS_SPLIT_MIN_PAYOUT) continue;
+                b.tx.vout.emplace_back(asset, cut, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+                paid += cut;
+            }
+            const int64_t unpaid = shares.swept.at(asset) - paid;
+            const int64_t room = paid / POS_SPLIT_WITHHOLD_RATIO;
+            const auto take = PosPlanClaimTake(fee, room, margin_dust, 0, unpaid, room, pot_dust);
+            BOOST_REQUIRE(take);
+            const int64_t left = unpaid - take->from_pot;
+            BOOST_CHECK(left == 0 || left >= pot_dust);
+            if (take->margin > 0) b.tx.vout.emplace_back(asset, take->margin, margin_script);
+            if (left > 0) b.tx.vout.emplace_back(asset, left, pot_script);
+            b.tx.vout.emplace_back(asset, take->fee, CScript());
+            std::string reason;
+            BOOST_CHECK_MESSAGE(CheckPosPotClaim(CTransaction(b.tx), b.coins, /*spend_height=*/5000, reason), reason);
+            return GetTransactionWeight(CTransaction(b.tx));
+        };
+        BOOST_CHECK(build_v1(0, 1300) > (int64_t)MAX_STANDARD_TX_WEIGHT);
+        const size_t cap = PosClaimMaxPots(MAX_STANDARD_TX_WEIGHT);
+        for (size_t from = 0; from < pots.size(); from += cap) {
+            BOOST_CHECK(build_v1(from, std::min(cap, pots.size() - from)) <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+        }
+    }
+}
+
+// Claims that make progress (#454): a first-generation claim counts the
+// payments its pots make along with its inputs; a claim the oldest pots cannot
+// pay for takes the pots worth the most instead; and a claim whose rounds in
+// order leave out every round it could pay its fee in takes one of those first.
+// Claims built that way are checked against the rule every validator runs.
+BOOST_AUTO_TEST_CASE(pos_claim_progress)
+{
+    struct Restore {
+        const bool elementsmode{g_con_elementsmode};
+        const int v2{g_pos_records_v2_height};
+        const int epoch{g_pos_split_epoch};
+        const int hardening{g_pos_hardening_height};
+        ~Restore()
+        {
+            StakeRegistry::GetInstance().Clear();
+            g_con_elementsmode = elementsmode;
+            g_pos_records_v2_height = v2;
+            g_pos_split_epoch = epoch;
+            g_pos_hardening_height = hardening;
+        }
+    } restore;
+    g_con_elementsmode = true;
+    g_pos_hardening_height = 0; // pots owe every delegator, however many
+    g_pos_records_v2_height = 0;
+
+    const CAsset asset(uint256S("22")), other(uint256S("33"));
+    CKey pool_key, member_key;
+    pool_key.MakeNewKey(true);
+    member_key.MakeNewKey(true);
+    const CPubKey pool = pool_key.GetPubKey(), member = member_key.GetPubKey();
+    const CScript pot_script = BuildPotScript(pool);
+    const CScript to_pool = GetScriptForDestination(WitnessV0KeyHash(pool.GetID()));
+    const CScript to_member = GetScriptForDestination(WitnessV0KeyHash(member.GetID()));
+    const CScript margin_script = CScript() << OP_1 << std::vector<unsigned char>(WITNESS_V1_TAPROOT_SIZE, 0x01);
+    const int64_t fee = 3000, margin_dust = 14, pot_dust = 24;
+    const int spend_height = 10000;
+    const size_t max_pots = PosClaimMaxPots(MAX_STANDARD_TX_WEIGHT);
+    BOOST_REQUIRE_EQUAL(max_pots, 609U);
+
+    using Pot = std::pair<COutPoint, PosPotRef>;
+    const auto make_pot = [&](uint32_t n, int64_t value, int height, bool coinbase) {
+        PosPotRef ref;
+        ref.asset = asset;
+        ref.value = value;
+        ref.height = height;
+        ref.coinbase = coinbase;
+        return Pot(COutPoint(uint256S(strprintf("%x", n)), 0), ref);
+    };
+    const auto outpoints = [](const std::vector<Pot>& pots) {
+        std::vector<COutPoint> out;
+        for (const auto& p : pots) out.push_back(p.first);
+        return out;
+    };
+    const auto valid = [&](const CMutableTransaction& tx, const std::vector<Coin>& coins) {
+        std::string reason;
+        const bool ok = CheckPosPotClaim(CTransaction(tx), coins, spend_height, reason);
+        BOOST_CHECK_MESSAGE(ok, reason);
+        return ok;
+    };
+    // The first-generation claim of `taken`, as claimpoolrewards builds it, or
+    // nullopt when those pots cannot pay for it: no share clears the minimum
+    // payout, or the fee is more than 1/99 of what they pay.
+    const auto claim_v1 = [&](const std::vector<Pot>& taken) -> std::optional<CMutableTransaction> {
+        CMutableTransaction tx;
+        std::vector<Coin> coins;
+        std::vector<std::tuple<CAsset, int64_t, int>> inputs;
+        for (const auto& [outpoint, ref] : taken) {
+            tx.vin.emplace_back(outpoint);
+            coins.emplace_back(CTxOut(ref.asset, ref.value, pot_script), ref.height, false);
+            inputs.emplace_back(ref.asset, ref.value, ref.height);
+        }
+        const PosPotShares shares = PosComputePotShares(pool, inputs);
+        int64_t paid = 0;
+        for (const auto& [controller, by_asset] : shares.owed) {
+            const int64_t cut = by_asset.at(asset);
+            if (cut < POS_SPLIT_MIN_PAYOUT) continue;
+            tx.vout.emplace_back(asset, cut, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+            paid += cut;
+        }
+        if (paid == 0) return std::nullopt;
+        const int64_t room = paid / POS_SPLIT_WITHHOLD_RATIO;
+        const int64_t unpaid = shares.swept.at(asset) - paid;
+        const auto take = PosPlanClaimTake(fee, room, margin_dust, 0, unpaid, room, pot_dust);
+        if (!take) return std::nullopt;
+        const int64_t left = unpaid - take->from_pot;
+        if (take->margin > 0) tx.vout.emplace_back(asset, take->margin, margin_script);
+        if (left > 0) tx.vout.emplace_back(asset, left, pot_script);
+        tx.vout.emplace_back(asset, take->fee, CScript());
+        BOOST_CHECK(valid(tx, coins));
+        return tx;
+    };
+
+    StakeRegistry& registry = StakeRegistry::GetInstance();
+
+    // 1) First generation: a pot from below the hardening height owes every
+    //    delegator, so the payments, not the inputs, fill the claim. A pool of
+    //    401 (itself and 400 delegators) pays 401 outputs from its first pot:
+    //    the oldest 609 pots and those payments weigh more than a node relays,
+    //    so the claim takes fewer pots. Another 400 delegators joined later: a
+    //    pot made after that owes 801 delegators, more than any claim pays, and
+    //    is left out without stopping the pots after it.
+    {
+        registry.Clear();
+        registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
+        for (int i = 0; i < 800; ++i) {
+            CKey key;
+            key.MakeNewKey(true);
+            registry.AddUtxoStake(key.GetPubKey(), 100, {}, /*height=*/10);
+            registry.AddUtxoDelegation(key.GetPubKey(), pool, /*height=*/i < 400 ? 12 : 5000);
+        }
+        std::vector<Pot> pots;
+        for (int i = 0; i < 650; ++i) pots.push_back(make_pot(0x10000 + i, 100000000, 20 + i, false));
+        const Pot crowded = make_pot(0x20000, 500000000, 6000, false);
+        BOOST_REQUIRE_EQUAL(PosComputePotShares(pool, {{asset, 100000000, 20}}).owed.size(), 401U);
+        BOOST_REQUIRE_EQUAL(PosComputePotShares(pool, {{asset, 500000000, 6000}}).owed.size(), 801U);
+
+        // What fits: the fixed part, one pot output, the 401 payments, and as
+        // many inputs as the rest holds -- fewer than the pot cap.
+        const size_t fit = (MAX_STANDARD_TX_WEIGHT - PosClaimFixedWeight() - PosClaimOutputWeight(asset, pot_script) -
+                            401 * PosClaimOutputWeight(asset, to_member)) / PosClaimInputWeight();
+        BOOST_CHECK(fit < max_pots);
+        const PosClaimPots sel = PosSelectClaimPotsV1(pool, pots, MAX_STANDARD_TX_WEIGHT, max_pots);
+        BOOST_REQUIRE_EQUAL(sel.taken.size(), fit);
+        BOOST_CHECK(outpoints(sel.taken) == outpoints({pots.begin(), pots.begin() + fit}));
+        BOOST_CHECK(sel.weight <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+        const auto claim = claim_v1(sel.taken);
+        BOOST_REQUIRE(claim);
+        BOOST_CHECK_EQUAL(claim->vin.size(), fit);
+        BOOST_CHECK(GetTransactionWeight(CTransaction(*claim)) <= sel.weight);
+        // The oldest 609 pots, with no regard for what they pay, made a claim
+        // that is valid but that no node relays, every time it was tried.
+        const auto capped = claim_v1({pots.begin(), pots.begin() + max_pots});
+        BOOST_REQUIRE(capped);
+        BOOST_CHECK(GetTransactionWeight(CTransaction(*capped)) > (int64_t)MAX_STANDARD_TX_WEIGHT);
+
+        // A pot no claim can pay is left out, and the pots after it are taken.
+        std::vector<Pot> crowded_first{crowded};
+        crowded_first.insert(crowded_first.end(), pots.begin(), pots.end());
+        const PosClaimPots skipped = PosSelectClaimPotsV1(pool, crowded_first, MAX_STANDARD_TX_WEIGHT, max_pots);
+        BOOST_CHECK(outpoints(skipped.taken) == outpoints(sel.taken));
+        BOOST_CHECK(PosSelectClaimPotsV1(pool, {crowded}, MAX_STANDARD_TX_WEIGHT, max_pots).taken.empty());
+        // A limit below the fixed part takes nothing.
+        BOOST_CHECK(PosSelectClaimPotsV1(pool, pots, PosClaimFixedWeight() - 1, max_pots).taken.empty());
+    }
+
+    // A pool of two (weights 100 and 50) from here on.
+    registry.Clear();
+    registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
+    registry.AddUtxoStake(member, 50, {}, /*height=*/10);
+    registry.AddUtxoDelegation(member, pool, /*height=*/12);
+
+    // The order a claim takes pots in: oldest first, or worth the most first
+    // (then oldest first), and a claim always spends them oldest first.
+    {
+        std::vector<Pot> pots{make_pot(1, 500, 30, false), make_pot(2, 900, 40, false), make_pot(3, 500, 20, false),
+                              make_pot(4, 100, 10, false), make_pot(5, 900, 50, false)};
+        std::vector<Pot> by_age = pots;
+        PosSortPotsOldestFirst(by_age);
+        BOOST_CHECK(outpoints(by_age) == outpoints({pots[3], pots[2], pots[0], pots[1], pots[4]}));
+        std::vector<Pot> by_worth = pots;
+        PosSortPotsByWorth(by_worth, [](const PosPotRef& ref) { return ref.value; });
+        BOOST_CHECK(outpoints(by_worth) == outpoints({pots[1], pots[4], pots[2], pots[0], pots[3]}));
+        std::vector<Pot> largest = pots;
+        PosKeepLargestPots(largest, 3);
+        BOOST_CHECK(outpoints(largest) == outpoints({pots[2], pots[1], pots[4]}));
+        std::vector<Pot> few = pots;
+        PosKeepLargestPots(few, 9);
+        BOOST_CHECK(outpoints(few) == outpoints(by_age));
+    }
+
+    // 2) Old dust before value. 700 pots of 100 atoms, then 20 of one coin:
+    //    the oldest 609 pay the pool and its delegator, but 1/99 of that cannot
+    //    pay the fee, and they stay the oldest at every retry. The pots worth
+    //    the most make a claim that pays it.
+    {
+        std::vector<Pot> pots;
+        for (int i = 0; i < 700; ++i) pots.push_back(make_pot(0x30000 + i, 100, 20 + i, false));
+        for (int i = 0; i < 20; ++i) pots.push_back(make_pot(0x40000 + i, 100000000, 800 + i, false));
+        const PosClaimPots oldest = PosSelectClaimPotsV1(pool, pots, MAX_STANDARD_TX_WEIGHT, max_pots);
+        BOOST_CHECK(outpoints(oldest.taken) == outpoints({pots.begin(), pots.begin() + max_pots}));
+        const PosPotShares dust = PosComputePotShares(pool, {{asset, 100, 20}});
+        BOOST_CHECK(dust.owed.at(pool).at(asset) * (int64_t)max_pots >= POS_SPLIT_MIN_PAYOUT);
+        BOOST_CHECK(!claim_v1(oldest.taken));
+
+        std::vector<Pot> ranked = pots;
+        PosSortPotsByWorth(ranked, [](const PosPotRef& ref) { return ref.value; });
+        const PosClaimPots valuable = PosSelectClaimPotsV1(pool, ranked, MAX_STANDARD_TX_WEIGHT, max_pots);
+        BOOST_REQUIRE_EQUAL(valuable.taken.size(), max_pots);
+        std::set<COutPoint> in_claim;
+        for (const auto& p : valuable.taken) in_claim.insert(p.first);
+        for (int i = 700; i < 720; ++i) BOOST_CHECK(in_claim.count(pots[i].first));
+        // The rest of the claim is the oldest dust, and the claim spends its
+        // pots oldest first.
+        for (int i = 0; i < 589; ++i) BOOST_CHECK(in_claim.count(pots[i].first));
+        for (size_t i = 1; i < valuable.taken.size(); ++i) {
+            BOOST_CHECK(std::tie(valuable.taken[i - 1].second.height, valuable.taken[i - 1].first) <
+                        std::tie(valuable.taken[i].second.height, valuable.taken[i].first));
+        }
+        const auto claim = claim_v1(valuable.taken);
+        BOOST_REQUIRE(claim);
+        BOOST_CHECK(GetTransactionWeight(CTransaction(*claim)) <= valuable.weight);
+        BOOST_CHECK(valuable.weight <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+    }
+
+    //    Second generation: an epoch whose oldest 609 pots hold an atom each
+    //    makes a round that pays nobody; its largest pots make one that pays.
+    {
+        g_pos_records_v2_height = 100;
+        g_pos_split_epoch = 1440;
+        // The claim of a new round of epoch 1 made of `taken`, or nullopt when
+        // it pays nobody or cannot pay its fee.
+        const auto claim_v2 = [&](const std::vector<Pot>& taken) -> std::optional<CMutableTransaction> {
+            CMutableTransaction tx;
+            std::vector<Coin> coins;
+            PosRound round;
+            round.epoch = 1;
+            const auto members = registry.ParticipantsBefore(pool, g_pos_split_epoch);
+            for (const auto& m : members) round.weight += m.second;
+            round.signer_weight = members.at(pool);
+            round.buckets = (uint16_t)PosRoundBucketCount(members.size());
+            BOOST_REQUIRE_EQUAL(round.buckets, 1);
+            round.paid.assign(1, 0);
+            std::vector<COutPoint> sorted;
+            for (const auto& [outpoint, ref] : taken) {
+                tx.vin.emplace_back(outpoint);
+                coins.emplace_back(CTxOut(ref.asset, ref.value, pot_script), ref.height, ref.coinbase);
+                round.distributable += ref.value;
+                sorted.push_back(outpoint);
+            }
+            std::sort(sorted.begin(), sorted.end());
+            round.salt = PosRoundSalt(sorted);
+            int64_t paid = 0;
+            for (const auto& [controller, cut] : PosRoundBucketOwed(pool, round, 0)) {
+                tx.vout.emplace_back(asset, cut, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+                paid += cut;
+            }
+            if (paid == 0) return std::nullopt;
+            const int64_t room = paid / POS_SPLIT_WITHHOLD_RATIO;
+            const int64_t unpaid = round.distributable - paid;
+            const auto take = PosPlanClaimTake(fee, room, margin_dust, 0, unpaid, room, pot_dust);
+            if (!take) return std::nullopt;
+            const int64_t left = unpaid - take->from_pot;
+            if (left > 0) tx.vout.emplace_back(asset, left, pot_script);
+            if (take->margin > 0) tx.vout.emplace_back(asset, take->margin, margin_script);
+            tx.vout.emplace_back(asset, take->fee, CScript());
+            BOOST_CHECK(valid(tx, coins));
+            BOOST_CHECK(GetTransactionWeight(CTransaction(tx)) <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+            return tx;
+        };
+        std::vector<Pot> pots;
+        for (int i = 0; i < 700; ++i) pots.push_back(make_pot(0x50000 + i, 1, 1440 + i, true));
+        for (int i = 0; i < 20; ++i) pots.push_back(make_pot(0x60000 + i, 100000000, 2140 + i, true));
+        std::vector<Pot> oldest = pots, largest = pots;
+        PosKeepOldestPots(oldest, max_pots);
+        BOOST_CHECK(!claim_v2(oldest));
+        BOOST_CHECK(!claim_v2(oldest)); // every retry, the same
+        PosKeepLargestPots(largest, max_pots);
+        BOOST_REQUIRE_EQUAL(largest.size(), max_pots);
+        BOOST_CHECK(outpoints({largest.end() - 20, largest.end()}) == outpoints({pots.end() - 20, pots.end()}));
+        BOOST_CHECK(claim_v2(largest));
+        g_pos_records_v2_height = 0;
+    }
+
+    // 3) The rounds of one claim. An earlier round in an asset this node does
+    //    not accept for fees fills the claim, and leaves out a later round in
+    //    one it does: the claim takes the fee-paying round first, and fits the
+    //    others beside it.
+    PosRound continuing;
+    continuing.buckets = 2;
+    continuing.paid.assign(1, 1);
+    const CScript round_script = BuildRoundScript(pool, continuing);
+    const auto claim_round = [&](const CAsset& a, int64_t paid, size_t inputs, bool closes, bool relays) {
+        PosClaimRound r;
+        r.asset = a;
+        r.paid = paid;
+        r.relays = relays;
+        r.inputs = inputs;
+        r.shared.emplace_back(a, to_pool);
+        r.shared.emplace_back(a, to_member);
+        if (closes) r.shared.emplace_back(a, pot_script);
+        else r.own.emplace_back(a, round_script);
+        return r;
+    };
+    // The claim those rounds make: at most the counted weight, which is at
+    // most what a node relays.
+    const auto weigh = [&](const std::vector<PosClaimRound>& rounds, const PosClaimSelection& sel) {
+        CMutableTransaction tx;
+        std::set<std::pair<CAsset, CScript>> shared;
+        for (const size_t i : sel.taken) {
+            for (size_t n = 0; n < rounds[i].inputs; ++n) tx.vin.emplace_back(COutPoint(uint256S(strprintf("%x", i + 1)), n));
+            for (const auto& out : rounds[i].shared) {
+                if (shared.insert(out).second) tx.vout.emplace_back(out.first, 1, out.second);
+            }
+            for (const auto& out : rounds[i].own) tx.vout.emplace_back(out.first, 1, out.second);
+        }
+        tx.vout.emplace_back(asset, 1, margin_script);
+        tx.vout.emplace_back(asset, 1, CScript());
+        BOOST_CHECK(GetTransactionWeight(CTransaction(tx)) <= sel.weight);
+        BOOST_CHECK(sel.weight <= (int64_t)MAX_STANDARD_TX_WEIGHT);
+    };
+    const std::set<CAsset> fees{asset};
+    {
+        const std::vector<PosClaimRound> rounds{claim_round(other, 50000000, 609, true, true),
+                                                claim_round(asset, 1000000, 609, true, true)};
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, fees, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.taken == std::vector<size_t>({1}));
+        BOOST_REQUIRE(sel.fee_asset);
+        BOOST_CHECK(*sel.fee_asset == asset);
+        BOOST_CHECK_EQUAL(sel.fee_room, 1000000 / POS_SPLIT_WITHHOLD_RATIO);
+        BOOST_CHECK_EQUAL(sel.left_out, 1U);
+        BOOST_CHECK_EQUAL(sel.held_back, 0U);
+        BOOST_CHECK_EQUAL(sel.delivered.size(), 1U);
+        weigh(rounds, sel);
+        // Without the fee-paying round first, the claim had no fee asset; with
+        // both accepted, the rounds are taken in order.
+        BOOST_CHECK(PosSelectClaimRounds(rounds, {asset, other}, MAX_STANDARD_TX_WEIGHT, 50).taken == std::vector<size_t>({0}));
+
+        // Rounds in other assets that fit beside it are paid too (relay holds
+        // only the fee asset to dust), and the rounds are listed in their order.
+        std::vector<PosClaimRound> more = rounds;
+        more.push_back(claim_round(other, 5000, 1, false, false));
+        more.push_back(claim_round(other, 3000, 1, true, true));
+        const PosClaimSelection wide = PosSelectClaimRounds(more, fees, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(wide.taken == std::vector<size_t>({1, 2, 3}));
+        BOOST_REQUIRE(wide.fee_asset);
+        BOOST_CHECK(*wide.fee_asset == asset);
+        BOOST_CHECK_EQUAL(wide.left_out, 1U);
+        BOOST_CHECK_EQUAL(wide.held_back, 0U);
+        BOOST_CHECK_EQUAL(wide.delivered.at(other), 8000);
+        weigh(more, wide);
+    }
+    {
+        // The round taken first is the one with the most room that relays and
+        // fits on its own: not one that would continue below dust, nor one too
+        // large for any claim.
+        const std::vector<PosClaimRound> rounds{claim_round(other, 50000000, 609, true, true),
+                                                claim_round(asset, 900000000, 609, false, false),
+                                                claim_round(asset, 800000000, 2000, true, true),
+                                                claim_round(asset, 1000000, 609, true, true),
+                                                claim_round(asset, 2000000, 609, true, true)};
+        const PosClaimSelection sel = PosSelectClaimRounds(rounds, fees, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(sel.taken == std::vector<size_t>({4}));
+        BOOST_REQUIRE(sel.fee_asset);
+        BOOST_CHECK(*sel.fee_asset == asset);
+        BOOST_CHECK_EQUAL(sel.fee_room, 2000000 / POS_SPLIT_WITHHOLD_RATIO);
+        weigh(rounds, sel);
+        // None of them: no fee asset, as before.
+        const PosClaimSelection none = PosSelectClaimRounds({rounds[0], rounds[1], rounds[2]}, fees, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(none.taken == std::vector<size_t>({0}));
+        BOOST_CHECK(!none.fee_asset);
+        BOOST_CHECK(PosSelectClaimRounds(rounds, fees, MAX_STANDARD_TX_WEIGHT, 0).taken.empty());
+    }
+    {
+        // With `fee_first`, the claim takes first the round with the most room
+        // even when the rounds in order have a fee asset: a small round in it
+        // came first, and the large one was left out for a round in another
+        // asset.
+        const std::vector<PosClaimRound> rounds{claim_round(asset, 5000, 1, true, true),
+                                                claim_round(other, 50000000, 609, true, true),
+                                                claim_round(asset, 1000000000, 609, true, true)};
+        const PosClaimSelection in_order = PosSelectClaimRounds(rounds, fees, MAX_STANDARD_TX_WEIGHT, 50);
+        BOOST_CHECK(in_order.taken == std::vector<size_t>({0, 1}));
+        BOOST_CHECK_EQUAL(in_order.fee_room, 5000 / POS_SPLIT_WITHHOLD_RATIO);
+        const PosClaimSelection first = PosSelectClaimRounds(rounds, fees, MAX_STANDARD_TX_WEIGHT, 50, /*fee_first=*/true);
+        BOOST_CHECK(first.taken == std::vector<size_t>({0, 2}));
+        BOOST_REQUIRE(first.fee_asset);
+        BOOST_CHECK(*first.fee_asset == asset);
+        BOOST_CHECK_EQUAL(first.fee_room, (5000 + 1000000000) / POS_SPLIT_WITHHOLD_RATIO);
+        BOOST_CHECK_EQUAL(first.left_out, 1U);
+        weigh(rounds, first);
+        // A round held back for dust in the fee asset stays held back.
+        const std::vector<PosClaimRound> dusty{claim_round(asset, 900000000, 1, false, false),
+                                               claim_round(asset, 1000000, 1, true, true)};
+        const PosClaimSelection held = PosSelectClaimRounds(dusty, fees, MAX_STANDARD_TX_WEIGHT, 50, /*fee_first=*/true);
+        BOOST_CHECK(held.taken == std::vector<size_t>({1}));
+        BOOST_CHECK_EQUAL(held.held_back, 1U);
+    }
+}
+
 // Audit A12: block timestamps against the local clock (node policy).
 BOOST_AUTO_TEST_CASE(pos_clock_policy)
 {

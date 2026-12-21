@@ -189,6 +189,31 @@ Relay holds only outputs in the claim's fee asset to the dust threshold.
 output above it, and leaves out of the claim a round that would still continue
 in the fee asset below it; the claim that closes that round can pay the bucket.
 
+**Size.** Consensus shares out exactly the pots and rounds a claim spends, so a
+claim may take any of them: a round is made of the pots of its epoch that its
+claim sweeps, and the epoch's other pots make another round in a later claim.
+`claimpoolrewards` keeps every claim within the weight a node relays
+(`MAX_STANDARD_TX_WEIGHT`, half a block): a new round takes at most the oldest
+609 of its epoch's pots (half that weight at 164 per pot), and a round that
+would take the claim past the limit waits for the next one. A round left out
+for the dust threshold (above) gives its room back: the rounds are chosen again
+without it, so one that waited for that room is paid in the same claim. A pool
+that produced more than 609 of an epoch's 1,440 blocks pays that epoch out over
+several claims. The first generation's claims take at most the oldest 609 pots
+too, and fewer when the payments they make would not fit beside them: a pot
+from below the hardening height owes every delegator of the pool, however many.
+
+Oldest first is the default, and it must not trap value. When the oldest pots
+pay nobody (no share clears the minimum payout) or cannot pay the claim's fee,
+every retry would take the same pots and fail the same way, and pots behind
+them would never be claimed. A new round is then made of its epoch's largest
+pots instead, and a first-generation claim takes the pots worth the most (by
+the node's fee rates, across assets). A claim needs a fee asset, so when rounds
+in other assets fill it and leave out every round in an asset the node accepts
+for fees, it takes the round of that asset with the most room first and fits
+the others beside it; a claim whose rounds cannot pay its fee is tried once
+more that way.
+
 **What it buys.** A delegator collects its own share with a transaction the size
 of one bucket, about 32 outputs per round, whatever the pool's size;
 `claimpoolrewards` does it for the wallet's own delegated key by default. Nobody
