@@ -219,6 +219,7 @@ bool CheckTemplateTxScripts(const CTransaction& tx, const CCoinsViewCache& view,
  *  the chain-selection candidate sets around the answers. The answers are not
  *  in the block index records, so this runs at startup once the registry has
  *  been rebuilt, before the tip is activated. */
+void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, std::optional<bool> verdict) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 void PosRefreshCertifiedKeys(ChainstateManager& chainman, CBlockIndex* registry_tip) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** SEQUENTIA PoS: whether the block index holds a verified full certificate
@@ -1241,6 +1242,7 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
      *  their absence from setBlockIndexCandidates is deliberate rather than
      *  corruption. The two must never drift apart. */
     bool PosFinalityGateRefuses(const CBlockIndex* pindex) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    friend void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, std::optional<bool> verdict);
     void ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pindexNew, const FlatFilePos& pos) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

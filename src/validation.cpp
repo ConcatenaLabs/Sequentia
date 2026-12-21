@@ -998,9 +998,10 @@ static std::optional<bool> PosJudgeCertified(const CBlockIndex* pindex, int pare
 //! candidate set first and put back afterwards, and every chainstate's
 //! m_candidate_eligibility_epoch is raised (#450). An unknown answer is held
 //! as certified (see CBlockIndex::m_pos_cert_known).
-static void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, std::optional<bool> verdict)
+void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, std::optional<bool> verdict)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
+    AssertLockHeld(::cs_main);
     const bool certified = verdict.value_or(true);
     const bool carried = pindex->PosCarriesQuorum();
     if (certified == pindex->m_pos_certified) {
@@ -1014,6 +1015,28 @@ static void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, st
         pindex->m_pos_certified = certified;
         pindex->m_pos_cert_known = verdict.has_value();
         for (CChainState* chainstate : holders) chainstate->setBlockIndexCandidates.insert(pindex);
+        // Only this block's comparator key changed. If it is the tip, however,
+        // every legacy block must be compared against the new eligibility floor.
+        for (CChainState* chainstate : chainman.GetAll()) {
+            const auto refresh = [&](CBlockIndex* candidate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                if (g_con_pos && PosFinalityActiveAt(candidate->nHeight)) return;
+                auto& candidates = chainstate->setBlockIndexCandidates;
+                const CBlockIndex* tip = chainstate->m_chain.Tip();
+                if (tip && candidates.value_comp()(candidate, tip)) {
+                    candidates.erase(candidate);
+                    return;
+                }
+                if (!candidate->IsValid(BLOCK_VALID_TRANSACTIONS) || !candidate->HaveTxsDownloaded()) return;
+                // Same rule as ReceivedBlockTransactions: FindMostWorkChain drops a candidate
+                // whose branch lacks data or has failed.
+                if (!chainstate->PosFinalityGateRefuses(candidate)) candidates.insert(candidate);
+            };
+            if (pindex == chainstate->m_chain.Tip()) {
+                for (const auto& entry : chainman.m_blockman.m_block_index) refresh(entry.second);
+            } else {
+                refresh(pindex);
+            }
+        }
     }
     if (pindex->PosCarriesQuorum() != carried) {
         for (CChainState* chainstate : chainman.GetAll()) {

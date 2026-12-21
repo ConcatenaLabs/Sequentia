@@ -3,9 +3,12 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 //
 #include <chainparams.h>
+#include <pos.h>
 #include <random.h>
 #include <uint256.h>
 #include <consensus/validation.h>
+#include <consensus/consensus.h>
+#include <node/blockstorage.h>
 #include <sync.h>
 #include <rpc/blockchain.h>
 #include <script/script.h>
@@ -155,6 +158,96 @@ BOOST_FIXTURE_TEST_CASE(chainstate_update_tip, TestChain100Setup)
     // validation chain.
     BOOST_CHECK(block_added);
     BOOST_CHECK_EQUAL(curr_tip, ::g_best_block);
+}
+
+// Certification changes must update membership as well as comparator order.
+BOOST_FIXTURE_TEST_CASE(certification_updates_legacy_candidates, TestChain100Setup)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    CChainState& chainstate = chainman.ActiveChainstate();
+    LOCK(::cs_main);
+    struct Restore {
+        bool pos{g_con_pos};
+        bool pruned{node::fHavePruned};
+        int& height;
+        int saved;
+        CBlockIndex* pruned_block{nullptr};
+        uint32_t pruned_status{0};
+        explicit Restore(int& value) : height(value), saved(value) {}
+        ~Restore() {
+            if (pruned_block) pruned_block->nStatus = pruned_status;
+            node::fHavePruned = pruned;
+            g_con_pos = pos;
+            height = saved;
+        }
+    } restore(g_pos_finality_height);
+    BOOST_REQUIRE_EQUAL(chainstate.setBlockIndexCandidates.size(), 1U);
+    g_con_pos = true;
+    CBlockIndex* tip = chainstate.m_chain.Tip();
+    g_pos_finality_height = tip->nHeight + 1;
+    const bool old_certified = tip->m_pos_certified;
+    const auto old_score = tip->m_pos_vrf_score;
+    PosSetCertified(chainman, tip, false);
+    tip->m_pos_vrf_score = 0;
+
+    // Copy the processed tip's metadata to a sibling with a worse VRF score.
+    // Its data path and transaction-valid ancestors are identical to the tip's.
+    const uint256 hash = uint256S("536");
+    auto* sibling = new CBlockIndex(*tip);
+    auto inserted = chainman.m_blockman.m_block_index.emplace(hash, sibling);
+    BOOST_REQUIRE(inserted.second);
+    sibling->phashBlock = &inserted.first->first;
+    sibling->m_pos_vrf_score = 1;
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 0);
+    chainstate.CheckBlockIndex();
+
+    const auto epoch = chainstate.m_candidate_eligibility_epoch;
+    PosSetCertified(chainman, sibling, true);
+    BOOST_CHECK_EQUAL(chainstate.m_candidate_eligibility_epoch, epoch + 1);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 1);
+    chainstate.CheckBlockIndex();
+
+    PosSetCertified(chainman, sibling, false);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 0);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(tip), 1);
+    chainstate.CheckBlockIndex();
+
+    PosSetCertified(chainman, sibling, true);
+    PosSetCertified(chainman, tip, true);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 0);
+    chainstate.CheckBlockIndex();
+    PosSetCertified(chainman, tip, false);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 1);
+    chainstate.CheckBlockIndex();
+
+    // Pruned nodes must still promote an outranking sibling whose ancestor data was pruned.
+    PosSetCertified(chainman, sibling, false);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 0);
+    CBlockIndex* block1 = chainstate.m_chain[1];
+    BOOST_REQUIRE(block1 != nullptr);
+    restore.pruned_block = block1;
+    restore.pruned_status = block1->nStatus;
+    node::fHavePruned = true;
+    block1->nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO);
+    PosSetCertified(chainman, sibling, true);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 1);
+    chainstate.CheckBlockIndex();
+    block1->nStatus = restore.pruned_status;
+    restore.pruned_block = nullptr;
+    node::fHavePruned = restore.pruned;
+
+    // Activated membership is maintained by finality fork choice.
+    g_pos_finality_height = tip->nHeight;
+    PosSetCertified(chainman, sibling, false);
+    BOOST_CHECK_EQUAL(chainstate.setBlockIndexCandidates.count(sibling), 1);
+    chainstate.CheckBlockIndex();
+
+    chainstate.setBlockIndexCandidates.erase(sibling);
+    chainman.m_blockman.m_block_index.erase(inserted.first);
+    delete sibling;
+    g_pos_finality_height = tip->nHeight + 1;
+    PosSetCertified(chainman, tip, old_certified);
+    tip->m_pos_vrf_score = old_score;
 }
 
 namespace {
