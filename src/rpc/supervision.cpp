@@ -70,15 +70,19 @@ static CAsset ParseAssetArg(const std::string& hex)
 //! The script a freeze names, from either an address or a raw scriptPubKey.
 static CScript ParseTargetScript(const std::string& target)
 {
-    if (IsHex(target)) {
-        const std::vector<unsigned char> raw = ParseHex(target);
-        return CScript(raw.begin(), raw.end());
+    CScript script;
+    std::string error;
+    bool bad_address{false};
+    const SupervisionAddressDecoder decode = [](const std::string& address, CScript& out) {
+        const CTxDestination dest = DecodeDestination(address);
+        if (!IsValidDestination(dest)) return false;
+        out = GetScriptForDestination(dest);
+        return true;
+    };
+    if (!ParseSupervisionTargetScript(target, decode, script, error, bad_address)) {
+        throw JSONRPCError(bad_address ? RPC_INVALID_ADDRESS_OR_KEY : RPC_INVALID_PARAMETER, error);
     }
-    const CTxDestination dest = DecodeDestination(target);
-    if (!IsValidDestination(dest)) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "target is neither an address nor a scriptPubKey");
-    }
-    return GetScriptForDestination(dest);
+    return script;
 }
 
 static std::string RecordKindName(SupervisionRecordKind kind)
