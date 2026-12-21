@@ -460,8 +460,13 @@ bool ProducePosBlock(ChainstateManager& chainman, CTxMemPool& mempool,
 
         if (g_pos_committee_size > 1) {
             candidates.emplace(pubkey, leader_key);
-            if ((int)committee_keys.size() > MAX_POS_AGG_COMMITTEE_SIZE) {
-                error = strprintf("At most %d committee keys may be supplied", MAX_POS_AGG_COMMITTEE_SIZE);
+            const int member_cap = g_pos_public_committee ? PosMaxCommitteeMembers() :
+                (g_pos_agg_committee || g_pos_bls) ? MAX_POS_AGG_COMMITTEE_SIZE : MAX_POS_COMMITTEE_SIZE;
+            const int key_cap = g_pos_public_committee
+                ? std::max(member_cap, MAX_POS_PUBLIC_COMMITTEE_SIZE)
+                : MAX_POS_AGG_COMMITTEE_SIZE;
+            if ((int)committee_keys.size() > key_cap) {
+                error = strprintf("At most %d committee keys may be supplied", key_cap);
                 err_kind = PosProduceError::BAD_PARAM;
                 return false;
             }
@@ -473,8 +478,6 @@ bool ProducePosBlock(ChainstateManager& chainman, CTxMemPool& mempool,
                 }
                 candidates.emplace(ckey.GetPubKey(), ckey);
             }
-            const int member_cap = g_pos_public_committee ? PosMaxCommitteeMembers() :
-                (g_pos_agg_committee || g_pos_bls) ? MAX_POS_AGG_COMMITTEE_SIZE : MAX_POS_COMMITTEE_SIZE;
             // Under the public fixed-size committee, membership is the
             // deterministic schedule prefix; the VRF proof is still produced
             // (the certificate format carries it) but no longer decides
@@ -1688,16 +1691,17 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
     // A leader excluded for equivocation (proposing two blocks this height) is
     // never recorded — the committee backs neither of its blocks.
     if (m_excluded.count(leader)) return;
+    const size_t max_members = (size_t)PosMaxCommitteeMembers();
     if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height)) {
         // One proposal per (leader, anchor) (§6); the store has judged it.
-        if (m_round_candidates.size() >= 8 * (size_t)MAX_POS_AGG_COMMITTEE_SIZE) return;
+        if (m_round_candidates.size() >= 8 * max_members) return;
         m_round_candidates.emplace(block->GetHash(), std::make_pair(leader, RoundCandidate{block, leader_beta,
                                                                  PosRoundOriginMs(block->GetBlockTime(), GetTimeMillis() + m_debug_round_skew_ms)}));
         return;
     }
     auto it = m_candidates.find(leader);
     if (it != m_candidates.end()) return;                       // already have this leader's block
-    if (m_candidates.size() >= (size_t)MAX_POS_AGG_COMMITTEE_SIZE) return;
+    if (m_candidates.size() >= max_members) return;
     ++m_collection_seq;
     m_candidates.emplace(leader, RoundCandidate{block, leader_beta,
                                                 PosRoundOriginMs(block->GetBlockTime(), GetTimeMillis() + m_debug_round_skew_ms)});
@@ -3937,7 +3941,7 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
             }
         }
         if (incoming == AnchorStanding::Stale) {
-            if (m_stale_proposals.size() >= 4 * (size_t)MAX_POS_AGG_COMMITTEE_SIZE &&
+            if (m_stale_proposals.size() >= 4 * (size_t)PosMaxCommitteeMembers() &&
                 !m_stale_proposals.count({height, parts->leader})) {
                 m_stale_proposals.clear();
             }
