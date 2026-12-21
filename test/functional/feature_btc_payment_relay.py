@@ -337,11 +337,19 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         watcher.announced.clear()
         return got
 
-    def big_child(self, parent, vout, outputs, fee):
+    def big_child(self, parent, vout, outputs, fee, extras):
+        """A child of `parent` with `outputs` further outputs, which also spends each (tx, n) in `extras`, all
+        OP_TRUE_WSH outputs of the same asset."""
         tx = self.child_of(parent, vout, fee)
         asset = tx.vout[0].nAsset
         each = 1000
-        tx.vout[0].nValue = CTxOutValue(tx.vout[0].nValue.getAmount() - each * outputs)
+        value = tx.vout[0].nValue.getAmount() - each * outputs
+        for extra_tx, extra_n in extras:
+            tx.vin.append(CTxIn(COutPoint(int(extra_tx.hash, 16), extra_n), nSequence=0xfffffffd))
+            tx.wit.vtxinwit.append(CTxInWitness())
+            tx.wit.vtxinwit[-1].scriptWitness.stack = [b"\x51"]
+            value += extra_tx.vout[extra_n].nValue.getAmount()
+        tx.vout[0].nValue = CTxOutValue(value)
         for _ in range(outputs):
             tx.vout.insert(1, CTxOut(CTxOutValue(each), OP_TRUE_WSH, asset))
         tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
@@ -482,38 +490,38 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             out |= set(node.getblock(node.getblockhash(x))["tx"])
         return out
 
-    def big_parent(self, target_weight=(392_500, 399_000), fee=400_000):
-        """An unconfirmed transaction of many OP_TRUE_WSH outputs whose weight lies in `target_weight`: standard
-        (under 400,000) yet above what the block template holds. It spends an OP_TRUE_WSH coin, not a wallet's, so
-        a restart without the mempool forgets it."""
+    def big_parents(self, target_weight=(196_000, 199_000), fee=400_000):
+        """Two unconfirmed transactions of many OP_TRUE_WSH outputs, sharing `fee`, each of a weight in
+        `target_weight`: each standard (at most 200,000) and small enough for a block template, but the two together
+        are more than it holds, so a transaction spending from both never fits one. They spend OP_TRUE_WSH coins, not
+        a wallet's, so a restart without the mempool forgets them. Mines a block, for those coins."""
         n0 = self.nodes[0]
-        addr = program_to_witness(0, hashlib.sha256(b"\x51").digest())
-        x_txid = n0.sendtoaddress(address=addr, amount=1, assetlabel=self.asset, fee_asset_label=self.asset)
-        self.mine(1)
-        xt = tx_from_hex(n0.getrawtransaction(x_txid))
-        xn = [i for i, o in enumerate(xt.vout) if o.scriptPubKey == OP_TRUE_WSH][0]
-        value, asset = xt.vout[xn].nValue.getAmount(), xt.vout[xn].nAsset
-        n, each = 1240, 1000
-        for _ in range(20):
-            tx = CTransaction()
-            tx.nVersion = 2
-            tx.vin = [CTxIn(COutPoint(int(x_txid, 16), xn), nSequence=0xfffffffd)]
-            tx.vout = [CTxOut(CTxOutValue(each), OP_TRUE_WSH, asset) for _ in range(n)]
-            tx.vout.append(CTxOut(CTxOutValue(value - each * n - fee), OP_TRUE_WSH, asset))
-            tx.vout.append(CTxOut(CTxOutValue(fee), b"", asset))
-            tx.wit.vtxinwit = [CTxInWitness()]
-            tx.wit.vtxinwit[0].scriptWitness.stack = [b"\x51"]
-            tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
-            tx.rehash()
-            w = tx.get_weight()
-            if target_weight[0] < w < target_weight[1]:
-                return tx, n0.sendrawtransaction(tx.serialize().hex()), w
-            n += max(1, (sum(target_weight) // 2 - w) // 312) if w < target_weight[0] else -max(1, (w - sum(target_weight) // 2) // 312)
-        raise AssertionError("could not size the parent")
-
-    def claim_with_extra_input(self, lock, record, vout, extra_tx, extra_n, fee):
-        """A claim of `lock` that also spends output `extra_n` (an OP_TRUE_WSH) of `extra_tx`."""
-        return self.claim_with_extra_inputs(lock, record, vout, [(extra_tx, extra_n)], fee)
+        parents, total = [], 0
+        for coin_tx, cn in self.op_true_coins(2):
+            value, asset = coin_tx.vout[cn].nValue.getAmount(), coin_tx.vout[cn].nAsset
+            n, each, share = 620, 1000, fee // 2
+            for _ in range(20):
+                tx = CTransaction()
+                tx.nVersion = 2
+                tx.vin = [CTxIn(COutPoint(int(coin_tx.hash, 16), cn), nSequence=0xfffffffd)]
+                tx.vout = [CTxOut(CTxOutValue(each), OP_TRUE_WSH, asset) for _ in range(n)]
+                tx.vout.append(CTxOut(CTxOutValue(value - each * n - share), OP_TRUE_WSH, asset))
+                tx.vout.append(CTxOut(CTxOutValue(share), b"", asset))
+                tx.wit.vtxinwit = [CTxInWitness()]
+                tx.wit.vtxinwit[0].scriptWitness.stack = [b"\x51"]
+                tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
+                tx.rehash()
+                w = tx.get_weight()
+                if target_weight[0] < w < target_weight[1]:
+                    break
+                mid = sum(target_weight) // 2
+                n += max(1, (mid - w) // 312) if w < target_weight[0] else -max(1, (w - mid) // 312)
+            else:
+                raise AssertionError("could not size a parent")
+            n0.sendrawtransaction(tx.serialize().hex())
+            parents.append(tx)
+            total += w
+        return parents, total
 
     def claim_with_extra_inputs(self, lock, record, vout, extras, fee):
         """A claim of `lock` that also spends each (tx, n) in `extras`, all OP_TRUE_WSH outputs; their value goes to
@@ -547,33 +555,32 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         return out
 
     def unmineable_package_never_offered(self):
-        """A3 ruling 2: a claim on an output of a standard transaction too heavy for any block this node builds is
-        never offered and keeps no other claim waiting."""
+        """A3 ruling 2: a claim on outputs of standard transactions that together are too heavy for any block this
+        node builds is never offered and keeps no other claim waiting."""
         n0 = self.nodes[0]
         self.disconnect_nodes(0, 2)
         la, lb = [self.fresh_lock() for _ in range(2)]
         (ca, reca, va), (cb, recb, vb) = self.paid_claims([la, lb], [5000, 5000])
-        parent, parent_txid, w = self.big_parent()
-        self.log.info("    parent of %d weight", w)
-        heavy = self.claim_with_extra_input(la, reca, va, parent, 0, 9000)
+        parents, w = self.big_parents()
+        self.log.info("    parents of %d weight in all", w)
+        heavy = self.claim_with_extra_inputs(la, reca, va, [(p, 0) for p in parents], 9000)
         n0.sendrawtransaction(heavy.serialize().hex())
         n0.sendrawtransaction(cb.serialize().hex())
         watcher = n0.add_p2p_connection(InvWatcher())
-        wanted = {heavy.getwtxid(), cb.getwtxid(), parent.getwtxid()}
+        wanted = {heavy.getwtxid(), cb.getwtxid()} | {p.getwtxid() for p in parents}
         seen = set()
         for _ in range(3):
             self.empty_block_on(0)
             seen |= self.watch_tip(watcher, wanted, quiet=8)
-        assert heavy.getwtxid() not in seen and parent.getwtxid() not in seen, seen
+        assert not seen & (wanted - {cb.getwtxid()}), seen
         assert cb.getwtxid() in seen
         watcher.peer_disconnect()
         self.connect_nodes(0, 2)
-        self.results.append((self.current, "parent of %d weight: its claim never offered; the other claim offered" % w))
-        self.clear_unmineable(parent_txid)
+        self.results.append((self.current, "parents of %d weight: their claim never offered; the other claim offered" % w))
+        self.clear_unmineable()
 
-    def clear_unmineable(self, parent_txid):
-        """Mine what can be mined; the heavy parent and its claim stay pooled on node 0 until removed by a restart
-        without its mempool."""
+    def clear_unmineable(self):
+        """Mine what can be mined; whatever stays pooled on node 0 is removed by a restart without its mempool."""
         for _ in range(2):
             self.mine(1)
             self.sync_blocks()
@@ -593,17 +600,20 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         locks = [self.fresh_lock() for _ in range(4)]
         paid = self.paid_claims(locks, [20000, 400, 400, 400])
         honest = paid[0][0]
+        parents, _ = self.big_parents()  # mines a block: made before any claim is pooled
         n0.sendrawtransaction(honest.serialize().hex())
         attackers = []
-        for claim, rec, v in paid[1:]:
-            # A child taking the claim's package just over 100,000 vB: standard, but heavier than any block.
-            n = 1270
+        for i, (claim, rec, v) in enumerate(paid[1:]):
+            # A child also spending from both parents, taking its package just over 100,000 vB: every transaction
+            # standard, but the package heavier than any block.
+            n = 0
             while True:
-                child = self.big_child(claim, 0, n, 4_000_000)
-                if child.get_vsize() + claim.get_vsize() > 100_050 or child.get_weight() > 399_600:
+                child = self.big_child(claim, 0, n, 4_000_000, [(p, i) for p in parents])
+                package = child.get_vsize() + claim.get_vsize() + sum(p.get_vsize() for p in parents)
+                if package > 100_050:
                     break
                 n += 1
-            assert child.get_weight() < 400_000, child.get_weight()
+            assert child.get_weight() <= 200_000, child.get_weight()
             attackers.append((claim, child))
         phase = self.phase(honest.hash)
         got = []
@@ -623,7 +633,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         assert not any(children for k, due, offered, children in got), got
         self.connect_nodes(0, 2)
         self.results.append((self.current, "honest claim offered at every tip it was due: %s" % got))
-        self.clear_unmineable(None)
+        self.clear_unmineable()
 
     def holders_offer_on_the_same_tips(self):
         """A3 ruling 3, RV110's stagger: node 0 holds variant a; node 2 holds b; node 3 takes b from node 2's first
@@ -742,8 +752,8 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         return out
 
     def unmineable_claims_displace_nothing(self):
-        """A4, RV110's probe "tracked": a parent too heavy for any template with three claims on it, naming a fee
-        it never pays, displaces nothing: the honest claim is offered at every tip it is due. (On 0b1e6023ef's
+        """A4, RV110's probe "tracked": two parents too heavy together for any template with three claims on both,
+        naming fees no template can collect in full, displace nothing: the honest claim is offered at every tip it is due. (On 0b1e6023ef's
         binary, run with BTCPAY_EXTRA_ARGS=-btcpayreoffertracked=3, the honest claim was pushed out of the tracked set.)"""
         n0 = self.nodes[0]
         extra = [a for a in os.environ.get("BTCPAY_EXTRA_ARGS", "").split(",") if a]
@@ -755,9 +765,10 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         locks = [self.fresh_lock() for _ in range(4)]
         paid = self.paid_claims(locks, [6000, 9000, 9000, 9000])
         honest = paid[0][0]
-        parent, parent_txid, w = self.big_parent(fee=5_000_000)  # mines a block for its own funding coin
+        parents, w = self.big_parents(fee=5_000_000)  # mines a block for their funding coins
         n0.sendrawtransaction(honest.serialize().hex())
-        heavy = [self.claim_with_extra_input(locks[i], paid[i][1], paid[i][2], parent, i - 1, 9000) for i in (1, 2, 3)]
+        heavy = [self.claim_with_extra_inputs(locks[i], paid[i][1], paid[i][2], [(p, i - 1) for p in parents], 9000)
+                 for i in (1, 2, 3)]
         for c in heavy:
             n0.sendrawtransaction(c.serialize().hex())
         phase = self.phase(honest.hash)
@@ -772,9 +783,9 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         self.log.info("    tip, honest due, honest offered, a heavy claim offered: %s", got)
         assert all(offered == due for k, due, offered, x in got), got
         assert not any(x for k, due, offered, x in got), got
-        self.results.append((self.current, "parent of %d weight and 3 claims on it: honest offered at %s" %
+        self.results.append((self.current, "parents of %d weight and 3 claims on them: honest offered at %s" %
                              (w, [k for k, d, o, x in got if o])))
-        self.clear_unmineable(parent_txid)
+        self.clear_unmineable()
 
     def bare_multisig_parent(self, coin, outputs):
         """A transaction spending an OP_TRUE_WSH coin into `outputs` 1-of-1 bare multisig outputs (80 signature-
@@ -829,7 +840,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         self.log.info("    tip, heavy-sigops claim offered, the other claim offered: %s", got)
         assert all(not x and y for k, x, y in got), got
         self.results.append((self.current, "5 parents of 15,920 signature-operation cost: claim never offered"))
-        self.clear_unmineable(None)
+        self.clear_unmineable()
 
     def offered_once_the_template_holds_it(self):
         """A4: a due claim the template leaves out (its fee lowered on this node) is not offered, and is offered at
@@ -865,10 +876,10 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         lock = self.fresh_lock()
         (claim, rec, v), = self.paid_claims([lock], [5000])  # mines blocks: made before the pool is filled
         fans = []
-        for _ in range(int(os.environ.get("BTCPAY_FANS", "3"))):
+        for _ in range(2 * int(os.environ.get("BTCPAY_FANS", "3"))):  # BTCPAY_FANS counts 1,100 spends
             (coin_tx, cn), = self.op_true_coins(1, amount=20)
             value, asset = coin_tx.vout[cn].nValue.getAmount(), coin_tx.vout[cn].nAsset
-            outs, each, fee = 1100, 1_000_000, 400_000
+            outs, each, fee = 550, 1_000_000, 200_000
             fan = CTransaction()
             fan.nVersion = 2
             fan.vin = [CTxIn(COutPoint(int(coin_tx.hash, 16), cn), nSequence=0xfffffffd)]
@@ -881,12 +892,12 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
             fan.rehash()
             n0.sendrawtransaction(fan.serialize().hex())
             fans.append(fan)
-        while n0.getmempoolinfo()["size"]:  # about one fan per block
+        while n0.getmempoolinfo()["size"]:  # one or two fans per block
             self.mine(1)
         rng_fee = [300, 500, 800, 1300, 2100, 3400]
         k = 0
         for fan in fans:
-            for i in range(1100):
+            for i in range(550):
                 fee = rng_fee[k % len(rng_fee)]
                 k += 1
                 sp = CTransaction()
@@ -917,7 +928,7 @@ class BtcPaymentRelayTest(BtcPaymentProofTest):
         assert all(self.offered_at(n0, h, claim.hash) for h in (n0.getblockcount() - 1, n0.getblockcount()))
         self.results.append((self.current, "mempool %d tx / %d bytes: %s" % (info["size"], info["bytes"], rows)))
         self.connect_nodes(0, 2)
-        self.clear_unmineable(None)
+        self.clear_unmineable()
 
 
 if __name__ == '__main__':
