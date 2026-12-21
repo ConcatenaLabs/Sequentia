@@ -129,13 +129,15 @@ Every record follows the same three steps: ask the node what to sign, sign offli
 the signature back.
 
 ```
-# 1. the message to sign — also tells you WHICH key must sign it
-sequentia-cli getsupervisionrecordhash freeze <asset> <targethash> null <txid> <vout>
+# 1. the message to sign — also tells you WHICH key must sign it.
+#    Pass the holder's address or raw scriptPubKey (the RPC hashes it into targethash).
+sequentia-cli getsupervisionrecordhash freeze <asset> <address-or-scriptPubKey> null <txid> <vout>
 
 # 2. sign the sighash with the operational key, wherever it lives
 
-# 3. assemble, attach to a transaction, broadcast
-sequentia-cli buildsupervisionrecord freeze <asset> <targethash> null <signature>
+# 3. assemble, attach to a transaction, broadcast.
+#    The reply returns the record script and the computed targethash (keep targethash to unfreeze later).
+sequentia-cli buildsupervisionrecord freeze <asset> <address-or-scriptPubKey> null <signature>
 sequentia-cli addsupervisionrecordoutput <rawtx> <script> <asset>
 ```
 

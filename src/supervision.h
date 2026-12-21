@@ -402,6 +402,15 @@ std::optional<SupervisionRecord> ParseSupervisionRecordScript(const CScript& scr
  *  is not one. On failure returns false with `error` set, and `bad_address` true
  *  when the target could not be decoded. */
 using SupervisionAddressDecoder = std::function<bool(const std::string& address, CScript& script)>;
+
+/** Parse a freeze target from either an address or a raw scriptPubKey hex string.
+ *
+ *  Refuses empty input and 32-byte non-standard / OP_RETURN hex strings that look
+ *  like a pre-hashed targethash rather than a holder's scriptPubKey. */
+bool ParseSupervisionTargetScript(const std::string& target,
+                                  const SupervisionAddressDecoder& decode_address,
+                                  CScript& script, std::string& error, bool& bad_address);
+
 bool SupervisionRecordFromFields(const std::string& kind, const std::string& asset, const std::string& target,
                                  const std::string& old_key, const SupervisionAddressDecoder& decode_address,
                                  SupervisionRecord& record, std::string& error, bool& bad_address);
