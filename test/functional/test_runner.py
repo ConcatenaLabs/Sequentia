@@ -354,6 +354,7 @@ BASE_SCRIPTS = [
     'feature_pos_template_poison.py',
     'feature_pos_hardening.py',
     'feature_pos_committee_seats.py',
+    'feature_pos_schedule_quorum.py',
     'feature_supervised_coinbase.py',
     'feature_pos_records_v2.py',
     'feature_pos_split_rounds.py',
