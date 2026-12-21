@@ -348,14 +348,14 @@ Two rules keep the map well-defined:
   to C, A's weight counts for B and B's own weight counts for C. Chasing chains
   would admit cycles.
 - **Only the controller creates a record** (from `pos_hardening_height`). A
-  record took effect merely by existing, so anyone could create one naming any
-  controller for a dust output and take its whole weight (review A1). A record
-  is now valid only in a transaction that spends a coin only the controller's
-  key can spend: a P2PK/P2PKH/P2WPKH output of the key, its staking or
-  unbonding output, or its previous record (which every rotation spends).
-  `delegatestake` arranges it by paying a small amount to the key's P2WPKH and
-  spending it in the record's transaction (`authorization_txid`). A record
-  naming the controller as its own signer is refused, and so is a record spent
+  record is valid only in a transaction that spends a coin only the
+  controller's key can spend — a P2PK/P2PKH/P2WPKH output of the key, its
+  staking or unbonding output, or its previous record (which every rotation
+  spends) — so that nobody else can publish a dust record naming a controller
+  and redirect its weight. `delegatestake` arranges it by paying a small amount
+  to the key's P2WPKH and spending it in the record's transaction
+  (`authorization_txid`). A record naming the controller as its own signer is
+  refused, and so is a record spent
   and re-created byte for byte in one block (`bad-record-recreated`). The same
   authorisation applies to payout records and their signer
   (`bad-payout-unauthorized`): without it anyone could have announced a DIRECT
