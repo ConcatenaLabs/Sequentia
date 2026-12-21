@@ -1871,9 +1871,40 @@ int64_t PosClaimFixedWeight();
 /** The most pots one claim sweeps: half of `max_weight`, which leaves the
  *  other half for the payments and the round, pot, margin and fee outputs. */
 size_t PosClaimMaxPots(int64_t max_weight);
-/** Keeps the oldest `max_pots` of `pots` (by creation height, then outpoint),
- *  oldest first. */
+/** The order a claim takes a pool's pots in. Oldest first (by creation height,
+ *  then outpoint) by default, so pots are claimed first in, first out; a claim
+ *  always spends the pots it takes in that order. A claim the oldest pots
+ *  cannot pay for (no share clears the minimum payout, or the fee is more than
+ *  they may give up) takes the pots worth the most instead, by `worth`
+ *  (descending), then oldest first: otherwise a pool whose oldest pots are
+ *  dust would retry them forever, and the value behind them would never be
+ *  claimed. */
+void PosSortPotsOldestFirst(std::vector<std::pair<COutPoint, PosPotRef>>& pots);
+void PosSortPotsByWorth(std::vector<std::pair<COutPoint, PosPotRef>>& pots,
+                        const std::function<int64_t(const PosPotRef&)>& worth);
+/** Keeps the oldest `max_pots` of `pots`, oldest first. */
 void PosKeepOldestPots(std::vector<std::pair<COutPoint, PosPotRef>>& pots, size_t max_pots);
+/** Keeps the `max_pots` of `pots` of the largest value (pots of one asset, as
+ *  those of a new round are), then the oldest, oldest first. */
+void PosKeepLargestPots(std::vector<std::pair<COutPoint, PosPotRef>>& pots, size_t max_pots);
+
+/** The pots one first-generation claim sweeps. */
+struct PosClaimPots {
+    std::vector<std::pair<COutPoint, PosPotRef>> taken; //!< oldest first
+    int64_t weight{0}; //!< the claim's weight as counted: at least what it weighs when built
+};
+/** Which of `pots` (of the pool `signer`) one first-generation claim sweeps:
+ *  in the order given, every pot that keeps the claim's counted weight within
+ *  `max_weight`, up to `max_pots` of them. The weight counted is
+ *  PosClaimFixedWeight, the inputs, a pot output per asset swept, and a
+ *  payment for every (controller, asset) whose share of the pots taken
+ *  (PosComputePotShares, which adds up pot by pot) reaches
+ *  POS_SPLIT_MIN_PAYOUT: a pot from below the hardening height can owe any
+ *  number of delegators, so the payments, not the inputs, can fill a claim. A
+ *  pot that does not fit is left out, and a later one may still fit, so one
+ *  that owes more delegators than any claim can pay never stops the others. */
+PosClaimPots PosSelectClaimPotsV1(const CPubKey& signer, const std::vector<std::pair<COutPoint, PosPotRef>>& pots,
+                                  int64_t max_weight, size_t max_pots);
 
 /** A round a claim may pay, as claimpoolrewards plans it: the bucket it pays
  *  is chosen, and so is whether the claim closes it. */
@@ -1890,7 +1921,7 @@ struct PosClaimRound {
     std::vector<std::pair<CAsset, CScript>> own;
 };
 struct PosClaimSelection {
-    std::vector<size_t> taken;       //!< the rounds the claim pays (indexes, in order)
+    std::vector<size_t> taken;       //!< the rounds the claim pays (indexes, ascending)
     int64_t weight{0};               //!< the claim's weight as counted: at least what it weighs when built
     std::optional<CAsset> fee_asset; //!< none when no round taken is in an asset of `fee_assets`
     int64_t fee_room{-1};            //!< what the fee and margin may take in the fee asset
@@ -1908,10 +1939,20 @@ struct PosClaimSelection {
  *  that asset to its dust threshold, so a round in it that does not relay is
  *  held back, and the rounds are chosen again without it: the room it took
  *  goes to rounds that were left out for it. A round held back stays held back
- *  even if the fee asset changes. Every pass but the last holds back a round,
- *  so the choice ends. */
+ *  even if the fee asset changes.
+ *
+ *  A claim needs a fee asset. When the rounds taken in order have none (the
+ *  rounds of `fee_assets` were left out for room that rounds in other assets
+ *  took), the claim takes first the round of `fee_assets` with the most room
+ *  that relays and fits on its own, and the others in order beside it. With
+ *  `fee_first` it does so from the start: claimpoolrewards tries a claim again
+ *  that way when its fee is more than the rounds taken in order may give up.
+ *  Either way `taken` lists the rounds in their order in `rounds`.
+ *
+ *  Every pass but the last holds back a round or chooses that first round,
+ *  which is chosen once, so the choice ends. */
 PosClaimSelection PosSelectClaimRounds(const std::vector<PosClaimRound>& rounds, const std::set<CAsset>& fee_assets,
-                                       int64_t max_weight, size_t max_rounds);
+                                       int64_t max_weight, size_t max_rounds, bool fee_first = false);
 
 /** The (signer, policy) a payout-record script names, or nullopt. */
 std::optional<std::pair<CPubKey, PosPayoutPolicy>> ParsePayoutScript(const CScript& script);

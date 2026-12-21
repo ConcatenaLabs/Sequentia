@@ -49,6 +49,14 @@ no bound on its weight: a pool left unclaimed for a few days built a claim no
 node relays, and every retry built the same one. A claim now stays within the
 standard weight. A new round sweeps at most the oldest 609 pots of its epoch,
 and the epoch's other pots make another round in a later claim. Rounds that do
-not fit wait for the next claim. A claim that would still be too heavy (a
-first-generation pot from before the hardening height can owe any number of
-delegators) is refused before anything is sent.
+not fit wait for the next claim. A first-generation claim counts the payments
+its pots make along with the pots themselves, since a pot from before the
+hardening height can owe any number of delegators, and sweeps fewer pots when
+they owe many.
+
+Taking the oldest pots first must not leave value stuck behind dust. When the
+oldest pots cannot pay for a claim, because no share clears the minimum payout
+or the fee is more than they may give up, the claim sweeps the pots worth the
+most instead. When rounds in assets the node does not accept for fees fill a
+claim and leave out every round it could pay its fee from, the claim takes such
+a round first and fits the others beside it.

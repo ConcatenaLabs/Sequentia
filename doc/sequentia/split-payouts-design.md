@@ -199,7 +199,20 @@ would take the claim past the limit waits for the next one. A round left out
 for the dust threshold (above) gives its room back: the rounds are chosen again
 without it, so one that waited for that room is paid in the same claim. A pool
 that produced more than 609 of an epoch's 1,440 blocks pays that epoch out over
-several claims. The first generation's claims take the oldest 609 pots too.
+several claims. The first generation's claims take at most the oldest 609 pots
+too, and fewer when the payments they make would not fit beside them: a pot
+from below the hardening height owes every delegator of the pool, however many.
+
+Oldest first is the default, and it must not trap value. When the oldest pots
+pay nobody (no share clears the minimum payout) or cannot pay the claim's fee,
+every retry would take the same pots and fail the same way, and pots behind
+them would never be claimed. A new round is then made of its epoch's largest
+pots instead, and a first-generation claim takes the pots worth the most (by
+the node's fee rates, across assets). A claim needs a fee asset, so when rounds
+in other assets fill it and leave out every round in an asset the node accepts
+for fees, it takes the round of that asset with the most room first and fits
+the others beside it; a claim whose rounds cannot pay its fee is tried once
+more that way.
 
 **What it buys.** A delegator collects its own share with a transaction the size
 of one bucket, about 32 outputs per round, whatever the pool's size;
