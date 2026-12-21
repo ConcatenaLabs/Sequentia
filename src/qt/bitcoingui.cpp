@@ -1334,7 +1334,8 @@ void BitcoinGUI::launchPriceServer()
     m_price_server = new QProcess(this);
     m_price_server->setWorkingDirectory(sdir);
     m_price_server->start(python, {script, "--config", cfg,
-                                   "--ui-port", QString::number(uiPort), "--ui-host", "127.0.0.1"});
+                                   "--ui-port", QString::number(uiPort), "--ui-host", "127.0.0.1",
+                                   "--admin-local"});
     if (!m_price_server->waitForStarted(4000)) {
         GUIUtil::ShowMessageBox(this, QMessageBox::Warning, tr("Price server"),
             tr("Failed to start the price server using '%1'. Ensure Python is available.").arg(python));

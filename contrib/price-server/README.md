@@ -85,11 +85,22 @@ configurable (Access tab, `ui.page_size`; 0 = show all).
 
 **How admin access works:**
 
-- **No password set** → the admin area answers **only to requests from the
-  same machine** (127.0.0.1). This is the desktop-GUI flow: launch, browser
-  opens, configure — zero setup. The server **refuses to bind** to a
-  non-loopback address in this state (`--ui-allow-remote` overrides, at your
-  own risk).
+- **No password set** → the admin area answers **only to direct requests from
+  the same machine** (127.0.0.1 / ::1) and refuses (`403`) any request that
+  carries `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, since a proxy on the
+  machine would otherwise make the whole world look local. This is the
+  desktop-GUI flow: launch, browser opens, configure — zero setup. The server
+  **refuses to bind** to a non-loopback address in this state
+  (`--ui-allow-remote` overrides, at your own risk). Any other local user or
+  process can reach a loopback port, so on a shared host set a password or use
+  `--publish-only`.
+- **No password and no terminal** (systemd, Docker, a supervisor) → `/admin`
+  is **disabled** by default and a warning says so; `/feewhitelist` is still
+  served. `--admin-local` opts in to the passwordless local admin (the desktop
+  app passes it); `--set-password` enables it with a login.
+- **`--publish-only`** (service mode) → `/admin` and every admin route answer
+  `403` for everyone, password or not, loopback or not. Settings come from the
+  config file alone.
 - **Password set** → login is required from everywhere (localhost included).
   Sessions are cookies (HttpOnly, 12 h sliding); config writes are additionally
   protected by a same-origin check and a CSRF token that rotates on restart.
@@ -409,7 +420,7 @@ After=sequentia.service
 Type=simple
 User=sequentia
 ExecStart=/usr/bin/python3 /opt/sequentia/price-server/price_server.py \
-    --config /data/price-server/config.json --ui-port 8090 --ui-host 0.0.0.0
+    --config /data/price-server/config.json --ui-port 8090 --ui-host 0.0.0.0 --publish-only
 Restart=on-failure
 RestartSec=15
 NoNewPrivileges=true
@@ -423,8 +434,12 @@ Order of operations for a public deployment:
 
 1. create the config (start from `config.example.json`; `chmod 600` — it holds
    the admin password's hash);
-2. `--set-password` (the server refuses `--ui-host 0.0.0.0` without one);
-3. start the service, log in at `/admin`, enable the public toggles you want;
+2. set the public toggles in the config file (`ui.public_status`,
+   `ui.public_api`); a service runs with `--publish-only`, so `/admin` is not
+   served (to manage it through `/admin` instead, drop `--publish-only` and
+   run `--set-password` first: the server refuses `--ui-host 0.0.0.0` without
+   one);
+3. start the service;
 4. open the port on your firewall.
 
 ## Inspecting state on the node
@@ -459,7 +474,7 @@ stdlib-only, so the stock embeddable distribution suffices.
 
 | Surface | Who can reach it | Notes |
 |---|---|---|
-| `/admin` + all POSTs | Admin only | password (PBKDF2) + session cookie; same-origin + CSRF on writes; loopback-only when no password is set |
+| `/admin` + all POSTs | Admin only | password (PBKDF2) + session cookie; same-origin + CSRF on writes; loopback-only (no forwarded requests) when no password is set; none with `--publish-only` |
 | `/feewhitelist` | Everyone | the published list: rates and when they were made, nothing else |
 | `/`, `/public` | Everyone, **if** `public_status` | read-only; never shows config |
 | `/api/prices`, `/api/whitelist` | Everyone, **if** `public_api` | rate-limited per IP |

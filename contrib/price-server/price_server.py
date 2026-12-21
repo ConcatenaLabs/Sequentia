@@ -803,10 +803,15 @@ class PriceServer:
 #   client IP: the typical host is a small VPS, not an exchange.
 #
 #   ADMIN (login): every setting — market source, admission rules, nodes,
-#   access. Without a password the admin area answers only to 127.0.0.1
-#   requests (the desktop-GUI flow: launch + open browser, no setup); binding
-#   beyond loopback requires a password so the config is never writable, nor
-#   node RPC details visible, to the open internet.
+#   access. Without a password the admin area answers only to direct
+#   127.0.0.1 requests (the desktop-GUI flow: launch + open browser, no
+#   setup) and refuses any request that carries proxy-forwarding headers
+#   (X-Forwarded-For, Forwarded, X-Real-IP): those did not originate locally.
+#   Binding beyond loopback requires a password so the config is never
+#   writable, nor node RPC details visible, to the open internet.
+#   --publish-only (service mode) never serves /admin at all; a process with
+#   no terminal and no password (systemd, Docker) behaves the same unless
+#   --admin-local asks for the passwordless local admin.
 #
 # Pure stdlib.
 # ---------------------------------------------------------------------------
@@ -1497,7 +1502,13 @@ def _is_loopback(host):
         return False
 
 
-def start_config_ui(price_server, host, port):
+_FORWARD_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip")
+
+
+def start_config_ui(price_server, host, port, admin_enabled=True):
+    """Serve the web UI/API. admin_enabled=False is publish-only mode: the
+    public endpoints are served and /admin (every method, every route) is
+    refused with 403, whatever the password or source address."""
     srv = price_server
     csrf_token = secrets.token_urlsafe(32)
     sessions = {}          # token -> expiry (unix)
@@ -1535,14 +1546,39 @@ def start_config_ui(price_server, host, port):
                 self.send_header(k, v)
             self.end_headers()
 
+        def _forwarded(self):
+            return any(h.lower() in _FORWARD_HEADERS for h in self.headers.keys())
+
         def _client_local(self):
+            """A direct loopback client. A request carrying proxy-forwarding
+            headers came through a proxy (which connects from loopback) and
+            did not originate locally."""
+            if self._forwarded():
+                return False
             return self.client_address[0] in ("127.0.0.1", "::1")
+
+        def _admin_refused(self, path):
+            """In publish-only mode every admin route is refused, outright."""
+            if not (path in ("/admin", "/login", "/logout", "/save", "/access")
+                    or path.startswith("/admin/")):
+                return False
+            if not admin_enabled:
+                self._send(403, "forbidden: the admin area is disabled (publish-only)")
+                return True
+            if not ui_cfg().get("password_hash") and self._forwarded():
+                # No password: the loopback address is the only credential, and
+                # a forwarded request did not come from this machine.
+                self._send(403, "forbidden: forwarded request; the passwordless admin is local only")
+                return True
+            return False
 
         def _authed(self):
             """Admin? With no password set, only loopback clients qualify (the
             desktop-GUI flow). With one set, a valid session cookie is required
             from everyone, loopback included."""
             pw = ui_cfg().get("password_hash")
+            if not admin_enabled:
+                return False
             if not pw:
                 return self._client_local()
             cookie = self.headers.get("Cookie", "")
@@ -1573,6 +1609,8 @@ def start_config_ui(price_server, host, port):
 
         def do_GET(self):
             path = urllib.parse.urlsplit(self.path).path
+            if self._admin_refused(path):
+                return
             if path == "/api/prices":
                 if self._public_gate(ui_cfg().get("public_api")):
                     return
@@ -1630,6 +1668,8 @@ def start_config_ui(price_server, host, port):
 
         def do_POST(self):
             path = urllib.parse.urlsplit(self.path).path
+            if self._admin_refused(path):
+                return
             n = int(self.headers.get("Content-Length", 0) or 0)
             if n > 1_000_000:
                 self._send(413, "request too large")
@@ -1710,7 +1750,10 @@ def start_config_ui(price_server, host, port):
 
     httpd = http.server.ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    log.info("web UI on http://%s:%d (admin at /admin)", host, port)
+    if admin_enabled:
+        log.info("web UI on http://%s:%d (admin at /admin)", host, port)
+    else:
+        log.info("web UI on http://%s:%d (publish-only: /admin is disabled)", host, port)
     return httpd
 
 
@@ -1728,6 +1771,14 @@ def main():
                         help="web UI bind address (default: localhost only)")
     parser.add_argument("--ui-allow-remote", action="store_true",
                         help="permit a non-loopback bind even without an admin password (NOT recommended)")
+    parser.add_argument("--publish-only", action="store_true",
+                        help="service mode: serve the public endpoints (/feewhitelist, the public "
+                             "API and page) and never /admin, whatever the password or source "
+                             "address; settings come from the config file alone")
+    parser.add_argument("--admin-local", action="store_true",
+                        help="with no admin password and no terminal on stdin (a GUI launcher, "
+                             "systemd, Docker), still serve /admin to direct loopback requests "
+                             "(the desktop-GUI flow); otherwise it is disabled there")
     parser.add_argument("--set-password", action="store_true",
                         help="prompt for an admin password, store its hash in the config, and exit")
     parser.add_argument("--publish-file", default=None,
@@ -1769,7 +1820,17 @@ def main():
     server = PriceServer(config, dry_run=args.dry_run, config_path=args.config,
                          publish_file=args.publish_file)
     if args.ui_port:
-        if (not _is_loopback(args.ui_host)
+        has_pw = bool(config.get("ui", {}).get("password_hash"))
+        admin_enabled = not args.publish_only
+        if admin_enabled and not has_pw and not args.admin_local and not sys.stdin.isatty():
+            admin_enabled = False
+            log.warning(
+                "/admin is disabled: no admin password is set and there is no terminal "
+                "(service mode). Set a password with --set-password to enable it, pass "
+                "--admin-local to allow the passwordless local admin, or pass --publish-only "
+                "to make this explicit.")
+        if (admin_enabled
+                and not _is_loopback(args.ui_host)
                 and not config.get("ui", {}).get("password_hash")
                 and not args.ui_allow_remote):
             parser.error(
@@ -1778,7 +1839,7 @@ def main():
                 "anyone. Set one first with --set-password (or from the Access tab on "
                 "localhost). --ui-allow-remote overrides, at your own risk." % args.ui_host)
         server.ui_port = args.ui_port
-        start_config_ui(server, args.ui_host, args.ui_port)
+        start_config_ui(server, args.ui_host, args.ui_port, admin_enabled=admin_enabled)
     if args.once:
         print(json.dumps(server.poll_once(), indent=2))
     else:

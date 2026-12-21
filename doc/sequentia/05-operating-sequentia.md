@@ -289,7 +289,7 @@ RPC login. By hand:
 ```
 cp contrib/price-server/config.example.json config.json
 # edit: the market source and the admission thresholds
-python3 contrib/price-server/price_server.py --config config.json --ui-port 8089  # poll loop; publishes at /feewhitelist
+python3 contrib/price-server/price_server.py --config config.json --ui-port 8089  # poll loop; publishes at /feewhitelist (a service adds --publish-only: no /admin)
 python3 contrib/price-server/price_server.py --config config.json --once         # single poll, print, exit
 python3 contrib/price-server/price_server.py --config config.json --publish-file /srv/feewhitelist.json  # also as a file for a web server
 sequentia-cli setfeepriceserver "http://127.0.0.1:8089/feewhitelist"            # connect the node to it
