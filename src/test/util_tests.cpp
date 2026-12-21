@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include <config/bitcoin-config.h>
+#endif
+
 #include <util/system.h>
 
 #include <clientversion.h>
@@ -37,6 +41,14 @@
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#endif
+#if defined(USE_SYSCALL_SANDBOX)
+#include <util/syscall_sandbox.h>
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 #include <boost/test/unit_test.hpp>
@@ -2613,5 +2625,70 @@ BOOST_AUTO_TEST_CASE(util_ParseByteUnits)
     // invalid unit
     BOOST_CHECK(!ParseByteUnits("1x", noop));
 }
+
+#if defined(USE_SYSCALL_SANDBOX)
+BOOST_AUTO_TEST_CASE(syscall_sandbox_script_check_readonly_openat)
+{
+    auto run_openat_in_child = [](const char* path, int flags) -> int {
+        std::fflush(nullptr);
+        const pid_t pid = fork();
+        BOOST_REQUIRE(pid >= 0);
+        if (pid == 0) {
+            try {
+                if (!SetupSyscallSandbox(/*log_syscall_violation_before_terminating=*/false)) {
+                    _exit(2);
+                }
+                SetSyscallSandboxPolicy(SyscallSandboxPolicy::VALIDATION_SCRIPT_CHECK);
+            } catch (...) {
+                _exit(2);
+            }
+            const long fd = syscall(SYS_openat, AT_FDCWD, path, flags, 0600);
+            if (fd < 0) {
+                _exit(3);
+            }
+            close(static_cast<int>(fd));
+            _exit(0);
+        }
+        int status = 0;
+        pid_t waited = -1;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        BOOST_REQUIRE_EQUAL(waited, pid);
+        return status;
+    };
+
+    // Pure read-only openat (including O_DIRECTORY, and glibc 2.39's O_RDONLY|O_CLOEXEC
+    // opens on /sys and /proc) succeeds.
+    for (const auto& [path, ok_flags] : std::vector<std::pair<const char*, int>>{
+             {"/dev/null", O_RDONLY | O_CLOEXEC},
+             {"/", O_RDONLY | O_DIRECTORY | O_CLOEXEC},
+         }) {
+        const int status = run_openat_in_child(path, ok_flags);
+        BOOST_REQUIRE_MESSAGE(WIFEXITED(status),
+                              "Expected normal exit for openat(" << path << ", " << ok_flags << "), got status=" << status);
+        BOOST_CHECK_EQUAL(WEXITSTATUS(status), 0);
+    }
+
+    // Any write, create, truncate, append, tmpfile, or mode-3 flag remains blocked by seccomp (SIGSYS).
+    std::vector<int> blocked_flags{
+        O_WRONLY | O_CLOEXEC,
+        O_RDWR | O_CLOEXEC,
+        O_ACCMODE | O_CLOEXEC,
+        O_RDONLY | O_CREAT | O_CLOEXEC,
+        O_RDONLY | O_TRUNC | O_CLOEXEC,
+        O_RDONLY | O_APPEND | O_CLOEXEC,
+    };
+#ifdef O_TMPFILE
+    blocked_flags.push_back(O_TMPFILE | O_RDWR | O_CLOEXEC);
+    blocked_flags.push_back((O_TMPFILE & ~O_DIRECTORY) | O_RDONLY | O_CLOEXEC);
+#endif
+    for (const int bad_flags : blocked_flags) {
+        const int status = run_openat_in_child("/dev/null", bad_flags);
+        BOOST_CHECK_MESSAGE(WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS,
+                            "Expected SIGSYS for openat flags=" << bad_flags << ", got status=" << status);
+    }
+}
+#endif // defined(USE_SYSCALL_SANDBOX)
 
 BOOST_AUTO_TEST_SUITE_END()
