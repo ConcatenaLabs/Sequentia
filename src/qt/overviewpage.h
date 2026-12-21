@@ -11,7 +11,9 @@
 #include <QList>
 #include <QPointer>
 #include <QWidget>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 class ClientModel;
 class TransactionFilterProxy;
@@ -25,6 +27,7 @@ namespace Ui {
 }
 
 QT_BEGIN_NAMESPACE
+class QConcatenateTablesProxyModel;
 class QModelIndex;
 class QTimer;
 class QLabel;
@@ -42,6 +45,9 @@ public:
     ~OverviewPage();
 
     void setClientModel(ClientModel *clientModel);
+    //! Binds the page to a wallet's model, or to none. Whatever the page had
+    //! bound before is let go of first (see unbindWalletModel), so a model
+    //! replaced or deleted later reaches nothing on the page.
     void setWalletModel(WalletModel *walletModel);
     //! The native-Bitcoin history rows this page's parent-chain scan maintains;
     //! shared with the Transactions tab so both views merge the same stream.
@@ -63,6 +69,11 @@ private:
     // price updates would actually change the rendered content — avoids periodic flicker.
     QString assetTableSignature(const interfaces::WalletBalances& balances, const QString& refCur) const;
 
+    // Lets go of the bound wallet's model: cuts every connection from it, stops
+    // the status timer, takes its history out of the recent-activity list and
+    // the Bitcoin rows, and forgets the figures read for it.
+    void unbindWalletModel();
+
 Q_SIGNALS:
     void transactionClicked(const QModelIndex &index);
     void outOfSyncWarningClicked();
@@ -81,6 +92,12 @@ private:
     //! run after shutdown has deleted the wallet's model and before the page
     //! itself is gone.
     QPointer<WalletModel> walletModel;
+    //! Every connection from the bound model, or its options model, to this page
+    //! or its children; cut when another model is bound.
+    std::vector<QMetaObject::Connection> m_wallet_connections;
+    //! Counts the bindings: a Bitcoin scan answers for the model bound when it
+    //! started, and its answer is dropped if another has been bound since.
+    uint64_t m_wallet_epoch{0};
     interfaces::WalletBalances m_balances;
     bool m_privacy{false};
 
@@ -120,6 +137,9 @@ private:
 
     TxViewDelegate *txdelegate;
     std::unique_ptr<TransactionFilterProxy> filter;
+    //! The recent-activity join of the bound wallet's history and the Bitcoin
+    //! rows, under `filter`. A child of the page, deleted when it is unbound.
+    QPointer<QConcatenateTablesProxyModel> m_recent_join;
 
 private Q_SLOTS:
     void updateDisplayUnit();

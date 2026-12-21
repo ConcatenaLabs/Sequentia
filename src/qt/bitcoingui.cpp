@@ -828,10 +828,20 @@ WalletController* BitcoinGUI::getWalletController()
 
 void BitcoinGUI::addWallet(WalletModel* walletModel)
 {
-    if (!walletFrame) return;
+    // No view for a wallet that arrives once shutdown has been asked for (the
+    // stop command, or the window's), or once the window has let go of the
+    // node: its model, and the table models the view's pages take in, are
+    // about to be deleted with the wallet controller, and building the view
+    // runs the wallet's RPCs.
+    if (!walletFrame || !walletModel || !clientModel || m_node.shutdownRequested()) return;
 
     WalletView* wallet_view = new WalletView(walletModel, platformStyle, walletFrame);
-    if (!walletFrame->addView(wallet_view)) return;
+    if (!walletFrame->addView(wallet_view)) {
+        // A view the frame did not take is never shown, and kept it would go on
+        // polling a model the controller deletes.
+        delete wallet_view;
+        return;
+    }
 
     rpcConsole->addWallet(walletModel);
     if (m_wallet_selector->count() == 0) {

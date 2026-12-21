@@ -72,7 +72,7 @@ void WalletFrame::setClientModel(ClientModel *_clientModel)
 
 bool WalletFrame::addView(WalletView* walletView)
 {
-    if (!clientModel) return false;
+    if (!clientModel || !walletView || !walletView->getWalletModel()) return false;
 
     if (mapWalletViews.count(walletView->getWalletModel()) > 0) return false;
 

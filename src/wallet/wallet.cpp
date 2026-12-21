@@ -176,14 +176,21 @@ std::shared_ptr<CWallet> GetWallet(WalletContext& context, const std::string& na
 
 std::unique_ptr<interfaces::Handler> HandleLoadWallet(WalletContext& context, LoadWalletFn load_wallet)
 {
-    LOCK(context.wallets_mutex);
+    LOCK(context.wallet_load_fns_mutex);
     auto it = context.wallet_load_fns.emplace(context.wallet_load_fns.end(), std::move(load_wallet));
-    return interfaces::MakeHandler([&context, it] { LOCK(context.wallets_mutex); context.wallet_load_fns.erase(it); });
+    // Removal takes the same lock as NotifyWalletLoaded, so it returns only
+    // once a call of this callback in progress has finished, and the object
+    // the callback reaches can then be destroyed.
+    return interfaces::MakeHandler([&context, it] { LOCK(context.wallet_load_fns_mutex); context.wallet_load_fns.erase(it); });
 }
 
 void NotifyWalletLoaded(WalletContext& context, const std::shared_ptr<CWallet>& wallet)
 {
-    LOCK(context.wallets_mutex);
+    // The callbacks run without the wallets lock, so a callback that waits for
+    // another thread never holds up that thread's wallet lookups: the GUI
+    // thread looks wallets up (GetWallet) for every wallet RPC it runs.
+    AssertLockNotHeld(context.wallets_mutex);
+    LOCK(context.wallet_load_fns_mutex);
     for (auto& load_wallet : context.wallet_load_fns) {
         load_wallet(interfaces::MakeWallet(context, wallet));
     }

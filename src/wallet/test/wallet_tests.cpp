@@ -5,9 +5,12 @@
 #include <wallet/wallet.h>
 
 #include <any>
+#include <atomic>
+#include <chrono>
 #include <future>
 #include <memory>
 #include <stdint.h>
+#include <thread>
 #include <vector>
 
 #include <interfaces/chain.h>
@@ -822,6 +825,93 @@ BOOST_FIXTURE_TEST_CASE(CreateWalletWithoutChain, BasicTestingSetup)
     auto wallet = TestLoadWallet(context);
     BOOST_CHECK(wallet);
     UnloadWallet(std::move(wallet));
+}
+
+//! The wallet-load callbacks run without the wallets lock: another thread (the
+//! GUI's, looking a wallet up for an RPC) takes it while a callback waits for
+//! that thread. Removing a callback still waits for a call of it in progress,
+//! so that the object it reaches can be destroyed once the removal returns.
+BOOST_FIXTURE_TEST_CASE(load_callbacks_run_without_wallets_lock, BasicTestingSetup)
+{
+    WalletContext context;
+    context.args = &gArgs;
+    // Every wait in this test is bounded: an implementation that holds a lock
+    // it should not fails a check below instead of hanging the test run. The
+    // checks are BOOST_CHECK, not BOOST_REQUIRE, so that the threads are always
+    // joined before their scope ends.
+    constexpr auto TIMEOUT{std::chrono::seconds{30}};
+
+    {
+        std::promise<void> entered;
+        std::future<void> entered_future = entered.get_future();
+        std::promise<void> lock_taken;
+        std::future<void> lock_taken_future = lock_taken.get_future();
+        std::atomic<bool> saw_lock_taken{false};
+        auto handler = HandleLoadWallet(context, [&](std::unique_ptr<interfaces::Wallet> wallet) {
+            entered.set_value();
+            saw_lock_taken = lock_taken_future.wait_for(TIMEOUT) == std::future_status::ready;
+        });
+        std::shared_ptr<CWallet> wallet;
+        std::thread loader([&] { wallet = TestLoadWallet(context); });
+        BOOST_CHECK(entered_future.wait_for(TIMEOUT) == std::future_status::ready);
+        GetWallets(context); // takes the wallets lock
+        lock_taken.set_value();
+        loader.join();
+        BOOST_CHECK(saw_lock_taken);
+        handler.reset();
+        BOOST_REQUIRE(wallet);
+        UnloadWallet(std::move(wallet));
+    }
+
+    {
+        std::promise<void> entered;
+        std::future<void> entered_future = entered.get_future();
+        std::promise<void> release;
+        std::future<void> release_future = release.get_future();
+        std::atomic<bool> saw_release{false};
+        std::atomic<bool> call_finished{false};
+        std::atomic<int> calls{0};
+        auto handler = HandleLoadWallet(context, [&](std::unique_ptr<interfaces::Wallet> wallet) {
+            if (++calls == 1) {
+                entered.set_value();
+                saw_release = release_future.wait_for(TIMEOUT) == std::future_status::ready;
+                call_finished = true;
+            }
+        });
+        std::shared_ptr<CWallet> wallet;
+        std::thread loader([&] { wallet = TestLoadWallet(context); });
+        BOOST_CHECK(entered_future.wait_for(TIMEOUT) == std::future_status::ready);
+        // NotifyWalletLoaded itself must hold wallet_load_fns_mutex for the
+        // duration of the callback, deterministically without relying on timing.
+        const bool locked_during_callback = !context.wallet_load_fns_mutex.try_lock();
+        if (!locked_during_callback) context.wallet_load_fns_mutex.unlock();
+        BOOST_CHECK(locked_during_callback);
+        std::promise<void> removing;
+        std::future<void> removing_future = removing.get_future();
+        std::promise<void> removed;
+        std::future<void> removed_future = removed.get_future();
+        std::atomic<bool> finished_at_removal{false};
+        std::thread remover([&] {
+            removing.set_value();
+            handler.reset();
+            finished_at_removal = call_finished.load();
+            removed.set_value();
+        });
+        // Removal cannot complete while the callback is still running.
+        BOOST_CHECK(removing_future.wait_for(TIMEOUT) == std::future_status::ready);
+        BOOST_CHECK(removed_future.wait_for(std::chrono::milliseconds{50}) == std::future_status::timeout);
+        release.set_value();
+        BOOST_CHECK(removed_future.wait_for(TIMEOUT) == std::future_status::ready);
+        remover.join();
+        loader.join();
+        BOOST_CHECK(saw_release);
+        BOOST_CHECK(finished_at_removal);
+        // Once removed, subsequent wallet-load notifications must not invoke it.
+        NotifyWalletLoaded(context, wallet);
+        BOOST_CHECK_EQUAL(calls.load(), 1);
+        BOOST_REQUIRE(wallet);
+        UnloadWallet(std::move(wallet));
+    }
 }
 
 BOOST_FIXTURE_TEST_CASE(ZapSelectTx, TestChain100Setup)

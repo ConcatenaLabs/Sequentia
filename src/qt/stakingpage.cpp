@@ -3015,9 +3015,10 @@ void StakingPage::WaitForIdleReads()
 {
     g_idle_shutting_down = true;
     // No time limit is taken for "drained": the node is torn down only once no
-    // reading runs. A reading can wait on the node's wallet-list lock, held by a
-    // wallet being loaded that in turn waits for this thread, so this thread
-    // serves its queued calls while it waits, and that wait can end. Serving
+    // reading runs. A reading can wait on a node lock held by a thread that in
+    // turn waits for this one (a call it posts here and blocks on), so this
+    // thread serves its queued calls while it waits, and that wait can end. A
+    // wallet announced meanwhile gets no view (BitcoinGUI::addWallet). Serving
     // them can itself block on a wallet's lock, so the line saying what it
     // waits for is written by a thread of its own, every ten seconds, however
     // long this one is held up.
