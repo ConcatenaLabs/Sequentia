@@ -3719,6 +3719,9 @@ static RPCHelpMan getposschedule()
                                         {RPCResult::Type::NUM, "slot_opens", "unix time at/after which this rank may produce"},
                                     }},
                             }},
+                        {RPCResult::Type::ARR, "committee", /*optional=*/true, "the members that certify this block (the seat-holding members under the public committee)",
+                            {{RPCResult::Type::STR_HEX, "", "committee member public key"}}},
+                        {RPCResult::Type::NUM, "quorum", /*optional=*/true, "the standard block certificate quorum at this height, as block validation counts it (not a finality proof): in seats from the hardening height under the public committee, one above a strict majority at an odd size; with the public schedule and no VRF, a strict majority of the committee actually elected. A block admitted by the escape-stall rule may carry escape signatures below this quorum"},
                     }},
                 RPCExamples{HelpExampleCli("getposschedule", "")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
@@ -3765,14 +3768,26 @@ static RPCHelpMan getposschedule()
         result.pushKV("total_weight", (uint64_t)PosTotalWeight(registry));
     }
     result.pushKV("schedule", arr);
-    // Committee certification (principle 6): the first committee_size entries
-    // of the schedule certify the block; a strict majority must countersign.
-    std::vector<CPubKey> committee = PosCommittee(registry, seed);
-    if (committee.size() > 1) {
+    // Committee certification (principle 6). Report what block validation
+    // checks for the block at next_height: under the public committee, the
+    // seat-holding members (PosPublicCommitteeAt) and PosSlotQuorumAt, the
+    // quorum counted in seats from the hardening height and one higher at an
+    // odd size (PosPublicQuorum). Otherwise the schedule prefix; its quorum is
+    // that of the nominal committee size under VRF sortition, and in the
+    // legacy public-schedule mode (no VRF) PosQuorum of the committee actually
+    // elected, which an undersized registry makes smaller than the nominal.
+    std::vector<CPubKey> committee = g_pos_public_committee ? PosPublicCommitteeAt(registry, seed, next_height)
+                                                            : PosCommittee(registry, seed);
+    // A single staker may hold several seats under the public committee, so
+    // any non-empty seat-holding set is reported there; otherwise validation
+    // enforces certification only above one member.
+    if ((g_pos_public_committee && !committee.empty()) || (!g_pos_public_committee && committee.size() > 1)) {
         UniValue carr(UniValue::VARR);
         for (const CPubKey& member : committee) carr.push_back(HexStr(member));
         result.pushKV("committee", carr);
-        result.pushKV("quorum", PosQuorum(committee.size()));
+        const int quorum = (g_pos_public_committee || g_pos_vrf) ? PosSlotQuorumAt(registry, next_height)
+                                                                  : PosQuorum(committee.size());
+        result.pushKV("quorum", quorum);
     }
     return result;
 },

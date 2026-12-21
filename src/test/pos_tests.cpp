@@ -2037,6 +2037,84 @@ BOOST_AUTO_TEST_CASE(pos_split_shares)
 
 // Audit A13: from the hardening height the public committee's seats are
 // apportioned by stake. These properties are consensus; pinned here.
+// getposschedule reports PosSlotQuorumAt for the height it describes. Pin that
+// function at odd and even committee sizes, below and from the seat-hardening
+// height, so the RPC cannot drift back to a plain majority (issue #424).
+BOOST_AUTO_TEST_CASE(pos_slot_quorum_at_odd_and_even_sizes)
+{
+    const int saved_hardening = g_pos_hardening_height;
+    const int saved_size = g_pos_committee_size;
+    const bool saved_public = g_pos_public_committee;
+    StakeRegistry& registry = StakeRegistry::GetInstance();
+    g_pos_public_committee = true;
+    g_pos_hardening_height = 10;
+
+    const struct { int size; int quorum; } cases[] = {{4, 3}, {6, 4}, {7, 5}, {8, 5}, {9, 6}};
+    for (const auto& c : cases) {
+        registry.Clear();
+        g_pos_committee_size = c.size;
+        for (int i = 0; i < c.size; ++i) {
+            const CPubKey pk = MakeKey();
+            registry.SetStake(pk, 1000);
+            registry.SetBls(pk, std::vector<unsigned char>(BLS_PK_SIZE, 0x42));
+        }
+        // Members before the hardening height, seats from it.
+        BOOST_CHECK_EQUAL(PosSlotQuorumAt(registry, 5), c.quorum);
+        BOOST_CHECK_EQUAL(PosSlotQuorumAt(registry, 20), c.quorum);
+        BOOST_CHECK_EQUAL(PosSlotQuorumAt(registry, 5), PosPublicQuorum(c.size));
+        BOOST_CHECK_EQUAL(PosPublicCommitteeAt(registry, uint256S("01"), 5).size(), (size_t)c.size);
+        BOOST_CHECK_EQUAL(PosPublicCommitteeAt(registry, uint256S("01"), 20).size(), (size_t)c.size);
+    }
+
+    registry.Clear();
+    g_pos_hardening_height = saved_hardening;
+    g_pos_committee_size = saved_size;
+    g_pos_public_committee = saved_public;
+}
+
+// The quorum getposschedule reports for the two edge registries it must match
+// validation on: one seat-holder under the public committee (still reported,
+// quorum from PosSlotQuorumAt), and the legacy non-VRF public schedule with an
+// undersized registry (PosQuorum of the elected committee, not the nominal).
+BOOST_AUTO_TEST_CASE(pos_schedule_quorum_edge_registries)
+{
+    const int saved_hardening = g_pos_hardening_height;
+    const int saved_size = g_pos_committee_size;
+    const bool saved_public = g_pos_public_committee;
+    StakeRegistry& registry = StakeRegistry::GetInstance();
+
+    // a. A single staker under the public committee, before and after hardening.
+    g_pos_public_committee = true;
+    g_pos_hardening_height = 10;
+    g_pos_committee_size = 7;
+    registry.Clear();
+    const CPubKey solo = MakeKey();
+    registry.SetStake(solo, 1000);
+    registry.SetBls(solo, std::vector<unsigned char>(BLS_PK_SIZE, 0x42));
+    for (int height : {5, 20}) {
+        const std::vector<CPubKey> members = PosPublicCommitteeAt(registry, uint256S("01"), height);
+        BOOST_CHECK(!members.empty());
+        BOOST_CHECK_EQUAL(PosSlotQuorumAt(registry, height), PosPublicQuorum(PosPublicSeatTotal(registry, height)));
+        BOOST_CHECK_EQUAL(PosSlotQuorumAt(registry, height), PosPublicQuorum(1));
+    }
+    registry.Clear();
+    BOOST_CHECK(PosPublicCommitteeAt(registry, uint256S("01"), 20).empty());
+
+    // b. Legacy non-VRF, nominal 7, three eligible stakers: quorum 2, not 4.
+    g_pos_public_committee = false;
+    g_pos_committee_size = 7;
+    for (int i = 0; i < 3; ++i) registry.SetStake(MakeKey(), 1000);
+    const std::vector<CPubKey> elected = PosCommittee(registry, uint256S("01"));
+    BOOST_CHECK_EQUAL(elected.size(), (size_t)3);
+    BOOST_CHECK_EQUAL(PosQuorum(elected.size()), 2);
+    BOOST_CHECK_EQUAL(PosSlotQuorumAt(registry, 20), 4);
+
+    registry.Clear();
+    g_pos_hardening_height = saved_hardening;
+    g_pos_committee_size = saved_size;
+    g_pos_public_committee = saved_public;
+}
+
 BOOST_AUTO_TEST_CASE(pos_committee_seats)
 {
     const int saved_hardening = g_pos_hardening_height;
