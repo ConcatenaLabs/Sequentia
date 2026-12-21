@@ -208,6 +208,10 @@ public:
     void FlushBackgroundCallbacks();
 
     size_t CallbacksPending();
+    /** How many blocks the queued BlockConnected and BlockDisconnected
+     *  callbacks hold. A callback counts from the moment it is queued until it
+     *  returns, so one that a subscriber holds up is still counted. */
+    size_t BlockCallbacksPending();
 
 
     void UpdatedBlockTip(const CBlockIndex *, const CBlockIndex *, bool fInitialDownload);

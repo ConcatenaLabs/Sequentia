@@ -33,3 +33,22 @@ threshold made the whole claim fail to relay, every other round in it
 included. `claimpoolrewards` now prefers a bucket that keeps the round above
 dust and otherwise leaves that round out of the claim, so the other rounds are
 still paid.
+
+## A busy wallet no longer holds the node back after a Bitcoin reorganization
+
+When Bitcoin replaces a block that Sequentia blocks are anchored to, the node
+drops those blocks and connects the best remaining chain. Each block it
+connected or disconnected waited, whenever more than ten validation
+notifications of any kind were queued, until every subscriber had taken all of
+them. A dropped block puts its transactions back in the mempool with one
+notification each. A wallet takes each notification under its own lock, which
+its RPCs also hold, and one `sendmany` on a wallet with about 100,000 of its
+own outputs holds that lock for about 14 seconds. On a node whose wallet made
+such payments back to back, a one-block drop took up to 348 seconds to reach
+the replacement chain, and the node connected no block meanwhile.
+
+Connecting or disconnecting a block now waits only while more than 32 blocks
+are queued for the subscribers. That bound keeps a slow subscriber from filling
+memory during a reindex or a deep reorganization; transaction notifications do
+not count toward it. A drop also no longer waits once its last block is
+disconnected.

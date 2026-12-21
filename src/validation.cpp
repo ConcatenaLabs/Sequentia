@@ -10635,7 +10635,28 @@ static bool NotifyHeaderTip(CChainState& chainstate) LOCKS_EXCLUDED(cs_main) {
 static void LimitValidationInterfaceQueue() LOCKS_EXCLUDED(cs_main) {
     AssertLockNotHeld(cs_main);
 
-    if (GetMainSignals().CallbacksPending() > 10) {
+    // SEQUENTIA: what this wait bounds is memory. A queued BlockConnected or
+    // BlockDisconnected holds a whole block until every subscriber has taken
+    // it, and a reindex or a deep invalidation reads blocks faster than a slow
+    // subscriber takes them. So the bound counts blocks. Upstream counted
+    // callbacks of every kind, more than 10: one reorganization that put a
+    // dozen transactions back in the mempool was enough for the next
+    // disconnection or connection to wait until every subscriber had taken
+    // every callback. A transaction callback holds a single transaction, taken
+    // from the mempool or from a block, and the transactions the node accepts
+    // from its peers and its wallets are queued with no bound at all.
+    //
+    // The anchor watcher follows a Bitcoin reorganization through
+    // InvalidateBlock and ActivateBestChain, both of which wait here. A wallet
+    // takes its lock in each callback, and its own RPCs hold that lock: one
+    // coin selection over a large wallet holds it for seconds, so its callbacks
+    // ran one per call, and a one-block drop waited minutes for the mempool
+    // callbacks of the transactions it had just put back (#479). The wallet's
+    // spending and balance RPCs first wait for the queue, without the lock,
+    // whenever it holds a block the wallet has not taken
+    // (BlockUntilSyncedToCurrentChain): once blocks are queued, those calls let
+    // the wallet catch up.
+    if (GetMainSignals().BlockCallbacksPending() > MAX_BLOCKS_IN_VALIDATION_QUEUE) {
         SyncWithValidationInterfaceQueue();
     }
 }
@@ -10840,6 +10861,15 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
     // Disconnect (descendants of) pindex, and mark them invalid.
     while (true) {
         if (ShutdownRequested()) break;
+
+        // SEQUENTIA: once pindex has left the chain there is nothing left to
+        // disconnect, so nothing to wait for. Upstream waited first and found
+        // that out afterwards: the last pass of every invalidation could wait
+        // for the subscribers for nothing (#479). Once the node is running,
+        // only ActivateBestChain and this function move the chain, both under
+        // m_chainstate_mutex, which this thread holds; the check under cs_main
+        // below still decides.
+        if (!WITH_LOCK(cs_main, return m_chain.Contains(pindex))) break;
 
         // Make sure the queue of validation callbacks doesn't grow unboundedly.
         LimitValidationInterfaceQueue();

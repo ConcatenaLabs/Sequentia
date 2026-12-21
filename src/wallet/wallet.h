@@ -145,8 +145,8 @@ static constexpr int64_t RECHECK_UNCHANGED_SECONDS = 10 * 60;
 //! thread before it yields; at least one transaction is asked per slice. The
 //! scheduler thread also delivers validation callbacks, and InvalidateBlock,
 //! through which the anchor watcher follows a Bitcoin reorganization, waits for
-//! them: a callback queued during a pass waits at most one slice and one
-//! validation.
+//! them once the queue holds more than MAX_BLOCKS_IN_VALIDATION_QUEUE blocks: a
+//! callback queued during a pass waits at most one slice and one validation.
 static constexpr int64_t RECHECK_SLICE_MICROS = 50 * 1000;
 
 class CCoinControl;
