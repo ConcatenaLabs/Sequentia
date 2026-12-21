@@ -144,12 +144,19 @@ class PosGossipAnchorSplitTest(BitcoinTestFramework):
         self.wait_until(lambda: min(self.nodes[i].getblockcount() for i in range(1, COMMITTEE + 1)) >= 3, timeout=120)
         for i in (2, 4, 5):
             self.stop_node(i)
+        # A certificate made before the quorum was lost may still be on its way
+        # to one of the two members left: H is read once they agree on the tip.
+        self.sync_blocks([self.nodes[1], self.nodes[3]])
         self.parent_mine(PARENT_A, 2)
         self.sync_parents()
         h = self.nodes[1].getblockcount() + 1
         marks = {i: os.path.getsize(self.nodes[i].debug_log_path) for i in (1, 3)}
+        # A member whose proposal at H was logged before the mark proposes again
+        # only when its collection runs out: allow for several collections.
+        proposing = re.compile(r"proposing block [0-9a-f]{64} at height %d\b" % h)
+        propose_timeout = max(120, 4 * self.collection_s)
         for i in (1, 3):
-            self.wait_until(lambda: "proposing block" in self.log_since(i, marks[i]), timeout=60)
+            self.wait_until(lambda: proposing.search(self.log_since(i, marks[i])), timeout=propose_timeout)
 
         self.log.info("The parent moves; node2 proposes at H=%d %.1f s later, with the freshest anchor" % (h, self.spread_s))
         self.parent_mine(PARENT_A, 1)
@@ -158,7 +165,7 @@ class PosGossipAnchorSplitTest(BitcoinTestFramework):
         marks[2] = os.path.getsize(self.nodes[2].debug_log_path)
         self.start_node(2, extra_args=self.args_for(2))
         self.mesh()
-        self.wait_until(lambda: "proposing block" in self.log_since(2, marks[2]), timeout=60)
+        self.wait_until(lambda: proposing.search(self.log_since(2, marks[2])), timeout=propose_timeout)
         time.sleep(2)
         assert self.nodes[1].getblockcount() == h - 1, "H certified with only three of five members"
         assert not self.exclusions(marks), self.exclusions(marks)
@@ -169,13 +176,27 @@ class PosGossipAnchorSplitTest(BitcoinTestFramework):
         self.nodes[PARENT_B].invalidateblock(self.nodes[PARENT_B].getblockhash(top - 1))
         self.parent_mine(PARENT_B, 4)
         replacement = self.nodes[PARENT_B].getbestblockhash()
+        # The exclusion checks below need the members watched for this long at least.
         time.sleep(2 * self.collection_s + 3)
-        texts = {i: self.log_since(i, split[i]) for i in (1, 2, 3)}
         # A member that signed a block whose anchor the reorganization replaced
         # refuses every proposal that could share a Bitcoin history with it at
         # its signing check, before the block is validated: that is the same
         # view of the replaced anchor, reached one step earlier.
         held = re.compile(r"not signing proposal [0-9a-f]{64} at height %d \(round \d+\): .*was replaced" % h)
+
+        def reached(texts):
+            return (all("restarting collection" in texts[i] for i in (1, 2, 3)) and
+                    all("anchor-stale" in texts[i] or held.search(texts[i]) for i in REORG_VIEW))
+
+        def read():
+            return {i: self.log_since(i, split[i]) for i in (1, 2, 3)}
+
+        # A loaded machine may take longer to get there.
+        try:
+            self.wait_until(lambda: reached(read()), timeout=max(120, 4 * self.collection_s))
+        except AssertionError:
+            pass  # the assertions below say which part was not reached
+        texts = read()
         for i, text in texts.items():
             self.log.info("node%d: left aside %d, anchor-stale %d, held by a replaced anchor %d, restarts %d" %
                           (i, text.count("leaving aside proposal"), text.count("anchor-stale"), len(held.findall(text)),
