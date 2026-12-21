@@ -25,6 +25,9 @@ bitfield certificate, not the ~1.2 KB full-member form); and a pool < cap
 launch runs the whole pool at the odd-size quorum 4-of-5.
 """
 
+import os
+import shutil
+
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than
 from test_framework.key import ECKey
@@ -138,7 +141,42 @@ class PosPublicCommitteeTest(BitcoinTestFramework):
             assert_equal(hdr["posquorum"], 4)       # odd-size bump: 4-of-5, overlap 3
             assert_equal(hdr["poscertified"], True)
 
-        self.log.info("Public committee + bitfield certificate: fixed size, actual-K quorum, small cert, consensus — OK")
+        self.log.info("Scene 3: public committee above 100 seats (K=105) — generateposblock and autonomous producer (#452)")
+        large_stakers = [make_staker() for _ in range(105)]
+        large_specs = self.staker_specs(small, large_stakers)
+        self.stop_node(2)
+        # Wipe node 2's chainstate so we start a clean 105-staker custom chain on node 2.
+        regtest_dir = os.path.join(small.datadir, small.chain)
+        if os.path.isdir(regtest_dir):
+            shutil.rmtree(regtest_dir)
+        conf_path = os.path.join(small.datadir, "large_committee.conf")
+        with open(conf_path, "w", encoding="utf-8") as f:
+            for spec in large_specs:
+                f.write(spec.lstrip("-") + "\n")
+        with open(small.bitcoinconf, "a", encoding="utf-8") as f:
+            f.write("\nincludeconf=large_committee.conf\n")
+        large_args = self.common + ["-poscommitteesize=105"]
+        self.start_node(2, extra_args=large_args)
+        wifs = [w for w, _ in large_stakers]
+        # generateposblock with 104 committee keys + 1 leader key (> MAX_POS_AGG_COMMITTEE_SIZE = 100).
+        res = small.generateposblock(wifs[0], wifs[1:])
+        hdr = small.getblockheader(res["hash"])
+        assert_equal(hdr["poscountersigs"], 105)
+        assert_equal(hdr["posquorum"], 54)  # odd-size bump: 105 // 2 + 2 = 54
+        assert_equal(hdr["poscertified"], True)
+
+        # Autonomous producer holding all 105 keys on one host must also produce cleanly.
+        with open(conf_path, "a", encoding="utf-8") as f:
+            for w in wifs:
+                f.write("posproducerkey=%s\n" % w)
+        self.restart_node(2, extra_args=large_args + ["-posproducer"])
+        self.wait_until(lambda: small.getblockcount() >= 3, timeout=120)
+        hdr3 = small.getblockheader(small.getblockhash(3))
+        assert_equal(hdr3["poscountersigs"], 105)
+        assert_equal(hdr3["posquorum"], 54)
+        assert_equal(hdr3["poscertified"], True)
+
+        self.log.info("Public committee + bitfield certificate: fixed size, actual-K quorum, small cert, >100 seats, consensus — OK")
 
 
 if __name__ == '__main__':
