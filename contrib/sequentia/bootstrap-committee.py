@@ -5,16 +5,17 @@
 """Bootstrap a small Proof-of-Stake committee on a Sequentia testnet.
 
 A bundled Sequentia chain (-chain=test / -chain=sequentia) seeds exactly ONE
-staker in genesis (the founder). Normal block certification needs a strict
-majority of the committee to countersign, so a lone founder can only produce
-blocks under the escaping-stall rule (one per few Bitcoin blocks). To run a
-real committee at full speed you need enough on-chain stakers to reach quorum.
+staker in genesis (the founder). These chains use a public committee: every
+eligible staker that registered a committee BLS key sits on it, up to 250 seats,
+and a block needs a quorum of them to countersign. The founder starts as a
+committee of one; this tool adds more stakers beside it.
 
 This tool does that for a single operator on a *fresh* testnet:
   1. generates N new staker keys,
   2. spends the founder's genesis coins into N CSV-locked staking outputs
-     (each output registers that key as an on-chain staker),
-  3. mines ONE escaping-stall block to confirm the registrations, and
+     (each output registers that key as an on-chain staker, together with its
+     committee BLS public key and proof of possession),
+  3. has the founder alone mine block 1, which confirms the registrations, and
   4. mines a first full-committee block to prove the quorum is reachable.
 
 The new staker keys (WIFs) are printed at the end; keep them — you pass them
@@ -25,16 +26,17 @@ Requirements:
     transaction classes to build the staking-output transaction).
   * The node must be running -chain=test with -validateanchor=1 and its
     -mainchainrpc* parent connection configured, and be at block height 0 (a
-    fresh chain). Wipe ~/.elements/testnet3 and restart if you already produced
-    blocks. (getanchorstatus reads "not_validated" on a fresh chain -- that is
+    fresh chain). If you already produced blocks, stop the node, delete the
+    testnet3 directory inside its data directory (by default
+    ~/.elements/testnet3), and restart. (getanchorstatus reads "not_validated" on a fresh chain -- that is
     expected; the genesis tip has no anchor yet, and block 1 creates the first
     one. The parent connection is verified at startup, so a node that finished
     loading is ready.)
-  * The node must honor the chosen committee size: start it with
-    -poscommitteesize=<members+1> (e.g. 3 for the default 2 members).
+  * Leave -poscommitteesize unset: the testnet fixes it at 250, and the node
+    refuses to start with any other value.
 
 Example:
-  ./src/sequentiad -chain=test -daemon            # with -poscommitteesize=3 in conf
+  ./src/sequentiad -chain=test -daemon
   python3 contrib/sequentia/bootstrap-committee.py \
       --founder-wif cURsyjY6KwZM9pBk7rfWwdDzYS1R4w85M2pPzh5RySfGpA8n9LB4
 """
@@ -61,6 +63,7 @@ DEFAULT_FEE = "0.001"  # SEQ; flat fee for the single small funding transaction
 
 COIN = 100_000_000
 TESTNET_WIF_PREFIX = 239  # 0xEF, the -chain=test secret-key prefix
+COMMITTEE_CAP = 250       # -chain=test committee seats
 
 
 class CliError(Exception):
@@ -95,6 +98,12 @@ def make_staker():
     wif = byte_to_base58(k.get_bytes() + b"\x01", TESTNET_WIF_PREFIX)
     pub = k.get_pubkey().get_bytes().hex()
     return wif, pub
+
+
+def public_quorum(committee_size):
+    """The node's PosPublicQuorum (src/pos.cpp)."""
+    return min(committee_size,
+               committee_size // 2 + 1 + (committee_size & 1))
 
 
 def to_atoms(value):
@@ -143,14 +152,16 @@ def main():
     ap.add_argument("--members", type=int, default=2,
                     help="number of NEW stakers to create (default: 2)")
     ap.add_argument("--amount", default="1000000",
-                    help="SEQ to lock per new staker (default: 1000000; keep all "
-                         "stakers equal so VRF sortition always selects them)")
+                    help="SEQ to lock per new staker (default: 1000000; must be "
+                         "at least the chain's 40000 minimum)")
     ap.add_argument("--csv-seconds", type=int, default=1_300_000,
                     help="unbonding CSV lock per staking output, seconds "
                          "(default: 1300000, ~15 days; must be >= chain minimum)")
     ap.add_argument("--fee", default=DEFAULT_FEE,
                     help="flat fee in SEQ for the funding transaction (default: %(default)s)")
     args = ap.parse_args()
+    if not 1 <= args.members < COMMITTEE_CAP:
+        ap.error("--members must be between 1 and %d" % (COMMITTEE_CAP - 1))
 
     cli = Cli(args.cli)
 
@@ -162,8 +173,9 @@ def main():
     if height != 0:
         raise CliError(
             "chain is at height %d, not 0. The registration block must be the "
-            "first block (an escaping-stall block). Stop the node, delete "
-            "~/.elements/testnet3, restart, and re-run." % height)
+            "first block. Stop the node, delete the testnet3 directory inside "
+            "its data directory (by default ~/.elements/testnet3), restart, "
+            "and re-run." % height)
     # NOTE: getanchorstatus reports "not_validated" on a fresh chain because the
     # genesis tip carries no anchor -- the FIRST block creates the first anchor.
     # So we do NOT wait for anchorstatus=="ok" here (that would never happen at
@@ -179,7 +191,7 @@ def main():
 
     members = [make_staker() for _ in range(args.members)]
     committee_size = args.members + 1  # founder + new stakers
-    quorum = committee_size // 2 + 1
+    quorum = public_quorum(committee_size)
     stake_atoms = to_atoms(args.amount)
 
     print("Bootstrapping a %d-member committee (quorum %d): founder + %d new stakers, "
@@ -206,7 +218,10 @@ def main():
     tx.nVersion = 2
     tx.vin = [CTxIn(COutPoint(int(fund["txid"], 16), fund["vout"]))]
     for wif, pub in members:
-        s = cli("getstakescript", pub, None, args.csv_seconds)  # csv_seconds
+        # Without a committee BLS key a staker cannot sit on the committee.
+        reg = cli("getblsregistration", wif)
+        s = cli("getstakescript", pub, None, args.csv_seconds,  # csv_seconds
+                reg["blspubkey"], reg["pop"])
         tx.vout.append(CTxOut(stake_atoms, bytes.fromhex(s["script"]), nAsset=asset))
     tx.vout.append(CTxOut(change, bytes.fromhex(fund["spk"]), nAsset=asset))  # change to founder
     tx.vout.append(CTxOut(fee_atoms, b"", nAsset=asset))                      # explicit fee
@@ -221,7 +236,7 @@ def main():
     txid = cli("sendrawtransaction", signed["hex"])
     print("Funding transaction broadcast: %s" % txid)
 
-    # --- Block 1: escaping-stall block confirming the registrations ----------
+    # --- Block 1: the founder alone confirms the registrations ---------------
     # This is the first block to carry a Bitcoin anchor; it requires a live
     # mainchain connection to fetch the parent tip.
     try:
@@ -230,7 +245,7 @@ def main():
         raise CliError("could not produce block 1 (%s).\nThis usually means the "
                        "Bitcoin parent connection is down -- check that your "
                        "mainchain RPC / proxy is running and reachable." % e)
-    print("Block 1 (escaping-stall, founder only): %s" % b1["hash"])
+    print("Block 1 (founder only): %s" % b1["hash"])
 
     a = cli("getanchorstatus")
     if a.get("anchorstatus") != "ok":
@@ -249,6 +264,10 @@ def main():
     b2 = cli("generateposblock", args.founder_wif, member_wifs)
     print("Block 2 (full committee): %s  countersignatures=%d"
           % (b2["hash"], b2["countersignatures"]))
+    node_quorum = cli("getblockheader", b2["hash"]).get("posquorum")
+    if node_quorum != quorum:
+        raise CliError("expected a quorum of %d for block 2, the node reports %s"
+                       % (quorum, node_quorum))
     if b2["countersignatures"] < quorum:
         raise CliError("block 2 below quorum (%d < %d)"
                        % (b2["countersignatures"], quorum))

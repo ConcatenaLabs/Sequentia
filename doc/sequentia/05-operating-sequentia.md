@@ -495,12 +495,11 @@ end-to-end bring-up tool is
 [`contrib/sequentia/bootstrap-autonomous-testnet.py`](../../contrib/sequentia/bootstrap-autonomous-testnet.py)
 with `--public-committee`). The older helper
 [`contrib/sequentia/bootstrap-committee.py`](../../contrib/sequentia/bootstrap-committee.py)
-stands up a small threshold-sortition committee for a single operator.
+stands up a small public committee for a single operator on `-chain=test`.
 
-For that helper: size the committee to the staker count with
-`-poscommitteesize` (e.g. `-poscommitteesize=3` for the founder plus two new
-stakers), start the node on a **fresh** datadir at height 0 with anchoring
-configured, and run:
+For that helper: leave `-poscommitteesize` unset (the testnet fixes it at 250,
+and the node refuses any other value), start the node on a **fresh** datadir at
+height 0 with anchoring configured, and run:
 
 ```
 python3 contrib/sequentia/bootstrap-committee.py \
@@ -508,19 +507,21 @@ python3 contrib/sequentia/bootstrap-committee.py \
 ```
 
 Inputs: `--founder-wif` (the genesis founder's WIF, required); `--members` (the
-number of new stakers to create, default 2); optional `--amount` (SEQ locked per
-new staker, default `1000000` - keep stakers equal so VRF sortition always
-selects the whole committee), `--csv-seconds` (the unbonding lock per output,
+number of new stakers to create, 1 to 249, default 2); optional `--amount` (SEQ
+locked per new staker, default `1000000`, at least the chain's 40,000 minimum),
+`--csv-seconds` (the unbonding lock per output,
 default `1300000` ≈ 15 days, which must meet the chain minimum), `--cli`, and
 `--fee`. It:
 
 1. generates the new staker keys,
 2. spends the founder's genesis coins into CSV-locked staking outputs (each
-   output registers that key as an on-chain staker), signing with the founder
+   output registers that key as an on-chain staker, with the committee BLS key
+   and proof of possession from `getblsregistration`), signing with the founder
    WIF directly - no wallet rescan required,
-3. mines one escaping-stall block to confirm the registrations, and
+3. mines block 1 as the founder alone to confirm the registrations, and
 4. mines a first full-committee block to prove the quorum is reachable,
-   checking it carries at least quorum countersignatures.
+   checking the node's `posquorum` for that block and that it carries at least
+   that many countersignatures.
 
 It then prints the new staker WIFs and the `generateposblock` command to keep
 producing blocks at full speed.
@@ -1084,7 +1085,7 @@ Two complementary layers (see [`04-proof-of-stake.md`](04-proof-of-stake.md)):
 | Tool | Purpose | Run |
 |---|---|---|
 | [`contrib/sequentia/bootstrap-autonomous-testnet.py`](../../contrib/sequentia/bootstrap-autonomous-testnet.py) | End-to-end bring-up of an autonomous committee network (founder → stake registration → autonomous quorum), on `chain=test` or a custom chain; `--public-committee --committee-cap 250` launches the public fixed-size committee (how the 2026-07-05 re-genesis was executed). | `python3 contrib/sequentia/bootstrap-autonomous-testnet.py --chain test --public-committee --nodes 5` |
-| [`contrib/sequentia/bootstrap-committee.py`](../../contrib/sequentia/bootstrap-committee.py) | Stand up a small threshold-sortition PoS committee for a single operator on a fresh chain (creates N stakers, registers them, produces a first full-committee block). | `python3 contrib/sequentia/bootstrap-committee.py --founder-wif <WIF> --members 2` |
+| [`contrib/sequentia/bootstrap-committee.py`](../../contrib/sequentia/bootstrap-committee.py) | Stand up a small public PoS committee for a single operator on a fresh chain (creates N stakers, registers them, produces a first full-committee block). | `python3 contrib/sequentia/bootstrap-committee.py --founder-wif <WIF> --members 2` |
 | [`contrib/sequentia/run-local-testnet.py`](../../contrib/sequentia/run-local-testnet.py) | Run a small local network for development. | `python3 contrib/sequentia/run-local-testnet.py` |
 | [`contrib/sequentia/swap-demo.py`](../../contrib/sequentia/swap-demo.py) | Self-contained cross-chain BTC<->asset atomic-swap demonstration: spins up two local chains, runs the HTLC swap and the timeout-refund path, then cleans up. | `python3 contrib/sequentia/swap-demo.py` |
 | [`contrib/price-server/`](../../contrib/price-server) | The price server: polls a market-data API, applies its admission rules and publishes the resulting fee whitelist at `/feewhitelist` (and `--publish-file`) for the nodes connected to it. | `python3 contrib/price-server/price_server.py --config config.json` |
