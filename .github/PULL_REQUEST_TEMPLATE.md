@@ -1,43 +1,35 @@
 <!--
-*** Please remove the following help text before submitting: ***
+Pull requests go to https://github.com/ConcatenaLabs/Sequentia against `master`.
+Read CONTRIBUTING.md first:
+https://github.com/ConcatenaLabs/Sequentia/blob/master/CONTRIBUTING.md
 
-Pull requests without a rationale and clear improvement may be closed
-immediately.
+GUI changes (`src/qt/`) belong in this repository too. The `build_and_test_qt`
+CI job compiles the desktop wallet and runs the Qt tests.
 
-GUI-related pull requests should be opened against
-https://github.com/bitcoin-core/gui
-first. See CONTRIBUTING.md
+Do not report or fix a vulnerability in a public pull request. See
+https://github.com/ConcatenaLabs/Sequentia/blob/master/SECURITY.md
 -->
 
-<!--
-Please provide clear motivation for your patch and explain how it improves
-Bitcoin Core user experience or Bitcoin Core developer experience
-significantly:
+## What and why
 
-* Any test improvements or new tests that improve coverage are always welcome.
-* All other changes should have accompanying unit tests (see `src/test/`) or
-  functional tests (see `test/`). Contributors should note which tests cover
-  modified code. If no tests exist for a region of modified code, new tests
-  should accompany the change.
-* Bug fixes are most welcome when they come with steps to reproduce or an
-  explanation of the potential issue as well as reasoning for the way the bug
-  was fixed.
-* Features are welcome, but might be rejected due to design or scope issues.
-  If a feature is based on a lot of dependencies, contributors should first
-  consider building the system outside of Bitcoin Core, if possible.
-* Refactoring changes are only accepted if they are required for a feature or
-  bug fix or otherwise improve developer experience significantly. For example,
-  most "code style" refactoring changes require a thorough explanation why they
-  are useful, what downsides they have and why they *significantly* improve
-  developer experience or avoid serious programming bugs. Note that code style
-  is often a subjective matter. Unless they are explicitly mentioned to be
-  preferred in the [developer notes](/doc/developer-notes.md), stylistic code
-  changes are usually rejected.
--->
+<!-- What does this change, and what problem does it solve? Link the issue it
+fixes. For a bug fix, say how to reproduce the bug and why this fixes it. -->
 
-<!--
-Bitcoin Core has a thorough review process and even the most trivial change
-needs to pass a lot of eyes and requires non-zero or even substantial time
-effort to review. There is a huge lack of active reviewers on the project, so
-patches often sit for a long time.
+## Testing
+
+<!-- Which unit (`src/test/`), functional (`test/functional/`) or Qt
+(`src/qt/test/`) tests cover the change, and what did you run? Run the
+Sequentia functional tests (`feature_pos_*`, `feature_any_asset_fee*`,
+`feature_bitcoin_anchoring*`, ...) before submitting consensus-adjacent
+changes. -->
+
+## Consensus impact
+
+<!-- Say "None" if no block or transaction changes validity. Otherwise say which
+become valid or invalid, and confirm the following (see CONTRIBUTING.md):
+
+- A rule that can reject a block has an activation height. A rule that only
+  accepts more has none.
+- `_CLIENT_VERSION_MINOR` in `configure.ac` is bumped in this pull request.
+- A fresh chain gets the rule from genesis.
 -->
