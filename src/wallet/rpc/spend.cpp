@@ -3547,10 +3547,26 @@ static int64_t RoundOutputFloor(const CAsset& asset, const CScript& round_script
     return std::max<int64_t>(GetDustThreshold(CTxOut(asset, 1, round_script), ::dustRelayFee), 1);
 }
 
+//! SEQUENTIA: a pool claim is one transaction that every node has to relay.
+//! claimpoolrewards counts its weight before building it (PosClaimMaxPots,
+//! PosSelectClaimRounds); this refuses, before anything is sent, one that is
+//! still above MAX_STANDARD_TX_WEIGHT once built.
+static void CheckClaimWeight(const CMutableTransaction& mtx)
+{
+    const int64_t weight = GetTransactionWeight(CTransaction(mtx));
+    if (weight > (int64_t)MAX_STANDARD_TX_WEIGHT) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+            "the claim would weigh %d, above the %u weight a node relays: what it owes is more than one "
+            "transaction can carry; nothing was sent", weight, MAX_STANDARD_TX_WEIGHT));
+    }
+}
+
 //! SEQUENTIA split payouts, second generation: one claim paying, in every
 //! round of `signer` it can reach, the bucket of `target` (or, without a
 //! target, the unpaid bucket owed the most). New rounds are made from the
-//! mature pots of each (epoch, asset). Built with the same functions every
+//! mature pots of each (epoch, asset), at most PosClaimMaxPots() of them, and
+//! rounds that would take the claim past MAX_STANDARD_TX_WEIGHT wait for the
+//! next one (PosSelectClaimRounds). Built with the same functions every
 //! validator runs, and checked by CheckPosPotClaim before it is sent.
 static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const std::optional<CPubKey>& target,
                                   const std::map<COutPoint, PosPotRef>& refs, int spend_height)
@@ -3582,8 +3598,11 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
             groups[{(uint32_t)(ref.height / g_pos_split_epoch), ref.asset}].emplace_back(outpoint, ref);
         }
     }
-    // New rounds, one per (epoch, asset) of mature pots.
+    // New rounds, one per (epoch, asset) of mature pots. A round is made of the
+    // pots its claim spends (CheckPosPotClaimV2), so one too large for a claim
+    // takes the oldest that fit; the rest make another round of the same epoch.
     for (auto& [key, pots] : groups) {
+        PosKeepOldestPots(pots, PosClaimMaxPots(MAX_STANDARD_TX_WEIGHT));
         Plan p;
         p.asset = key.second;
         p.round.epoch = key.first;
@@ -3616,7 +3635,7 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
         return next.Unpaid() == 0 || p.in_value - paid >= RoundOutputFloor(p.asset, BuildRoundScript(signer, next));
     };
     // The bucket each round pays.
-    std::vector<Plan> chosen;
+    std::vector<Plan> payable;
     for (Plan& p : plans) {
         if (target) {
             p.bucket = PosRoundBucket(p.round.salt, *target, p.round.buckets);
@@ -3647,57 +3666,75 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
         }
         for (const auto& e : p.owed) p.paid += e.second;
         if (p.paid == 0) continue;
-        chosen.push_back(std::move(p));
-        if (chosen.size() >= 50) break; // keep the claim a modest transaction
+        payable.push_back(std::move(p));
     }
-    if (chosen.empty()) {
+    if (payable.empty()) {
         throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
             "pool %s has nothing to pay%s yet: no mature pot or unpaid round with a share above the minimum payout",
             HexStr(signer), target ? " to that controller" : ""));
     }
 
-    // The fee is paid in the asset delivered most that this node accepts for
-    // fees, which has the most room. Relay holds every output in that asset to
-    // its dust threshold, so a round that would continue in it below its own
-    // is left out of this claim (the claim that closes it can pay the bucket),
-    // and the asset is chosen again without it.
-    CAsset fee_asset;
-    int64_t fee_room = -1;
-    std::map<CAsset, int64_t> delivered;
-    size_t held_back = 0;
-    while (!chosen.empty()) {
-        std::map<CAsset, int64_t> allowance;
-        delivered.clear();
-        for (const Plan& p : chosen) {
-            delivered[p.asset] += p.paid;
-            allowance[p.asset] += p.paid / POS_SPLIT_WITHHOLD_RATIO;
+    // The rounds this claim pays, and its fee asset (PosSelectClaimRounds).
+    // Every round adds its inputs, a payment to each (controller, asset) not
+    // paid yet, and its continuing round output, or its asset's pot output when
+    // it closes; rounds that would take the claim past the weight a node relays,
+    // or past 50 rounds, wait for the next claim. The fee is paid in the asset
+    // delivered most that this node accepts for fees, which has the most room.
+    // Relay holds every output in that asset to its dust threshold, so a round
+    // that would continue in it below its own is left out of this claim (the
+    // claim that closes it can pay the bucket), and the rounds and the asset
+    // are chosen again without it: the room it took goes to the others.
+    const CScript pot_script = BuildPotScript(signer);
+    std::vector<PosClaimRound> shapes;
+    std::set<CAsset> assets, fee_assets;
+    for (const Plan& p : payable) {
+        PosRound next = p.round;
+        next.SetPaid(p.bucket);
+        PosClaimRound r;
+        r.asset = p.asset;
+        r.paid = p.paid;
+        r.relays = leaves_relayable(p, p.bucket, p.paid);
+        r.inputs = p.inputs.size();
+        for (const auto& e : p.owed) {
+            r.shared.emplace_back(p.asset, GetScriptForDestination(WitnessV0KeyHash(e.first.GetID())));
         }
-        fee_room = -1;
-        for (const auto& [asset, amount] : delivered) {
-            if (ClaimFeeInAsset(1000, asset) < 0) continue;
-            const int64_t room = std::min(amount / POS_SPLIT_WITHHOLD_RATIO, allowance[asset]);
-            if (room > fee_room) { fee_room = room; fee_asset = asset; }
+        if (next.Unpaid() == 0) {
+            r.shared.emplace_back(p.asset, pot_script);
+        } else {
+            r.own.emplace_back(p.asset, BuildRoundScript(signer, next));
         }
-        if (fee_room < 0) break;
-        const size_t before = chosen.size();
-        chosen.erase(std::remove_if(chosen.begin(), chosen.end(), [&](const Plan& p) {
-            return p.asset == fee_asset && !leaves_relayable(p, p.bucket, p.paid);
-        }), chosen.end());
-        if (chosen.size() == before) break;
-        held_back += before - chosen.size();
+        shapes.push_back(std::move(r));
+        assets.insert(p.asset);
     }
-    if (held_back > 0) {
-        wallet.WalletLogPrintf("claimpoolrewards: %u round(s) of pool %s left out of the claim: paying them now would leave a round output below the dust threshold\n", held_back, HexStr(signer));
+    for (const CAsset& asset : assets) {
+        if (ClaimFeeInAsset(1000, asset) >= 0) fee_assets.insert(asset);
     }
-    if (chosen.empty()) {
+    const PosClaimSelection sel = PosSelectClaimRounds(shapes, fee_assets, MAX_STANDARD_TX_WEIGHT, /*max_rounds=*/50);
+    if (sel.held_back > 0) {
+        wallet.WalletLogPrintf("claimpoolrewards: %u round(s) of pool %s left out of the claim: paying them now would leave a round output below the dust threshold\n", sel.held_back, HexStr(signer));
+    }
+    if (sel.left_out > 0) {
+        wallet.WalletLogPrintf("claimpoolrewards: %u round(s) of pool %s left for the next claim: they do not fit in this one (the weight a node relays, or 50 rounds)\n", sel.left_out, HexStr(signer));
+    }
+    if (sel.taken.empty() && sel.left_out > 0) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+            "pool %s has a round to pay%s, but none fits in one transaction of the %u weight a node relays",
+            HexStr(signer), target ? " to that controller" : "", MAX_STANDARD_TX_WEIGHT));
+    }
+    if (sel.taken.empty()) {
         throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
             "pool %s cannot pay%s now: every round it could pay would continue in an output below the dust "
             "threshold, which relay refuses; such a bucket is paid by the claim that closes its round",
             HexStr(signer), target ? " that controller" : " anything"));
     }
-    if (fee_room < 0) {
+    if (!sel.fee_asset) {
         throw JSONRPCError(RPC_WALLET_ERROR, "none of the assets this claim pays out is one this node accepts for fees");
     }
+    const CAsset fee_asset = *sel.fee_asset;
+    const int64_t fee_room = sel.fee_room;
+    const std::map<CAsset, int64_t>& delivered = sel.delivered;
+    std::vector<Plan> chosen;
+    for (const size_t i : sel.taken) chosen.push_back(std::move(payable[i]));
 
     CMutableTransaction mtx;
     mtx.nVersion = 2;
@@ -3730,7 +3767,6 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
     // into the asset's pot output, of which the claim may take up to 1/99 of
     // what the closing rounds pay -- the whole output when that much covers
     // it, and then the output goes (PosPlanClaimTake).
-    const CScript pot_script = BuildPotScript(signer);
     std::map<CAsset, int64_t> repot;
     std::vector<std::pair<size_t, int64_t>> round_sources; // output index, how much it may give up
     int64_t rounds_room = 0, pot_room = 0;
@@ -3806,6 +3842,7 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
     }
     if (take->margin > 0) mtx.vout.push_back(CTxOut(fee_asset, take->margin, margin_script));
     mtx.vout.push_back(CTxOut(fee_asset, take->fee, CScript()));
+    CheckClaimWeight(mtx);
 
     std::string claim_reason;
     if (!CheckPosPotClaim(CTransaction(mtx), spent_coins, spend_height, claim_reason)) {
@@ -3850,7 +3887,9 @@ RPCHelpMan claimpoolrewards()
                 "\nFrom the records-v2 height (second generation) a pool's pots of one epoch become a ROUND, shared\n"
                 "among everyone who stood behind the pool when the epoch began, in buckets of about 32 delegators.\n"
                 "A claim pays one bucket of each round: by default the bucket of this wallet's delegated key, so\n"
-                "any delegator can collect its own share with a small transaction, however large the pool.\n",
+                "any delegator can collect its own share with a small transaction, however large the pool.\n"
+                "\nA claim is one transaction within the weight every node relays: it sweeps the oldest pots and pays\n"
+                "the rounds that fit, and whatever does not fit is left for the next claim.\n",
                 {
                     {"signer", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The pool to claim for (hex). Defaults to the pool this wallet's stake is delegated to."},
                     {"controller", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Second-generation rounds (from the records-v2 height): pay the bucket of this delegator (hex) in every round of the pool. Defaults to this wallet's delegated key for the pool, else the unpaid bucket owed the most in each round."},
@@ -3955,11 +3994,18 @@ RPCHelpMan claimpoolrewards()
             "pool %s has %d pot output(s), all still inside coinbase maturity (%d blocks); claim once they mature",
             HexStr(signer), immature, maturity));
     }
+    // At most what one claim carries, oldest first: the claim rules share out
+    // exactly the pots a claim spends, and the rest wait for the next claim.
+    {
+        std::vector<std::pair<COutPoint, PosPotRef>> mature(pots.begin(), pots.end());
+        PosKeepOldestPots(mature, PosClaimMaxPots(MAX_STANDARD_TX_WEIGHT));
+        pots = std::map<COutPoint, PosPotRef>(mature.begin(), mature.end());
+    }
     std::vector<std::tuple<CAsset, int64_t, int>> pot_inputs;
     for (const auto& e : pots) pot_inputs.emplace_back(e.second.asset, e.second.value, e.second.height);
     const PosPotShares shares = PosComputePotShares(signer, pot_inputs);
 
-    // 3) Assemble. Inputs: every pot output (empty scriptSig satisfies the pot
+    // 3) Assemble. Inputs: every pot output taken (empty scriptSig satisfies the pot
     //    script; the consensus overlay is the whole spend condition). Outputs:
     //    each delegator's exact share where it clears the minimum, a fresh pot
     //    per asset for what does not, the fee, and this wallet's margin.
@@ -4055,6 +4101,8 @@ RPCHelpMan claimpoolrewards()
         repot[fee_asset] += fee_leftover;
     }
     mtx.vout.push_back(CTxOut(fee_asset, take->fee, CScript())); // the explicit fee output
+    // Pots from below the hardening height owe any number of delegators.
+    CheckClaimWeight(mtx);
 
     // 4) Self-check with the SAME function every validator runs, before
     //    anything leaves this node: a claim this check rejects would poison the

@@ -189,6 +189,18 @@ Relay holds only outputs in the claim's fee asset to the dust threshold.
 output above it, and leaves out of the claim a round that would still continue
 in the fee asset below it; the claim that closes that round can pay the bucket.
 
+**Size.** Consensus shares out exactly the pots and rounds a claim spends, so a
+claim may take any of them: a round is made of the pots of its epoch that its
+claim sweeps, and the epoch's other pots make another round in a later claim.
+`claimpoolrewards` keeps every claim within the weight a node relays
+(`MAX_STANDARD_TX_WEIGHT`, half a block): a new round takes at most the oldest
+609 of its epoch's pots (half that weight at 164 per pot), and a round that
+would take the claim past the limit waits for the next one. A round left out
+for the dust threshold (above) gives its room back: the rounds are chosen again
+without it, so one that waited for that room is paid in the same claim. A pool
+that produced more than 609 of an epoch's 1,440 blocks pays that epoch out over
+several claims. The first generation's claims take the oldest 609 pots too.
+
 **What it buys.** A delegator collects its own share with a transaction the size
 of one bucket, about 32 outputs per round, whatever the pool's size;
 `claimpoolrewards` does it for the wallet's own delegated key by default. Nobody

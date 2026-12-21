@@ -33,3 +33,22 @@ threshold made the whole claim fail to relay, every other round in it
 included. `claimpoolrewards` now prefers a bucket that keeps the round above
 dust and otherwise leaves that round out of the claim, so the other rounds are
 still paid.
+
+## A standard transaction weighs at most half a block
+
+The Sequentia chains cap a block at 400,000 weight, but a node relayed and
+pooled transactions of up to 400,000, Bitcoin's standard limit. A block
+template holds at most 359,992 beside its coinbase and its proof, so a
+transaction between that and 400,000 waited in every mempool until it expired,
+with a fee no producer could collect. The standard limit
+(`MAX_STANDARD_TX_WEIGHT`) is now 200,000, half a block. A transaction above it
+is refused as `tx-size`.
+
+`claimpoolrewards` built a single claim from everything a pool had accrued, with
+no bound on its weight: a pool left unclaimed for a few days built a claim no
+node relays, and every retry built the same one. A claim now stays within the
+standard weight. A new round sweeps at most the oldest 609 pots of its epoch,
+and the epoch's other pots make another round in a later claim. Rounds that do
+not fit wait for the next claim. A claim that would still be too heavy (a
+first-generation pot from before the hardening height can owe any number of
+delegators) is refused before anything is sent.
