@@ -12,6 +12,7 @@
 #include <primitives/transaction.h>
 #include <scheduler.h>
 
+#include <atomic>
 #include <future>
 #include <unordered_map>
 #include <utility>
@@ -39,6 +40,11 @@ public:
     // but must ensure all callbacks happen in-order, so we end up creating
     // our own queue here :(
     SingleThreadedSchedulerClient m_schedulerClient;
+    //! SEQUENTIA: the queued BlockConnected and BlockDisconnected callbacks,
+    //! each holding a block (CMainSignals::BlockCallbacksPending). Shared with
+    //! the callbacks' tokens (CountBlockCallback): a callback destroyed along
+    //! with m_schedulerClient, after this member, still has a count to leave.
+    const std::shared_ptr<std::atomic<size_t>> m_block_callbacks_pending{std::make_shared<std::atomic<size_t>>(0)};
 
     explicit MainSignalsInstance(CScheduler *pscheduler) : m_schedulerClient(pscheduler) {}
 
@@ -112,6 +118,25 @@ size_t CMainSignals::CallbacksPending()
     if (!m_internals) return 0;
     return m_internals->m_schedulerClient.CallbacksPending();
 }
+
+size_t CMainSignals::BlockCallbacksPending()
+{
+    if (!m_internals) return 0;
+    return m_internals->m_block_callbacks_pending->load();
+}
+
+namespace {
+//! Counts a block callback in MainSignalsInstance::m_block_callbacks_pending
+//! for as long as any copy of the returned token lives. The callback captures
+//! it, so the count is given back however the callback ends: it returns, a
+//! subscriber throws, it is never queued, or the queue discards it unrun.
+std::shared_ptr<void> CountBlockCallback(std::shared_ptr<std::atomic<size_t>> pending)
+{
+    ++*pending;
+    // Should this constructor throw, it calls the deleter first.
+    return std::shared_ptr<void>(nullptr, [pending](std::nullptr_t) { --*pending; });
+}
+} // namespace
 
 CMainSignals& GetMainSignals()
 {
@@ -218,7 +243,7 @@ void CMainSignals::TransactionRemovedFromMempool(const CTransactionRef& tx, MemP
 }
 
 void CMainSignals::BlockConnected(const std::shared_ptr<const CBlock> &pblock, const CBlockIndex *pindex) {
-    auto event = [pblock, pindex, this] {
+    auto event = [pblock, pindex, this, count = CountBlockCallback(m_internals->m_block_callbacks_pending)] {
         m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.BlockConnected(pblock, pindex); });
     };
     ENQUEUE_AND_LOG_EVENT(event, "%s: block hash=%s block height=%d", __func__,
@@ -228,7 +253,7 @@ void CMainSignals::BlockConnected(const std::shared_ptr<const CBlock> &pblock, c
 
 void CMainSignals::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex)
 {
-    auto event = [pblock, pindex, this] {
+    auto event = [pblock, pindex, this, count = CountBlockCallback(m_internals->m_block_callbacks_pending)] {
         m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.BlockDisconnected(pblock, pindex); });
     };
     ENQUEUE_AND_LOG_EVENT(event, "%s: block hash=%s block height=%d", __func__,
