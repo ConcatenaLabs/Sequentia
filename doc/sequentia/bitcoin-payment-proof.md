@@ -144,13 +144,22 @@ a block's own producer can add ignored items.
 | coinbase branch | `32 × d` |
 | number of linking headers `n` | 2, little-endian, at most 2,016 |
 | linking headers | `80 × n` |
-| the payment transaction without its witness | the rest of the item, at most 100,000 bytes |
+| the payment transaction without its witness | the rest of the item: at most 100,000 bytes, and not 64 |
 
 The payment transaction comes last, so its length is the item's remainder and
 needs no length prefix. Its bytes are the ones its transaction id hashes, so they
-admit no second encoding. The 100,000-byte limit is Bitcoin's standardness
-ceiling for any relayed transaction; the buyer's own wallet makes the payment, so
-it never comes near it.
+admit no second encoding.
+
+**Payments no proof can carry.** The parser measures a payment's stripped size,
+its length without its witness, and refuses a record whose payment is exactly 64
+bytes (`bad-btcpay-tx-64-bytes`, section 4.1) or more than 100,000 bytes
+(`bad-btcpay-encoding`). A Bitcoin payment of either size pays its recipient on
+Bitcoin and cannot be proven on Sequentia. A wallet that builds a payment meant
+to be proven MUST refuse to build one of either size: it changes a 64-byte
+payment's size (by adding an output, for instance) and keeps every payment's
+stripped size at or below 100,000 bytes. Bitcoin Core's default relay policy
+refuses both sizes as nonstandard, but a transaction of either size is valid on
+Bitcoin and a miner can mine it.
 
 **Type `0x02`, anchor floor.** One item: `0x02` and a 4-byte little-endian
 Bitcoin height.
@@ -418,6 +427,9 @@ numbers they read must be minimally encoded.
     `i + 1` names the destination the lot is released to;
   - *take-back*, the seller's key: output `i` is absent (`i` is not below the
     number of outputs), or it does not pay the price to the seller's script.
+
+  Where the lot can be a reissuance token, the keyless *fill* leaf also forbids
+  an issuance on its input (section 8.4).
 
   The two can never both open on one payment: `U` is spent by one input of it,
   so `i` is fixed, and the take-back's condition is the negation of the fill's
@@ -1409,6 +1421,30 @@ Two payers racing for one open offer: one claim wins; the other payer's bitcoin
 reaches the seller and buys nothing. The open form suits offers where that race
 is acceptable or ruled out.
 
+**A keyless leaf forbids issuance where its coin can be a reissuance token.**
+Spending an explicit reissuance token is the authority to reissue the underlying
+asset, and a path that needs no signature can be spent by anyone. So every
+keyless payment-proof path whose coin can be a reissuance token MUST require that
+its input carries no issuance. Otherwise whoever completes the spend attaches a
+reissuance to that input and mints any amount of the underlying asset, to outputs
+of their choosing. A tapscript leaf requires it with:
+
+```
+OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY
+```
+
+`OP_INSPECTINPUTISSUANCE` ([`tapscript_opcodes.md`](../tapscript_opcodes.md))
+pushes a single empty item for an input without an issuance. Compare it with the
+empty item, as above, and do not test its truth value: for a new issuance the top
+item is 32 zero bytes, which reads as false. A Simplicity program requires the
+same with the `issuance` jet on its own input index (`current_index`), accepting
+only the result that says the input has no issuance.
+
+**The payment's size.** A claim of either form opens only on a payment a proof
+can carry. A wallet that builds the payment MUST refuse to build one that is
+exactly 64 bytes without its witness, or more than 100,000 (section 3): it pays
+the seller on Bitcoin and opens nothing.
+
 ### 8.5 The completion service and the cancel as a service
 
 A portal operator runs a service that holds no key. A buyer's wallet hands it
@@ -1689,8 +1725,15 @@ the asset can never go to someone whose payment is not in Bitcoin's chain,
 whatever Bitcoin reorganizes, with nobody watching.
 
 The chain guarantees one thing: a claim is valid exactly when a payment meeting
-its leaf is in the Bitcoin history that the claim's block is anchored to.
-Everything below follows from it, and the risk is not zero.
+its leaf, of a size a proof can carry (section 3), is in the Bitcoin history that
+the claim's block is anchored to. Everything below follows from it, and the risk
+is not zero.
+
+**A payment of a size no proof can carry** (exactly 64 bytes without its
+witness, or more than 100,000) pays the seller on Bitcoin and cannot open the
+lock: the seller refunds and holds both. A wallet that builds the payment MUST
+refuse to build either size. A payer using a wallet that does not can lose the
+bitcoin, and only the seller's goodwill returns it.
 
 **What the check from the chain alone costs.** A proof links its block to an
 anchor the chain has already recorded (section 4.3), so a node never asks Bitcoin
@@ -1825,7 +1868,8 @@ The two-party form leaves nothing to collide because both leaves are signature
 paths over the whole transaction. A keyless form (an open offer, a resting order
 filled by a payment) must check its own payment and outputs by the pattern that
 leaves no output to share: the order is input 0 and pays output 0, alone, or an
-equivalent one-to-one pairing.
+equivalent one-to-one pairing. A keyless path whose coin can be a reissuance
+token also requires that its input carries no issuance (section 8.4).
 
 ## 11. What a user sees
 
