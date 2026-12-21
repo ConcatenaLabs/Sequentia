@@ -1071,27 +1071,85 @@ BOOST_AUTO_TEST_CASE(decoded_issuance_follows_the_activation_height)
     }
 }
 
-//! An ordinary issuance is decoded exactly as before: same ids, same keys.
+//! The "issuance" object an ordinary input has always been printed with. Built
+//! here key by key from the plain derivation, so that comparing its serialization
+//! pins the keys, their order, their values and their JSON types at once.
+static std::string OrdinaryIssuanceJson(const CTxIn& txin)
+{
+    const CAssetIssuance& issuance = txin.assetIssuance;
+    const bool reissuance = !issuance.assetBlindingNonce.IsNull();
+    const uint256 entropy = reissuance ? issuance.assetEntropy : PlainEntropy(txin.prevout, issuance.assetEntropy);
+    CAsset asset, token;
+    CalculateAsset(asset, entropy);
+    CalculateReissuanceToken(token, entropy, issuance.nAmount.IsCommitment());
+
+    UniValue expected(UniValue::VOBJ);
+    expected.pushKV("assetBlindingNonce", issuance.assetBlindingNonce.GetHex());
+    expected.pushKV("assetEntropy", entropy.GetHex());
+    expected.pushKV("isreissuance", reissuance);
+    if (!reissuance) expected.pushKV("token", token.GetHex());
+    expected.pushKV("asset", asset.GetHex());
+    if (issuance.nAmount.IsExplicit()) {
+        expected.pushKV("assetamount", ValueFromAmount(issuance.nAmount.GetAmount()));
+    } else if (issuance.nAmount.IsCommitment()) {
+        expected.pushKV("assetamountcommitment", HexStr(issuance.nAmount.vchCommitment));
+    }
+    expected.pushKV("denomination", static_cast<int>(issuance.nDenomination));
+    if (issuance.nInflationKeys.IsExplicit()) {
+        expected.pushKV("tokenamount", ValueFromAmount(issuance.nInflationKeys.GetAmount()));
+    } else if (issuance.nInflationKeys.IsCommitment()) {
+        expected.pushKV("tokenamountcommitment", HexStr(issuance.nInflationKeys.vchCommitment));
+    }
+    return expected.write();
+}
+
+//! An ordinary issuance or reissuance is decoded exactly as before, whether its
+//! amounts are explicit, blinded, zero or absent.
 BOOST_AUTO_TEST_CASE(decoded_ordinary_issuance_is_unchanged)
 {
     SupervisionHeightGuard guard;
-    g_supervision_height = 1;
 
-    SupervisionDeclaration decl;
-    CMutableTransaction mtx = MakeSupervisedIssuance(MakeDescriptor(), decl);
-    mtx.vout.pop_back(); // no declaration
-    const uint256 entropy = PlainEntropy(ISSUANCE_PREVOUT, CONTRACT_HASH);
-    CAsset asset, token;
-    CalculateAsset(asset, entropy);
-    CalculateReissuanceToken(token, entropy, /*fConfidential=*/false);
+    const CConfidentialValue none;
+    CConfidentialValue blinded_amount, blinded_tokens;
+    blinded_amount.vchCommitment.assign(33, 0x08);
+    blinded_tokens.vchCommitment.assign(33, 0x09);
+    const std::vector<std::pair<CConfidentialValue, CConfidentialValue>> amounts{
+        {CConfidentialValue(1000), CConfidentialValue(1)},
+        {blinded_amount, blinded_tokens},
+        {blinded_amount, CConfidentialValue(1)},
+        {CConfidentialValue(1000), blinded_tokens},
+        {blinded_amount, none},
+        {none, blinded_tokens},
+        {CConfidentialValue(1000), none},
+        {none, CConfidentialValue(1)},
+        {CConfidentialValue(0), CConfidentialValue(1)},
+        {CConfidentialValue(1000), CConfidentialValue(0)},
+    };
 
-    const UniValue issuance = Decode(CTransaction(mtx))["vin"][0]["issuance"];
-    BOOST_CHECK_EQUAL(issuance["assetEntropy"].get_str(), entropy.GetHex());
-    BOOST_CHECK_EQUAL(issuance["asset"].get_str(), asset.GetHex());
-    BOOST_CHECK_EQUAL(issuance["token"].get_str(), token.GetHex());
-    const std::vector<std::string> keys{"assetBlindingNonce", "assetEntropy", "isreissuance", "token",
-                                        "asset", "assetamount", "denomination", "tokenamount"};
-    BOOST_CHECK(issuance.getKeys() == keys);
+    for (const bool reissuance : {false, true}) {
+        for (const auto& [amount, tokens] : amounts) {
+            // A reissuance creates no reissuance tokens.
+            if (reissuance && !tokens.IsNull()) continue;
+
+            CMutableTransaction mtx;
+            mtx.vin.emplace_back(ISSUANCE_PREVOUT);
+            CAssetIssuance& issuance = mtx.vin[0].assetIssuance;
+            if (reissuance) issuance.assetBlindingNonce = uint256::ONE;
+            issuance.assetEntropy = CONTRACT_HASH;
+            issuance.nDenomination = 2;
+            issuance.nAmount = amount;
+            issuance.nInflationKeys = tokens;
+
+            const std::string expected = OrdinaryIssuanceJson(mtx.vin[0]);
+            // With the rule off, on, and on but not yet reached by the block.
+            for (const auto& [activation, height] : std::vector<std::pair<int, std::optional<int>>>{
+                     {0, std::nullopt}, {1, std::nullopt}, {1, 1}, {100, 99}}) {
+                g_supervision_height = activation;
+                const UniValue decoded = Decode(CTransaction(mtx), height);
+                BOOST_CHECK_EQUAL(decoded["vin"][0]["issuance"].write(), expected);
+            }
+        }
+    }
 }
 
 //! A declaration is adopted only when it names the asset this issuance
@@ -1179,12 +1237,18 @@ BOOST_AUTO_TEST_CASE(decoded_issuances_are_read_per_input)
 
     const UniValue decoded = Decode(tx);
     const UniValue& first = decoded["vin"][0]["issuance"];
-    BOOST_CHECK_EQUAL(first["assetEntropy"].get_str(), PlainEntropy(plain_prevout, CONTRACT_HASH).GetHex());
+    const uint256 plain = PlainEntropy(plain_prevout, CONTRACT_HASH);
+    CAsset plain_token, supervised_token;
+    CalculateReissuanceToken(plain_token, plain, /*fConfidential=*/false);
+    CalculateReissuanceToken(supervised_token, supervised, /*fConfidential=*/false);
+    BOOST_CHECK_EQUAL(first["assetEntropy"].get_str(), plain.GetHex());
+    BOOST_CHECK_EQUAL(first["token"].get_str(), plain_token.GetHex());
     BOOST_CHECK(!first.exists("supervised"));
 
     const UniValue& second = decoded["vin"][1]["issuance"];
     BOOST_CHECK_EQUAL(second["assetEntropy"].get_str(), supervised.GetHex());
     BOOST_CHECK_EQUAL(second["asset"].get_str(), decl.asset.GetHex());
+    BOOST_CHECK_EQUAL(second["token"].get_str(), supervised_token.GetHex());
     BOOST_CHECK(second["supervised"].isTrue());
 
     const UniValue& reissuance = decoded["vin"][2]["issuance"];
