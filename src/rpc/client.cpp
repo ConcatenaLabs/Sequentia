@@ -237,6 +237,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "delegatestake", 1, "amount"},
     { "delegatestake", 3, "csv_seconds"},
     { "withdrawstake", 4, "csv_seconds"},
+    { "withdrawstake", 5, "outputs"},
     { "buildonly", 1, "arguments"},
     { "sendbuilt", 0, "transactions"},
     { "dropbuilt", 0, "txids"},

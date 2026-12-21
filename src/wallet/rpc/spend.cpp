@@ -15,6 +15,7 @@
 #include <policy/policy.h>
 #include <primitives/bitcoin/transaction.h>
 #include <fstream>
+#include <limits>
 #include <wallet/scriptpubkeyman.h>
 #include <policy/settings.h>
 #include <bls.h>
@@ -1241,11 +1242,17 @@ RPCHelpMan withdrawstake()
                 "may pay at most 1% of the staking outputs it spends that way. Name fee_asset to pay it instead\n"
                 "from this wallet's other coins, in any asset this node accepts for fees.\n",
                 {
-                    {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Withdraw only stake registered to this staker public key (hex). Required for a partial withdrawal when the wallet stakes with more than one key."},
+                    {"pubkey", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Withdraw only stake registered to this staker public key (hex)."},
                     {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Amount of SEQ to remove from the stake (default: all withdrawable stake). Unless fee_asset is named, the network fee is paid out of this amount."},
                     {"address", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Destination address (default: a fresh address of this wallet). The withdrawal output is explicit (not confidential). Refused under two-step unbonding, where the coins go to an unbonding output: pass it to claimunbonded."},
                     {"fee_asset", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Label or hex id of the asset to pay the network fee in, from this wallet's own transparent coins of it, any asset this node accepts for fees (getfeeexchangerates), the Sequence token included. Then the whole amount withdrawn arrives. Default: the fee is paid in SEQ out of the amount withdrawn."},
                     {"csv_seconds", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "When a staked coin is split, re-stake the remainder with a time-based unbonding lock of this many seconds (rounded up to 512-second units, at least the chain's minimum; see registerstake) instead of the lock of the coin it came from."},
+                    {"outputs", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Spend exactly these staking outputs, in caller order. Null selects automatically; an empty array is invalid. Additional wallet inputs may pay fee_asset. A partial remainder spanning outputs must have identical staker and committee keys.", {
+                        {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "", {
+                            {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Funding transaction id"},
+                            {"vout", RPCArg::Type::NUM, RPCArg::Optional::NO, "Funding output index"},
+                        }},
+                    }},
                 },
                 RPCResult{RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::STR_HEX, "txid", "the withdrawal transaction id"},
@@ -1257,6 +1264,10 @@ RPCHelpMan withdrawstake()
                     {RPCResult::Type::NUM, "unbond_depth", /*optional=*/true, "parent-chain (Bitcoin) blocks the unbonding output must wait"},
                     {RPCResult::Type::STR_AMOUNT, "unstaked", "stake weight removed from the staker key (amount + fee)"},
                     {RPCResult::Type::STR_AMOUNT, "restaked", /*optional=*/true, "remainder re-staked into a fresh output (its unbonding clock restarts)"},
+                    {RPCResult::Type::OBJ, "split_output", /*optional=*/true, "Output supplying the remainder's key and lock; for explicit selection, the last named output", {
+                        {RPCResult::Type::STR_HEX, "txid", "Funding transaction id"},
+                        {RPCResult::Type::NUM, "vout", "Funding output index"},
+                    }},
                     {RPCResult::Type::STR, "note", /*optional=*/true, "why the remainder does not carry the BLS key in force"},
                     {RPCResult::Type::ARR, "withdrawn_outputs", "the staking outputs this withdrawal spends", {
                         {RPCResult::Type::OBJ, "", "", {
@@ -1290,7 +1301,7 @@ RPCHelpMan withdrawstake()
     pwallet->BlockUntilSyncedToCurrentChain();
 
     std::optional<CPubKey> only;
-    if (!request.params[0].isNull()) {
+    if (!request.params[0].isNull() && !request.params[0].get_str().empty()) {
         CPubKey pk(ParseHexV(request.params[0], "pubkey"));
         if (!pk.IsFullyValid()) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid public key");
         only = pk;
@@ -1311,6 +1322,28 @@ RPCHelpMan withdrawstake()
         if (!lock || *lock < required) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("the unbonding lock (%d s) is below the chain's minimum (%d s); the remainder would not count as stake", lock ? *lock : 0, required));
         }
+    }
+    const bool explicit_outputs = !request.params[5].isNull();
+    std::vector<COutPoint> requested;
+    if (explicit_outputs) {
+        std::set<COutPoint> seen;
+        for (const UniValue& entry : request.params[5].get_array().getValues()) {
+            const uint256 txid = ParseHashO(entry, "txid");
+            const UniValue& index = find_value(entry, "vout");
+            int64_t n = -1;
+            try {
+                if (index.isNum()) n = index.get_int64();
+            } catch (const std::exception&) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "vout must be an integer in uint32 range");
+            }
+            if (n < 0 || n > std::numeric_limits<uint32_t>::max()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "vout must be an integer in uint32 range");
+            }
+            const COutPoint op(txid, static_cast<uint32_t>(n));
+            if (!seen.insert(op).second) throw JSONRPCError(RPC_INVALID_PARAMETER, "duplicate output");
+            requested.push_back(op);
+        }
+        if (requested.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "outputs must not be empty");
     }
 
     LOCK(pwallet->cs_wallet);
@@ -1334,6 +1367,19 @@ RPCHelpMan withdrawstake()
 
     // 1) The wallet's live staking outputs, split by maturity.
     std::vector<StakeUtxo> stakes = FindWalletStakeUtxos(*pwallet, only);
+    if (explicit_outputs) {
+        std::vector<StakeUtxo> named;
+        for (const COutPoint& op : requested) {
+            const auto it = std::find_if(stakes.begin(), stakes.end(),
+                [&](const StakeUtxo& s) { return s.outpoint == op; });
+            if (it == stakes.end() || it->withdrawing || !it->Mature()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                    strprintf("output %s:%u is not a withdrawable staking output of this wallet matching pubkey", op.hash.GetHex(), op.n));
+            }
+            named.push_back(*it);
+        }
+        stakes = std::move(named);
+    }
     if (stakes.empty()) {
         if (!FindWalletStakeUtxos(*pwallet, only, /*include_locked=*/true).empty()) {
             throw JSONRPCError(RPC_WALLET_ERROR, "all matching staking outputs are locked by another pending transaction");
@@ -1388,7 +1434,7 @@ RPCHelpMan withdrawstake()
     //    staking; the network fee is paid out of it.
     const CAmount want_amt = want.value_or(mature_total);
     if (want_amt > mature_total) {
-        throw JSONRPCError(RPC_WALLET_ERROR, immature_total > 0
+        throw JSONRPCError(explicit_outputs ? RPC_WALLET_INSUFFICIENT_FUNDS : RPC_WALLET_ERROR, immature_total > 0
             ? strprintf("only %s of the staked %s SEQ is withdrawable right now — the rest is still unbonding (see liststakeutxos)",
                         FormatMoney(mature_total), FormatMoney(mature_total + immature_total))
             : strprintf("only %s SEQ is withdrawable", FormatMoney(mature_total)));
@@ -1399,12 +1445,12 @@ RPCHelpMan withdrawstake()
     // `pubkey` to confine the withdrawal to one staker.
 
     // Spend as few staking outputs as possible: largest first until covered.
-    std::sort(mature.begin(), mature.end(),
+    if (!explicit_outputs) std::sort(mature.begin(), mature.end(),
               [](const StakeUtxo& a, const StakeUtxo& b) { return a.amount > b.amount; });
     std::vector<StakeUtxo> selected;
     CAmount selected_total = 0;
     for (const StakeUtxo& s : mature) {
-        if (selected_total >= want_amt) break;
+        if (!explicit_outputs && selected_total >= want_amt) break;
         selected.push_back(s);
         selected_total += s.amount;
     }
@@ -1412,6 +1458,18 @@ RPCHelpMan withdrawstake()
     // staking output for the same key (with a fresh unbonding clock — the only
     // way to split a coin the chain knows only as a whole).
     const CAmount restake_amt = selected_total - want_amt;
+    if (explicit_outputs && restake_amt > 0) {
+        // Allocate the withdrawal in caller order. Every remaining atom must
+        // retain its staker and committee identity when consolidated.
+        CAmount remaining = restake_amt;
+        const auto& src = selected.back();
+        for (auto it = selected.rbegin(); it != selected.rend() && remaining > 0; ++it) {
+            if (it->parsed.pubkey != src.parsed.pubkey || it->parsed.bls_pubkey != src.parsed.bls_pubkey) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "partial remainder spans different staker or committee keys");
+            }
+            remaining -= std::min(remaining, it->amount);
+        }
+    }
     const CAmount stake_floor = (CAmount)std::max<uint64_t>(g_pos_min_stake, 1);
     if (restake_amt > 0 && restake_amt < stake_floor) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf(
@@ -1688,6 +1746,12 @@ RPCHelpMan withdrawstake()
     }
     result.pushKV("unstaked", ValueFromAmount(unstaked));
     if (restake_amt > 0) result.pushKV("restaked", ValueFromAmount(restake_amt));
+    if (restake_amt > 0) {
+        UniValue split(UniValue::VOBJ);
+        split.pushKV("txid", selected.back().outpoint.hash.GetHex());
+        split.pushKV("vout", (int64_t)selected.back().outpoint.n);
+        result.pushKV("split_output", split);
+    }
     if (!remainder_note.empty()) result.pushKV("note", remainder_note);
     UniValue ins(UniValue::VARR);
     for (const StakeUtxo& s : selected) {
