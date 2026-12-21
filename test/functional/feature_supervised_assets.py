@@ -39,6 +39,15 @@ Covered, in the order the test runs them:
      asset was issued with the capability, which is visible in its id.
  12. The private submission channel: a freeze reaches a block without ever
      appearing in a mempool, which is what stops every freeze being front-run.
+ 13. Every RPC that prints a transaction names a supervised issuance's real
+     entropy, asset and token, the ones its outputs carry, and its reissuance
+     the same asset. An ordinary issuance is printed exactly as before.
+ 14. Below the activation height a declaration is inert: an ordinary issuance
+     carrying one that names its supervised derivation, confirmed there, is
+     still printed as ordinary after the chain has passed that height.
+
+The activation height is in the middle of the test chain, so that 14 can run
+before it and everything else after it.
 """
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -50,6 +59,12 @@ from test_framework.script import SIGHASH_DEFAULT, TaprootSignatureHash, taproot
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 from decimal import Decimal
+import http.client
+import json
+import urllib.parse
+
+# Past the maturity and funding blocks, leaving room for the pre-activation phase.
+ACTIVATION_HEIGHT = 110
 
 
 def make_key(seed):
@@ -77,7 +92,8 @@ class SupervisedAssetsTest(BitcoinTestFramework):
             "-con_connect_genesis_outputs=1",
             "-anyonecanspendaremine=1",
             "-txindex=1",
-            "-supervisedassetsheight=1",
+            f"-supervisedassetsheight={ACTIVATION_HEIGHT}",
+            "-rest=1",
         ]] * self.num_nodes
 
     def skip_test_if_missing_module(self):
@@ -128,6 +144,67 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         balances = node.getbalances()["mine"]["trusted"]
         return balances.get("bitcoin", balances.get(self.policy_asset, 0))
 
+    def rest_tx(self, node, txid):
+        url = urllib.parse.urlparse(node.url)
+        conn = http.client.HTTPConnection(url.hostname, url.port)
+        conn.request("GET", f"/rest/tx/{txid}.json")
+        response = conn.getresponse()
+        assert_equal(response.status, 200)
+        return json.loads(response.read().decode("utf-8"), parse_float=Decimal)
+
+    def psbt_decoded_tx(self, node, txid):
+        """`txid` as decodepsbt prints it, carried as an input's non_witness_utxo."""
+        psbt = node.createpsbt([{"txid": txid, "vout": 0}], [{node.getnewaddress(): Decimal("0.1")}])
+        psbt = node.walletprocesspsbt(psbt, False)["psbt"]
+        return node.decodepsbt(psbt)["inputs"][0]["non_witness_utxo"]
+
+    def contextual_views(self, node, txid):
+        """The decodings that know which block confirmed the transaction."""
+        verbose = node.getrawtransaction(txid, True)
+        blockhash = verbose["blockhash"]
+        in_block = [tx for tx in node.getblock(blockhash, 2)["tx"] if tx["txid"] == txid]
+        assert_equal(len(in_block), 1)
+        return {
+            "getrawtransaction": verbose,
+            "getrawtransaction with blockhash": node.getrawtransaction(txid, True, blockhash),
+            "getblock": in_block[0],
+            "gettransaction": node.gettransaction(txid, True, True)["decoded"],
+            "rest": self.rest_tx(node, txid),
+        }
+
+    def assert_decoded_issuance(self, node, txid, vin, entropy, asset, token=None, supervised=False):
+        """Every RPC that prints the transaction names the issuance's real ids.
+
+        They all print through one decoder, with different knowledge of the
+        chain: decoderawtransaction and decodepsbt have none, getrawtransaction,
+        getblock and the REST endpoint know the block, and gettransaction knows
+        the wallet's confirmation.
+        Without `token` the input is a reissuance, which prints none, and which
+        a decoder cannot tell is supervised without the chain's registry.
+        Returns the verbose transaction.
+        """
+        views = self.contextual_views(node, txid)
+        verbose = views["getrawtransaction"]
+        views["decoderawtransaction"] = node.decoderawtransaction(verbose["hex"])
+        views["decodepsbt"] = self.psbt_decoded_tx(node, txid)
+        for name, decoded in views.items():
+            assert_equal((name, decoded["txid"]), (name, txid))
+            issuance = decoded["vin"][vin]["issuance"]
+            assert_equal((name, issuance["assetEntropy"]), (name, entropy))
+            assert_equal((name, issuance["asset"]), (name, asset))
+            if token is None:
+                assert_equal((name, issuance["isreissuance"]), (name, True))
+                assert "token" not in issuance, name
+                assert "supervised" not in issuance, name
+            else:
+                assert_equal((name, issuance["isreissuance"]), (name, False))
+                assert_equal((name, issuance["token"]), (name, token))
+                if supervised:
+                    assert_equal((name, issuance.get("supervised")), (name, True))
+                else:
+                    assert "supervised" not in issuance, name
+        return verbose
+
     def spend_asset(self, node, asset, amount, destination):
         """Spend `amount` of `asset` from node's wallet to `destination`."""
         raw = node.createrawtransaction([], [{destination: amount, "asset": asset}])
@@ -152,6 +229,7 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         self.operational, self.op_pub = make_key(0x1111)
         self.recovery, self.rec_pub = make_key(0x2222)
 
+        self.test_declaration_before_activation(node)
         self.test_descriptor_is_in_the_asset_id(node)
         asset, token, entropy = self.test_issue(node)
         self.test_issuance_refusals(node)
@@ -167,6 +245,58 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         self.test_private_submission(node)
         self.test_private_submission_taproot_input(node)
         self.test_wallet_issuance(node)
+        self.test_decoded_ordinary_issuance(node)
+
+    def test_declaration_before_activation(self, node):
+        self.log.info("A declaration confirmed before activation is never read as supervision")
+        assert node.getblockcount() + 1 < ACTIVATION_HEIGHT
+
+        # An ordinary issuance with one more output, which becomes the
+        # declaration. It keeps its value: a zero-value declaration is only
+        # valid once the rule is active.
+        placeholder = node.getnewaddress()
+        raw = node.createrawtransaction([], [{node.getnewaddress(): Decimal("0.9")},
+                                             {placeholder: Decimal("0.001")},
+                                             {"fee": Decimal("0.001")}])
+        funded = node.fundrawtransaction(raw)["hex"]
+        issued = node.rawissueasset(funded, [{
+            "asset_amount": 10, "asset_address": node.getnewaddress(),
+            "token_amount": 1, "token_address": node.getnewaddress(),
+            "blind": False,
+        }])[0]
+
+        tx = tx_from_hex(issued["hex"])
+        prevout = tx.vin[issued["vin"]].prevout
+        terms = node.getsupervisedassetid("%064x" % prevout.hash, prevout.n, self.op_pub, self.rec_pub)
+        assert terms["asset"] != issued["asset"]
+        script = bytes.fromhex(node.validateaddress(placeholder)["scriptPubKey"])
+        outputs = [out for out in tx.vout if out.scriptPubKey == script]
+        assert_equal(len(outputs), 1)
+        outputs[0].scriptPubKey = bytes.fromhex(terms["declarationscript"])
+        signed = node.signrawtransactionwithwallet(tx.serialize().hex())
+        assert signed["complete"], signed
+
+        # The mempool will not have it this early, but a block may.
+        assert_raises_rpc_error(-26, "supervision-not-active", node.sendrawtransaction, signed["hex"])
+        txid = node.decoderawtransaction(signed["hex"])["txid"]
+        self.generateblock(node, node.getnewaddress(), [signed["hex"]])
+        assert node.getblockcount() < ACTIVATION_HEIGHT
+
+        self.generate(node, ACTIVATION_HEIGHT - node.getblockcount())
+        self.sync_all()
+
+        # The control: read without a height, the declaration does name this
+        # issuance, so only the block's height keeps it out of the views below.
+        bare = node.decoderawtransaction(signed["hex"])["vin"][issued["vin"]]["issuance"]
+        assert_equal((bare["asset"], bare.get("supervised")), (terms["asset"], True))
+
+        for name, decoded in self.contextual_views(node, txid).items():
+            issuance = decoded["vin"][issued["vin"]]["issuance"]
+            assert_equal((name, issuance["assetEntropy"], issuance["asset"], issuance["token"]),
+                         (name, issued["entropy"], issued["asset"], issued["token"]))
+            assert "supervised" not in issuance, name
+
+        assert_equal(node.getsupervisedassets(), [])
 
     def test_descriptor_is_in_the_asset_id(self, node):
         self.log.info("The descriptor is committed in the asset id")
@@ -220,9 +350,25 @@ class SupervisedAssetsTest(BitcoinTestFramework):
             "supervision": {"operationalkey": self.op_pub, "recoverykey": self.rec_pub},
         }])[0]
 
-        self.send_raw(node, issued["hex"])
+        txid = self.send_raw(node, issued["hex"])
         self.generate(node, 1)
         self.sync_all()
+
+        # Decoded, the issuance names the asset it created, not the one the
+        # ordinary derivation would give for the same outpoint and contract.
+        decoded = self.assert_decoded_issuance(node, txid, issued["vin"], issued["entropy"],
+                                               issued["asset"], issued["token"], supervised=True)
+        # The same ids its outputs carry...
+        carried = [(out.get("asset"), out.get("value")) for out in decoded["vout"]]
+        assert (issued["asset"], Decimal("1000")) in carried, carried
+        assert (issued["token"], Decimal("1")) in carried, carried
+        # ...and the node derives for these terms on its own.
+        spent = decoded["vin"][issued["vin"]]
+        derived = node.getsupervisedassetid(spent["txid"], spent["vout"], self.op_pub, self.rec_pub)
+        assert_equal((derived["entropy"], derived["asset"], derived["token"]),
+                     (issued["entropy"], issued["asset"], issued["token"]))
+        ordinary = node.calculateasset(spent["txid"], spent["vout"], None, False)
+        assert ordinary["asset_tag"] != issued["asset"]
 
         assets = node.getsupervisedassets()
         assert_equal(len(assets), 1)
@@ -837,10 +983,16 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         assert_equal(issuance[0]["token"], r["token"])
         assert_equal(issuance[0]["entropy"], r["entropy"])
 
-        node.reissueasset(r["asset"], 50, self.policy_asset)
+        reissued = node.reissueasset(r["asset"], 50, self.policy_asset)
         self.generate(node, 1)
         self.sync_all()
         assert_equal(node.getbalance()[r["asset"]], Decimal("150"))
+
+        # Decoded, the wallet's issuance names the asset it created, and its
+        # reissuance quotes the supervised entropy and so names the same asset.
+        self.assert_decoded_issuance(node, r["txid"], r["vin"], r["entropy"], r["asset"],
+                                     r["token"], supervised=True)
+        self.assert_decoded_issuance(node, reissued["txid"], reissued["vin"], r["entropy"], r["asset"])
 
         # The refusals the GUI mirrors, so a user is told before the node is.
         assert_raises_rpc_error(-8, "cannot be blinded", node.issueasset, 100, 1, True, None,
@@ -849,6 +1001,27 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         assert_raises_rpc_error(-8, "reissuance tokens", node.issueasset, 100, 0, False, None,
                                 self.policy_asset, 8, None,
                                 {"operationalkey": op_pub, "recoverykey": rec_pub})
+
+    def test_decoded_ordinary_issuance(self, node):
+        self.log.info("An ordinary issuance is decoded as it always was")
+        raw = node.createrawtransaction([], [{node.getnewaddress(): Decimal("0.9")},
+                                             {"fee": Decimal("0.001")}])
+        funded = node.fundrawtransaction(raw)["hex"]
+        issued = node.rawissueasset(funded, [{
+            "asset_amount": 10, "asset_address": node.getnewaddress(),
+            "token_amount": 1, "token_address": node.getnewaddress(),
+            "blind": False,
+        }])[0]
+        txid = self.send_raw(node, issued["hex"])
+        self.generate(node, 1)
+        self.sync_all()
+
+        decoded = self.assert_decoded_issuance(node, txid, issued["vin"], issued["entropy"],
+                                               issued["asset"], issued["token"])
+        spent = decoded["vin"][issued["vin"]]
+        ordinary = node.calculateasset(spent["txid"], spent["vout"], None, False)
+        assert_equal((ordinary["final_asset_entropy"], ordinary["asset_tag"], ordinary["reissuance_asset_tag"]),
+                     (issued["entropy"], issued["asset"], issued["token"]))
 
 if __name__ == '__main__':
     SupervisedAssetsTest().main()

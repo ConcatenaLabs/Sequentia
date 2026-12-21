@@ -75,13 +75,23 @@ static void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& 
     // Blockchain contextual information (confirmations and blocktime) is not
     // available to code in bitcoin-common, so we query them here and push the
     // data into the returned UniValue.
-    TxToUniv(tx, uint256(), entry, true, RPCSerializationFlags());
+    //
+    // SEQUENTIA: the one piece of context TxToUniv does take is the height of
+    // the block, so a supervised issuance is read exactly as validation derived
+    // it there (core_io.h). A block index entry is never freed while the node
+    // runs, and its height never changes, so the pointer outlives the lock.
+    const CBlockIndex* pindex{nullptr};
+    if (!hashBlock.IsNull()) {
+        LOCK(cs_main);
+        pindex = active_chainstate.m_blockman.LookupBlockIndex(hashBlock);
+    }
+    TxToUniv(tx, uint256(), entry, true, RPCSerializationFlags(), /*txundo=*/nullptr, TxVerbosity::SHOW_DETAILS,
+             pindex ? std::optional<int>{pindex->nHeight} : std::nullopt);
 
     if (!hashBlock.IsNull()) {
         LOCK(cs_main);
 
         entry.pushKV("blockhash", hashBlock.GetHex());
-        CBlockIndex* pindex = active_chainstate.m_blockman.LookupBlockIndex(hashBlock);
         if (pindex) {
             if (active_chainstate.m_chain.Contains(pindex)) {
                 entry.pushKV("confirmations", 1 + active_chainstate.m_chain.Height() - pindex->nHeight);
@@ -92,6 +102,26 @@ static void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& 
                 entry.pushKV("confirmations", 0);
         }
     }
+}
+
+//! SEQUENTIA: the "issuance" object TxToUniv (core_write.cpp) adds to an input
+//! that issues or reissues an asset.
+static RPCResult DecodedIssuanceDoc()
+{
+    return {RPCResult::Type::OBJ, "issuance", /*optional=*/true, "The asset issuance or reissuance this input carries, if any",
+        {
+            {RPCResult::Type::STR_HEX, "assetBlindingNonce", "Null for an initial issuance; for a reissuance, the asset blinding factor of the reissuance token it spends, or any non-null value when that token is explicit"},
+            {RPCResult::Type::STR_HEX, "assetEntropy", "The entropy the asset and its reissuance token derive from: for an initial issuance, derived from the spent outpoint and the contract hash (and, for a supervised issuance, the supervision descriptor); for a reissuance, as quoted from the initial issuance"},
+            {RPCResult::Type::BOOL, "isreissuance", "Whether this is a reissuance"},
+            {RPCResult::Type::STR_HEX, "token", /*optional=*/true, "(initial issuance only) The reissuance token's asset id"},
+            {RPCResult::Type::BOOL, "supervised", /*optional=*/true, "(initial issuance only) Present and true when the issuance is supervised: its ids derive over the supervision declaration the transaction carries. A reissuance quotes an entropy that already commits to it"},
+            {RPCResult::Type::STR_HEX, "asset", "The asset id"},
+            {RPCResult::Type::STR_AMOUNT, "assetamount", /*optional=*/true, "The amount of the asset issued, if explicit"},
+            {RPCResult::Type::STR_HEX, "assetamountcommitment", /*optional=*/true, "The commitment to the amount of the asset issued, if blinded"},
+            {RPCResult::Type::NUM, "denomination", "The asset's denomination: the number of decimal places of its display unit"},
+            {RPCResult::Type::STR_AMOUNT, "tokenamount", /*optional=*/true, "The amount of reissuance tokens created, if explicit"},
+            {RPCResult::Type::STR_HEX, "tokenamountcommitment", /*optional=*/true, "The commitment to the amount of reissuance tokens created, if blinded"},
+        }};
 }
 
 static std::vector<RPCArg> CreateTxDoc()
@@ -202,6 +232,7 @@ static RPCHelpMan getrawtransaction()
                                      {
                                          {RPCResult::Type::STR_HEX, "hex", "hex-encoded witness data (if any)"},
                                      }},
+                                     DecodedIssuanceDoc(),
                                  }},
                              }},
                              {RPCResult::Type::ARR, "vout", "",
@@ -543,6 +574,7 @@ static RPCHelpMan decoderawtransaction()
                                     {RPCResult::Type::STR_HEX, "hex", "hex-encoded witness data (if any)"},
                                 }},
                                 {RPCResult::Type::NUM, "sequence", "The script sequence number"},
+                                DecodedIssuanceDoc(),
                             }},
                         }},
                         {RPCResult::Type::ARR, "vout", "",

@@ -143,7 +143,7 @@ void GenerateSupervisedAssetEntropy(uint256& entropy, const COutPoint& prevout,
     entropy = ComputeFastMerkleRoot(leaves);
 }
 
-void GenerateIssuanceEntropyFromTx(uint256& entropy, const CTransaction& tx, size_t vin)
+bool GenerateIssuanceEntropyFromTx(uint256& entropy, const CTransaction& tx, size_t vin)
 {
     assert(vin < tx.vin.size());
     const CAssetIssuance& issuance = tx.vin[vin].assetIssuance;
@@ -164,9 +164,10 @@ void GenerateIssuanceEntropyFromTx(uint256& entropy, const CTransaction& tx, siz
         // describing THIS issuance before its derivation is adopted.
         if (asset == decl->asset) {
             entropy = supervised;
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 const std::vector<unsigned char> SUPERVISION_RECORD_MARKER = {'S', 'E', 'Q', 'F', 'R', 'Z'};

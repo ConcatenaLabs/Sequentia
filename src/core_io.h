@@ -9,6 +9,7 @@
 #include <consensus/amount.h>
 #include <attributes.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,13 @@ UniValue EncodeHexScriptWitness(const CScriptWitness& witness);
 std::string SighashToStr(unsigned char sighash_type);
 void ScriptPubKeyToUniv(const CScript& scriptPubKey, UniValue& out, bool include_hex, bool include_address = true);
 void ScriptToUniv(const CScript& script, UniValue& out);
-void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry, bool include_hex = true, int serialize_flags = 0, const CTxUndo* txundo = nullptr, TxVerbosity verbosity = TxVerbosity::SHOW_DETAILS);
+/**
+ * SEQUENTIA: `block_height` is the height of the block the transaction confirmed
+ * in, when the caller knows it. It decides whether a supervision declaration
+ * governs the transaction's issuance ids, as it did for validation at that height
+ * (src/supervision.h). Without it the transaction is read under the rules it can
+ * confirm under: with supervision wherever the chain schedules it at all.
+ */
+void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry, bool include_hex = true, int serialize_flags = 0, const CTxUndo* txundo = nullptr, TxVerbosity verbosity = TxVerbosity::SHOW_DETAILS, std::optional<int> block_height = std::nullopt);
 
 #endif // BITCOIN_CORE_IO_H

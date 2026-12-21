@@ -875,8 +875,16 @@ RPCHelpMan gettransaction()
     entry.pushKV("hex", strHex);
 
     if (verbose) {
+        // SEQUENTIA: a confirmed transaction is decoded at its block's height,
+        // so a supervised issuance is read exactly as validation derived it
+        // there (core_io.h), and matches getrawtransaction.
+        std::optional<int> block_height;
+        if (const auto* conf = wtx.state<TxStateConfirmed>(); conf && conf->confirmed_block_height >= 0) {
+            block_height = conf->confirmed_block_height;
+        }
         UniValue decoded(UniValue::VOBJ);
-        TxToUniv(*wtx.tx, uint256(), decoded, false);
+        TxToUniv(*wtx.tx, uint256(), decoded, false, /*serialize_flags=*/0, /*txundo=*/nullptr,
+                 TxVerbosity::SHOW_DETAILS, block_height);
         entry.pushKV("decoded", decoded);
     }
 

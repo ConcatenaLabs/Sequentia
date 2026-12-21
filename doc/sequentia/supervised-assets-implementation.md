@@ -558,7 +558,11 @@ neither is the submission channel of §8a. Ordered roughly by dependency:
    private key. The node says what to sign, the issuer signs wherever the key lives, and
    the node assembles the result -- which is the whole point of choosing BIP340, since it
    lets the authority sit behind FROST and never exist in one place. A `freezeasset` RPC
-   that took a key would have undone that.
+   that took a key would have undone that. Every RPC that prints a transaction
+   (`decoderawtransaction`, `getrawtransaction`, `getblock`, the decoded view of
+   `gettransaction`, and REST) reads a supervised issuance's entropy, asset and token the
+   way validation derives them, at the height of the block where it knows one, and marks
+   the issuance `"supervised": true`.
 7. **DONE for the node wallet; the DEX daemon is not checked. Wallets**: explicit change for supervised assets in the node wallet and in the DEX's
    wallet daemon (§6), before or with consensus.
 8. **NOT STARTED. Display**: the property and a coin's frozen status must be visible before anyone can
