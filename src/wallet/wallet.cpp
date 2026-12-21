@@ -1233,6 +1233,11 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
             wtx.MarkDirty(*this);
             batch.WriteTx(wtx);
             NotifyTransactionChanged(wtx.GetHash(), CT_UPDATED);
+            // Abandoned, it no longer replaces the transactions it shares a
+            // coin with (GetLaterReplacement): their last answers stand no
+            // more, and the recheck asks about them again on its next tick.
+            MarkRecheckTouched(*wtx.tx);
+            m_next_rejection_check = 0;
             // Iterate over all its outputs, and mark transactions in the wallet that spend them abandoned too
             TxSpends::const_iterator iter = mapTxSpends.lower_bound(COutPoint(now, 0));
             while (iter != mapTxSpends.end() && iter->first.hash == now) {
@@ -1802,6 +1807,14 @@ bool CWallet::SubmitTxMemoryPoolAndRelay(CWalletTx& wtx, std::string& err_string
     if (wtx.IsCoinBase()) return false;
     // Don't try to submit conflicted or confirmed transactions.
     if (GetTxDepthInMainChain(wtx) != 0) return false;
+    // Nor one the wallet holds a later replacement of, on any path (recheck,
+    // resend, reload). Handed in first, it would take its coins back from a
+    // replacement it outbids at today's rates, or confirm in place of one the
+    // node will not take: a payment the user cancelled would go out.
+    if (const CWalletTx* replacement = GetLaterReplacement(wtx)) {
+        err_string = strprintf("replaced by wallet transaction %s", replacement->GetHash().ToString());
+        return false;
+    }
 
     // Submit transaction to mempool for relay
     WalletLogPrintf("Submitting wtx %s to mempool for relay\n", wtx.GetHash().ToString());
@@ -1912,15 +1925,15 @@ bool StampStands(const CWalletTx& wtx, const RecheckFacts& now)
 }
 } // namespace
 
-void CWallet::RecheckRejectedTransactions()
+std::vector<CTransactionRef> CWallet::RecheckRejectedTransactions()
 {
     if (!m_recheck_in_pass) {
-        if (GetTime() < m_next_rejection_check) return;
+        if (GetTime() < m_next_rejection_check) return {};
         // Never while the node's own view is still forming. During IBD, and
         // before the tip is current, an honest transaction can look impossible;
         // a refusal invented out of our own ignorance is worse than reporting
         // none at all.
-        if (!chain().isReadyToBroadcast()) return;
+        if (!chain().isReadyToBroadcast()) return {};
 
         LOCK(cs_wallet);
         const RecheckFacts facts{GetLastBlockHash(), chain().mempoolMinFee().GetFeePerK(), GetTime()};
@@ -1967,6 +1980,7 @@ void CWallet::RecheckRejectedTransactions()
     const int64_t slice_start = GetTimeMicros();
     const RecheckFacts facts{GetLastBlockHash(), chain().mempoolMinFee().GetFeePerK(), GetTime()};
     size_t asked_here{0};
+    std::vector<CTransactionRef> handed_back_here;
     while (m_recheck_next < m_recheck_queue.size()) {
         if (asked_here > 0 && GetTimeMicros() - slice_start >= RECHECK_SLICE_MICROS) break;
         const auto it = mapWallet.find(m_recheck_queue[m_recheck_next++]);
@@ -1998,10 +2012,13 @@ void CWallet::RecheckRejectedTransactions()
         //    the ones kept in the mempool.
         //  - anything whose refusal has just lifted: usually a lock time the
         //    chain has grown past again, after a reorg that lost height.
-        // Never one replaced by its own fee bump, even when the bump is out of
-        // the mempool too: it is a payment the user has superseded, and handed
-        // back first it would be announced and then evicted by the bump.
-        if (wtx->mapValue.count("replaced_by_txid")) continue;
+        // Never one the wallet holds a later replacement of (a fee bump, or a
+        // cancel, however made), even when the replacement is out of the
+        // mempool too or the node will not take it: it is a payment the user
+        // has superseded, and handed back first it would be announced and then
+        // evicted by the replacement, or confirm in its place.
+        // SubmitTxMemoryPoolAndRelay refuses it too, for the resend and reload.
+        if (GetLaterReplacement(*wtx)) continue;
         if (!changed && !IsFromMe(*wtx->tx)) continue;
         // A submission asks for a recheck on the next tick. Our own must not:
         // what follows a hand-back is decided below, and a hand-back that the
@@ -2013,6 +2030,7 @@ void CWallet::RecheckRejectedTransactions()
         m_next_rejection_check = next_check;
         if (handed_back) {
             ++m_recheck_handed_back;
+            handed_back_here.push_back(wtx->tx);
             // Its children's answers change now, not when the mempool's
             // notification reaches us, and they are asked in this pass, after
             // it: a chain whose answers all stood comes back whole once its
@@ -2033,7 +2051,7 @@ void CWallet::RecheckRejectedTransactions()
     const int64_t held = GetTimeMicros() - slice_start;
     ++m_recheck_slices;
     m_recheck_longest_slice = std::max(m_recheck_longest_slice, held);
-    if (m_recheck_next < m_recheck_queue.size()) return; // the next tick goes on
+    if (m_recheck_next < m_recheck_queue.size()) return handed_back_here; // the next tick goes on
 
     // A hand-back asks for another pass on the next tick, which catches a child
     // made before its parent was known to the wallet.
@@ -2048,6 +2066,14 @@ void CWallet::RecheckRejectedTransactions()
              GetDisplayName(), m_recheck_asked, m_recheck_handed_back);
     LogPrint(BCLog::MEMPOOL, "%s Mempool recheck took %u slices, longest %d us; %u unchanged since their last answer\n",
              GetDisplayName(), m_recheck_slices, m_recheck_longest_slice, m_recheck_unchanged);
+    return handed_back_here;
+}
+
+void CWallet::RequestRejectionRecheck(const std::vector<CTransactionRef>& pooled)
+{
+    LOCK(cs_wallet);
+    for (const CTransactionRef& tx : pooled) MarkRecheckTouched(*tx);
+    m_next_rejection_check = 0;
 }
 
 std::set<uint256> CWallet::GetTxConflicts(const CWalletTx& wtx) const
@@ -2059,6 +2085,33 @@ std::set<uint256> CWallet::GetTxConflicts(const CWalletTx& wtx) const
         result.erase(myHash);
     }
     return result;
+}
+
+const CWalletTx* CWallet::GetLaterReplacement(const CWalletTx& wtx) const
+{
+    AssertLockHeld(cs_wallet);
+    // Each transaction takes the next position as it enters the wallet
+    // (AddToWallet), and a wallet loaded with any position missing is
+    // renumbered before it runs (ReorderTransactions): positions are unique and
+    // follow arrival. Were one still missing, no order is known; nothing is
+    // held back.
+    if (wtx.nOrderPos < 0) return nullptr;
+    // No IsFromMe test on either side. Only the holder of a coin's key can
+    // spend it, so a payment made from our coins alone can be replaced only by
+    // a transaction signed with our keys, here or wherever else they are held.
+    // A rival on someone else's coin (in a payment we only received, or in one
+    // built with them) can only be theirs, and their later word stands over
+    // their earlier one the same way. Nor does the rival's state matter: one
+    // that cannot reach the mempool (a fee over -maxtxfee at today's rate, a
+    // fee asset off the node's list) or that a block has conflicted still
+    // stands; only abandoning it withdraws it.
+    for (const uint256& txid : GetTxConflicts(wtx)) {
+        const auto it = mapWallet.find(txid);
+        if (it == mapWallet.end()) continue;
+        const CWalletTx& other = it->second;
+        if (!other.isAbandoned() && other.nOrderPos > wtx.nOrderPos) return &other;
+    }
+    return nullptr;
 }
 
 // Rebroadcast transactions from the wallet. We do this on a random timer
@@ -2094,7 +2147,8 @@ void CWallet::ResendWalletTransactions()
             CWalletTx& wtx = item.second;
             // Attempt to rebroadcast all txes more than 5 minutes older than
             // the last block. SubmitTxMemoryPoolAndRelay() will not rebroadcast
-            // any confirmed or conflicting txs.
+            // any confirmed or conflicting txs, nor one the wallet holds a
+            // later replacement of.
             if (wtx.nTimeReceived > m_best_block_time - 5 * 60) continue;
             std::string unused_err_string;
             if (SubmitTxMemoryPoolAndRelay(wtx, unused_err_string, true)) ++submitted_tx_count;
@@ -2117,8 +2171,21 @@ void MaybeResendWalletTxs(WalletContext& context)
 
 void MaybeRecheckRejectedWalletTxs(WalletContext& context)
 {
-    for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) {
-        pwallet->RecheckRejectedTransactions();
+    const std::vector<std::shared_ptr<CWallet>> wallets = GetWallets(context);
+    std::vector<CTransactionRef> handed_back;
+    for (const std::shared_ptr<CWallet>& pwallet : wallets) {
+        for (CTransactionRef& tx : pwallet->RecheckRejectedTransactions()) handed_back.push_back(std::move(tx));
+    }
+    if (handed_back.empty()) return;
+    // Each wallet keeps its own timer. A chain of payments split between two
+    // wallets comes back parents first only within each: a wallet that asked
+    // about its half before the other handed back the parents has its answer
+    // ("missing inputs") stamped, and its timer 20 s away. Every wallet,
+    // including the one that handed back, is told what went back, at once
+    // rather than through the queued mempool notifications, which the next
+    // tick may overtake, and sweeps on that tick.
+    for (const std::shared_ptr<CWallet>& pwallet : wallets) {
+        pwallet->RequestRejectionRecheck(handed_back);
     }
 }
 
@@ -2657,8 +2724,16 @@ DBErrors CWallet::ZapSelectTx(std::vector<uint256>& vHashIn, std::vector<uint256
     for (const uint256& hash : vHashOut) {
         const auto& it = mapWallet.find(hash);
         wtxOrdered.erase(it->second.m_it_wtxOrdered);
-        for (const auto& txin : it->second.tx->vin)
-            mapTxSpends.erase(txin.prevout);
+        for (const auto& txin : it->second.tx->vin) {
+            const auto range = mapTxSpends.equal_range(txin.prevout);
+            for (auto spend = range.first; spend != range.second; ) {
+                if (spend->second == hash) {
+                    spend = mapTxSpends.erase(spend);
+                } else {
+                    ++spend;
+                }
+            }
+        }
         mapWallet.erase(it);
         NotifyTransactionChanged(hash, CT_DELETED);
     }

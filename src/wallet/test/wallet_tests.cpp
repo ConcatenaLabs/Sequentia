@@ -950,5 +950,50 @@ BOOST_FIXTURE_TEST_CASE(ZapSelectTx, TestChain100Setup)
     TestUnloadWallet(std::move(wallet));
 }
 
+BOOST_FIXTURE_TEST_CASE(ZapSelectTx_preserves_other_spenders, TestChain100Setup)
+{
+    gArgs.ForceSetArg("-unsafesqlitesync", "1");
+    WalletContext context;
+    context.args = &gArgs;
+    context.chain = m_node.chain.get();
+    auto wallet = TestLoadWallet(context);
+    CKey k1, k2, k3;
+    k1.MakeNewKey(true);
+    k2.MakeNewKey(true);
+    k3.MakeNewKey(true);
+    AddKey(*wallet, k1);
+    AddKey(*wallet, k2);
+    AddKey(*wallet, k3);
+
+    // Three conflicting wallet transactions spending the same coinbase output:
+    // tx_a (original), tx_b (later replacement), and tx_c (third conflicting tx to zap).
+    const CTransaction& prev = *m_coinbase_txns[0];
+    const auto tx_a = MakeTransactionRef(TestSimpleSpend(prev, 0, coinbaseKey, GetScriptForRawPubKey(k1.GetPubKey())));
+    const auto tx_b = MakeTransactionRef(TestSimpleSpend(prev, 0, coinbaseKey, GetScriptForRawPubKey(k2.GetPubKey())));
+    const auto tx_c = MakeTransactionRef(TestSimpleSpend(prev, 0, coinbaseKey, GetScriptForRawPubKey(k3.GetPubKey())));
+
+    {
+        LOCK(wallet->cs_wallet);
+        wallet->AddToWallet(tx_a, TxStateInactive{});
+        wallet->AddToWallet(tx_b, TxStateInactive{});
+        wallet->AddToWallet(tx_c, TxStateInactive{});
+
+        const CWalletTx& wtx_a = wallet->mapWallet.at(tx_a->GetHash());
+        BOOST_REQUIRE(wallet->GetLaterReplacement(wtx_a) != nullptr);
+
+        // Zapping tx_c must remove only tx_c from mapTxSpends, preserving the
+        // conflict link between tx_a and tx_b so GetLaterReplacement still sees tx_b.
+        std::vector<uint256> vHashIn{tx_c->GetHash()}, vHashOut;
+        BOOST_CHECK_EQUAL(wallet->ZapSelectTx(vHashIn, vHashOut), DBErrors::LOAD_OK);
+        BOOST_CHECK_EQUAL(wallet->mapWallet.count(tx_c->GetHash()), 0u);
+        BOOST_CHECK(wallet->HasWalletSpend(prev.GetHash()));
+        const CWalletTx* repl = wallet->GetLaterReplacement(wtx_a);
+        BOOST_REQUIRE(repl != nullptr);
+        BOOST_CHECK_EQUAL(repl->GetHash(), tx_b->GetHash());
+    }
+
+    TestUnloadWallet(std::move(wallet));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet
