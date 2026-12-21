@@ -25,6 +25,7 @@ Covered:
 """
 
 from decimal import Decimal
+import time
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -71,8 +72,15 @@ class PosWithdrawStakeTest(BitcoinTestFramework):
         self.skip_if_no_wallet()
 
     def mine(self, n=1):
+        n0 = self.nodes[0]
+        if not hasattr(self, "mocktime"):
+            self.mocktime = int(time.time())
         for _ in range(n):
-            self.nodes[0].generateposblock(self.a_wif)
+            tip_time = n0.getblockheader(n0.getbestblockhash())["time"]
+            if tip_time + 60 > self.mocktime:
+                self.mocktime = tip_time + 60
+                n0.setmocktime(self.mocktime)
+            n0.generateposblock(self.a_wif)
 
     def run_test(self):
         n0 = self.nodes[0]
@@ -218,7 +226,93 @@ class PosWithdrawStakeTest(BitcoinTestFramework):
         assert pub2 not in n0.getstakerinfo()
         assert_equal(n0.liststakeutxos(), [])
 
-        self.log.info("withdrawstake: register, refuse-while-unbonding, withdraw, split — OK")
+        self.test_named_outputs(pub, pub2)
+
+    def test_named_outputs(self, pub, other):
+        n = self.nodes[0]
+
+        def op(u):
+            return {k: u[k] for k in ("txid", "vout")}
+
+        def fails(outputs, code=-8, message="not a withdrawable", **kwargs):
+            before = n.liststakeutxos()
+            pool = n.getrawmempool()
+            assert_raises_rpc_error(code, message, n.withdrawstake, outputs=outputs, **kwargs)
+            assert_equal(n.liststakeutxos(), before)
+            assert_equal(n.getrawmempool(), pool)
+
+        def register(key, amount):
+            r = n.registerstake(key, amount)
+            return op(next(u for u in n.liststakeutxos() if u["txid"] == r["txid"]))
+
+        def check_inputs(result, outputs):
+            tx = n.getrawtransaction(result["txid"], True)
+            assert_equal([op(v) for v in tx["vin"]], outputs)
+            assert_equal([op(v) for v in result["withdrawn_outputs"]], outputs)
+
+        large = register(pub, 200)
+        self.mine(UNBONDING)
+        small = register(pub, 50)
+        fails([small])  # unconfirmed
+        self.mine(1)
+        fails([small])  # confirmed but CSV locked
+        self.mine(UNBONDING)
+        fails([], message="outputs must not be empty")
+        fails([small, small], message="duplicate output")
+        fails([small, {"txid": "00" * 32, "vout": 0}])
+        fails([small], pubkey=other)
+        fails([small], code=-6, message="only", amount=51)
+        fails([dict(small, txid="ab")], message="must be of length")
+        fails([dict(small, txid="zz" * 32)], message="must be hexadecimal")
+        for index in (-1, 2**32, 0.5, "0", None):
+            fails([dict(small, vout=index)], message="vout must be")
+        n.lockunspent(False, [small])
+        fails([small])
+        n.lockunspent(True, [small])
+        ordinary = n.listunspent()[0]
+        fails([op(ordinary)])
+        result = n.withdrawstake(None, None, None, None, None, [small])
+        check_inputs(result, [small])
+        assert "restaked" not in result
+        assert n.gettxout(large["txid"], large["vout"]) is not None
+        fails([small])  # withdrawing
+        self.mine(1)
+        fails([small])  # confirmed spent
+
+        # All selected inputs must be consumed even when the first alone covers
+        # the amount. Compare complete scripts, including any committee key.
+        for amount in (50, 150, 200):
+            a = register(pub, 100)
+            self.mine(1)
+            b = register(pub, 100)
+            self.mine(UNBONDING)
+            original = n.getrawtransaction(b["txid"], True)["vout"][b["vout"]]["scriptPubKey"]["hex"]
+            result = n.withdrawstake(pubkey="", amount=amount, outputs=[a, b])
+            check_inputs(result, [a, b])
+            if amount < 200:
+                assert_equal(result["restaked"], 200 - amount)
+                assert_equal(result["split_output"], b)
+                tx = n.getrawtransaction(result["txid"], True)
+                assert any(v.get("value") == 200 - amount and
+                           v["scriptPubKey"]["hex"] == original for v in tx["vout"])
+            else:
+                assert "restaked" not in result
+                assert "split_output" not in result
+            self.mine(UNBONDING)
+
+        a = register(pub, 100)
+        self.mine(1)
+        b = register(other, 100)
+        self.mine(UNBONDING)
+        fails([a, b], amount=50, message="partial remainder spans")
+        result = n.withdrawstake(amount=150, outputs=[a, b])
+        check_inputs(result, [a, b])
+        assert_equal(result["split_output"], b)
+        assert_equal(result["restaked"], 50)
+        self.mine(UNBONDING)
+        # Explicit null keeps automatic selection available.
+        n.withdrawstake(outputs=None)
+
 
 
 if __name__ == '__main__':

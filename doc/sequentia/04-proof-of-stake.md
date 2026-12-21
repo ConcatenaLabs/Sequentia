@@ -1969,3 +1969,31 @@ Inspect `conflictproofs` and reconcile the affected branches before calling
 consent for every client using the node. A different conflict set requires
 separate consent. The acknowledgement leaves `finalityconflict` visible
 and never waives anchor, depth, resync or operational checks.
+
+### Selecting staking outputs for withdrawal
+
+`withdrawstake ( "pubkey" amount "address" "fee_asset" csv_seconds outputs )`
+accepts `outputs` as its optional sixth argument, also usable by name:
+
+```sh
+sequentia-cli -named withdrawstake outputs='[{"txid":"<64 hex characters>","vout":0}]'
+```
+
+Use the outpoints from `liststakeutxos`. All named staking outputs are spent,
+in caller order, even if the first alone covers `amount`. With no amount (or
+null), their full total is withdrawn. Additional ordinary wallet inputs may
+pay an explicitly named fee asset. Null or omitted `outputs` retains automatic
+largest-first selection; an empty array and duplicate outpoints are errors.
+
+Every output must belong to this wallet, match a nonempty `pubkey` if supplied,
+be confirmed and mature, and be neither spent, withdrawing, nor wallet-locked.
+Invalid entries or an amount above the named total fail without sending.
+An empty or null pubkey permits selection across this wallet's staking keys.
+
+For a partial withdrawal, the remainder is consolidated using the last named
+output's staking key and lock; `split_output` reports its `txid` and `vout`.
+Allocation consumes the requested amount in caller order. If the remainder
+spans several outputs, they must all carry identical staking and committee
+keys, otherwise the call fails rather than moving stake between keys.
+The remainder must meet the minimum stake, and its unbonding clock restarts.
+Existing fee, committee-key inheritance, and vesting restrictions still apply.
