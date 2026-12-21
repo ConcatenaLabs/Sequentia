@@ -22,6 +22,7 @@
 #include <hash.h>
 #include <key.h>
 #include <random.h>
+#include <util/overflow.h>
 #include <util/strencodings.h>
 
 #include <algorithm>
@@ -2290,6 +2291,59 @@ bool CheckPosPotClaim(const CTransaction& tx, const std::vector<Coin>& spent_coi
         }
     }
     return true;
+}
+
+std::optional<PosClaimTake> PosPlanClaimTake(int64_t fee, int64_t cap, int64_t margin_dust, int64_t rounds_room,
+                                             int64_t pot, int64_t pot_room, int64_t pot_dust)
+{
+    // Amounts are never negative; a caller that computed one is refused rather
+    // than planned for. With every input in [0, INT64_MAX], the only sums that
+    // can overflow are the two range tops below, which saturate: they are only
+    // ever compared with `fee` and bounded by `cap`, both at most INT64_MAX, so
+    // saturating changes no result. Every difference below is of two
+    // nonnegative values, or of `best` and `fee` once best >= fee.
+    if (fee < 0 || cap < 0 || margin_dust < 0 || rounds_room < 0 || pot < 0 || pot_room < 0 || pot_dust < 0) {
+        return std::nullopt;
+    }
+    // The total taken is what the pot gives up plus anything from 0 to
+    // rounds_room from the rounds. The pot either keeps at least its dust
+    // threshold (and never nothing: an output of 0 is not worth making) or,
+    // when the rules allow the claim all of it, gives it all up and goes. Two
+    // ranges of totals are therefore possible, and the cap bounds both.
+    const int64_t pot_floor = std::max<int64_t>(pot_dust, 1);
+    const int64_t partial = pot > 0 ? std::min(pot_room, pot - pot_floor) : 0;
+    const bool may_drop = pot > 0 && pot_room >= pot;
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    if (partial >= 0) ranges.emplace_back(0, SaturatingAdd(partial, rounds_room));
+    if (may_drop) ranges.emplace_back(pot, SaturatingAdd(pot, rounds_room));
+    int64_t best = -1;
+    for (const auto& [lo, hi] : ranges) {
+        if (lo <= cap) best = std::max(best, std::min(hi, cap));
+    }
+    if (best < fee) return std::nullopt;
+
+    PosClaimTake take;
+    int64_t total;
+    if (best - fee >= margin_dust) {
+        total = best;
+        take.fee = fee;
+        take.margin = best - fee;
+    } else {
+        // Too little beyond the fee for a margin. Take the fee alone where that
+        // is possible, which leaves the rest to the delegators; else the least
+        // above it, which is the whole pot when the fee would leave it below
+        // dust. What that takes beyond the fee, less than a margin's dust
+        // threshold, goes to the fee.
+        total = -1;
+        for (const auto& [lo, hi] : ranges) {
+            const int64_t at = std::max(lo, fee);
+            if (hi >= fee && at <= cap && (total < 0 || at < total)) total = at;
+        }
+        take.fee = total;
+    }
+    take.from_pot = (may_drop && total >= pot) ? pot : std::min(total, std::max<int64_t>(partial, 0));
+    take.from_rounds = total - take.from_pot;
+    return take;
 }
 
 //! A uniform 64-bit draw from the block's election seed, domain-separated by tag.

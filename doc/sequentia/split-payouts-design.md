@@ -176,7 +176,18 @@ it, so the shares can never add up to more than the round holds.
 
 **Fees.** Each round may give up at most 1/99 of what it delivers, and the claim
 as a whole keeps the first generation's withhold cap. Over all its buckets a
-round can therefore spend at most its 1% reserve.
+round can therefore spend at most its 1% reserve. A round that closes has no
+round output to keep: only what the rule makes it re-pot must stay in a pot, so
+`claimpoolrewards` may take the rest of its pot output for the fee and margin,
+down to nothing, and then leaves the output out. A pot output it does leave
+holds at least the relay dust threshold, the margin giving up the difference.
+A margin below its own dust threshold is not taken and stays in the pot, unless
+the fee alone would leave the pot output below its dust threshold: the claim
+then takes the whole pot output, and the atoms beyond the fee go to the fee.
+Relay holds only outputs in the claim's fee asset to the dust threshold.
+`claimpoolrewards` therefore prefers a bucket whose payment keeps the round
+output above it, and leaves out of the claim a round that would still continue
+in the fee asset below it; the claim that closes that round can pay the bucket.
 
 **What it buys.** A delegator collects its own share with a transaction the size
 of one bucket, about 32 outputs per round, whatever the pool's size;
