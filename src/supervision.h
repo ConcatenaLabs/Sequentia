@@ -260,10 +260,20 @@ void GenerateSupervisedAssetEntropy(uint256& entropy, const COutPoint& prevout,
  *  transaction carrying somebody else's declaration therefore cannot mislabel an
  *  ordinary issuance.
  *
+ *  For a transaction that consensus accepted at a height where supervision is in
+ *  force, this is exactly the derivation validation used: an accepted
+ *  declaration governs the transaction's one new issuance and names the asset
+ *  that issuance derives (CheckSupervisedIssuance), and a transaction with no
+ *  declaration derives plainly. Below the activation height consensus derives
+ *  plainly whatever the transaction carries, so a reader that knows the height
+ *  must check SupervisionActive before calling this.
+ *
+ *  Returns true when the supervised derivation was taken.
+ *
  *  Caller must have checked that the issuance is an initial one (a null
  *  assetBlindingNonce); a reissuance quotes its entropy directly and has none to
  *  derive. */
-void GenerateIssuanceEntropyFromTx(uint256& entropy, const CTransaction& tx, size_t vin);
+bool GenerateIssuanceEntropyFromTx(uint256& entropy, const CTransaction& tx, size_t vin);
 
 /** Validate a transaction that carries a supervision declaration.
  *

@@ -674,8 +674,21 @@ static bool rest_tx(const std::any& context, HTTPRequest* req, const std::string
     }
 
     case RetFormat::JSON: {
+        // SEQUENTIA: a confirmed transaction is decoded at its block's height,
+        // so a supervised issuance is read exactly as validation derived it
+        // there (core_io.h).
+        std::optional<int> block_height;
+        if (!hashBlock.IsNull()) {
+            ChainstateManager* maybe_chainman = GetChainman(context, req);
+            if (!maybe_chainman) return false;
+            LOCK(cs_main);
+            if (const CBlockIndex* pindex = maybe_chainman->m_blockman.LookupBlockIndex(hashBlock)) {
+                block_height = pindex->nHeight;
+            }
+        }
         UniValue objTx(UniValue::VOBJ);
-        TxToUniv(*tx, hashBlock, objTx);
+        TxToUniv(*tx, hashBlock, objTx, /*include_hex=*/true, /*serialize_flags=*/0, /*txundo=*/nullptr,
+                 TxVerbosity::SHOW_DETAILS, block_height);
         std::string strJSON = objTx.write() + "\n";
         req->WriteHeader("Content-Type", "application/json");
         req->WriteReply(HTTP_OK, strJSON);

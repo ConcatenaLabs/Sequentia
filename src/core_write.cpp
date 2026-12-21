@@ -16,6 +16,7 @@
 #include <script/standard.h>
 #include <serialize.h>
 #include <streams.h>
+#include <supervision.h> // SEQUENTIA
 #include <undo.h>
 #include <univalue.h>
 #include <util/check.h>
@@ -226,7 +227,7 @@ void ScriptPubKeyToUniv(const CScript& scriptPubKey,
     }
 }
 
-void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry, bool include_hex, int serialize_flags, const CTxUndo* txundo, TxVerbosity verbosity)
+void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry, bool include_hex, int serialize_flags, const CTxUndo* txundo, TxVerbosity verbosity, std::optional<int> block_height)
 {
     entry.pushKV("txid", tx.GetHash().GetHex());
     entry.pushKV("hash", tx.GetWitnessHash().GetHex());
@@ -250,6 +251,17 @@ void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry,
     UniValue vin{UniValue::VARR};
 
     const bool have_undo = txundo != nullptr;
+
+    // SEQUENTIA: whether a supervision declaration can govern this transaction's
+    // issuance ids. Consensus derives an asset id rather than reading it, and
+    // derives it over the declaration only from the activation height on
+    // (SupervisionActive), so a confirmed transaction is read at the height of
+    // its block. An unconfirmed one is read under the rules it can confirm
+    // under: a mempool admits a declaration only once the rule is active, and a
+    // chain that never schedules supervision derives plainly whatever a
+    // transaction carries.
+    const bool supervision_in_force = block_height ? SupervisionActive(*block_height)
+                                                   : g_supervision_height > 0;
 
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
         const CTxIn& txin = tx.vin[i];
@@ -315,14 +327,31 @@ void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry,
             CAsset token;
             uint256 entropy;
             if (issuance.assetBlindingNonce.IsNull()) {
-                GenerateAssetEntropy(entropy, txin.prevout, issuance.assetEntropy);
+                // SEQUENTIA: a supervised issuance derives its entropy over the
+                // descriptor its transaction declares, so the ordinary
+                // derivation alone names an asset that does not exist while the
+                // outputs carry the real one. GenerateIssuanceEntropyFromTx is
+                // the one reader of that rule (src/supervision.h): it takes the
+                // supervised derivation only when it reproduces the asset the
+                // declaration names, which for any transaction consensus accepts
+                // is the derivation validation used.
+                bool supervised = false;
+                if (supervision_in_force) {
+                    supervised = GenerateIssuanceEntropyFromTx(entropy, tx, i);
+                } else {
+                    GenerateAssetEntropy(entropy, txin.prevout, issuance.assetEntropy);
+                }
                 issue.pushKV("assetEntropy", entropy.GetHex());
                 CalculateAsset(asset, entropy);
                 CalculateReissuanceToken(token, entropy, issuance.nAmount.IsCommitment());
                 issue.pushKV("isreissuance", false);
                 issue.pushKV("token", token.GetHex());
+                if (supervised) issue.pushKV("supervised", true);
             }
             else {
+                // A reissuance quotes the entropy of the initial issuance, which
+                // for a supervised asset already commits to its descriptor, so
+                // the asset follows from it with no declaration to look for.
                 issue.pushKV("assetEntropy", issuance.assetEntropy.GetHex());
                 issue.pushKV("isreissuance", true);
                 CalculateAsset(asset, issuance.assetEntropy);
