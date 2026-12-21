@@ -18,6 +18,7 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <hash.h>
+#include <policy/btcpaywait.h>
 #include <policy/policy.h>
 #include <pos.h>
 #include <primitives/bitcoin/block.h>
@@ -45,9 +46,11 @@
 #include <util/system.h>
 #include <util/time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1324,6 +1327,109 @@ BOOST_AUTO_TEST_CASE(btcpay_early_classified_tip_move_with_held_claim_invalidate
     const uint256 ext_hash_102 = InsecureRand256();
     BtcPayEarlyNoteMainchainTip(chainman, /*count=*/102, ext_hash_102, new_hash_101, /*extension=*/true);
     BOOST_CHECK(BtcPayEarlySnapshotHashAtForTesting(101) == new_hash_101);
+}
+
+// The waiting graph includes ordinary followers as well as proof claims.
+BOOST_AUTO_TEST_CASE(btcpay_waiting_chain_liveness_and_order)
+{
+    const COutPoint funding(InsecureRand256(), 0);
+    std::map<uint256, CTransactionRef> held;
+    std::vector<uint256> chain;
+    COutPoint prev = funding;
+    for (size_t i = 0; i < 32; ++i) {
+        CMutableTransaction tx;
+        tx.vin.emplace_back(prev);
+        tx.vout.resize(1);
+        tx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+        auto ref = MakeTransactionRef(tx);
+        chain.push_back(ref->GetHash());
+        held.emplace(ref->GetHash(), ref);
+        prev = COutPoint(ref->GetHash(), 0);
+    }
+    const std::vector<uint256> reverse(chain.rbegin(), chain.rend());
+    for (size_t length : {2U, 3U, 32U}) {
+        auto prefix = held;
+        for (size_t i = length; i < chain.size(); ++i) prefix.erase(chain[i]);
+        const auto order = BtcPayment::LiveWaitingOrder(prefix, {funding}, reverse);
+        BOOST_REQUIRE_EQUAL(order.size(), length);
+        BOOST_CHECK(std::equal(order.begin(), order.end(), chain.begin()));
+        // A confirmed conflict on the root coin kills the entire chain.
+        BOOST_CHECK(BtcPayment::LiveWaitingOrder(prefix, {}, reverse).empty());
+    }
+    // Expiry or cap eviction of a middle parent prunes every later claim.
+    held.erase(chain[1]);
+    auto order = BtcPayment::LiveWaitingOrder(held, {funding}, reverse);
+    BOOST_REQUIRE_EQUAL(order.size(), 1U);
+    BOOST_CHECK(order.front() == chain.front());
+    // The same parent in the mempool or chain supplies an actual output.
+    order = BtcPayment::LiveWaitingOrder(held, {funding, COutPoint(chain[1], 0)}, reverse);
+    BOOST_CHECK_EQUAL(order.size(), 31U);
+}
+
+BOOST_AUTO_TEST_CASE(btcpay_waiting_all_inputs_bounds_and_cycles)
+{
+    const COutPoint funding(InsecureRand256(), 0), fee(InsecureRand256(), 1);
+    CMutableTransaction parent;
+    parent.vin.emplace_back(funding);
+    parent.vout.resize(1);
+    parent.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    const auto a = MakeTransactionRef(parent);
+    CMutableTransaction child;
+    child.vin.emplace_back(COutPoint(a->GetHash(), 0));
+    child.vin.emplace_back(fee);
+    child.vout = parent.vout;
+    auto b = MakeTransactionRef(child);
+    auto check = [&](const CTransactionRef& tx, const std::set<COutPoint>& available, size_t count) {
+        const std::map<uint256, CTransactionRef> held{{a->GetHash(), a}, {tx->GetHash(), tx}};
+        BOOST_CHECK_EQUAL(BtcPayment::LiveWaitingOrder(held, available, {tx->GetHash(), a->GetHash()}).size(), count);
+    };
+    check(b, {funding, fee}, 2);
+    check(b, {funding}, 1); // a fee input or second lock must also survive
+    child.vin[0].prevout.n = 1;
+    check(MakeTransactionRef(child), {funding, fee}, 1);
+    child.vin[0].prevout.n = 0;
+    child.vin[1].m_is_pegin = true;
+    check(MakeTransactionRef(child), {funding}, 2);
+
+    // Artificial map keys exercise cycle handling without constructing a
+    // transaction hash cycle (which cannot occur in a valid transaction graph).
+    const uint256 x = InsecureRand256(), y = InsecureRand256();
+    parent.vin[0].prevout = COutPoint(y, 0);
+    child.vin.resize(1);
+    child.vin[0].prevout = COutPoint(x, 0);
+    const std::map<uint256, CTransactionRef> cycle{{x, MakeTransactionRef(parent)}, {y, MakeTransactionRef(child)}};
+    BOOST_CHECK(BtcPayment::LiveWaitingOrder(cycle, {}, {x, y}).empty());
+}
+
+BOOST_AUTO_TEST_CASE(btcpay_waiting_multiple_parents_and_unspendable_output)
+{
+    const COutPoint left_coin(InsecureRand256(), 0), right_coin(InsecureRand256(), 0);
+    CMutableTransaction left;
+    left.vin.emplace_back(left_coin);
+    left.vout.resize(2);
+    left.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    left.vout[1].scriptPubKey = CScript() << OP_RETURN;
+    CMutableTransaction right(left);
+    right.vin[0].prevout = right_coin;
+    const auto a = MakeTransactionRef(left), b = MakeTransactionRef(right);
+    CMutableTransaction join;
+    join.vin.emplace_back(COutPoint(a->GetHash(), 0));
+    join.vin.emplace_back(COutPoint(b->GetHash(), 0));
+    join.vout = left.vout;
+    auto c = MakeTransactionRef(join);
+    std::map<uint256, CTransactionRef> held{{a->GetHash(), a}, {b->GetHash(), b}, {c->GetHash(), c}};
+    const std::vector<uint256> priority{c->GetHash(), b->GetHash(), a->GetHash()};
+    const auto order = BtcPayment::LiveWaitingOrder(held, {left_coin, right_coin}, priority);
+    BOOST_REQUIRE_EQUAL(order.size(), 3U);
+    BOOST_CHECK(order[0] == b->GetHash()); // fee priority among independent roots
+    BOOST_CHECK(order[1] == a->GetHash());
+    BOOST_CHECK(order[2] == c->GetHash());
+    BOOST_CHECK_EQUAL(BtcPayment::LiveWaitingOrder(held, {left_coin}, priority).size(), 1U);
+    held.erase(c->GetHash());
+    join.vin[0].prevout.n = 1;
+    c = MakeTransactionRef(join);
+    held.emplace(c->GetHash(), c);
+    BOOST_CHECK_EQUAL(BtcPayment::LiveWaitingOrder(held, {left_coin, right_coin}, {}).size(), 2U);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

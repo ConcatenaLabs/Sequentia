@@ -555,6 +555,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.deep_64_byte()
         self.refund_with_a_proof()
         self.descendants_follow()
+        self.chained_claims_reorg()
         self.only_tightens()
 
     def neg_floor(self):
@@ -4321,6 +4322,96 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         assert all(state.values()), "C1 -> T -> C3 did not come back whole: %s" % state
         assert_equal(forgotten, [])
         self.results.append((self.current + " (2)", "C1, T and C3 back and mined in %d blocks, none forgotten" % blocks))
+
+    def chained_claims_reorg(self):
+        self.step("N64 chained proof claims survive re-mining order and prune a dead parent")
+        for mode, length in (("together", 2), ("reverse", 3), ("conflict", 3)):
+            self.chained_claims_reorg_case(mode, length)
+
+    def chained_claims_reorg_case(self, mode, length):
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        # Independent Bitcoin inputs allow the last payment to be mined first.
+        coins = self.btc_seller_coins(length, 50_010_000)
+        locks = [self.fresh_lock(deadline_in=20, margin=0) for _ in range(length)]
+        payments = [self.btc_send_raw([coin], [{lock["addr"]: Decimal("0.5")}], mine=False)[0]
+                    for coin, lock in zip(coins, locks)]
+        original = self.btc_mine(1)[0]
+        self.mine_anchored(b.getblockheader(original)["height"])
+        root = dict(locks[0])
+        claims = []
+        for i, (lock, payment) in enumerate(zip(locks, payments)):
+            if i:
+                prev = claims[-1]
+                lock.update(txid=prev.hash, vout=0, txout=prev.vout[0],
+                            asset_amount=prev.vout[0].nValue.getAmount())
+                lock["C"] = self.lock_coin_anchor(lock)
+            out_spk = bytes(locks[i + 1]["tap"].scriptPubKey) if i + 1 < length else self.own_spk()
+            claim = self.claim(lock, self.proof_for(payment, lock["C"], original)["record"],
+                               self.vout_paying(payment, lock["addr"], original), out_spk=out_spk,
+                               fee=5000 * (i + 1))  # children rank above parents by fee
+            node.sendrawtransaction(claim.serialize().hex())
+            assert self.mined_in(claim.hash, self.mine(1)[0])
+            claims.append(claim)
+        old_tip = node.getbestblockhash()
+        log_start = len(self.debug_lines(node, "BtcPayment:"))
+        b.invalidateblock(original)
+
+        def bitcoin_block(txs):
+            return self.bminer.generateblock(self.bminer.getnewaddress(), txs)["hash"]
+
+        if mode == "together":
+            replacement = bitcoin_block(payments)
+            assert set(payments).issubset(b.getblock(replacement)["tx"])
+        elif mode == "reverse":
+            bitcoin_block([payments[-1]])
+        else:
+            bitcoin_block([])
+        bitcoin_block([])
+        self.wait_for(lambda: node.getblockheader(old_tip)["confirmations"] < 0,
+                      "all chained claim blocks disconnected")
+        self.mine_anchored(b.getblockcount())
+
+        def lines():
+            return self.debug_lines(node, "BtcPayment:")[log_start:]
+
+        if mode == "conflict":
+            # Keep every payment out of Bitcoin until the root's refund is
+            # valid. The original claim stays waiting, never displaced from
+            # the mempool, so the confirmed refund must prune the whole chain.
+            while b.getblockcount() < root["refund_at"]:
+                bitcoin_block([])
+            self.mine_anchored(b.getblockcount())
+            for _ in range(FLOOR_DEPTH):
+                self.force([])
+            refund = self.refund(root)
+            assert self.mined_in(refund.hash, self.force([refund]))
+            self.wait_for(lambda: all(any(c.hash + " no longer waits:" in line for line in lines())
+                                     for c in claims), "the entire dead waiting chain is pruned", timeout=30)
+            assert not {c.hash for c in claims}.intersection(node.getrawmempool())
+        else:
+            if mode == "reverse":
+                # A ready child must wait quietly while its parent's payment
+                # is absent. Distinct payment scripts prevent substitution.
+                time.sleep(3)
+                assert not {c.hash for c in claims}.intersection(node.getrawmempool())
+                assert not any(c.hash in line and "re-attach of" in line
+                               for c in claims[1:] for line in lines())
+                for payment in reversed(payments[:-1]):
+                    bitcoin_block([payment])
+                    self.mine_anchored(b.getblockcount())
+            for claim in claims:
+                self.wait_for(lambda: claim.hash in node.getrawmempool() or
+                              (self.known(claim) and node.getrawtransaction(claim.hash, True).get("confirmations", 0) > 0),
+                              "chained claim returns automatically: " + claim.hash, timeout=30)
+                if claim.hash in node.getrawmempool():
+                    # Let the sweep observe the mempool parent before mining it.
+                    time.sleep(2.2)
+                    assert self.mined_in(claim.hash, self.mine(1)[0])
+            assert not any(c.hash + " no longer waits:" in line for c in claims for line in lines())
+            assert not any(c.hash in line and "bad-txns-inputs-missingorspent" in line
+                           for c in claims for line in lines())
+        self.results.append((self.current + " " + mode, "%d chained claims checked" % length))
 
     def descendants_of_a_displaced_claim(self):
         node = self.nodes[0]

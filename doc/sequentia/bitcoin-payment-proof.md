@@ -833,12 +833,21 @@ and is lost if both stay offline until the refund is valid.
     disconnected block returned to the mempool, say) is left to the mempool's
     replacement rules at the try;
   - **forgotten at once when its lock coin is spent** on the active chain
-    (checked whenever the chain tip moves, in chunks that release the chain
+    (checked each retry tick, in chunks that release the chain
     lock between them): such a claim can never be mined on that chain. A lock
     coin that another waiting claim creates is not spent, only not made yet, so
     a chain of claims a reorganization evicted waits together and returns from
-    its first claim on, about one claim a block; the child of a claim a block
-    displaced does not wait, since its parent cannot be mined while that block
+    its first claim on, about one claim a block. Every non-peg-in input must
+    have an actual UTXO, a valid output in the mempool, or a live waiting
+    ancestor (including ordinary transactions held to follow a claim).
+    Missing ancestors, out-of-range outputs and dead ancestors cannot keep
+    descendants alive. Removing a parent through expiry or eviction prunes
+    its otherwise unsupported descendants on the next tick, even if neither
+    chain tip moves. Retry order puts parents before children, and a child
+    is not tried while its inputs are missing or its proof-bearing coin is
+    unconfirmed (the existing relay rule in 6.1). Thus a payment re-mined
+    before its parent's payment stays waiting without failed submissions. The
+    child of a claim a block displaced does not wait, since its parent cannot be mined while that block
     stands. A claim a block displaced is itself the other exception: it waits,
     untried, while its lock coin stays spent, or while another coin it spends is
     spent, and is tried again once the block that spent it is disconnected and
