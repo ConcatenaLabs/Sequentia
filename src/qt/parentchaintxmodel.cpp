@@ -28,7 +28,14 @@ ParentChainTxModel::ParentChainTxModel(QObject* parent)
 
 void ParentChainTxModel::setWalletModel(WalletModel* model)
 {
+    ++m_epoch;
     m_wallet_model = model;
+    // The rows are the wallet's that was bound before: none of them is this one's.
+    if (!m_rows.isEmpty()) {
+        beginResetModel();
+        m_rows.clear();
+        endResetModel();
+    }
 }
 
 int ParentChainTxModel::rowCount(const QModelIndex& parent) const
@@ -53,7 +60,8 @@ void ParentChainTxModel::refresh(const QList<GUIUtil::ParentChainUtxo>& utxos, i
     interfaces::Node* node = &m_wallet_model->node();
     const std::string uri = "/wallet/" + m_wallet_model->getWalletName().toStdString();
     QPointer<ParentChainTxModel> self(this);
-    std::thread([self, node, uri, utxos]() {
+    const uint64_t epoch = m_epoch;
+    std::thread([self, epoch, node, uri, utxos]() {
         QList<Row> sends;
         try {
             UniValue params(UniValue::VARR);
@@ -80,9 +88,10 @@ void ParentChainTxModel::refresh(const QList<GUIUtil::ParentChainUtxo>& utxos, i
         } catch (...) {
             // No sends readable is an empty list, not an error state worth surfacing here.
         }
-        QMetaObject::invokeMethod(qApp, [self, utxos, sends]() {
+        QMetaObject::invokeMethod(qApp, [self, epoch, utxos, sends]() {
             if (!self) return;
-            self->rebuild(utxos, sends);
+            // Sends read for a wallet bound before the current one are not its.
+            if (self->m_epoch == epoch) self->rebuild(utxos, sends);
             Q_EMIT self->sendsApplied();
         });
     }).detach();

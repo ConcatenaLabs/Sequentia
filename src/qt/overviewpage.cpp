@@ -353,6 +353,7 @@ OverviewPage::OverviewPage(const PlatformStyle *platformStyle, QWidget *parent) 
         ui->verticalLayout_4->insertWidget(3, m_btc_label);
     }
     m_seq_status_timer = new QTimer(this);
+    m_seq_status_timer->setObjectName(QStringLiteral("seqStatusTimer"));
     m_seq_status_timer->setInterval(8000);
     connect(m_seq_status_timer, &QTimer::timeout, this, &OverviewPage::updateSeqStatus);
 }
@@ -661,18 +662,74 @@ void OverviewPage::setClientModel(ClientModel *model)
     }
 }
 
+void OverviewPage::unbindWalletModel()
+{
+    // Nothing the previous model sends reaches the page any more: not its
+    // balances, not its watch-only changes, and not its destruction, which
+    // would otherwise stop the status timer of the model bound after it.
+    for (const QMetaObject::Connection& conn : m_wallet_connections) {
+        disconnect(conn);
+    }
+    m_wallet_connections.clear();
+    if (m_seq_status_timer) m_seq_status_timer->stop();
+
+    // The recent-activity list lets go of the previous wallet's history: the
+    // list first, then the filter, then the join that holds the history.
+    if (ui->listTransactions->model()) ui->listTransactions->setModel(nullptr);
+    if (filter) filter->setSourceModel(nullptr);
+    filter.reset();
+    delete m_recent_join.data();
+    if (m_parent_tx_model) m_parent_tx_model->setWalletModel(nullptr);
+
+    // Nothing read for the previous wallet is shown for another: its balances,
+    // its Bitcoin figures, and the answer of a scan of it still running, which
+    // is dropped when it lands.
+    ++m_wallet_epoch;
+    m_balances = interfaces::WalletBalances{};
+    m_balances.balance[::policyAsset] = -1;
+    m_asset_sig.clear();
+    if (m_asset_table) m_asset_table->setRowCount(0);
+    if (m_total_value) {
+        m_total_value->clear();
+        m_total_value->setVisible(false);
+    }
+    m_btc_scan_inflight = false;
+    m_parent_watch_touches = 0;
+    m_btc_touches_applied = UINT64_MAX;
+    m_btc_refresh_tick = 0;
+    m_btc_amount = -1;
+    m_btc_addresses = 0;
+    m_btc_parent_height = 0;
+    m_btc_utxos.clear();
+    if (m_btc_label) {
+        m_btc_label->setText(tr("Bitcoin (testnet4): loading..."));
+        m_btc_label->setVisible(true);
+    }
+}
+
 void OverviewPage::setWalletModel(WalletModel *model)
 {
+    unbindWalletModel();
     this->walletModel = model;
-    if(model && model->getOptionsModel())
+    // The wallet's history is handed to the list below only while it exists.
+    TransactionTableModel* const ttm = model ? model->getTransactionTableModel() : nullptr;
+    if (model && model->getOptionsModel() && ttm && m_parent_tx_model)
     {
         m_parent_tx_model->setWalletModel(model);
 
         // Set up the recent-activity list over the ONE history: wallet rows and
         // native-Bitcoin rows concatenated, date-sorted, newest five.
         auto* merged = new QConcatenateTablesProxyModel(this);
-        merged->addSourceModel(model->getTransactionTableModel());
+        m_recent_join = merged;
+        merged->addSourceModel(ttm);
         merged->addSourceModel(m_parent_tx_model);
+        // Qt 5's QConcatenateTablesProxyModel does not detach a destroyed source
+        // model: the wallet's history leaves the list when the wallet's model
+        // begins its teardown (shutdown deletes it before this page), before Qt
+        // deletes the table model, its child.
+        m_wallet_connections.push_back(connect(model, &QObject::destroyed, merged, [merged, ttm] {
+            merged->removeSourceModel(ttm);
+        }));
         filter.reset(new TransactionFilterProxy());
         filter->setSourceModel(merged);
         filter->setLimit(NUM_ITEMS);
@@ -688,15 +745,16 @@ void OverviewPage::setWalletModel(WalletModel *model)
         interfaces::Wallet& wallet = model->wallet();
         interfaces::WalletBalances balances = wallet.getBalances();
         setBalance(balances);
-        connect(model, &WalletModel::balanceChanged, this, &OverviewPage::setBalance);
+        m_wallet_connections.push_back(connect(model, &WalletModel::balanceChanged, this, &OverviewPage::setBalance));
 
-        connect(model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &OverviewPage::updateDisplayUnit);
-        connect(model->getOptionsModel(), &OptionsModel::referenceCurrencyChanged, this, &OverviewPage::updateDisplayUnit);
+        m_wallet_connections.push_back(connect(model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &OverviewPage::updateDisplayUnit));
+        m_wallet_connections.push_back(connect(model->getOptionsModel(), &OptionsModel::referenceCurrencyChanged, this, &OverviewPage::updateDisplayUnit));
 
         updateWatchOnlyLabels(wallet.haveWatchOnly() && !model->wallet().privateKeysDisabled());
-        connect(model, &WalletModel::notifyWatchonlyChanged, [this](bool showWatchOnly) {
+        m_wallet_connections.push_back(connect(model, &WalletModel::notifyWatchonlyChanged, this, [this](bool showWatchOnly) {
+            if (!walletModel) return;
             updateWatchOnlyLabels(showWatchOnly && !walletModel->wallet().privateKeysDisabled());
-        });
+        }));
     }
 
     // update the display unit, to not use the default ("BTC")
@@ -707,7 +765,7 @@ void OverviewPage::setWalletModel(WalletModel *model)
         updateSeqStatus();
         m_seq_status_timer->start();
         // It reads the model: it stops when the model goes.
-        connect(walletModel, &QObject::destroyed, m_seq_status_timer, &QTimer::stop);
+        m_wallet_connections.push_back(connect(model, &QObject::destroyed, m_seq_status_timer, &QTimer::stop));
         refreshBtcBalance(); // auto-load the dual (tBTC) balance; no manual button
     }
 }
@@ -901,10 +959,11 @@ void OverviewPage::updateBtcScanProgress()
     const std::string uri = "/wallet/" + walletModel->getWalletName().toStdString();
     interfaces::Node* nodePtr = &walletModel->node();
     QPointer<OverviewPage> self(this);
+    const uint64_t epoch = m_wallet_epoch;
     // Off the GUI thread like the scan itself: asking bitcoind anything can block
     // for as long as its HTTP timeout when it is busy or gone, and a frozen window
     // is worse than a stale percentage.
-    std::thread([self, nodePtr, uri]() {
+    std::thread([self, epoch, nodePtr, uri]() {
         int pct = -1;
         try {
             UniValue r = nodePtr->executeRpc("getbtcscanprogress", UniValue(UniValue::VARR), uri);
@@ -916,8 +975,8 @@ void OverviewPage::updateBtcScanProgress()
             // No progress to show is not an error worth reporting: the scan result
             // itself will say what happened.
         }
-        QMetaObject::invokeMethod(qApp, [self, pct]() {
-            if (!self || !self->m_btc_label || pct < 0) return;
+        QMetaObject::invokeMethod(qApp, [self, epoch, pct]() {
+            if (!self || self->m_wallet_epoch != epoch || !self->m_btc_label || pct < 0) return;
             // Only while our own scan is the one running, so a percentage from
             // somebody else's scan never overwrites a balance we already show.
             if (!self->m_btc_scan_inflight) return;
@@ -939,9 +998,10 @@ void OverviewPage::refreshBtcBalance()
     const std::string uri = "/wallet/" + walletModel->getWalletName().toStdString();
     interfaces::Node* nodePtr = &walletModel->node();
     QPointer<OverviewPage> self(this);
+    const uint64_t epoch = m_wallet_epoch;
     // Run the (slow) parent-chain scantxoutset off the GUI thread, then post the
     // result back to the GUI thread. Avoids freezing the UI; no extra Qt module.
-    std::thread([self, nodePtr, uri]() {
+    std::thread([self, epoch, nodePtr, uri]() {
         bool ok = false;
         bool stale = false;
         QString text;
@@ -999,8 +1059,11 @@ void OverviewPage::refreshBtcBalance()
         } catch (...) {
             text = QStringLiteral("Bitcoin (testnet4): query failed");
         }
-        QMetaObject::invokeMethod(qApp, [self, ok, stale, text, amount, naddr, parent_height, utxos]() {
-            if (self) {
+        QMetaObject::invokeMethod(qApp, [self, epoch, ok, stale, text, amount, naddr, parent_height, utxos]() {
+            // The answer for a model bound before the current one is dropped:
+            // its figures are another wallet's, and the scan in flight now is
+            // the current model's.
+            if (self && self->m_wallet_epoch == epoch) {
                 self->m_btc_scan_inflight = false;
                 self->onBtcScanResult(ok, text, amount, naddr, parent_height, utxos);
                 // The figures stand, but they are dated: say so without hiding them.

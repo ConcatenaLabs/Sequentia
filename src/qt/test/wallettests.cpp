@@ -55,6 +55,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QConcatenateTablesProxyModel>
 #include <QDialog>
 #include <QFile>
 #include <QFileDialog>
@@ -1608,6 +1609,72 @@ void TestGUI(interfaces::Node& node)
         delete late_model;
         // However long the read takes, its answer is applied before this goes on.
         QVERIFY(applied.wait(60000));
+    }
+
+    // The Overview's recent activity joins the wallet's history with the Bitcoin
+    // rows. Shutdown deletes the wallet's model, and with it that history, while
+    // the page lives on: the history leaves the join first, and the join then
+    // counts the Bitcoin rows alone, reading nothing of a table that is gone.
+    {
+        auto* late_model = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        OverviewPage late_page(platformStyle.get());
+        late_page.setWalletModel(late_model);
+        auto* joined = late_page.findChild<QConcatenateTablesProxyModel*>();
+        QVERIFY(joined);
+        ParentChainTxModel* bitcoin_rows = late_page.parentChainTxModel();
+        QVERIFY(bitcoin_rows);
+        const int wallet_rows = late_model->getTransactionTableModel()->rowCount({});
+        QVERIFY(wallet_rows > 0);
+        QCOMPARE(joined->rowCount(), wallet_rows + bitcoin_rows->rowCount());
+        delete late_model;
+        QCOMPARE(joined->rowCount(), bitcoin_rows->rowCount());
+    }
+
+    // Rebinding the Overview lets go of the model bound before. Unbound, the page
+    // runs no status timer, keeps no join and lists nothing. Bound to model_b after
+    // model_a, it keeps one join, of model_b's history, and deleting model_a then
+    // neither stops the timer nor reaches that join.
+    {
+        auto* model_a = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        auto* model_b = new WalletModel(interfaces::MakeWallet(context, wallet), clientModel, platformStyle.get());
+        OverviewPage rebind_page(platformStyle.get());
+        QTimer* status_timer = rebind_page.findChild<QTimer*>("seqStatusTimer");
+        QVERIFY(status_timer);
+        auto* recent_list = rebind_page.findChild<QListView*>("listTransactions");
+        QVERIFY(recent_list);
+        ParentChainTxModel* bitcoin_rows = rebind_page.parentChainTxModel();
+        QVERIFY(bitcoin_rows);
+
+        rebind_page.setWalletModel(model_a);
+        QVERIFY(status_timer->isActive());
+        QCOMPARE(rebind_page.findChildren<QConcatenateTablesProxyModel*>().size(), 1);
+        QVERIFY(recent_list->model());
+
+        rebind_page.setWalletModel(nullptr);
+        QVERIFY(!status_timer->isActive());
+        QVERIFY(rebind_page.findChildren<QConcatenateTablesProxyModel*>().isEmpty());
+        QVERIFY(!recent_list->model());
+
+        rebind_page.setWalletModel(model_a);
+        rebind_page.setWalletModel(model_b);
+        QVERIFY(status_timer->isActive());
+        const QList<QConcatenateTablesProxyModel*> joins = rebind_page.findChildren<QConcatenateTablesProxyModel*>();
+        QCOMPARE(joins.size(), 1);
+        QConcatenateTablesProxyModel* joined = joins.first();
+        const int wallet_rows = model_b->getTransactionTableModel()->rowCount({});
+        QVERIFY(wallet_rows > 0);
+        QCOMPARE(joined->rowCount(), wallet_rows + bitcoin_rows->rowCount());
+
+        delete model_a;
+        model_a = nullptr;
+        QVERIFY(status_timer->isActive());
+        QCOMPARE(joined->rowCount(), wallet_rows + bitcoin_rows->rowCount());
+        QVERIFY(recent_list->model());
+
+        rebind_page.setWalletModel(nullptr);
+        QVERIFY(!status_timer->isActive());
+        QVERIFY(rebind_page.findChildren<QConcatenateTablesProxyModel*>().isEmpty());
+        delete model_b;
     }
 
     // The Bitcoin fee panel's estimate arrives after the question was asked. It

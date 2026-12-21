@@ -12,6 +12,8 @@
 #include <QList>
 #include <QPointer>
 
+#include <cstdint>
+
 class WalletModel;
 
 /** The wallet's native-Bitcoin history as table rows shaped exactly like
@@ -26,6 +28,9 @@ class ParentChainTxModel : public QAbstractTableModel
 public:
     explicit ParentChainTxModel(QObject* parent = nullptr);
 
+    //! Binds the wallet whose sends refresh() reads, or none. The rows read for
+    //! the wallet bound before are dropped, and so is a read of its sends that
+    //! is still running when it comes back.
     void setWalletModel(WalletModel* model);
 
     int rowCount(const QModelIndex& parent = QModelIndex()) const override;
@@ -39,7 +44,8 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     //! The read of the recorded sends that refresh() started has come back and
-    //! been applied, or dropped because the wallet's model is gone.
+    //! been applied, or dropped because the wallet's model is gone or another
+    //! has been bound since.
     void sendsApplied();
 
 private:
@@ -60,6 +66,9 @@ private:
     //! wallet's model, and with it the transaction table this model is shown
     //! beside; then neither may be read.
     QPointer<WalletModel> m_wallet_model;
+    //! Counts the bindings: a read of the sends answers for the model bound
+    //! when it started.
+    uint64_t m_epoch{0};
     QList<Row> m_rows;
 };
 
