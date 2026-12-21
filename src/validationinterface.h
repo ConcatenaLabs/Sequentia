@@ -210,7 +210,8 @@ public:
     size_t CallbacksPending();
     /** How many blocks the queued BlockConnected and BlockDisconnected
      *  callbacks hold. A callback counts from the moment it is queued until it
-     *  returns, so one that a subscriber holds up is still counted. */
+     *  has run or been discarded, so one that a subscriber holds up is still
+     *  counted. */
     size_t BlockCallbacksPending();
 
 

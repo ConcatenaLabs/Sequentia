@@ -249,4 +249,33 @@ BOOST_FIXTURE_TEST_CASE(deep_invalidation_waits_beyond_queue_bound, TestChain100
     BOOST_CHECK_EQUAL(GetMainSignals().BlockCallbacksPending(), 0U);
 }
 
+// An invalidation whose last disconnection takes the queue past
+// MAX_BLOCKS_IN_VALIDATION_QUEUE has nothing left to disconnect, so it returns
+// while the subscriber still holds every one of those blocks (#479).
+BOOST_FIXTURE_TEST_CASE(invalidation_ending_beyond_queue_bound_does_not_wait, TestChain100Setup)
+{
+    constexpr int DEPTH{static_cast<int>(MAX_BLOCKS_IN_VALIDATION_QUEUE) + 1};
+    CChainState& chainstate{m_node.chainman->ActiveChainstate()};
+    const int start_height{WITH_LOCK(cs_main, return chainstate.m_chain.Height())};
+    CBlockIndex* const target{WITH_LOCK(cs_main, return chainstate.m_chain[start_height - DEPTH + 1])};
+    SyncWithValidationInterfaceQueue();
+    BOOST_REQUIRE_EQUAL(GetMainSignals().BlockCallbacksPending(), 0U);
+
+    std::future<bool> drop;
+    HeldSubscriberGuard held;
+    drop = std::async(std::launch::async, [&] {
+        BlockValidationState state;
+        return chainstate.InvalidateBlock(state, target);
+    });
+    BOOST_REQUIRE_MESSAGE(drop.wait_for(std::chrono::seconds{60}) == std::future_status::ready,
+                          "the invalidation waited for the held subscriber after its last disconnection");
+    BOOST_CHECK(drop.get());
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return chainstate.m_chain.Height()), start_height - DEPTH);
+    BOOST_CHECK_EQUAL(GetMainSignals().BlockCallbacksPending(), size_t{DEPTH});
+
+    held.sub->Release();
+    SyncWithValidationInterfaceQueue();
+    BOOST_CHECK_EQUAL(GetMainSignals().BlockCallbacksPending(), 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
