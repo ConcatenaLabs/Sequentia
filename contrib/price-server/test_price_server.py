@@ -1010,5 +1010,130 @@ class AStaleFeedStaysStale(unittest.TestCase):
         self.assertEqual(ps.public_prices(self.srv)["USDC.E"]["as_of"], fresh)
 
 
+def _http(port, path, method="GET", headers=None, data=None):
+    """(status, body) of one request to 127.0.0.1:port, redirects not followed."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), method=method,
+                                 headers=headers or {}, data=data)
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=5) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+class TheAdminAreaIsNotExposedByAService(unittest.TestCase):
+    """The admin area answers only where it should: never in publish-only mode,
+    never to a forwarded request when it has no password, and not at all when
+    started without a password and without a terminal."""
+
+    def serve(self, admin_enabled=True, **ui):
+        _rates, srv = poll_server(base_cfg(ui=ui), LIVE_PRICES)
+        httpd = ps.start_config_ui(srv, "127.0.0.1", 0, admin_enabled=admin_enabled)
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+        return httpd.server_address[1]
+
+    def test_publish_only_serves_the_list_and_refuses_admin(self):
+        for ui in ({}, {"password_hash": ps._hash_password("correct horse")}):
+            port = self.serve(admin_enabled=False, **ui)
+            self.assertEqual(_http(port, "/feewhitelist")[0], 200)
+            for path in ("/admin", "/admin/config.json", "/logout"):
+                self.assertEqual(_http(port, path)[0], 403, path)
+            for path in ("/admin", "/login", "/save", "/access"):
+                self.assertEqual(_http(port, path, "POST", data=b"password=correct+horse")[0], 403, path)
+
+    def test_publish_only_root_does_not_redirect_to_admin(self):
+        port = self.serve(admin_enabled=False, public_status=True)
+        status, _body = _http(port, "/")
+        self.assertEqual(status, 200)
+
+    def test_passwordless_admin_refuses_forwarded_requests(self):
+        port = self.serve()
+        self.assertEqual(_http(port, "/admin")[0], 200)
+        self.assertEqual(_http(port, "/admin/config.json")[0], 200)
+        for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "x-forwarded-for", "FORWARDED"):
+            self.assertEqual(_http(port, "/admin", headers={h: "203.0.113.9"})[0], 403, h)
+            self.assertEqual(_http(port, "/admin/config.json", headers={h: "203.0.113.9"})[0], 403, h)
+            self.assertEqual(_http(port, "/save", "POST", headers={h: "203.0.113.9"})[0], 403, h)
+
+    def test_forwarded_public_endpoints_still_work(self):
+        port = self.serve()
+        self.assertEqual(_http(port, "/feewhitelist", headers={"X-Forwarded-For": "203.0.113.9"})[0], 200)
+
+    def test_password_admin_is_reachable_through_a_proxy(self):
+        # With a password the login protects it; forwarding headers do not matter.
+        port = self.serve(password_hash=ps._hash_password("correct horse"))
+        self.assertEqual(_http(port, "/admin", headers={"X-Forwarded-For": "203.0.113.9"})[0], 200)
+
+    def run_service(self, ui, extra=()):
+        """Start price_server.py as a service (no terminal on stdin)."""
+        import socket
+        import subprocess
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        cfg = base_cfg(ui=ui, poll_interval_secs=3600)
+        cfg["registry_url"] = cfg["source"]["url"] = "http://127.0.0.1:9/unreachable"
+        path = os.path.join(tmp, "config.json")
+        with open(path, "w", encoding="utf8") as f:
+            json.dump(cfg, f)
+        proc = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "price_server.py"),
+                                 "--config", path, "--ui-port", str(port), *extra],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=10)))
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                _http(port, "/feewhitelist")
+                return port
+            except OSError:
+                time.sleep(0.1)
+        self.fail("the service did not start")
+
+    def test_no_terminal_and_no_password_disables_admin(self):
+        port = self.run_service({})
+        self.assertIn(_http(port, "/feewhitelist")[0], (200, 503))
+        self.assertEqual(_http(port, "/admin")[0], 403)
+        self.assertEqual(_http(port, "/save", "POST")[0], 403)
+
+    def test_publish_only_binds_non_loopback_without_a_password(self):
+        # Nothing is writable, so no password is needed to publish on all interfaces.
+        port = self.run_service({"password_hash": ""}, ["--ui-host", "0.0.0.0", "--publish-only"])
+        # 503 = no list yet (the feed is unreachable here); the route is served either way.
+        self.assertIn(_http(port, "/feewhitelist")[0], (200, 503))
+        self.assertEqual(_http(port, "/admin")[0], 403)
+
+    def test_no_terminal_non_loopback_without_a_password_starts_with_admin_disabled(self):
+        port = self.run_service({"password_hash": ""}, ["--ui-host", "0.0.0.0"])
+        # 503 = no list yet (the feed is unreachable here); the route is served either way.
+        self.assertIn(_http(port, "/feewhitelist")[0], (200, 503))
+        self.assertEqual(_http(port, "/admin")[0], 403)
+
+    def test_no_terminal_with_admin_local_keeps_the_desktop_flow(self):
+        port = self.run_service({}, ["--admin-local"])
+        self.assertEqual(_http(port, "/admin")[0], 200)
+
+    def test_publish_only_flag_wins_over_admin_local_and_password(self):
+        port = self.run_service({"password_hash": ps._hash_password("correct horse")},
+                                ["--publish-only", "--admin-local"])
+        self.assertEqual(_http(port, "/admin")[0], 403)
+
+    def test_no_terminal_with_a_password_allows_login_only(self):
+        port = self.run_service({"password_hash": ps._hash_password("correct horse")})
+        status, body = _http(port, "/admin")
+        self.assertEqual(status, 200)
+        self.assertNotIn("csrf_token", body)           # the login page, not the admin
+        self.assertEqual(_http(port, "/save", "POST")[0], 403)
+        self.assertEqual(_http(port, "/admin/config.json")[0], 303)
+        status, _ = _http(port, "/login", "POST", data=b"password=correct+horse",
+                          headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
