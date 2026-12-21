@@ -175,6 +175,21 @@ class PosSigningRecordAnchorTest(BitcoinTestFramework):
     def log_size(self, i):
         return os.path.getsize(self.nodes[i].debug_log_path)
 
+    def await_state(self, predicate, what, timeout):
+        """wait_until, naming the state that never came."""
+        try:
+            self.wait_until(predicate, timeout=timeout)
+        except AssertionError as e:
+            raise AssertionError("timed out waiting for %s" % what) from e
+
+    def signed_at(self, i, pos, height, but=None):
+        """The first block other than `but` that node i logged a signature for
+        at `height` after log offset `pos`, or None."""
+        for mm in re.finditer(r"PoS gossip: signed ([0-9a-f]{64}) at height (\d+)", self.log_since(i, pos)):
+            if int(mm.group(2)) == height and mm.group(1) != but:
+                return mm.group(1)
+        return None
+
     def record(self, key, value):
         self.results[key] = value
         self.log.info("  %s: %s", key, value)
@@ -193,25 +208,26 @@ class PosSigningRecordAnchorTest(BitcoinTestFramework):
 
     def round_case(self, case):
         m = self.nodes[M]
-        # Nodes 3 and 4 and M stop cleanly: the chain halts at height H-1, which
-        # M's index carries on disk. Bitcoin moves on by two blocks, so that the
-        # next proposals anchor above everything H-1 rests on.
-        for i in (3, 4, M):
+        # Every member stops cleanly: the chain halts. Bitcoin moves on by two
+        # blocks, so that the next proposals anchor above everything the chain
+        # rests on. node2 restarts too: left running, it could still hand M a
+        # proposal anchored before Bitcoin moved.
+        for i in (3, 4, M, 2):
             self.stop_node(i)
-        h = self.nodes[2].getblockcount() + 1
         self.parent_mine(2)
         parent_top = self.nodes[0].getblockcount()
+        self.start_node(2, extra_args=self.args_for(2))
         pos = self.log_size(M)
         self.start_node(M, extra_args=self.args_for(M))
+        # H is read only now. Two seats are short of the quorum, so neither tip
+        # moves again until nodes 3 and 4 return; if one of the two stopped a
+        # block behind the other, it catches up once they connect.
+        h = max(self.nodes[M].getblockcount(), self.nodes[2].getblockcount()) + 1
         self.connect_nodes(M, 2)
         x = None
-        end = time.time() + 120
+        end = time.time() + 120 * self.options.timeout_factor
         while x is None and time.time() < end:
-            for ln in self.log_since(M, pos).splitlines():
-                mm = re.search(r"PoS gossip: signed ([0-9a-f]{64}) at height (\d+)", ln)
-                if mm and int(mm.group(2)) == h:
-                    x = mm.group(1)
-                    break
+            x = self.signed_at(M, pos, h)
             if x is None:
                 time.sleep(0.005)
         assert x, "%s: M signed nothing at height %d" % (case, h)
@@ -232,21 +248,15 @@ class PosSigningRecordAnchorTest(BitcoinTestFramework):
             self.start_node(M, extra_args=dead)
             t_hold = time.time()
             self.connect_nodes(M, 2)
-            pos2 = self.log_size(2)
             col = m.add_p2p_connection(ShareCollector())
-            prop_at_h = re.compile(r"PoS gossip: proposing block [0-9a-f]{64} at height %d\b" % h)
             waiting = "holding height %d: signed %s there; waiting for the parent chain to judge its anchor" % (h, x)
-            self.wait_until(
-                lambda: waiting in self.log_since(M, pos)
-                or prop_at_h.search(self.log_since(M, pos)) is not None
-                or prop_at_h.search(self.log_since(2, pos2)) is not None,
-                timeout=60,
-            )
-            self.wait_until(lambda: waiting in self.log_since(M, pos), timeout=15)
+            # M runs the signing check once a proposal at H reaches it, which
+            # takes as many collections as the two members need.
+            self.await_state(lambda: waiting in self.log_since(M, pos),
+                             "M to hold height %d for the verdict on X's anchor" % h, timeout=120)
             remain = max(2 * ROUND_MS / 1000.0, t_hold + WAIT_S - time.time())
             time.sleep(remain)
             text = self.log_since(M, pos)
-            assert waiting in text, "undecided: M did not wait for the anchor's verdict"
             mine = [b for b, pk in col.shares if pk == self.stakers[M - 1][1]]
             assert not mine, "undecided: M signed %s with its anchor unjudged" % mine
             assert "PoS gossip: signed" not in text
@@ -256,16 +266,9 @@ class PosSigningRecordAnchorTest(BitcoinTestFramework):
             pos = self.log_size(M)
             t_open = time.time()
             gate.shut = False
-            signed = None
-            while signed is None and time.time() < t_open + 60:
-                for ln in self.log_since(M, pos).splitlines():
-                    mm = re.search(r"PoS gossip: signed ([0-9a-f]{64}) at height (\d+)", ln)
-                    if mm and int(mm.group(2)) == h:
-                        signed = mm.group(1)
-                        break
-                if signed is None:
-                    time.sleep(0.05)
-            assert signed, "undecided: the daemon answers again, and M still signs nothing at %d" % h
+            self.await_state(lambda: self.signed_at(M, pos, h) is not None,
+                             "M to sign at height %d once the daemon answers again" % h, timeout=120)
+            signed = self.signed_at(M, pos, h)
             if signed != x:
                 # M may ask for X's certificate while the verdict is pending
                 # (its collection restarts meanwhile); a rival needs that query
@@ -288,17 +291,9 @@ class PosSigningRecordAnchorTest(BitcoinTestFramework):
                     (h, entries[0]["anchorheight"], parent_top))
         assert entries[0]["anchorheight"] >= parent_top - 1
         self.connect_nodes(M, 2)
-        signed_rival = None
-        end = time.time() + 60
-        while signed_rival is None and time.time() < end:
-            for ln in self.log_since(M, pos).splitlines():
-                mm = re.search(r"PoS gossip: signed ([0-9a-f]{64}) at height (\d+)", ln)
-                if mm and int(mm.group(2)) == h and mm.group(1) != x:
-                    signed_rival = mm.group(1)
-                    break
-            if signed_rival is None:
-                time.sleep(0.05)
-        assert signed_rival, "%s: the restarted M never signed at height %d" % (case, h)
+        self.await_state(lambda: self.signed_at(M, pos, h, but=x) is not None,
+                         "%s: the restarted M to sign a rival of X at height %d" % (case, h), timeout=120)
+        signed_rival = self.signed_at(M, pos, h, but=x)
         text = self.log_since(M, pos)
         before = text.split("PoS gossip: signed %s" % signed_rival, 1)[0]
         escaped = "no certificate for %s at height %d within a round" % (x, h)
@@ -321,10 +316,17 @@ class PosSigningRecordAnchorTest(BitcoinTestFramework):
         self.sync_blocks(self.nodes[1:], timeout=60)
         at_h = m.getblockhash(h)
         assert at_h != x and m.getblockheader(at_h)["poscertified"]
-        m.gettxoutsetinfo()  # a block index write
+
+        # The index write drops an entry only once its certificate is durably in
+        # poscerts.dat, which another thread writes: write the index again until
+        # the certified sibling is gone.
+        def sibling_dropped():
+            m.gettxoutsetinfo()  # a block index write
+            return not [e for e in m.getsigningrecord()["entries"] if e["hash"] == at_h]
+
+        self.await_state(sibling_dropped, "%s: the certified sibling to leave the record after an index write" % case, timeout=60)
         rec = m.getsigningrecord()
         assert [e for e in rec["entries"] if e["hash"] == x], "%s: X left the record when a certified sibling took its height" % case
-        assert not [e for e in rec["entries"] if e["hash"] == at_h], "%s: the certified sibling stays in the record after the index write" % case
         assert [h_ for h_ in rec["held"] if h_["hash"] == at_h and h_["certified"]], "%s: the check does not hold the certified sibling" % case
         self.record("%s drop" % case, "after the index write: X kept, the certified sibling dropped (the index answers for it); %d entr(ies), %d bytes on disk; appends %d, last %d us, slowest %d us, mean %.0f us" %
                     (len(rec["entries"]), rec["file_bytes"], rec["appends"], rec["last_append_us"], rec["max_append_us"],
