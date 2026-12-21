@@ -52,3 +52,29 @@ are queued for the subscribers. That bound keeps a slow subscriber from filling
 memory during a reindex or a deep reorganization; transaction notifications do
 not count toward it. A drop also no longer waits once its last block is
 disconnected.
+
+## A cancelled payment stays cancelled
+
+Three things make the wallet submit its unconfirmed transactions again: the
+recheck that hands back its own payments a reorganization trimmed, the periodic
+resend, and loading the wallet. Each could submit a payment the user had
+already replaced: the recheck only when the replacement was made other than by
+`bumpfee` (with `psbtbumpfee` and `sendrawtransaction`, or by a raw transaction
+that spends the payment's coins back to the wallet to cancel it), the other two
+however it was made. When the replacement could not follow (its fee over
+`-maxtxfee` at the current rate, or its fee asset no longer accepted by the
+node), or the original outbid it at the current rates, the payment the user had
+cancelled confirmed.
+
+The wallet now never submits a transaction while it holds a later one that
+spends any of the same coins and is not abandoned. Abandoning the replacement
+(`abandontransaction`) withdraws it, and the wallet asks about the original
+again at once.
+
+## Two wallets in one node bring a trimmed chain back together
+
+When a reorganization trimmed a chain of payments split between two wallets in
+one node (one wallet's payment to the other, and the other's payment spending
+it), each half came back at its own wallet's recheck, and the second could wait
+20 seconds more. A payment any wallet hands back now makes every loaded wallet
+look again on the next tick (or as soon as an in-progress pass finishes).

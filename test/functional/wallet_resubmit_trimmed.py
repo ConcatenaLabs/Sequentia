@@ -34,16 +34,25 @@ Rounds:
   - the payer's wallet unloaded: the wallet that only received c1..c5 does not
     hand them back;
   - c1 sent by hand above the wallet's -maxtxfee: the wallet's hand-back is
-    turned away, and the recheck waits its 20 s rather than retrying each tick.
+    turned away, and the recheck waits its 20 s rather than retrying each tick;
+  - c5 cancelled before the trim by a raw spend of its coin back to the wallet,
+    at a fee above -maxtxfee, so the wallet cannot hand the cancel back: c5
+    stays out all the same, at the recheck and when the wallet is loaded again;
+    the cancel abandoned, c5 comes back on the next tick;
+  - c1..c4 the payer's and c5 a second wallet's, spending c4's payment to it,
+    with the second wallet sweeping first: c5 asks before its parent is back,
+    and still returns on the next tick, not at its wallet's next recheck.
 """
 from decimal import Decimal
+import re
 
+from test_framework.address import ADDRESS_BCRT1_UNSPENDABLE
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 
 RECHECK_SECONDS = 20
-# The recheck's summary, as wallet "w" writes it (each wallet sweeps on its own).
-SWEEP_LINE = "[w] Mempool recheck: "
+# A recheck's summary: each wallet sweeps on its own, and names itself.
+SWEEP_LINE = re.compile(r"\[([^\]]*)\] Mempool recheck: (.*)$")
 
 
 class WalletResubmitTrimmedTest(BitcoinTestFramework):
@@ -77,16 +86,26 @@ class WalletResubmitTrimmedTest(BitcoinTestFramework):
         self.nodes[0].setmocktime(self.mocktime)
         self.settle()
 
-    def sweeps_since(self, offset):
-        """Wallet w's recheck summaries written since a debug.log offset."""
+    def all_sweeps_since(self, offset):
+        """Every wallet's recheck summaries since a debug.log offset, in order,
+        as (wallet, summary)."""
         with open(self.nodes[0].debug_log_path, encoding="utf-8") as f:
             f.seek(offset)
-            return [line.split(SWEEP_LINE, 1)[1].strip() for line in f if SWEEP_LINE in line]
+            return [(m.group(1), m.group(2).strip()) for m in map(SWEEP_LINE.search, f) if m]
+
+    def sweeps_since(self, offset, wallet="w"):
+        """One wallet's recheck summaries written since a debug.log offset."""
+        return [summary for name, summary in self.all_sweeps_since(offset) if name == wallet]
+
+    def log_since(self, offset):
+        with open(self.nodes[0].debug_log_path, encoding="utf-8") as f:
+            f.seek(offset)
+            return f.read()
 
     # -- the shape -----------------------------------------------------------
 
-    def pay(self, k, **kwargs):
-        return [self.w.sendtoaddress(address=self.away, amount=Decimal("0.01"),
+    def pay(self, k, to=None, **kwargs):
+        return [self.w.sendtoaddress(address=to or self.away, amount=Decimal("0.01"),
                                      fee_asset_label="bitcoin", **kwargs) for _ in range(k)]
 
     def raw(self, txids):
@@ -164,6 +183,8 @@ class WalletResubmitTrimmedTest(BitcoinTestFramework):
         self.test_conflicted_payment_stays_out()
         self.test_received_payment_is_left_to_its_payer()
         self.test_failed_hand_back_waits_for_the_next_recheck()
+        self.test_cancelled_payment_stays_out()
+        self.test_split_chain_returns_whole()
 
     def test_trimmed_payments_come_back(self):
         self.log.info("Payments trimmed in a reorganization are pooled again at the first recheck")
@@ -319,6 +340,118 @@ class WalletResubmitTrimmedTest(BitcoinTestFramework):
         assert_equal(self.pooled(c), [True] * 5)
         assert_equal(self.w.getbalances()["mine"]["trusted"], before)
         self.close_round()
+
+    def test_cancelled_payment_stays_out(self):
+        self.log.info("A payment cancelled outside bumpfee stays out, even when its cancel cannot go back")
+        n = self.nodes[0]
+        high_fee = Decimal("0.5")  # above the wallet's -maxtxfee
+        cancelled = []
+
+        def cancel_last(c):
+            # A raw spend of c5's coins back to the wallet, sent by hand. It
+            # replaces c5 in the mempool, and nothing marks c5 replaced
+            # (replaced_by_txid is bumpfee's); its fee is one the wallet's own
+            # submission will always turn away.
+            vin = n.getrawtransaction(c[-1], True)["vin"]
+            total = sum(Decimal(n.getrawtransaction(i["txid"], True)["vout"][i["vout"]]["value"]) for i in vin)
+            raw = self.w.createrawtransaction(
+                [{"txid": i["txid"], "vout": i["vout"], "sequence": 0xfffffffd} for i in vin],
+                [{self.w.getrawchangeaddress(): total - high_fee}, {"fee": high_fee}])
+            signed = self.w.signrawtransactionwithwallet(raw)
+            assert signed["complete"]
+            cancel = n.sendrawtransaction(signed["hex"], 0)
+            assert c[-1] not in n.getrawmempool()
+            assert "replaced_by_txid" not in self.w.gettransaction(c[-1])
+            cancelled.append(c[-1])
+            return c[:-1] + [cancel]
+
+        # c5 pays outside this node's wallets: only the payer's wallet holds it.
+        # A payee's wallet would hand it back once its refusal lifted, as any
+        # holder of a signed payment may; a cancel is final only once it confirms.
+        c, _ = self.trim_round(lambda: self.pay(4, replaceable=True) +
+                               self.pay(1, to=ADDRESS_BCRT1_UNSPENDABLE, replaceable=True), cancel_last)
+        payment, cancel = cancelled[0], c[-1]
+        offset = n.debug_log_bytes()
+        self.recheck()
+        self.recheck()
+        # c1..c4 back. c5, older than its cancel and asked about first, would be
+        # taken; handed back, it would stay and confirm, since the cancel is
+        # turned away for its fee. It is never handed to the node.
+        assert_equal(self.pooled(c[:4]), [True] * 4)
+        assert_equal(self.pooled([payment, cancel]), [False, False])
+        log = self.log_since(offset)
+        assert "Submitting wtx {}".format(cancel) in log
+        assert "Submitting wtx {}".format(payment) not in log
+
+        self.log.info("  nor when the wallet is loaded again")
+        offset = n.debug_log_bytes()
+        n.unloadwallet("w")
+        n.loadwallet("w")
+        self.w = n.get_wallet_rpc("w")
+        self.settle()
+        assert_equal(self.pooled([payment, cancel]), [False, False])
+        assert "Submitting wtx {}".format(payment) not in self.log_since(offset)
+
+        self.log.info("  the cancel abandoned, the payment comes back on the next tick")
+        self.w.abandontransaction(cancel)
+        self.settle()  # the clock stays: no recheck falls due by time
+        assert_equal(self.pooled([payment, cancel]), [True, False])
+        self.close_round()
+
+    def test_split_chain_returns_whole(self):
+        self.log.info("A chain split between two wallets returns whole on the next tick")
+        n = self.nodes[0]
+        n.createwallet("w2")
+        w2 = n.get_wallet_rpc("w2")
+        # The wallets sweep in the order they were loaded. w loaded again after
+        # w2, w2 sweeps first, and asks about its half before the parents are back.
+        n.unloadwallet("w")
+        n.loadwallet("w")
+        self.w = n.get_wallet_rpc("w")
+        names = n.listwallets()
+        assert names.index("w2") < names.index("w"), names
+        self.settle()
+
+        def children():
+            # c1..c3 w's payments on its change, c4 w's payment to w2, and c5
+            # w2's payment on what c4 paid it.
+            to_w2 = w2.getnewaddress()
+            c = self.pay(3) + [self.w.sendtoaddress(address=to_w2, amount=Decimal("0.5"), fee_asset_label="bitcoin")]
+            out = [o for o in n.getrawtransaction(c[3], True)["vout"]
+                   if o.get("scriptPubKey", {}).get("address") == to_w2][0]
+            raw = w2.createrawtransaction([{"txid": c[3], "vout": out["n"]}],
+                                          [{w2.getnewaddress(): out["value"] - Decimal("0.0001")}, {"fee": Decimal("0.0001")}])
+            signed = w2.signrawtransactionwithwallet(raw)
+            assert signed["complete"]
+            return c + [n.sendrawtransaction(signed["hex"])]
+
+        c, _ = self.trim_round(children)
+        offset = n.debug_log_bytes()
+        self.recheck()
+        # The clock does not move again: without word from w, c5 would wait for
+        # w2's next recheck, 20 s of mock time that never pass.
+        self.wait_until(lambda: self.pooled(c) == [True] * 5, timeout=30)
+        # The recheck summary is written after SubmitTxMemoryPoolAndRelay
+        # returns; wait for w2's completion line before reading the log.
+        def w2_finished_after_w():
+            sw = self.all_sweeps_since(offset)
+            w_back = next((i for i, (name, s) in enumerate(sw)
+                           if name == "w" and not s.endswith("handed back 0")), None)
+            if w_back is None:
+                return False
+            return any(name == "w2" and s.endswith("handed back 1") for name, s in sw[w_back:])
+        self.wait_until(w2_finished_after_w, timeout=15)
+        sweeps = self.all_sweeps_since(offset)
+        self.log.info("  sweeps: %s", sweeps)
+        first_w2 = next(i for i, (name, _) in enumerate(sweeps) if name == "w2")
+        back = next(i for i, (name, s) in enumerate(sweeps) if name == "w" and not s.endswith("handed back 0"))
+        # w2 asked first, and c5's parent was missing: the case at issue.
+        assert first_w2 < back, sweeps
+        assert sweeps[first_w2][1].endswith("handed back 0"), sweeps
+        assert_equal(sweeps[back][1], "asked about 4 missing from the mempool, handed back 4")
+        assert any(name == "w2" and s.endswith("handed back 1") for name, s in sweeps[back:]), sweeps
+        self.close_round()
+
 
 if __name__ == "__main__":
     WalletResubmitTrimmedTest().main()

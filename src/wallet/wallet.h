@@ -734,12 +734,20 @@ public:
      *  it stops being one once the chain no longer justifies it. A payment of
      *  our own that the node would take, and one whose refusal just lifted, are
      *  handed back to the mempool, parents first. A pass runs in slices of at
-     *  most RECHECK_SLICE_MICROS, one per scheduler tick. */
-    void RecheckRejectedTransactions();
+     *  most RECHECK_SLICE_MICROS, one per scheduler tick. Returns what this
+     *  call handed back. */
+    std::vector<CTransactionRef> RecheckRejectedTransactions();
+
+    /** Another wallet of this node just handed these back to the mempool. A
+     *  payment of ours may have been waiting for one of them as its parent:
+     *  forget the answers they touch now, not when the mempool's notifications
+     *  arrive, and sweep on the next tick rather than at the next recheck. */
+    void RequestRejectionRecheck(const std::vector<CTransactionRef>& pooled);
 
     /** Forget the node's last answer about every wallet transaction that tx
      *  touches: tx itself, those spending what tx spends, and those spending
-     *  tx's outputs. Called as tx enters or leaves the mempool. */
+     *  tx's outputs. Called as tx enters or leaves the mempool, and as it is
+     *  abandoned. */
     void MarkRecheckTouched(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const;
@@ -793,8 +801,9 @@ public:
      */
     void CommitTransaction(CTransactionRef tx, mapValue_t mapValue, std::vector<std::pair<std::string, std::string>> orderForm, const BlindDetails* blind_details = nullptr);
 
-    /** Pass this transaction to node for mempool insertion and relay to peers if flag set to true */
-    bool SubmitTxMemoryPoolAndRelay(CWalletTx& wtx, std::string& err_string, bool relay) const;
+    /** Pass this transaction to node for mempool insertion and relay to peers if flag set to true.
+     *  Never one the wallet holds a later replacement of (GetLaterReplacement). */
+    bool SubmitTxMemoryPoolAndRelay(CWalletTx& wtx, std::string& err_string, bool relay) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     bool DummySignTx(CMutableTransaction &txNew, const std::set<CTxOut> &txouts, const CCoinControl* coin_control = nullptr) const
     {
@@ -901,6 +910,14 @@ public:
 
     //! Get wallet transactions that conflict with given transaction (spend same outputs)
     std::set<uint256> GetConflicts(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    /** The wallet transaction that replaced wtx, if the wallet holds one: one
+     *  that spends a coin wtx spends, entered the wallet after it (a higher
+     *  nOrderPos), and is not abandoned. However it was made (bumpfee;
+     *  psbtbumpfee and sendrawtransaction; a raw spend back to the wallet that
+     *  cancels a payment), it is the one meant now, whether or not the node
+     *  takes it, and the wallet never hands wtx to the node ahead of it. */
+    const CWalletTx* GetLaterReplacement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! Check if a given transaction has any of its outputs spent by another transaction in the wallet
     bool HasWalletSpend(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -1135,6 +1152,8 @@ public:
  * their transactions. Actual rebroadcast schedule is managed by the wallets themselves.
  */
 void MaybeResendWalletTxs(WalletContext& context);
+/** Called by the scheduler thread every tick: each wallet's recheck, and what
+ *  one wallet hands back passed to every wallet (RequestRejectionRecheck). */
 void MaybeRecheckRejectedWalletTxs(WalletContext& context);
 
 /** RAII object to check and reserve a wallet rescan */
