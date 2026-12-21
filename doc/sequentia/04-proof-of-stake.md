@@ -1848,25 +1848,84 @@ The file names its chain: its first entry carries the genesis hash, and a
 record of another chain, or one written by a newer format, refuses the start
 and says what to do. At the start:
 
-- a last entry cut short, left by a write that never completed, is dropped,
-  since its signature never left (a signature leaves only after its entry is
-  synced);
-- a last entry whole in length but unreadable cannot be told from one whose
-  size reached the disk before its contents (its signature never left) or from
-  a synced entry that rotted (it may have). The node starts, says so in its log
-  and in `getsigningrecord` (`unreadable`), keeps a copy of the file beside the
-  record (`possigned.dat.unreadable-<time>`) until the operator removes it, and
-  signs nothing at the first height it is asked to sign at from the highest
-  height in the record. That hold ends when a certificate at that height
-  reaches the node, when it is asked to sign at a greater height, or when one
-  window and two rounds have passed there with a peer connected; it survives a
-  restart until then. A known signature binds no longer than the query and a
-  round, so an unknown one binds little longer. If every member of a committee
-  loses power at once and each is left with such an entry, the height after
-  their last costs at most one window and two rounds (25.65 s at the testnet's
-  round lengths of 6.75 s and 9.45 s), once;
+- a last entry whose own frame shows it cut short, left by a write that never
+  completed, is dropped, since its signature never left (a signature leaves
+  only after its entry is synced): fewer bytes than a frame's magic and length,
+  or a round entry ending before the length its checked header gives. A synced
+  entry lies whole in the file, so it is never one of these;
+- a last entry that cannot be read otherwise cannot be told from one whose size
+  reached the disk before its contents (its signature never left) or from a
+  synced entry that was damaged (it may have): whole in length but failing its
+  checksum, or a legacy entry (`SGR1`) whose length runs past the end of the
+  file, since no checksum covers that length and a torn sector can damage it. A
+  power loss during a write can tear the record's last sector, and with it
+  entries already synced and sent that share the sector. The appends are not in
+  height order (after Bitcoin replaces an anchor, the member signs again below
+  heights it has signed at), so a lost entry can be below the highest readable
+  one. Whatever tore, every entry it took is within what the record's height
+  mark (below) says of that sector. The node starts, says so in its log and in
+  `getsigningrecord` (`unreadable`), keeps a copy of the file beside the record
+  (`possigned.dat.unreadable-<time>`) until the operator removes it, and signs
+  nothing at any height from the lower of the highest readable height and the
+  mark's lowest for that sector, to the higher of the highest readable height
+  and the mark's highest. Each of those heights is held on its own, and leaves
+  the hold only when it is decided there: a certificate at it reaches the node,
+  or one window and two rounds pass from the node's first check there with a
+  peer connected, and no certificate came. Nothing asked or signed at another
+  height frees it. After an unclean stop the block index lags the record (it is
+  written every few minutes, the record at every signature), and a probe by the
+  producer at the highest readable height leaves every height above it held
+  while the node catches up; a signature asked above the hold, where nothing was
+  ever signed, is given, and leaves every height below it held, so that a
+  reorganization back to one of them finds it held still. The hold ends once
+  every height in it has been decided, and survives a restart until then: a
+  restart holds its whole range again, and the heights already certified leave
+  it as their certificates are read again. The entries that stand in the
+  record for the unreadable one, and keep the hold across a restart, leave it
+  only once every certificate that decided one of its heights is on disk in
+  `poscerts.dat`: a stop before then holds the whole range again at the next
+  start, where those certificates decide their heights again. Removed first, a
+  stop before a certificate reached the disk would leave neither. A known
+  signature binds no longer than the query and a round, so an unknown one binds
+  little longer. If every member of a committee loses power at once and each is
+  left with such an entry, the heights already certified are freed as their
+  certificates arrive, and the height after them costs at most one window and
+  two rounds (25.65 s at the testnet's round lengths of 6.75 s and 9.45 s),
+  once;
 - damage anywhere else stops the start, as starting without the record could
   sign a rival.
+
+The height mark, `possigned.mark` beside the record, says two things: a height
+at or above every height the record has written an entry at, and, for the 4 KB
+sector of the record holding the byte before its end (where the next append
+starts, or at the start of the sector after it), a height at or below every
+entry with a byte in that sector or after it. It has two slots, each alone in
+an aligned 4 KB block and protected by a checksum, written in turn. Before an
+entry is written that the newest slot does not cover (above its highest, below
+its lowest, or starting in a sector it does not name), a slot that covers it
+and every entry already in that sector goes into the slot not holding the
+newest and is synced, and only then is the record written: one more sync per
+height signed at, per 4 KB of record, and per entry below the lowest. A write
+cut short by a power loss can damage only the slot being written; the other
+still covers every entry already written, and nothing was written yet under
+the new one. So the newest whole slot covers every entry a torn last sector can
+take: each started in the sector it names, or at the start of the next.
+
+A record written before the mark existed gets one with its next entry. Until
+then nothing bounds an unreadable end of it, above or below, and no bound is
+invented: such a record, or one whose mark does not describe it (an entry above
+the mark's highest, or one starting past the sector it names, as a version
+that keeps no mark writes), holds every height, each until it is decided there.
+Its mark, if any, is removed, and none is written while that hold lasts, so
+that a later start holds as much. That hold does not end on its own: each
+height costs its bound unless its certificate comes first. Once every height
+this member signed before the stop is certified and buried, the operator ends
+it by moving `possigned.dat` aside while the node is stopped. A mark with
+neither slot whole means the storage lost what it had synced, and the start is
+refused, as for a record damaged before its last entry; so is a mark of
+another chain or of a newer format. Like the record, the mark rests on a sync
+being durable: storage that loses synced writes forgets signatures whatever
+either file does.
 
 `getsigningrecord` (hidden) lists the entries, the blocks the check holds
 (signed, certified, or both) and their state, and what the appends cost. Tested
@@ -1892,7 +1951,7 @@ at one height. Before starting a restored member with its staking keys:
    signed at was T + 1 or below, so none can be signed twice.
 
 The same applies to moving a member to another machine from a copy, or to
-moving `possigned.dat` aside to start past a refusal.
+moving `possigned.dat` or `possigned.mark` aside to start past a refusal.
 
 Operating a producer and the surrounding tooling are covered in
 [`05-operating-sequentia.md`](05-operating-sequentia.md); the security model and

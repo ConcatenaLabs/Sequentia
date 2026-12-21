@@ -26,8 +26,10 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -51,6 +53,48 @@ constexpr uint32_t CERT_HOLD_MAGIC = 0x32444C48;  // "HLD2" (poscerts.hold)
 constexpr uint32_t MAX_PAYLOAD = 32 * 1024 * 1024;
 constexpr uint32_t MAX_HOLD_PAYLOAD = 64 * 1024;
 constexpr uint32_t MAX_FLOORS_PAYLOAD = 256 * 1024;
+
+//! The record's height mark (possigned.mark): two slots, each alone in its own
+//! aligned 4 KB block, so that a write cut by a power loss damages at most the
+//! one being written. Each slot:
+//!   magic(4) "SGM1" | version(1) | genesis(32) | sequence(u64) | high(i32)
+//!   | low(i32) | tail sector(u64)
+//!   | checksum(32: the double SHA-256 of the 61 bytes before it) | zeros
+//! high: at or above the height of every entry the record holds. tail sector:
+//! the 4 KB sector of the record holding the byte before the end of the file
+//! when the slot was written (0 for an empty file): every append since starts
+//! in it or at the start of the next one. low: at or below the height of every
+//! entry with a byte in that sector or after it (MARK_NO_LOW: none of a known
+//! height). The sequence grows by one with each write; a write goes to the slot
+//! that does not hold the newest mark, so the other always does.
+constexpr uint32_t MARK_MAGIC = 0x314D4753; // "SGM1" (possigned.mark)
+constexpr uint8_t MARK_VERSION = 1;
+constexpr size_t MARK_SLOT_BYTES = 4096;
+constexpr size_t MARK_SLOTS = 2;
+constexpr size_t MARK_FILE_BYTES = MARK_SLOTS * MARK_SLOT_BYTES;
+constexpr size_t MARK_BODY = 4 + 1 + 32 + 8 + 4 + 4 + 8; //!< magic, version, genesis, sequence, high, low, tail sector
+constexpr size_t MARK_WRITTEN = MARK_BODY + 32;          //!< and the checksum
+constexpr int32_t MARK_NO_LOW = std::numeric_limits<int32_t>::max();
+//! What a power loss can tear in the record: an aligned 4 KB sector, the one
+//! an append writes into and those after it.
+constexpr uint64_t RECORD_SECTOR_BYTES = 4096;
+
+//! A stand-in for an unreadable end of the record (PosSignKind::UNREADABLE)
+//! names no block: its block hash says what its height is to the hold.
+//!  - STAND_IN_RANGE: one end of a bounded hold, which covers every height
+//!    from the lowest such stand-in to the highest;
+//!  - STAND_IN_FROM: every height from this one up (nothing bounds the lost
+//!    entries above: a record with no height mark);
+//!  - null: written by an earlier version, which held from that height with
+//!    no bound and lost entries may be below it as well: every height.
+uint256 StandInTag(uint8_t tag)
+{
+    uint256 h;
+    *h.begin() = tag;
+    return h;
+}
+const uint256 STAND_IN_RANGE{StandInTag(1)};
+const uint256 STAND_IN_FROM{StandInTag(2)};
 
 enum class PosCertRecordKind : uint8_t {
     CERT = 1,
@@ -160,6 +204,13 @@ std::vector<Stored> g_entries GUARDED_BY(g_mutex);
 std::map<int, std::map<uint256, Held>> g_held GUARDED_BY(g_mutex);
 uint256 g_genesis GUARDED_BY(g_mutex);
 PosSigningDamagedHold g_hold GUARDED_BY(g_mutex);
+//! The certificates that decided a height of g_hold and are not yet in
+//! poscerts.dat (g_persisted_cert_hashes), and whether g_hold has ended while
+//! its stand-ins are still in the record. They leave it only once this set is
+//! empty: a start decides those heights again from the certificates it reads
+//! there, and holds them again from the stand-ins until then.
+std::set<uint256> g_hold_release_certs GUARDED_BY(g_mutex);
+bool g_hold_stand_ins_kept GUARDED_BY(g_mutex){false};
 PosSigningDamagedHold g_certs_damaged_hold GUARDED_BY(g_mutex);
 std::set<int> g_certified_heights GUARDED_BY(g_mutex);
 std::set<int> g_runtime_certified_heights GUARDED_BY(g_mutex);
@@ -175,6 +226,25 @@ uint64_t g_file_bytes GUARDED_BY(g_mutex){0};
 uint64_t g_dropped_bytes GUARDED_BY(g_mutex){0};
 bool g_failed GUARDED_BY(g_mutex){false};
 PosSigningRecordStats g_stats GUARDED_BY(g_mutex);
+
+//! The record's height mark (possigned.mark), as this run knows it.
+struct HeightMark {
+    bool on_disk{false}; //!< the mark file exists, and slot `slot` holds its newest whole copy
+    //! At or above the height of every entry the record holds. While the file
+    //! does not exist (a record written before the mark existed), what it will
+    //! be written with: the highest height among the entries loaded.
+    int32_t high{-1};
+    int32_t low{MARK_NO_LOW};  //!< the newest slot's low (see MARK_MAGIC)
+    uint64_t tail_sector{0};   //!< the newest slot's tail sector
+    //! The newest slot's tail sector and low describe the record as it is now,
+    //! so an append that starts in that sector at a height from `low` to
+    //! `high` needs no write of the mark. False until checked after a start
+    //! or a rewrite of the record, which moves its entries.
+    bool tail_valid{false};
+    uint64_t seq{0};     //!< the highest sequence number on disk
+    size_t slot{0};      //!< the slot holding the newest mark; the next write goes to the other
+};
+HeightMark g_mark GUARDED_BY(g_mutex);
 struct RecoveredRoundFloor {
     int32_t height{0};
     uint256 parent;
@@ -224,7 +294,7 @@ void RecordRecoveredRoundFloorLocked(int height, const uint256& parent, uint32_t
 //! header the entry covers its own height; without one, every height in the
 //! window. None of that is built in this phase: the load goes on with today's
 //! behaviour after this call (a damaged entry before the last stops the
-//! start, a damaged last entry holds the next height).
+//! start, a damaged last entry holds every height up to the height mark).
 //! The same package holds the entry for today's cross-height rules (§12): at
 //! every covered height and parent it counts as a precommit and an escape
 //! signature on an unknown block, in the signing check across parents
@@ -281,6 +351,8 @@ fs::path RecordPath() { return gArgs.GetDataDirNet() / "possigned.dat"; }
 fs::path RecordTmpPath() { return gArgs.GetDataDirNet() / "possigned.dat.new"; }
 fs::path RecordFloorsPath() { return gArgs.GetDataDirNet() / "possigned.floors"; }
 fs::path RecordFloorsTmpPath() { return gArgs.GetDataDirNet() / "possigned.floors.new"; }
+fs::path RecordMarkPath() { return gArgs.GetDataDirNet() / "possigned.mark"; }
+fs::path RecordMarkTmpPath() { return gArgs.GetDataDirNet() / "possigned.mark.new"; }
 fs::path CertsPath() { return gArgs.GetDataDirNet() / "poscerts.dat"; }
 fs::path CertsTmpPath() { return gArgs.GetDataDirNet() / "poscerts.dat.new"; }
 fs::path CertsAltTmpPath() { return gArgs.GetDataDirNet() / "poscerts.dat.tmp"; }
@@ -529,10 +601,350 @@ bool LoadRecoveredRoundFloorsLocked(const uint256& genesis, std::string& error) 
     return true;
 }
 
+//! One slot of the height mark as written, for the chain `genesis`, padded
+//! with zeros to its 4 KB block (see MARK_MAGIC).
+std::vector<std::byte> MarkSlotBytes(const uint256& genesis, uint64_t seq, int32_t high, int32_t low, uint64_t tail_sector)
+{
+    CDataStream s(SER_DISK, CLIENT_VERSION);
+    s << MARK_MAGIC << MARK_VERSION << genesis << seq << high << low << tail_sector;
+    assert(s.size() == MARK_BODY);
+    const uint256 sum = Hash(MakeByteSpan(s));
+    s << sum;
+    assert(s.size() == MARK_WRITTEN);
+    std::vector<std::byte> out(MARK_SLOT_BYTES, std::byte{0});
+    const Span<const std::byte> written = MakeByteSpan(s);
+    std::copy(written.begin(), written.end(), out.begin());
+    return out;
+}
+
+//! What one slot of the height mark holds. `whole`: its magic and checksum
+//! are right (whatever its version and chain).
+struct MarkSlot {
+    bool whole{false};
+    uint8_t version{0};
+    uint256 genesis;
+    uint64_t seq{0};
+    int32_t high{-1};
+    int32_t low{MARK_NO_LOW};
+    uint64_t tail_sector{0};
+};
+
+MarkSlot ReadMarkSlot(Span<const std::byte> slot)
+{
+    MarkSlot out;
+    if (slot.size() < MARK_WRITTEN) return out;
+    uint32_t magic{0};
+    uint256 sum;
+    try {
+        CDataStream s(slot.first(MARK_WRITTEN), SER_DISK, CLIENT_VERSION);
+        s >> magic >> out.version >> out.genesis >> out.seq >> out.high >> out.low >> out.tail_sector >> sum;
+    } catch (const std::exception&) {
+        return MarkSlot{};
+    }
+    out.whole = magic == MARK_MAGIC && Hash(slot.first(MARK_BODY)) == sum;
+    return out;
+}
+
+//! The sector of the record a mark written now names: the one holding the byte
+//! before the end of a file of `size` bytes (0 for an empty file). The next
+//! append starts in it, or at the start of the sector after it.
+uint64_t TailSector(uint64_t size)
+{
+    return size == 0 ? 0 : (size - 1) / RECORD_SECTOR_BYTES;
+}
+
+//! The lowest height of an entry with a byte in sector `sector` of the record
+//! or after it, as the record is on disk now (MARK_NO_LOW: none of a known
+//! height). The entries dropped but not yet rewritten away count: they are
+//! still in the file.
+int32_t TailLowLocked(uint64_t sector) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    const uint64_t from = sector * RECORD_SECTOR_BYTES;
+    int32_t low = MARK_NO_LOW;
+    uint64_t end = g_file_bytes;
+    for (auto it = g_entries.rbegin(); it != g_entries.rend() && end > from; ++it) {
+        if (it->entry.height >= 0) low = std::min<int32_t>(low, it->entry.height);
+        end = end > it->bytes ? end - it->bytes : 0;
+    }
+    return low;
+}
+
+//! Whether the newest mark on disk covers an append to the record as it is
+//! now (its entries all at or below the mark's high): it names the sector the
+//! append starts in, and every entry with a byte in that sector or after it is
+//! at or above its low.
+bool MarkDescribesTailLocked() EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    if (!g_mark.on_disk) return false;
+    const uint64_t sector = TailSector(g_file_bytes);
+    if (sector != g_mark.tail_sector) return false;
+    const int32_t low = TailLowLocked(sector);
+    return low == MARK_NO_LOW || low >= g_mark.low;
+}
+
+#ifndef WIN32
+//! Write all of `data` at `offset` in the open file `fd`: a write cut short,
+//! or interrupted by a signal, goes on from where it stopped.
+bool WriteAllAt(int fd, Span<const std::byte> data, uint64_t offset)
+{
+    while (!data.empty()) {
+        const ssize_t n = pwrite(fd, data.data(), data.size(), (off_t)offset);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return false;
+        }
+        data = data.subspan((size_t)n);
+        offset += (uint64_t)n;
+    }
+    return true;
+}
+#endif
+
+//! Write `data` at `offset` in the file `path` (created, or emptied, first when
+//! `create`), and sync it to the disk as every file of the record is
+//! (FileCommit). Returns true only once it is durable.
+bool WriteSyncedAt(const fs::path& path, bool create, uint64_t offset, Span<const std::byte> data, std::string& why)
+{
+    const std::string where = fs::PathToString(path);
+#ifndef WIN32
+    int fd;
+    do {
+        fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | (create ? O_CREAT | O_TRUNC : 0), 0666);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        why = strprintf("cannot open %s (%s)", where, std::strerror(errno));
+        return false;
+    }
+    if (!WriteAllAt(fd, data, offset)) {
+        why = strprintf("cannot write %s (%s)", where, std::strerror(errno));
+        close(fd);
+        return false;
+    }
+    // A stream on the same descriptor ("w" does not truncate it here), so
+    // that the sync is FileCommit's on every platform.
+    FILE* f = fdopen(fd, "wb");
+    if (!f) {
+        why = strprintf("cannot sync %s (%s)", where, std::strerror(errno));
+        close(fd);
+        return false;
+    }
+#else
+    FILE* f = fsbridge::fopen(path, create ? "wb" : "r+b");
+    if (!f) {
+        why = "cannot open " + where;
+        return false;
+    }
+    if (fseek(f, (long)offset, SEEK_SET) != 0 || !WriteAll(f, std::vector<std::byte>(data.begin(), data.end()))) {
+        fclose(f);
+        why = "cannot write " + where;
+        return false;
+    }
+#endif
+    if (!FileCommit(f)) {
+        fclose(f);
+        why = "cannot sync " + where;
+        return false;
+    }
+    if (fclose(f) != 0) {
+        why = "cannot close " + where;
+        return false;
+    }
+    return true;
+}
+
+//! Move the synced file `from` over `to` and make the move itself durable: it
+//! survives a power loss once this returns.
+bool MoveDurably(const fs::path& from, const fs::path& to, std::string& why)
+{
+#ifdef WIN32
+    // MOVEFILE_WRITE_THROUGH: returns only once the move is flushed to the disk.
+    if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        why = strprintf("cannot rename %s to %s (error %u)", fs::PathToString(from), fs::PathToString(to),
+                        (unsigned)GetLastError());
+        return false;
+    }
+    return true;
+#else
+    if (std::rename(from.c_str(), to.c_str()) != 0) {
+        why = strprintf("cannot rename %s to %s (%s)", fs::PathToString(from), fs::PathToString(to), std::strerror(errno));
+        return false;
+    }
+    return SyncDirectory(gArgs.GetDataDirNet(), why);
+#endif
+}
+
+//! Read the record's height mark (possigned.mark) for the chain `genesis`
+//! into g_mark. No file: the record was written before the mark existed (or
+//! by a run that wrote nothing), and gets a mark with its next entry. A file
+//! is trusted through any whole slot of its two: a slot cut by a power loss
+//! was being written, and nothing was written to the record under it. The
+//! newest whole slot (the highest sequence) describes every append since it
+//! was written: each started in the sector it names, at a height from its low
+//! to its high, or a newer slot was written first (and, cut short, left no
+//! append under it). So its sector and low bound an unreadable end of the
+//! record from below; above, the highest `high` of the whole slots. With
+//! neither slot whole, or a file of another size, the storage lost what it
+//! had synced, and the start is refused, as for a record damaged before its
+//! last entry.
+bool LoadMarkLocked(const uint256& genesis, std::string& error) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    g_mark = HeightMark{};
+    const fs::path path = RecordMarkPath();
+    const std::string where = fs::PathToString(path);
+    // A mark file whose creation never reached its name was never relied on.
+    std::error_code rm_ec;
+    fs::remove(RecordMarkTmpPath(), rm_ec);
+    FILE* f = fsbridge::fopen(path, "rb");
+    if (!f) {
+        std::error_code exists_ec;
+        if (PathExists(path, exists_ec) || exists_ec) {
+            error = "cannot open the signing record's height mark " + where;
+            return false;
+        }
+        return true;
+    }
+    std::vector<std::byte> data;
+    {
+        std::byte buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            data.insert(data.end(), buf, buf + n);
+            if (data.size() > MARK_FILE_BYTES) break;
+        }
+        const bool bad = ferror(f);
+        fclose(f);
+        if (bad) {
+            error = "cannot read the signing record's height mark " + where;
+            return false;
+        }
+    }
+    MarkSlot slots[MARK_SLOTS];
+    if (data.size() == MARK_FILE_BYTES) {
+        for (size_t i = 0; i < MARK_SLOTS; ++i) {
+            slots[i] = ReadMarkSlot(Span<const std::byte>(data.data() + i * MARK_SLOT_BYTES, MARK_SLOT_BYTES));
+        }
+    }
+    bool found = false;
+    size_t usable = 0;
+    for (size_t i = 0; i < MARK_SLOTS; ++i) {
+        const MarkSlot& s = slots[i];
+        if (!s.whole) continue;
+        if (s.version > MARK_VERSION) {
+            error = strprintf("the signing record's height mark %s was written by a newer version of this software "
+                              "(version %u). Start that version again; or, once every height this member signed is "
+                              "certified and buried, move it aside to start without it", where, (unsigned)s.version);
+            return false;
+        }
+        if (s.version != MARK_VERSION) continue;
+        if (s.genesis != genesis) {
+            error = strprintf("the signing record's height mark %s belongs to another chain (genesis %s; this node's is %s). "
+                              "It holds nothing here: move it aside, or start this node with that chain's data directory",
+                              where, s.genesis.GetHex(), genesis.GetHex());
+            return false;
+        }
+        if (!found || s.seq > slots[g_mark.slot].seq) {
+            g_mark.slot = i;
+            g_mark.low = s.low;
+            g_mark.tail_sector = s.tail_sector;
+        }
+        g_mark.high = found ? std::max(g_mark.high, s.high) : s.high;
+        g_mark.seq = std::max(g_mark.seq, s.seq);
+        found = true;
+        ++usable;
+    }
+    if (!found) {
+        error = strprintf("the signing record's height mark %s is damaged in both of its copies (%u bytes). Once every "
+                          "height this member signed is certified and buried, move it aside to start without it",
+                          where, (unsigned)data.size());
+        return false;
+    }
+    g_mark.on_disk = true;
+    if (usable < MARK_SLOTS) {
+        LogPrintf("Signing record: one slot of the height mark %s is unreadable (a write that never completed); the " /* Continued */
+                  "other holds heights up to %d\n", where, g_mark.high);
+    }
+    return true;
+}
+
+//! Write the mark (`high`, `low`, `tail_sector`; see MARK_MAGIC) and sync it,
+//! before the record is touched. It goes into the slot not holding the newest
+//! mark, so that a write cut short leaves that one whole, and it covers every
+//! entry already written. With no mark file (`exists` false: the first entry
+//! since a start that found none, or a file removed under the node), the
+//! whole file is written beside it, synced, and moved into place durably.
+bool WriteMarkLocked(bool exists, int32_t high, int32_t low, uint64_t tail_sector, std::string& why)
+    EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    const fs::path path = RecordMarkPath();
+    const uint64_t seq = g_mark.seq + 1;
+    const std::vector<std::byte> bytes = MarkSlotBytes(g_genesis, seq, high, low, tail_sector);
+    size_t slot = 0;
+    if (!exists) {
+        std::vector<std::byte> file = bytes;
+        file.resize(MARK_FILE_BYTES, std::byte{0}); // the second slot: not written yet
+        const fs::path tmp = RecordMarkTmpPath();
+        if (!WriteSyncedAt(tmp, /*create=*/true, 0, file, why)) return false;
+        if (!MoveDurably(tmp, path, why)) return false;
+    } else {
+        slot = g_mark.slot == 0 ? 1 : 0;
+        if (!WriteSyncedAt(path, /*create=*/false, slot * MARK_SLOT_BYTES, bytes, why)) return false;
+    }
+    g_mark.on_disk = true;
+    g_mark.slot = slot;
+    g_mark.seq = seq;
+    g_mark.high = high;
+    g_mark.low = low;
+    g_mark.tail_sector = tail_sector;
+    g_mark.tail_valid = true;
+    return true;
+}
+
+//! Make the mark on disk cover an entry at `height` (-1: unknown) about to be
+//! appended to the record, before the record is touched. An append can tear
+//! the sector it starts in, and with it entries already synced and sent that
+//! share it: the newest mark must name that sector, give a low at or below
+//! every entry with a byte there or after it (the new one with them), and a
+//! high at or above every entry. Written only when the newest mark does not
+//! already; when it does, the append starts in the sector it names, at a
+//! height from its low to its high, and changes nothing it says.
+bool CoverAppendLocked(int height, std::string& why) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    // A hold with no top (a record with no height mark found unreadable) lives
+    // in its stand-in alone; a mark written now would bound it at a later
+    // start that lost the stand-in. None is written while it lasts, nor while
+    // its stand-in is still in the record.
+    if ((g_hold.active || g_hold_stand_ins_kept) && g_hold.top < 0) {
+        g_mark.high = std::max<int32_t>(g_mark.high, height);
+        return true;
+    }
+    const fs::path path = RecordMarkPath();
+    std::error_code ec;
+    const bool exists = g_mark.on_disk && PathExists(path, ec);
+    if (ec) {
+        why = strprintf("cannot stat %s (%s)", fs::PathToString(path), ec.message());
+        return false;
+    }
+    const uint64_t sector = TailSector(g_file_bytes);
+    if (exists && g_mark.tail_valid && g_mark.tail_sector == sector &&
+        (height < 0 || (height >= g_mark.low && height <= g_mark.high))) {
+        return true;
+    }
+    int32_t low = TailLowLocked(sector);
+    if (height >= 0) low = std::min<int32_t>(low, height);
+    return WriteMarkLocked(exists, std::max<int32_t>(g_mark.high, height), low, sector, why);
+}
+
 //! Write every live entry (and `extra`, if any) to a new file and rename it
 //! over the record. g_mutex held.
 bool RewriteLocked(const std::vector<std::byte>* extra, std::string& why) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
+    // The entries move: the mark names the sector of the old file until it is
+    // checked against the new one below.
+    g_mark.tail_valid = false;
     const fs::path tmp = RecordTmpPath();
     FILE* f = fsbridge::fopen(tmp, "wb");
     if (!f) {
@@ -579,6 +991,10 @@ bool RewriteLocked(const std::vector<std::byte>* extra, std::string& why) EXCLUS
     g_file_bytes = bytes - (extra ? extra->size() : 0);
     g_dropped_bytes = 0;
     ++g_stats.rewrites;
+    // `extra` is written with the entries but is not one of them yet (the
+    // caller adds it): the mark is checked against the file without it, and
+    // an extra entry, written whole with the rename, was covered beforehand.
+    g_mark.tail_valid = !extra && MarkDescribesTailLocked();
     return true;
 }
 
@@ -774,6 +1190,9 @@ void PruneCertsLocked(uint64_t ref) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
     for (auto it = g_cert_records.begin(); it != g_cert_records.end();) {
         if (PastWindow(ref, it->second.anchor_height, it->second.height)) {
             g_persisted_cert_hashes.erase(it->first);
+            // Past the window nothing is held for it, on disk or here: the
+            // stand-ins no longer wait for it to be written.
+            g_hold_release_certs.erase(it->first);
             it = g_cert_records.erase(it);
             ++pruned;
         } else {
@@ -796,6 +1215,8 @@ void PruneCertsLocked(uint64_t ref) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
         ScheduleHoldPersistLocked();
     }
 }
+
+void DropDamagedHoldStandInsLocked() EXCLUSIVE_LOCKS_REQUIRED(g_mutex);
 
 struct PosCertPersistence {
     //! Strictly leaf I/O mutex: acquired ONLY outside cs_main, m_gossip_mutex, and g_mutex.
@@ -1184,6 +1605,11 @@ struct PosCertPersistence {
                     for (auto it = g_height_enqueued_seq.begin(); it != g_height_enqueued_seq.end();) {
                         it = (it->second <= g_cert_committed_seq) ? g_height_enqueued_seq.erase(it) : std::next(it);
                     }
+                    // An ended hold for an unreadable end of the record keeps
+                    // its stand-ins until the certificates that decided it are
+                    // on disk: these may be the last of them. g_mutex alone is
+                    // held here, as by every other writer of the record.
+                    DropDamagedHoldStandInsLocked();
                 }
                 if (g_certs_write_failed && !g_certs_fatal_error &&
                     !g_cert_hold_write_needed && !g_cert_hold_remove_needed &&
@@ -1421,55 +1847,167 @@ bool EscapeHolds(const Held& h, const Verdict& v)
     return h.escaped && !(h.certified && v.revivals != h.escaped_revivals);
 }
 
-//! End the damaged-entry hold: drop its stand-in entries and rewrite the file
-//! without them, so that a later start does not hold again.
-void EndDamagedHold(const char* how) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+//! Whether the hold for an unreadable end of the record holds `height` now:
+//! from its floor to its top (or up from its floor, with no top), and not yet
+//! decided there.
+bool DamagedHoldCovers(int height) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
-    if (!g_hold.active) return;
-    LogPrintf("Signing record: the hold for an unreadable entry ends at height %d: %s\n", g_hold.height, how);
-    g_hold.active = false;
+    return g_hold.active && height >= g_hold.floor && (g_hold.top < 0 || height <= g_hold.top) &&
+           !g_hold.released.count(height);
+}
+
+//! Keep the hold's summary for getsigningrecord: the lowest height still held,
+//! and when its bound began.
+void RefreshDamagedHoldView() EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    int h = g_hold.floor;
+    for (auto it = g_hold.released.lower_bound(h); it != g_hold.released.end() && *it == h; ++it) ++h;
+    g_hold.height = (g_hold.top >= 0 && h > g_hold.top) ? -1 : h;
+    const auto start = g_hold.bound_starts.find(g_hold.height);
+    g_hold.bound_start_ms = start != g_hold.bound_starts.end() ? start->second : 0;
+}
+
+//! Drop the stand-ins of an ended damaged-entry hold, and rewrite the file
+//! without them so that a later start does not hold again, once no
+//! certificate that decided one of its heights is still to be written to
+//! poscerts.dat. Until then a stop finds them at the next start, which holds
+//! the range again and decides each certified height again as it reads its
+//! certificate. Called when the hold ends, and by the certificate writer each
+//! time it has synced poscerts.dat (g_mutex alone held, as by every other
+//! writer of the record).
+void DropDamagedHoldStandInsLocked() EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    for (auto it = g_hold_release_certs.begin(); it != g_hold_release_certs.end();) {
+        it = g_persisted_cert_hashes.count(*it) ? g_hold_release_certs.erase(it) : std::next(it);
+    }
+    if (!g_hold_stand_ins_kept || !g_hold_release_certs.empty()) return;
+    g_hold_stand_ins_kept = false;
     for (Stored& s : g_entries) {
         if (!s.dropped && s.entry.kind == (uint8_t)PosSignKind::UNREADABLE) {
             s.dropped = true;
             g_dropped_bytes += s.bytes;
         }
     }
+    LogPrintf("Signing record: the stand-ins for the unreadable entry (heights %d to %d) leave the record: every " /* Continued */
+              "certificate that decided one of them is on disk\n", g_hold.floor, g_hold.top);
     std::string why;
     if (!RewriteLocked(nullptr, why)) Fail(why);
 }
 
-//! The damaged-entry hold's part of the check, for a binding signature at
-//! `height` (-1: unknown). Returns a refusal, or nothing.
+//! End the damaged-entry hold: every height it covered was decided there, and
+//! it refuses nothing from now on. Its stand-in entries leave the record
+//! only once every certificate that decided one of those heights is on disk
+//! (DropDamagedHoldStandInsLocked). Dropped first, a stop before such a
+//! certificate reached poscerts.dat would leave neither it nor the stand-ins,
+//! and the next start would hold nothing.
+void EndDamagedHold(const std::string& how) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    if (!g_hold.active) return;
+    LogPrintf("Signing record: the hold for an unreadable entry ends at height %d (it held heights %d to %d, each until " /* Continued */
+              "it was decided there): %s\n", g_hold.height, g_hold.floor, g_hold.top, how);
+    g_hold.active = false;
+    g_hold.released.clear();
+    g_hold.bound_starts.clear();
+    g_hold_stand_ins_kept = true;
+    DropDamagedHoldStandInsLocked();
+    if (g_hold_stand_ins_kept) {
+        LogPrintf("Signing record: the hold's stand-ins stay in the record until %u certificate(s) that decided its " /* Continued */
+                  "heights are on disk\n", (unsigned)g_hold_release_certs.size());
+    }
+}
+
+//! `height`, held, is decided there (`how`), by the certificates `by_certs`
+//! if any: it leaves the hold, alone. Every other height stays as it was. Once
+//! every height from the floor to the top has left, the hold ends.
+void ReleaseDamagedHeight(int height, const std::string& how, const std::vector<uint256>& by_certs) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    if (!DamagedHoldCovers(height)) return;
+    g_hold.released.insert(height);
+    g_hold.bound_starts.erase(height);
+    for (const uint256& hash : by_certs) {
+        if (!g_persisted_cert_hashes.count(hash)) g_hold_release_certs.insert(hash);
+    }
+    if (g_hold.top >= 0 && (int64_t)g_hold.released.size() >= (int64_t)g_hold.top - g_hold.floor + 1) {
+        g_hold.height = height; // the last one decided
+        EndDamagedHold(how);
+        return;
+    }
+    RefreshDamagedHoldView();
+    LogPrint(BCLog::VALIDATION, "Signing record: height %d leaves the hold for an unreadable entry (%s); the lowest height " /* Continued */
+             "still held is %d\n", height, how, g_hold.height);
+}
+
+//! Every held height decided since it was last looked at leaves the hold: a
+//! certificate at it reached the node, or (with `now_ms`) its own bound ran
+//! out. Nothing here looks at any other height.
+void SweepDamagedHold(std::optional<int64_t> now_ms) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
+{
+    if (!g_hold.active) return;
+    struct Decided {
+        int height;
+        const char* how;
+        bool certified;
+    };
+    std::vector<Decided> decided;
+    for (auto it = g_certified_heights.lower_bound(g_hold.floor);
+         it != g_certified_heights.end() && (g_hold.top < 0 || *it <= g_hold.top); ++it) {
+        if (!g_hold.released.count(*it)) decided.push_back({*it, "a certificate at that height reached this node", true});
+    }
+    if (now_ms) {
+        for (const auto& [height, start] : g_hold.bound_starts) {
+            if (*now_ms - start >= g_hold.bound_ms && !g_certified_heights.count(height)) {
+                decided.push_back({height, "one window and two rounds passed there with a peer and no certificate", false});
+            }
+        }
+    }
+    // The certificates kept for each height a certificate decided: the hold's
+    // stand-ins wait for them to be on disk.
+    std::map<int, std::vector<uint256>> certs_at;
+    if (std::any_of(decided.begin(), decided.end(), [](const Decided& d) { return d.certified; })) {
+        for (const auto& [hash, rec] : g_cert_records) {
+            if (rec.height >= g_hold.floor && (g_hold.top < 0 || rec.height <= g_hold.top)) certs_at[rec.height].push_back(hash);
+        }
+    }
+    for (const Decided& d : decided) {
+        if (!g_hold.active) break;
+        ReleaseDamagedHeight(d.height, d.how, d.certified ? certs_at[d.height] : std::vector<uint256>{});
+    }
+}
+
+//! The damaged-entry hold's part of the check, for a signature at `height`
+//! (-1: unknown). Returns a refusal, or nothing. Every height the hold covers
+//! is held on its own: it leaves only when a certificate at it reaches the
+//! node, or when its own bound (one window and two rounds since the node was
+//! first asked to sign there with a peer connected) runs out with none. A
+//! check at one height never frees another: neither a probe at the floor
+//! (the heights above it stay held) nor a signature asked above the top (the
+//! heights below it stay held, for a reorganization back to them).
 std::optional<std::string> DamagedHoldRefuses(int height, int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
 {
+    if (!g_hold.active) return std::nullopt;
+    SweepDamagedHold(now_ms);
     if (!g_hold.active) return std::nullopt;
     if (height < 0) {
         return std::string("this member's signing record ended with an unreadable entry, whose height is unknown, so it "
                            "cannot tell where a block given by hash alone would stand: give the block");
     }
-    if (height < g_hold.floor) return std::nullopt;
-    if (g_hold.height < 0) {
-        g_hold.height = height;
-        LogPrintf("Signing record: holding height %d for an unreadable entry: signing nothing there until it is " /* Continued */
-                  "certified, passed, or %d ms with a peer pass\n", height, (int)g_hold.bound_ms);
+    if (!DamagedHoldCovers(height)) return std::nullopt;
+    auto start = g_hold.bound_starts.find(height);
+    if (start == g_hold.bound_starts.end() && g_peers && g_peers() > 0) {
+        start = g_hold.bound_starts.emplace(height, now_ms).first;
+        LogPrintf("Signing record: holding height %d for an unreadable entry: signing nothing there until it is certified, " /* Continued */
+                  "or for %d ms from now with a peer\n", height, (int)g_hold.bound_ms);
     }
-    if (height > g_hold.height) {
-        EndDamagedHold("a signature is asked at a greater height");
+    if (start != g_hold.bound_starts.end() && now_ms - start->second >= g_hold.bound_ms) {
+        ReleaseDamagedHeight(height, "one window and two rounds passed there with a peer and no certificate", {});
         return std::nullopt;
     }
-    if (height < g_hold.height) return std::nullopt;
-    if (g_certified_heights.count(height)) {
-        EndDamagedHold("a certificate at that height reached this node");
-        return std::nullopt;
-    }
-    if (g_hold.bound_start_ms == 0 && g_peers && g_peers() > 0) g_hold.bound_start_ms = now_ms;
-    if (g_hold.bound_start_ms != 0 && now_ms - g_hold.bound_start_ms >= g_hold.bound_ms) {
-        EndDamagedHold("one window and two rounds passed with a peer and no certificate");
-        return std::nullopt;
-    }
-    return strprintf("this member's signing record ended with an unreadable entry that may name a block it signed at "
-                     "height %d; it signs nothing there until that height is certified or passed, or for %d ms with a peer",
-                     height, (int)g_hold.bound_ms);
+    RefreshDamagedHoldView();
+    const std::string range = g_hold.top >= 0 ? strprintf("any height from %d to %d", g_hold.floor, g_hold.top)
+                                              : strprintf("any height from %d up (no height mark bounds it)", g_hold.floor);
+    return strprintf("this member's signing record ended with an unreadable entry that may name a block it signed at %s; "
+                     "it signs nothing at height %d until that height is certified, or for %d ms there with a peer",
+                     range, height, (int)g_hold.bound_ms);
 }
 
 void EndCertsDamagedHold(const char* how) EXCLUSIVE_LOCKS_REQUIRED(g_mutex)
@@ -2163,6 +2701,8 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         g_certified_heights.clear();
         g_runtime_certified_heights.clear();
         g_hold = PosSigningDamagedHold{};
+        g_hold_release_certs.clear();
+        g_hold_stand_ins_kept = false;
         g_certs_damaged_hold = PosSigningDamagedHold{};
         g_damage.clear();
         g_recovered_round_floors.clear();
@@ -2200,6 +2740,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
         g_cert_hold_failed_seq = 0;
         g_last_window_ref.reset();
         g_record_loaded = false;
+        g_mark = HeightMark{};
 
         const fs::path path = RecordPath();
         FILE* f = fsbridge::fopen(path, "rb");
@@ -2209,9 +2750,13 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 error = "cannot open the signing record " + fs::PathToString(path);
                 return false;
             }
+            // No record: the files that describe one go with it, and the
+            // first entry starts a new mark.
             std::error_code rm_ec;
             fs::remove(RecordFloorsPath(), rm_ec);
             fs::remove(RecordFloorsTmpPath(), rm_ec);
+            fs::remove(RecordMarkPath(), rm_ec);
+            fs::remove(RecordMarkTmpPath(), rm_ec);
         } else {
             std::vector<std::byte> data;
             {
@@ -2229,6 +2774,8 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 std::error_code rm_ec;
                 fs::remove(RecordFloorsPath(), rm_ec);
                 fs::remove(RecordFloorsTmpPath(), rm_ec);
+                fs::remove(RecordMarkPath(), rm_ec);
+                fs::remove(RecordMarkTmpPath(), rm_ec);
             } else if (!LoadRecoveredRoundFloorsLocked(genesis, error)) {
                 return false;
             }
@@ -2248,8 +2795,10 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             size_t pos = 0;
             bool torn = false;
             bool damaged = false;
+            bool damaged_whole = false; //!< the unreadable last entry is whole in length
             uint64_t damaged_bytes = 0;
             bool chain_seen = false;
+            size_t last_start = 0; //!< where the last readable entry (or the chain entry) starts
             while (pos < data.size()) {
                 const size_t left = data.size() - pos;
                 uint32_t magic = 0, len = 0, sum = 0;
@@ -2347,6 +2896,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                             return false;
                         }
                         damaged = true;
+                        damaged_whole = head_ok;
                         damaged_bytes = left;
                         break;
                     }
@@ -2363,21 +2913,28 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     st.from_disk = true;
                     g_file_bytes += st.bytes;
                     g_entries.push_back(std::move(st));
+                    last_start = pos;
                     pos += V2_FIXED + (size_t)body_len + 4;
                     continue;
                 }
-                if (left >= 8) std::memcpy(&len, &data[pos + 4], 4);
-                // Cut short: fewer bytes than any whole entry, or a frame whose length
-                // runs past the end of the file. A write that never completed: its
-                // signature never left the process (a signature leaves only after its
-                // entry is synced), and nothing can follow it.
-                if (left < 8 || (magic == FRAME_MAGIC && len <= MAX_PAYLOAD && left < 12 + (size_t)len)) {
+                // Cut short: fewer bytes than a frame's magic and length. No synced
+                // entry starts there (each lies whole in the file, which a sync leaves
+                // at least that long): a write that never completed, whose signature
+                // never left the process (a signature leaves only after its entry is
+                // synced), and nothing can follow it.
+                if (left < 8) {
                     torn = true;
                     LogPrintf("Signing record: dropping a last entry cut short (%u bytes): a write that never completed\n",
                               (unsigned)left);
                     break;
                 }
-                bool whole = magic == FRAME_MAGIC && len <= MAX_PAYLOAD;
+                std::memcpy(&len, &data[pos + 4], 4);
+                // A legacy frame whose length runs past the end of the file is not
+                // whole. No checksum covers that length, unlike a round entry's (whose
+                // checked header carries it, above): a write that never completed and
+                // a synced entry whose length a torn sector damaged look the same, and
+                // the second may have been sent. So it is read as unreadable, below.
+                bool whole = magic == FRAME_MAGIC && len <= MAX_PAYLOAD && left >= 12 + (size_t)len;
                 bool good = false;
                 PosSigningEntry e;
                 if (whole) {
@@ -2394,11 +2951,13 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     }
                 }
                 if (!good) {
-                    // Whole in length but unreadable. As the last entry it is either
-                    // an append whose size reached the disk before its contents (its
-                    // signature never left) or a synced entry that rotted (it may
-                    // have): the node starts and holds (PosSigningDamagedHold).
-                    // Anything readable after it means the file is damaged inside.
+                    // Unreadable: whole in length but failing its checksum, or not
+                    // whole (a length past the end, or no frame at all). As the last
+                    // entry it is either an append whose size reached the disk before
+                    // its contents, or one cut short (its signature never left), or a
+                    // synced entry that a torn sector or rot damaged (it may have): the
+                    // node starts and holds (PosSigningDamagedHold). Anything readable
+                    // after it means the file is damaged inside.
                     bool last;
                     if (whole) {
                         last = pos + 12 + (size_t)len == data.size();
@@ -2422,6 +2981,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                         return false;
                     }
                     damaged = true;
+                    damaged_whole = whole;
                     damaged_bytes = left;
                     break;
                 }
@@ -2439,6 +2999,7 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     }
                     chain_seen = true;
                     g_file_bytes += 12 + len;
+                    last_start = pos;
                     pos += 12 + (size_t)len;
                     continue;
                 }
@@ -2453,11 +3014,56 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 st.from_disk = true;
                 g_file_bytes += st.bytes;
                 g_entries.push_back(std::move(st));
+                last_start = pos;
                 pos += 12 + (size_t)len;
             }
             if (!chain_seen && !g_entries.empty()) {
                 error = "the signing record " + where + " names no chain";
                 return false;
+            }
+            // The height mark, read once the record itself can be started on,
+            // so that the record's own refusals come first.
+            if (!data.empty() && !LoadMarkLocked(genesis, error)) return false;
+            // The highest height of an entry read (stand-ins aside), and of any.
+            int readable_top = -1;
+            int record_top = -1;
+            for (const Stored& st : g_entries) {
+                record_top = std::max<int>(record_top, st.entry.height);
+                if (st.entry.kind != (uint8_t)PosSignKind::UNREADABLE) readable_top = std::max<int>(readable_top, st.entry.height);
+            }
+            // The mark describes this record when it covers every height read and
+            // no entry starts past the sector it names (every append since it was
+            // written started there). Otherwise the record was written past it (by
+            // a version that keeps no mark, or put in place by hand), and it
+            // bounds nothing that was lost.
+            const bool mark_describes = g_mark.on_disk && record_top <= g_mark.high &&
+                                        (uint64_t)last_start <= (g_mark.tail_sector + 1) * RECORD_SECTOR_BYTES;
+            if (g_mark.on_disk && !mark_describes) {
+                LogPrintf("Signing record: the height mark does not describe the record (heights up to %d, sector %u; the " /* Continued */
+                          "record holds an entry at height %d, and its last entry starts at byte %u): it is read as a record "
+                          "with no mark\n", g_mark.high, (unsigned)g_mark.tail_sector, record_top, (unsigned)last_start);
+            }
+            // A hold found at an earlier start, from its stand-ins (STAND_IN_RANGE).
+            bool held = false;
+            bool unbounded = false;
+            int hold_floor = std::numeric_limits<int>::max();
+            int hold_top = -1;
+            for (const Stored& st : g_entries) {
+                if (st.entry.kind != (uint8_t)PosSignKind::UNREADABLE) continue;
+                held = true;
+                const int h = std::max<int>(0, st.entry.height);
+                if (st.entry.block_hash == STAND_IN_RANGE) {
+                    hold_floor = std::min(hold_floor, h);
+                    hold_top = std::max(hold_top, h);
+                } else if (st.entry.block_hash == STAND_IN_FROM) {
+                    unbounded = true;
+                    hold_floor = std::min(hold_floor, h);
+                } else {
+                    // An earlier version's stand-in: it held from its height with no
+                    // bound above, and the lost entries may be below it as well.
+                    unbounded = true;
+                    hold_floor = 0;
+                }
             }
             if (damaged) {
                 // Keep the file as it was beside the record, for the operator.
@@ -2468,34 +3074,83 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                     error = strprintf("cannot keep a copy of the signing record %s before rewriting it: %s", where, ex.what());
                     return false;
                 }
-                int floor = 0;
-                for (const Stored& st : g_entries) floor = std::max(floor, (int)st.entry.height);
-                PosSigningEntry stand_in;
-                stand_in.kind = (uint8_t)PosSignKind::UNREADABLE;
-                stand_in.height = floor;
-                stand_in.time = GetTime();
-                Stored st;
-                st.entry = stand_in;
-                st.bytes = Frame(stand_in).size();
-                g_entries.push_back(std::move(st));
-                LogPrintf("Signing record: the last entry (%u bytes) is whole but unreadable; a copy of the file is kept as %s. " /* Continued */
-                          "This member signs nothing at the first height from %d it is asked to sign at, until that height is "
-                          "certified or passed, or for one window and two rounds with a peer\n", (unsigned)damaged_bytes, copy, floor);
                 g_hold.copy = copy;
                 g_hold.bytes = damaged_bytes;
+                if (mark_describes) {
+                    // Every lost entry is at or below the mark's high, and at or above
+                    // the newest slot's low: the append the loss came from started in
+                    // the sector that slot names (or at the start of the next), a torn
+                    // write damages that sector and those after it, and every entry
+                    // with a byte there or after it is at or above that low. Appends
+                    // are not in height order, so the highest readable height bounds
+                    // nothing on its own; the range is widened to it all the same.
+                    const int top = std::max<int>(readable_top, g_mark.high);
+                    int low = g_mark.low;
+                    if (readable_top >= 0) low = std::min(low, readable_top);
+                    if (low == MARK_NO_LOW) low = top; // nothing of a known height near the end
+                    if (top >= 0) {
+                        held = true;
+                        hold_floor = std::min(hold_floor, std::max(0, low));
+                        hold_top = std::max(hold_top, top);
+                    } else {
+                        LogPrintf("Signing record: the record never held an entry of a known height: its unreadable end " /* Continued */
+                                  "holds no height\n");
+                    }
+                } else {
+                    // No mark, or one that does not describe the record: nothing
+                    // bounds the lost entries, above or below.
+                    held = true;
+                    unbounded = true;
+                    hold_floor = 0;
+                }
             }
-            // A hold for an unreadable entry, found now or at an earlier start.
-            for (const Stored& st : g_entries) {
-                if (st.entry.kind != (uint8_t)PosSignKind::UNREADABLE) continue;
+            if (held) {
                 g_hold.active = true;
-                g_hold.floor = std::max(g_hold.floor, (int)st.entry.height);
-            }
-            if (g_hold.active) {
+                g_hold.floor = hold_floor;
+                g_hold.top = unbounded ? -1 : hold_top;
                 g_hold.bound_ms = PosSigningWindowMs() + 2 * PosSigningRoundMs();
-                if (!damaged) {
+                if (damaged) {
+                    // The stand-ins say what is held: those of an earlier start are
+                    // folded into the new ones, which the rewrite below makes durable.
+                    for (Stored& st : g_entries) {
+                        if (st.dropped || st.entry.kind != (uint8_t)PosSignKind::UNREADABLE) continue;
+                        st.dropped = true;
+                        g_dropped_bytes += st.bytes;
+                    }
+                    std::vector<std::pair<int, uint256>> stand_ins;
+                    if (unbounded) {
+                        stand_ins.emplace_back(g_hold.floor, STAND_IN_FROM);
+                    } else {
+                        stand_ins.emplace_back(g_hold.floor, STAND_IN_RANGE);
+                        if (g_hold.top != g_hold.floor) stand_ins.emplace_back(g_hold.top, STAND_IN_RANGE);
+                    }
+                    for (const auto& [height, tag] : stand_ins) {
+                        PosSigningEntry e;
+                        e.kind = (uint8_t)PosSignKind::UNREADABLE;
+                        e.block_hash = tag;
+                        e.height = height;
+                        e.time = GetTime();
+                        Stored st;
+                        st.entry = e;
+                        st.bytes = Frame(e).size();
+                        g_entries.push_back(std::move(st));
+                    }
+                }
+                RefreshDamagedHoldView();
+                const std::string heights =
+                    g_hold.top >= 0
+                        ? strprintf("at any height from %d to %d (the record's height mark)", g_hold.floor, g_hold.top)
+                        : strprintf("at any height from %d up (the record has no height mark that describes it)", g_hold.floor);
+                if (damaged) {
+                    LogPrintf("Signing record: the last entry (%u bytes) is %s; a copy of the file is kept as %s. This member " /* Continued */
+                              "signs nothing %s, each height until a certificate at it reaches this node, or for one window and "
+                              "two rounds from its first check there with a peer\n", (unsigned)damaged_bytes,
+                              damaged_whole ? "whole but unreadable" : "unreadable (its frame is damaged or runs past the end of the file)",
+                              g_hold.copy, heights);
+                } else {
                     LogPrintf("Signing record: an unreadable entry found at an earlier start still holds: this member signs " /* Continued */
-                              "nothing at the first height from %d it is asked to sign at, until that height is certified or "
-                              "passed, or for %d ms with a peer\n", g_hold.floor, (int)g_hold.bound_ms);
+                              "nothing %s, each height until a certificate at it reaches this node, or for %d ms from its first "
+                              "check there with a peer\n", heights, (int)g_hold.bound_ms);
                 }
             }
             for (const Stored& st : g_entries) HoldEntry(st.entry, /*from_disk=*/true);
@@ -2513,6 +3168,39 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
                 if (!RewriteLocked(nullptr, why)) {
                     error = "cannot rewrite the signing record: " + why;
                     return false;
+                }
+            }
+            // The mark covers every height the record holds an entry at, the
+            // stand-ins with them.
+            for (const Stored& st : g_entries) {
+                if (!st.dropped) record_top = std::max<int>(record_top, st.entry.height);
+            }
+            g_mark.high = std::max<int32_t>(g_mark.high, record_top);
+            if (g_hold.active && g_hold.top < 0) {
+                // A hold with no top lives in its stand-in alone: a mark left on
+                // disk would bound it at a later start that lost the stand-in. None
+                // is kept, or written, until the hold ends.
+                if (g_mark.on_disk) {
+                    std::error_code rm_ec;
+                    fs::remove(RecordMarkPath(), rm_ec);
+                    std::string why;
+                    if (rm_ec || !SyncDirectory(gArgs.GetDataDirNet(), why)) {
+                        error = strprintf("cannot remove the signing record's height mark %s, which does not describe it: %s",
+                                          fs::PathToString(RecordMarkPath()), rm_ec ? rm_ec.message() : why);
+                        return false;
+                    }
+                    g_mark.on_disk = false;
+                }
+            } else if (g_mark.on_disk) {
+                g_mark.tail_valid = mark_describes && MarkDescribesTailLocked();
+                if (!mark_describes) {
+                    // Written now to describe the record as it is.
+                    std::string why;
+                    const uint64_t sector = TailSector(g_file_bytes);
+                    if (!WriteMarkLocked(/*exists=*/true, g_mark.high, TailLowLocked(sector), sector, why)) {
+                        error = "cannot write the signing record's height mark: " + why;
+                        return false;
+                    }
                 }
             }
         }
@@ -3033,6 +3721,9 @@ bool PosSigningRecordLoad(const uint256& genesis, std::string& error)
             if (h.parent.IsNull()) h.parent = rec.parent_hash;
             h.certified = true;
         }
+        // A height the hold for an unreadable end of the record covers is
+        // decided where this node keeps a verified certificate for it.
+        SweepDamagedHold(std::nullopt);
         const bool prior_anchor_unknown = certs_damaged_from_hold && hold_record.floor_anchor_height < 0;
         const bool first_load_anchor_unknown = certs_damaged && !certs_damaged_from_hold && parsed_certs_anchor < 0;
         const bool anchor_unknown = prior_anchor_unknown || first_load_anchor_unknown;
@@ -3103,7 +3794,16 @@ bool AppendEntryLocked(const PosSigningEntry& entry, bool& abort) EXCLUSIVE_LOCK
     const std::vector<std::byte> fr = Frame(entry);
     const fs::path path = RecordPath();
     std::string why;
+    // The height mark first: nothing reaches the record that the mark on disk
+    // does not cover, so every entry this write may tear (the one written now,
+    // or one before it in the sector it starts in) is within the mark.
+    if (!CoverAppendLocked(entry.height, why)) {
+        Fail(why);
+        abort = true;
+        return false;
+    }
     bool ok;
+    bool rewritten = false;
     std::error_code exists_ec;
     const bool record_exists = PathExists(path, exists_ec);
     if (exists_ec) {
@@ -3113,6 +3813,7 @@ bool AppendEntryLocked(const PosSigningEntry& entry, bool& abort) EXCLUSIVE_LOCK
         // A new file (or one removed under the node): write the chain
         // entry and every entry kept in memory with this one.
         ok = RewriteLocked(&fr, why);
+        rewritten = true;
     } else {
         FILE* f = fsbridge::fopen(path, "ab");
         if (!f) {
@@ -3140,6 +3841,9 @@ bool AppendEntryLocked(const PosSigningEntry& entry, bool& abort) EXCLUSIVE_LOCK
     s.bytes = fr.size();
     g_file_bytes += s.bytes;
     g_entries.push_back(std::move(s));
+    // Written whole with a rename, the entries moved: whether the mark names
+    // the new file's last sector is checked now that the entry is among them.
+    if (rewritten) g_mark.tail_valid = MarkDescribesTailLocked();
     HoldEntry(entry, /*from_disk=*/false);
     if (PosSigningKindHasRound(entry.kind)) NoteRound(entry.height, entry.parent_hash, entry.round);
     const int64_t us = SteadyUs() - t0;
@@ -3260,6 +3964,11 @@ void PosSigningNoteCertificate(const PosCertifiedBlock& block, PosCertRoute rout
 
     g_certified_heights.insert(block.height);
     while (g_certified_heights.size() > 1000) g_certified_heights.erase(g_certified_heights.begin());
+    // A height the hold for an unreadable end of the record covers is decided
+    // there; no other height is. The certificate is queued for poscerts.dat
+    // below: if it decides the last height held, the hold's stand-ins stay in
+    // the record until the certificate writer has it on disk.
+    ReleaseDamagedHeight(block.height, "a certificate at that height reached this node", {block.hash});
     if (route != PosCertRoute::INDEX_AT_START) {
         g_runtime_certified_heights.insert(block.height);
         while (g_runtime_certified_heights.size() > 1000) g_runtime_certified_heights.erase(g_runtime_certified_heights.begin());
@@ -3738,7 +4447,7 @@ bool PosSigningSignedAt(int height)
     std::vector<std::pair<uint256, Held>> held;
     {
         LOCK(g_mutex);
-        if (g_hold.active && height >= g_hold.floor && (g_hold.height < 0 || g_hold.height == height)) return true;
+        if (DamagedHoldCovers(height) && !g_certified_heights.count(height)) return true;
         if (g_certs_damaged_hold.active) {
             const int held_top = g_certs_damaged_hold.height >= 0
                                      ? g_certs_damaged_hold.height
@@ -3934,6 +4643,13 @@ uint256 PosSigningRecordChain()
     return g_genesis;
 }
 
+std::optional<int> PosSigningRecordHeightMark()
+{
+    LOCK(g_mutex);
+    if (!g_mark.on_disk) return std::nullopt;
+    return g_mark.high;
+}
+
 std::vector<PosSigningHeld> PosSigningHeldBlocks()
 {
     PosAnchorJudge judge;
@@ -3996,6 +4712,8 @@ void PosSigningRecordResetForTesting()
     g_certified_heights.clear();
     g_runtime_certified_heights.clear();
     g_hold = PosSigningDamagedHold{};
+    g_hold_release_certs.clear();
+    g_hold_stand_ins_kept = false;
     g_certs_damaged_hold = PosSigningDamagedHold{};
     g_cert_gen = 0;
     g_binding_epoch = 0;
@@ -4003,6 +4721,7 @@ void PosSigningRecordResetForTesting()
     g_dropped_bytes = 0;
     g_failed = false;
     g_stats = PosSigningRecordStats{};
+    g_mark = HeightMark{};
     g_steady_clock = nullptr;
     g_damage.clear();
     g_recovered_round_floors.clear();

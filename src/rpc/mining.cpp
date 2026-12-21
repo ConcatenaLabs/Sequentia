@@ -2169,11 +2169,14 @@ static RPCHelpMan getsigningrecord()
                         {RPCResult::Type::BOOL, "invalidated", "invalid on this node now, for any reason: invalidateblock, the anchor watcher, or an invalid block below it"},
                         {RPCResult::Type::STR, "state", "judged now: certified (binds its height for good), anchor gone (Bitcoin replaced its anchor or one below it), not judged (this node cannot judge it); otherwise as the last check left it: binds, escaped (a round passed with no certificate while its anchor stood), undecided (no verdict from the parent chain on its anchor, or on the anchor the anchor watcher dropped it for), or not judged"},
                     }}}},
-                    {RPCResult::Type::OBJ, "unreadable", /*optional=*/true, "present while an unreadable last entry found at a start holds a height", {
-                        {RPCResult::Type::NUM, "floor", "the lowest height the hold can bind"},
-                        {RPCResult::Type::NUM, "height", "the height held; -1 until the node is first asked to sign at or above floor"},
-                        {RPCResult::Type::NUM, "bound_ms", "how long it holds there at most, with a peer connected and no certificate"},
-                        {RPCResult::Type::NUM, "bound_start_ms", "when that bound began (0: not yet)"},
+                    {RPCResult::Type::NUM, "height_mark", /*optional=*/true, "the record's height mark (possigned.mark): at or above every height the record has written an entry at; absent until the first entry written since a start that found no mark, and while an unreadable end of a record with no mark that describes it holds every height"},
+                    {RPCResult::Type::OBJ, "unreadable", /*optional=*/true, "present while an unreadable end of the record found at a start holds heights; each height from floor to top is held until a certificate at it reaches the node, or for bound_ms from its first check with a peer, whatever is asked or signed at other heights", {
+                        {RPCResult::Type::NUM, "floor", "the lowest height held: the lower of the highest readable height and the lowest height the height mark gives for the record's last sector; 0 for a record with no mark that describes it"},
+                        {RPCResult::Type::NUM, "top", "the highest height held: the higher of the highest readable height and the height mark; -1 (no bound) for a record with no mark that describes it"},
+                        {RPCResult::Type::NUM, "height", "the lowest height still held"},
+                        {RPCResult::Type::NUM, "released", "how many heights from floor have left the hold, each decided there"},
+                        {RPCResult::Type::NUM, "bound_ms", "how long it holds each height at most, from its first check with a peer connected, with no certificate"},
+                        {RPCResult::Type::NUM, "bound_start_ms", "when the bound at height began (0: not yet)"},
                         {RPCResult::Type::NUM, "bytes", "the unreadable entry's size (0: found at an earlier start)"},
                         {RPCResult::Type::STR, "copy", "the copy of the file kept beside the record for the operator (empty: found at an earlier start)"},
                     }},
@@ -2227,11 +2230,14 @@ static RPCHelpMan getsigningrecord()
     result.pushKV("entries", entries);
     result.pushKV("chain", PosSigningRecordChain().GetHex());
     result.pushKV("held", held);
+    if (const std::optional<int> mark = PosSigningRecordHeightMark()) result.pushKV("height_mark", *mark);
     const PosSigningDamagedHold hold = PosSigningGetDamagedHold();
     if (hold.active) {
         UniValue u(UniValue::VOBJ);
         u.pushKV("floor", hold.floor);
+        u.pushKV("top", hold.top);
         u.pushKV("height", hold.height);
+        u.pushKV("released", (uint64_t)hold.released.size());
         u.pushKV("bound_ms", hold.bound_ms);
         u.pushKV("bound_start_ms", hold.bound_start_ms);
         u.pushKV("bytes", hold.bytes);

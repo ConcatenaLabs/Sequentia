@@ -39,6 +39,11 @@ class PosSigningRecordProposalTest(PosSigningRecordAnchorTest):
         self.connect_nodes(M, 2)
         self.sync_blocks([self.nodes[M], self.nodes[2]])
         tip = self.nodes[2].getblockcount()
+        target = tip + 1
+        # Wait until M actually signs at tip + 1 (raising possigned.mark to target),
+        # so the torn last entry belongs to that uncertified height rather than an
+        # already-certified height below target.
+        self.wait_until(lambda: self.nodes[M].getsigningrecord().get("height_mark", 0) >= target, timeout=60)
         self.sigkill(M)
         path = os.path.join(self.nodes[M].datadir, self.nodes[M].chain, "possigned.dat")
         with open(path, "r+b") as f:
@@ -49,10 +54,11 @@ class PosSigningRecordProposalTest(PosSigningRecordAnchorTest):
         pos = self.log_size(M)
         self.start_node(M, extra_args=self.args_for(M))
         self.connect_nodes(M, 2)
-        self.wait_until(lambda: HOLD_ENDS in self.log_since(M, pos) or PROPOSING.search(self.log_since(M, pos)), timeout=60)
+        hold_ends = "%s %d" % (HOLD_ENDS, target)
+        self.wait_until(lambda: hold_ends in self.log_since(M, pos) or PROPOSING.search(self.log_since(M, pos)), timeout=60)
         text = self.log_since(M, pos)
         assert "is whole but unreadable" in text, "the start did not report the unreadable entry"
-        end = text.find(HOLD_ENDS)
+        end = text.find(hold_ends)
         first = PROPOSING.search(text)
         if first and (end < 0 or first.start() < end):
             held = "unreadable" in self.nodes[M].getsigningrecord()

@@ -601,12 +601,25 @@ already signed one. Before starting a restored member with its staking keys:
 3. Restart it as a member once `sequentia-cli getposfinality` shows a
    `finalized_height` above T + 1.
 
-The same holds when a member moves to another machine from a copy, or when
-`possigned.dat` is moved aside to get past a start the node refused. The node
-refuses to start on a record of another chain or of a newer format, and on one
-damaged before its last entry; each refusal says what to do. A last entry it
-cannot read holds one height for a few seconds after the start and leaves a copy
-of the file, `possigned.dat.unreadable-<time>`, for you to remove.
+Keep `possigned.mark` with it: the record's height mark, which bounds the
+heights an unreadable entry may stand for. The same holds when a member moves
+to another machine from a copy, or when `possigned.dat` or `possigned.mark` is
+moved aside to get past a start the node refused. The node refuses to start on
+a record of another chain or of a newer format, on one damaged before its last
+entry, and on a height mark with neither of its two copies readable; each
+refusal says what to do. A last entry it cannot read holds every height the
+mark says it may be at (the highest readable one is among them, and the
+heights below it the entries near the end of the record reach), and leaves a
+copy of the file, `possigned.dat.unreadable-<time>`, for you to remove. Each
+height is held on its own until a certificate for it arrives, or for a few
+seconds from the first time the member is asked to sign there with a peer
+connected; signing at other heights, above the range or in it, frees none of
+them, and a restart holds the range again until each height is decided.
+`getsigningrecord` shows the range under `unreadable`. A record with no height
+mark that describes it (one written before the mark existed) holds every
+height this way, with no end of its own: once every height the member signed
+before the stop is certified and buried, stop the node and move `possigned.dat`
+aside to end it.
 
 Invalidating a certified block on a member (`invalidateblock`) is the same kind
 of step: however and whenever the member came to hold the block's certificate,

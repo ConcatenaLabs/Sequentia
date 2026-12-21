@@ -9,6 +9,7 @@
 
 #include <chain.h>
 #include <fs.h>
+#include <hash.h>
 #include <key.h>
 #include <key_io.h>
 #include <random.h>
@@ -19,8 +20,10 @@
 #include <test/util/setup_common.h>
 #include <univalue.h>
 #include <util/strencodings.h>
+#include <util/translation.h>
 #include <validation.h>
 #include <util/system.h>
+#include <warnings.h>
 
 #ifndef WIN32
 #include <sys/stat.h>
@@ -32,6 +35,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
@@ -91,11 +95,187 @@ void FlipByteFromEnd(long back)
     fclose(f);
 }
 
+fs::path MarkFile() { return gArgs.GetDataDirNet() / "possigned.mark"; }
+
+std::vector<unsigned char> FileBytes(const fs::path& path)
+{
+    std::vector<unsigned char> b(fs::file_size(path));
+    FILE* f = fsbridge::fopen(path, "rb");
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(fread(b.data(), 1, b.size(), f), b.size());
+    fclose(f);
+    return b;
+}
+
+//! One slot of possigned.mark as the test reads it, by its own layout:
+//! magic(4) "SGM1" | version(1) | genesis(32) | sequence(8) | high(4) | low(4)
+//! | tail sector(8) | checksum(32, the double SHA-256 of the 61 bytes before
+//! it), at 4096 x slot.
+struct MarkSlotSeen {
+    bool whole{false};
+    uint64_t seq{0};
+    int32_t high{-1};
+    int32_t low{-1};
+    uint64_t sector{0};
+};
+
+constexpr uint32_t MARK_MAGIC_SEEN = 0x314D4753; // "SGM1"
+
+MarkSlotSeen SeeMarkSlot(const std::vector<unsigned char>& file, size_t slot)
+{
+    MarkSlotSeen out;
+    const size_t at = slot * 4096;
+    if (file.size() < at + 93) return out;
+    uint32_t magic;
+    std::memcpy(&magic, &file[at], 4);
+    const uint256 sum = Hash(Span<const unsigned char>(&file[at], 61));
+    if (magic != MARK_MAGIC_SEEN || file[at + 4] != 1 || std::memcmp(&file[at + 5], GENESIS.begin(), 32) != 0 ||
+        std::memcmp(&file[at + 61], sum.begin(), 32) != 0) {
+        return out;
+    }
+    out.whole = true;
+    std::memcpy(&out.seq, &file[at + 37], 8);
+    std::memcpy(&out.high, &file[at + 45], 4);
+    std::memcpy(&out.low, &file[at + 49], 4);
+    std::memcpy(&out.sector, &file[at + 53], 8);
+    return out;
+}
+
+//! The newest whole slot of possigned.mark (the highest sequence).
+MarkSlotSeen NewestMarkSlot()
+{
+    const std::vector<unsigned char> m = FileBytes(MarkFile());
+    const MarkSlotSeen s0 = SeeMarkSlot(m, 0);
+    const MarkSlotSeen s1 = SeeMarkSlot(m, 1);
+    if (!s1.whole) return s0;
+    if (!s0.whole) return s1;
+    return s1.seq > s0.seq ? s1 : s0;
+}
+
+//! Write slot `slot` of possigned.mark whole, as a binary would: its version,
+//! chain, sequence, high, low and tail sector, with its checksum made right.
+void WriteMarkSlot(size_t slot, uint8_t version, const uint256& genesis, uint64_t seq, int32_t high, int32_t low,
+                   uint64_t sector)
+{
+    std::vector<unsigned char> b(4096, 0);
+    std::memcpy(&b[0], &MARK_MAGIC_SEEN, 4);
+    b[4] = version;
+    std::memcpy(&b[5], genesis.begin(), 32);
+    std::memcpy(&b[37], &seq, 8);
+    std::memcpy(&b[45], &high, 4);
+    std::memcpy(&b[49], &low, 4);
+    std::memcpy(&b[53], &sector, 8);
+    const uint256 sum = Hash(Span<const unsigned char>(b.data(), 61));
+    std::memcpy(&b[61], sum.begin(), 32);
+    FILE* f = fsbridge::fopen(MarkFile(), "r+b");
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(fseek(f, (long)(slot * 4096), SEEK_SET), 0);
+    BOOST_REQUIRE_EQUAL(fwrite(b.data(), 1, b.size(), f), b.size());
+    fclose(f);
+}
+
+//! Whether the hold for an unreadable end of the record holds `height` now.
+bool HoldHolds(int height)
+{
+    const PosSigningDamagedHold h = PosSigningGetDamagedHold();
+    return h.active && height >= h.floor && (h.top < 0 || height <= h.top) && !h.released.count(height);
+}
+
+//! A proposal at `height` checked at `now_ms`: refused only by a certified
+//! block there and by the hold for an unreadable end of the record. Returns
+//! whether the hold refused it.
+bool HoldRefuses(int height, int64_t now_ms)
+{
+    const PosSignCheck c = PosSigningCheckNow(Entry(PosSignKind::PROPOSAL, height, 0xf0, 0), now_ms);
+    return !c.ok && c.why.find("unreadable entry") != std::string::npos;
+}
+
+//! The stand-ins for an unreadable end of the record: (height, the tag byte
+//! of the block hash: 1 one end of a bounded range, 2 every height from it up,
+//! 0 an earlier version's).
+std::vector<std::pair<int, unsigned char>> StandIns()
+{
+    std::vector<std::pair<int, unsigned char>> out;
+    for (const PosSigningEntry& e : PosSigningRecordEntries()) {
+        if (e.kind == (uint8_t)PosSignKind::UNREADABLE) out.emplace_back(e.height, *e.block_hash.begin());
+    }
+    return out;
+}
+
+//! Set the length field of the legacy frame that starts at byte `at` of the
+//! record to `len`, as a torn sector might, its payload left as it was.
+void SetFrameLength(uint64_t at, uint32_t len)
+{
+    FILE* f = fsbridge::fopen(RecordFile(), "r+b");
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(fseek(f, (long)(at + 4), SEEK_SET), 0);
+    BOOST_REQUIRE_EQUAL(fwrite(&len, 1, 4, f), 4U);
+    fclose(f);
+}
+
+//! Damage slot `slot` of possigned.mark as a write cut by a power loss would:
+//! one byte of its high flipped, its checksum left as it was.
+void TearMarkSlot(size_t slot)
+{
+    FILE* f = fsbridge::fopen(MarkFile(), "r+b");
+    BOOST_REQUIRE(f);
+    const long at = (long)(slot * 4096 + 45);
+    BOOST_REQUIRE_EQUAL(fseek(f, at, SEEK_SET), 0);
+    const int c = fgetc(f);
+    BOOST_REQUIRE_EQUAL(fseek(f, at, SEEK_SET), 0);
+    fputc(c ^ 0x01, f);
+    fclose(f);
+}
+
+void WriteFileBytes(const fs::path& path, const std::vector<unsigned char>& bytes)
+{
+    FILE* f = fsbridge::fopen(path, "wb");
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(fwrite(bytes.data(), 1, bytes.size(), f), bytes.size());
+    fclose(f);
+}
+
+//! A torn write of the record's last sector: every byte from `from` to the
+//! end zeroed, the file's length kept.
+void ZeroRecordFrom(uint64_t from)
+{
+    const uint64_t size = fs::file_size(RecordFile());
+    BOOST_REQUIRE(from < size);
+    FILE* f = fsbridge::fopen(RecordFile(), "r+b");
+    BOOST_REQUIRE(f);
+    BOOST_REQUIRE_EQUAL(fseek(f, (long)from, SEEK_SET), 0);
+    const std::vector<unsigned char> zeros(size - from, 0);
+    BOOST_REQUIRE_EQUAL(fwrite(zeros.data(), 1, zeros.size(), f), zeros.size());
+    fclose(f);
+}
+
+size_t UnreadableCopies()
+{
+    size_t n = 0;
+    for (const auto& entry : fs::directory_iterator(gArgs.GetDataDirNet())) {
+        if (fs::PathToString(entry.path().filename()).rfind("possigned.dat.unreadable-", 0) == 0) ++n;
+    }
+    return n;
+}
+
+//! Remove the copies of the record that the hold for an unreadable entry keeps.
+void RemoveUnreadableCopies()
+{
+    for (const auto& entry : fs::directory_iterator(gArgs.GetDataDirNet())) {
+        if (fs::PathToString(entry.path().filename()).rfind("possigned.dat.unreadable-", 0) == 0) {
+            std::error_code ec;
+            fs::remove(entry.path(), ec);
+        }
+    }
+}
+
 //! A fresh, empty record for GENESIS.
 void Fresh()
 {
     PosSigningRecordResetForTesting();
     fs::remove(RecordFile());
+    fs::remove(MarkFile());
+    fs::remove(gArgs.GetDataDirNet() / "possigned.mark.new");
     fs::remove(gArgs.GetDataDirNet() / "possigned.floors");
     fs::remove(gArgs.GetDataDirNet() / "possigned.floors.new");
     fs::remove(CertsFile());
@@ -274,22 +454,94 @@ BOOST_AUTO_TEST_CASE(load_holds_every_signed_block_per_height)
     BOOST_CHECK_EQUAL(PosSigningRecordEntries()[1].spends.size(), 2U);
 }
 
+// A write killed before a frame's magic and length were whole: no synced
+// entry can start there, so it is dropped as a write that never completed.
 BOOST_AUTO_TEST_CASE(a_last_entry_cut_short_is_dropped)
 {
     Fresh();
     BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 9, 0x50, 3)));
     const uint64_t whole = fs::file_size(RecordFile());
-    // A write killed part-way: a frame header and a few payload bytes.
-    AppendBytes({0x53, 0x47, 0x52, 0x31, 0xff, 0x00, 0x00, 0x00, 0x01, 0x02});
+    // A write killed part-way: a frame's magic and one byte of its length.
+    AppendBytes({0x53, 0x47, 0x52, 0x31, 0xff});
     std::string error;
     BOOST_REQUIRE(Reload(error));
     BOOST_CHECK_EQUAL(PosSigningRecordEntries().size(), 1U);
     BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_CHECK(PosSigningRecordDamage().empty());
     // Rewritten without it, so the next entry follows a whole one.
     BOOST_CHECK_EQUAL(fs::file_size(RecordFile()), whole);
     BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 10, 0x60, 0)));
     BOOST_REQUIRE(Reload(error));
     BOOST_CHECK_EQUAL(PosSigningRecordEntries().size(), 2U);
+}
+
+// A legacy frame (SGR1) whose length runs past the end of the file. No checksum
+// covers that length: a write that never completed and a synced entry whose
+// length field a torn sector damaged look the same, and the second may have
+// been sent. Such an end of the record is held as unreadable, never dropped as
+// torn; if a readable frame follows it, the file is damaged inside and the
+// start is refused, as for any damage before the last entry. A round entry
+// (SGR2), whose checked header carries its length, is still dropped when cut
+// short (pos_round_tests round_record_torn_tail).
+BOOST_AUTO_TEST_CASE(a_legacy_length_past_the_end_is_held_never_dropped)
+{
+    // Garbage after the last entry: a frame's magic, a length of 255, two
+    // bytes. Held, not dropped.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 9, 0x50, 3)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 10, 0x51, 0)));
+    AppendBytes({0x53, 0x47, 0x52, 0x31, 0xff, 0x00, 0x00, 0x00, 0x01, 0x02});
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    PosSigningDamagedHold hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 9);
+    BOOST_CHECK_EQUAL(hold.top, 10);
+    BOOST_REQUIRE_EQUAL(PosSigningRecordDamage().size(), 1U);
+    BOOST_CHECK(PosSigningRecordDamage()[0].last);
+    BOOST_CHECK(HoldRefuses(10, 1000));
+    BOOST_CHECK(!HoldRefuses(11, 1000));
+    RemoveUnreadableCopies();
+
+    // A synced entry (the last, at 121) whose length field is damaged to run
+    // past the end: before, read as a write that never completed and dropped
+    // with no hold, though its signature may have left. Now held.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 120, 0x10, 0)));
+    const uint64_t at = fs::file_size(RecordFile());
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 121, 0x11, 2)));
+    const uint64_t end = fs::file_size(RecordFile());
+    SetFrameLength(at, (uint32_t)(end - at) + 4096);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 120);
+    BOOST_CHECK_EQUAL(hold.top, 121);
+    BOOST_CHECK_EQUAL(hold.bytes, end - at);
+    BOOST_CHECK(fs::exists(fs::PathFromString(hold.copy)));
+    BOOST_CHECK(HoldRefuses(121, 1000));
+    BOOST_CHECK(PosSigningSignedAt(121));
+    // The entry is gone from the record, the hold's stand-ins in its place.
+    BOOST_CHECK_EQUAL(EntriesFor(Hash32(0x11)), 0U);
+    BOOST_CHECK((StandIns() == std::vector<std::pair<int, unsigned char>>{{120, 1}, {121, 1}}));
+    RemoveUnreadableCopies();
+
+    // The same damage on an entry with a readable one after it: the file is
+    // damaged inside, and the start is refused, the file left as it was.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 130, 0x20, 0)));
+    const uint64_t inside = fs::file_size(RecordFile());
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 131, 0x21, 0)));
+    const uint64_t next = fs::file_size(RecordFile());
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 132, 0x22, 0)));
+    SetFrameLength(inside, (uint32_t)(next - inside) + 4096);
+    const std::vector<unsigned char> damaged = FileBytes(RecordFile());
+    BOOST_CHECK(!Reload(error));
+    BOOST_CHECK_MESSAGE(error.find("damaged at byte") != std::string::npos, error);
+    BOOST_CHECK(FileBytes(RecordFile()) == damaged);
+    BOOST_CHECK_EQUAL(UnreadableCopies(), 0U);
+    fs::remove(RecordFile());
+    PosSigningRecordResetForTesting();
 }
 
 BOOST_AUTO_TEST_CASE(damage_before_the_last_entry_stops_the_start)
@@ -345,7 +597,7 @@ BOOST_AUTO_TEST_CASE(a_record_of_another_chain_or_a_newer_format_stops_the_start
     PosSigningRecordResetForTesting();
 }
 
-BOOST_AUTO_TEST_CASE(a_whole_but_unreadable_last_entry_holds_the_next_height)
+BOOST_AUTO_TEST_CASE(a_whole_but_unreadable_last_entry_holds_every_height_it_may_be_at)
 {
     Fresh();
     BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 20, 0xb0, 0)));
@@ -355,13 +607,19 @@ BOOST_AUTO_TEST_CASE(a_whole_but_unreadable_last_entry_holds_the_next_height)
     BOOST_REQUIRE(Reload(error));
     PosSigningDamagedHold hold = PosSigningGetDamagedHold();
     BOOST_REQUIRE(hold.active);
+    // The mark: no entry above 21, none below 20 in the sector the last append
+    // started in.
     BOOST_CHECK_EQUAL(hold.floor, 20);
+    BOOST_CHECK_EQUAL(hold.top, 21);
+    BOOST_CHECK_EQUAL(hold.height, 20);
     BOOST_CHECK(fs::exists(fs::PathFromString(hold.copy)));
-    // Below the floor: free. At the first height asked from the floor: held.
+    // Below the floor: free. From the floor to the top: held.
     BOOST_CHECK(PosSigningCheckNow(Entry(PosSignKind::SHARE, 19, 0xc0, 0), 1000).ok);
     const PosSignCheck held = PosSigningCheckNow(Entry(PosSignKind::SHARE, 21, 0xc1, 0), 1000);
     BOOST_CHECK(!held.ok);
     BOOST_CHECK(held.why.find("unreadable entry") != std::string::npos);
+    BOOST_CHECK(HoldRefuses(20, 1000));
+    BOOST_CHECK(PosSigningSignedAt(20));
     BOOST_CHECK(PosSigningSignedAt(21));
     // A bare hash cannot be placed: refused.
     BOOST_CHECK(!PosSigningCheckNow(Entry(PosSignKind::PARTIAL, -1, 0xc2, 0), 1000).ok);
@@ -369,28 +627,177 @@ BOOST_AUTO_TEST_CASE(a_whole_but_unreadable_last_entry_holds_the_next_height)
     BOOST_REQUIRE(Reload(error));
     BOOST_CHECK(PosSigningGetDamagedHold().active);
     BOOST_CHECK(!PosSigningCheckNow(Entry(PosSignKind::SHARE, 21, 0xc1, 0), 1000).ok);
-    // A certificate at the held height ends it, and the file forgets it. The
-    // certified block then holds that height itself: it alone may be signed.
+    // A certificate at 21 decides 21 alone. The certified block then holds
+    // that height itself: it alone may be signed. 20 stays held.
     Certify(0xc3, 21, 0x00, 0, PosCertRoute::CERTIFICATE);
     BOOST_CHECK(PosSigningCheckNow(Entry(PosSignKind::SHARE, 21, 0xc3, 0), 1000).ok);
-    BOOST_CHECK(!PosSigningGetDamagedHold().active);
     BOOST_CHECK(!PosSigningCheckNow(Entry(PosSignKind::SHARE, 21, 0xc1, 0), 1000).ok);
+    BOOST_CHECK(PosSigningGetDamagedHold().active);
+    BOOST_CHECK(HoldRefuses(20, 1000));
+    const PosSignCheck bare = PosSigningCheckNow(Entry(PosSignKind::PARTIAL, -1, 0xc2, 0), 1000);
+    BOOST_CHECK(!bare.ok);
+    BOOST_CHECK(bare.why.find("unreadable entry") != std::string::npos);
+    // A certificate at 20 decides the last height held: the hold ends, and the
+    // file forgets it once that certificate is on disk.
+    Certify(0xb0, 20, 0x00, 0, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    PosSigningFlushCertsForTesting();
+    BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0xb0)));
+    BOOST_CHECK(StandIns().empty());
     BOOST_REQUIRE(Reload(error));
     BOOST_CHECK(!PosSigningGetDamagedHold().active);
     fs::remove(fs::PathFromString(hold.copy));
 }
 
-BOOST_AUTO_TEST_CASE(the_unreadable_hold_ends_when_the_height_passes)
+// Above the top nothing was ever signed: a signature asked there is free, and
+// frees nothing below it. The hold ends only when every height it covers has
+// been decided there.
+BOOST_AUTO_TEST_CASE(a_signature_asked_above_the_hold_frees_nothing_below_it)
 {
     Fresh();
     BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 30, 0xd0, 0)));
     FlipByteFromEnd(1);
     std::string error;
     BOOST_REQUIRE(Reload(error));
-    BOOST_CHECK(!PosSigningCheckNow(Entry(PosSignKind::SHARE, 31, 0xd1, 0), 1000).ok);
-    BOOST_CHECK(PosSigningCheckNow(Entry(PosSignKind::SHARE, 32, 0xd2, 0), 1000).ok);
+    // No readable entry: the mark alone bounds it.
+    BOOST_CHECK_EQUAL(PosSigningGetDamagedHold().floor, 30);
+    BOOST_CHECK_EQUAL(PosSigningGetDamagedHold().top, 30);
+    BOOST_CHECK(!PosSigningCheckNow(Entry(PosSignKind::SHARE, 30, 0xd1, 0), 1000).ok);
+    BOOST_CHECK(PosSigningCheckNow(Entry(PosSignKind::SHARE, 31, 0xd2, 0), 1000).ok);
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 31, 0xd2, 0)));
+    BOOST_CHECK(PosSigningGetDamagedHold().active);
+    BOOST_CHECK(HoldRefuses(30, 1000));
+    BOOST_CHECK(PosSigningSignedAt(30));
+    // A restart: the stand-ins keep the range, though the mark is now 31.
+    BOOST_REQUIRE(Reload(error));
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 31);
+    BOOST_CHECK_EQUAL(PosSigningGetDamagedHold().floor, 30);
+    BOOST_CHECK_EQUAL(PosSigningGetDamagedHold().top, 30);
+    BOOST_CHECK(HoldRefuses(30, 1000));
+    BOOST_CHECK(!HoldRefuses(31, 1000));
+    Certify(0xd3, 30, 0x00, 0, PosCertRoute::CERTIFICATE);
     BOOST_CHECK(!PosSigningGetDamagedHold().active);
-    fs::remove(fs::PathFromString(PosSigningGetDamagedHold().copy));
+    RemoveUnreadableCopies();
+}
+
+// The hold ends here as soon as its last height is decided, but its stand-ins
+// leave the record only once every certificate that decided one of its heights
+// is on disk in poscerts.dat. A stop before the certificate got there finds the
+// stand-ins at the next start, which holds the range again; a stop after it
+// got there finds the certificate, and the stand-ins leave at once. Dropped
+// first, a stop in between would leave neither, and the next start would hold
+// nothing.
+BOOST_AUTO_TEST_CASE(the_hold_leaves_the_record_only_once_its_certificates_are_on_disk)
+{
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 50, 0xe0, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 51, 0xe1, 0)));
+    FlipByteFromEnd(1); // the last entry's checksum
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    PosSigningDamagedHold hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 50);
+    BOOST_CHECK_EQUAL(hold.top, 51);
+    const std::vector<std::pair<int, unsigned char>> stand_ins{{50, 1}, {51, 1}};
+    BOOST_CHECK(StandIns() == stand_ins);
+    // 51 is decided by a certificate that reaches the disk; 50 stays held.
+    Certify(0xe5, 51, 0x00, 0, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    BOOST_REQUIRE(PosSigningIsCertPersistedForTesting(Hash32(0xe5)));
+    BOOST_CHECK(!HoldHolds(51));
+    BOOST_CHECK(HoldHolds(50));
+    BOOST_CHECK(StandIns() == stand_ins);
+    const std::vector<unsigned char> record = FileBytes(RecordFile());
+    const std::vector<unsigned char> certs = FileBytes(CertsFile());
+
+    // 50 is decided by a certificate whose write to poscerts.dat is never
+    // synced. The hold ends here, but the stand-ins stay, in memory and on
+    // disk: the record is not touched.
+    PosSigningSetCertSyncHookForTesting([](FILE*) { return false; });
+    Certify(0xe4, 50, 0x00, 0, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting(); // returns after a write that failed
+    BOOST_CHECK(PosSigningCertsWriteFailedForTesting());
+    BOOST_CHECK(!PosSigningIsCertPersistedForTesting(Hash32(0xe4)));
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_CHECK(!HoldHolds(50));
+    BOOST_CHECK(StandIns() == stand_ins);
+    BOOST_CHECK(FileBytes(RecordFile()) == record);
+
+    // A stop now: the writer, stopped after a failed write, writes nothing
+    // more, and the record is still as it was.
+    PosSigningRecordResetForTesting();
+    BOOST_CHECK(FileBytes(RecordFile()) == record);
+    // The failed write's bytes reached the file, unsynced: poscerts.dat with
+    // the certificate at 50 in it, as a stop after it reached the disk leaves
+    // it, kept for the stop below.
+    const std::vector<unsigned char> certs_with_50 = FileBytes(CertsFile());
+    BOOST_REQUIRE_GT(certs_with_50.size(), certs.size());
+    // A power loss loses them: the start finds the stand-ins, and holds 50
+    // again; 51 leaves as its certificate is read.
+    WriteFileBytes(CertsFile(), certs);
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.dat.new");
+    fs::remove(gArgs.GetDataDirNet() / "poscerts.dat.tmp");
+    BOOST_REQUIRE_MESSAGE(PosSigningRecordLoad(GENESIS, error), error);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 50);
+    BOOST_CHECK_EQUAL(hold.top, 51);
+    BOOST_CHECK(HoldHolds(50));
+    BOOST_CHECK(!HoldHolds(51));
+    BOOST_CHECK(HoldRefuses(50, 1000));
+    BOOST_CHECK(StandIns() == stand_ins);
+
+    // The certificate again, now written: once it is on disk the stand-ins
+    // leave the record, and a start holds nothing.
+    Certify(0xe4, 50, 0x00, 0, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    PosSigningFlushCertsForTesting();
+    BOOST_REQUIRE(PosSigningIsCertPersistedForTesting(Hash32(0xe4)));
+    BOOST_CHECK(StandIns().empty());
+    BOOST_CHECK(FileBytes(RecordFile()) != record);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_CHECK(StandIns().empty());
+
+    // A stop after the certificate reached the disk and before the stand-ins
+    // left the record: the start reads every certificate, the hold it finds
+    // ends there, and the stand-ins leave at once.
+    PosSigningRecordResetForTesting();
+    WriteFileBytes(RecordFile(), record);
+    WriteFileBytes(CertsFile(), certs_with_50);
+    BOOST_REQUIRE_MESSAGE(PosSigningRecordLoad(GENESIS, error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_CHECK(StandIns().empty());
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    RemoveUnreadableCopies();
+
+    // A last height decided by its own bound, the certificate that decided the
+    // other already on disk: the stand-ins leave the record at once, with no
+    // write to wait for.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 60, 0xe8, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 61, 0xe9, 0)));
+    FlipByteFromEnd(1);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 60);
+    BOOST_CHECK_EQUAL(hold.top, 61);
+    Certify(0xea, 60, 0x00, 0, PosCertRoute::CERTIFICATE);
+    PosSigningFlushCertsForTesting();
+    BOOST_REQUIRE(PosSigningIsCertPersistedForTesting(Hash32(0xea)));
+    BOOST_CHECK((StandIns() == std::vector<std::pair<int, unsigned char>>{{60, 1}, {61, 1}}));
+    PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
+    BOOST_CHECK(HoldRefuses(61, 5000));
+    BOOST_CHECK(!HoldRefuses(61, 5000 + hold.bound_ms));
+    PosSigningSetNetwork(nullptr, nullptr);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_CHECK(StandIns().empty());
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    RemoveUnreadableCopies();
 }
 
 BOOST_AUTO_TEST_CASE(the_check_escapes_after_one_round_and_binds_again_after_a_return)
@@ -816,9 +1223,11 @@ BOOST_AUTO_TEST_CASE(a_proposal_waits_for_a_certificate_and_the_unreadable_hold_
     FlipByteFromEnd(1);
     std::string error;
     BOOST_REQUIRE(Reload(error));
-    c = PosSigningCheckNow(Anchored(PosSignKind::PROPOSAL, 111, 0x44, 0xd4, 996), 3000);
+    c = PosSigningCheckNow(Anchored(PosSignKind::PROPOSAL, 110, 0x44, 0xd4, 996), 3000);
     BOOST_CHECK(!c.ok);
     BOOST_CHECK(c.why.find("unreadable entry") != std::string::npos);
+    // Above the height mark: free.
+    BOOST_CHECK(PosSigningCheckNow(Anchored(PosSignKind::PROPOSAL, 111, 0x45, 0xd4, 996), 3000).ok);
     fs::remove(fs::PathFromString(PosSigningGetDamagedHold().copy));
     fs::remove(RecordFile());
     PosSigningRecordResetForTesting();
@@ -4473,10 +4882,21 @@ BOOST_AUTO_TEST_CASE(damaged_v2_round_floor_survives_two_reloads_hold_release_co
     BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
 
-    // 3. Release the temporary damaged-entry hold (asking at height 150 pins hold height, asking at 151 ends it and rewrites file).
+    // 3. Release the damaged-entry hold. It covers every height from the lowest in the record's last sector (100) to
+    // the mark (150), each decided on its own: asking at 151 frees none of them; here each height's own bound runs out
+    // with a peer connected, and the hold ends with the last (the file is rewritten without its stand-ins).
     BOOST_CHECK(!PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 150, 0x51, 0x63, 0xa1, 510, 10), 10000).ok);
+    const PosSigningDamagedHold damaged_hold = PosSigningGetDamagedHold();
+    BOOST_CHECK_EQUAL(damaged_hold.floor, 100);
+    BOOST_CHECK_EQUAL(damaged_hold.top, 150);
     BOOST_CHECK(PosSigningCheckNow(RoundVote(PosSignKind::PRECOMMIT, 151, 0x61, 0x71, 0xa2, 511, 0), 10000).ok);
+    BOOST_CHECK(PosSigningGetDamagedHold().active);
+    PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
+    for (int h = damaged_hold.floor; h <= damaged_hold.top; ++h) BOOST_CHECK(HoldRefuses(h, 10000));
+    BOOST_CHECK(PosSigningGetDamagedHold().active);
+    BOOST_CHECK(!HoldRefuses(150, 10000 + damaged_hold.bound_ms));
     BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    PosSigningSetNetwork(nullptr, nullptr);
     BOOST_REQUIRE(PosSigningHighestRound(150, Hash32(0x51)).has_value());
     BOOST_CHECK_EQUAL(*PosSigningHighestRound(150, Hash32(0x51)), 9u);
 
@@ -4612,6 +5032,522 @@ BOOST_AUTO_TEST_CASE(recovered_round_floors_shared_size_cap_enforced_on_write_an
             fs::remove(entry.path());
         }
     }
+}
+
+// The record's height mark bounds an unreadable end of the record (#421). A
+// power loss tears the record's last sector, taking two entries already synced
+// and sent (at 42 and 43), and the node restarts with its block index behind
+// the record (written every few minutes, where the record is synced at every
+// signature). Every height from the lowest the mark gives for that sector to
+// its highest is held, each on its own: nothing asked or signed at one height
+// frees another. A probe at the highest readable height leaves the heights
+// above it held; a signature asked, and made, above the top leaves every
+// height below it held, so that a reorganization back to one of them (Bitcoin
+// replacing an anchor) finds it held still. A held height leaves only when a
+// certificate at it reaches the node, or when its own bound runs out.
+BOOST_AUTO_TEST_CASE(no_height_asked_or_signed_frees_another_held_height)
+{
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 40, 0x10, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 41, 0x11, 0)));
+    const uint64_t torn_from = fs::file_size(RecordFile());
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 42, 0x12, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 43, 0x13, 0)));
+    BOOST_REQUIRE(PosSigningRecordHeightMark());
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 43);
+    ZeroRecordFrom(torn_from);
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    PosSigningDamagedHold hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    // The whole record lies in its first sector: the lowest height there is 40.
+    BOOST_CHECK_EQUAL(hold.floor, 40);
+    BOOST_CHECK_EQUAL(hold.top, 43);
+    BOOST_CHECK_EQUAL(hold.height, 40);
+    BOOST_CHECK(hold.released.empty());
+    for (int h = 40; h <= 43; ++h) BOOST_CHECK(PosSigningSignedAt(h));
+    BOOST_CHECK(!PosSigningSignedAt(39));
+    BOOST_CHECK(!PosSigningSignedAt(44));
+    // The producer's probe at the highest readable height: held, and the
+    // heights above it stay held.
+    BOOST_CHECK(HoldRefuses(41, 1000));
+    for (int h = 42; h <= 43; ++h) {
+        BOOST_CHECK(HoldRefuses(h, 1000));
+        BOOST_CHECK(PosSigningSignedAt(h));
+    }
+    // A signature asked above the top is free, and made: nothing below it moves.
+    BOOST_CHECK(PosSigningCheckNow(Entry(PosSignKind::SHARE, 44, 0x24, 0), 1000).ok);
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 44, 0x24, 0)));
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 44);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK(hold.released.empty());
+    // Bitcoin replaces the anchor below 41: the member is asked at 41 again,
+    // and at the heights above it. Each is held still.
+    for (int h = 40; h <= 43; ++h) BOOST_CHECK(HoldRefuses(h, 2000));
+    // A restart holds the same range: its stand-ins keep it, though the mark
+    // is now 44.
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 40);
+    BOOST_CHECK_EQUAL(hold.top, 43);
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 44);
+    BOOST_CHECK((StandIns() == std::vector<std::pair<int, unsigned char>>{{40, 1}, {43, 1}}));
+    BOOST_CHECK(!HoldRefuses(44, 1000));
+    // A certificate at 42 decides 42 alone.
+    Certify(0x32, 42, 0x00, 0, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(!HoldHolds(42));
+    BOOST_CHECK(HoldHolds(40) && HoldHolds(41) && HoldHolds(43));
+    BOOST_CHECK(HoldRefuses(41, 3000));
+    BOOST_CHECK(HoldRefuses(43, 3000));
+    // Each bound runs on its own, from the first check at its height with a
+    // peer connected: 41's from t0, 43's from t1, 40's from t0 + bound.
+    PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
+    const int64_t bound = hold.bound_ms;
+    BOOST_REQUIRE_GT(bound, 1);
+    const int64_t t0 = 4000;
+    const int64_t t1 = t0 + bound / 2;
+    BOOST_CHECK(HoldRefuses(41, t0));
+    BOOST_CHECK(HoldRefuses(43, t1));
+    BOOST_CHECK(HoldRefuses(41, t0 + bound - 1));
+    BOOST_CHECK(!HoldRefuses(41, t0 + bound));
+    BOOST_CHECK(!HoldHolds(41));
+    BOOST_CHECK(HoldRefuses(43, t0 + bound));
+    BOOST_CHECK(HoldRefuses(40, t0 + bound));
+    BOOST_CHECK(!HoldRefuses(43, t1 + bound));
+    BOOST_CHECK(!HoldHolds(43));
+    BOOST_CHECK(PosSigningGetDamagedHold().active);
+    BOOST_CHECK_EQUAL(PosSigningGetDamagedHold().height, 40);
+    BOOST_CHECK(HoldRefuses(40, t1 + bound));
+    // The last height decided ends the hold, and the file forgets it once
+    // every certificate that decided a height of it is on disk.
+    Certify(0x30, 40, 0x00, 0, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    PosSigningFlushCertsForTesting();
+    BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x30)));
+    BOOST_CHECK(PosSigningIsCertPersistedForTesting(Hash32(0x32)));
+    BOOST_CHECK(StandIns().empty());
+    PosSigningSetNetwork(nullptr, nullptr);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    RemoveUnreadableCopies();
+}
+
+// Appends are not in height order: after Bitcoin replaces an anchor, the
+// member signs again below heights it has signed at. Here it signs at 100,
+// then at 96, and a power loss tears the record's last sector, taking the
+// entry at 96 while the one at 100 survives. The highest readable height
+// (100) bounds nothing below it; the mark does: before the entry at 96 was
+// written, the mark was written with the sector it starts in and 96 as the
+// lowest height there. 96 is held, with every height up to 100. The filler at
+// 50, in sectors before it, widens nothing.
+BOOST_AUTO_TEST_CASE(the_unreadable_hold_reaches_below_the_highest_readable_height)
+{
+    Fresh();
+    for (unsigned char t = 0x50; t < 0x53; ++t) BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 50, t, 24)));
+    const uint64_t filler_end = fs::file_size(RecordFile());
+    // At 100, an entry larger than a sector, so that the sector the next
+    // append starts in holds nothing of the filler.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 100, 0x64, 64)));
+    const uint64_t at_96 = fs::file_size(RecordFile());
+    const uint64_t sector = (at_96 - 1) / 4096;
+    BOOST_REQUIRE_GE(sector * 4096, filler_end);
+    MarkSlotSeen m = NewestMarkSlot();
+    BOOST_CHECK(m.whole);
+    BOOST_CHECK_EQUAL(m.high, 100);
+    BOOST_CHECK_EQUAL(m.low, 50); // written before 100, for the sector the filler ends in
+    // The reorganization: 96, below every height in the mark's sector... and
+    // in another sector: the mark is written first, naming the sector the
+    // entry starts in and 96 as its lowest.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 96, 0x60, 0)));
+    m = NewestMarkSlot();
+    BOOST_CHECK_EQUAL(m.high, 100);
+    BOOST_CHECK_EQUAL(m.low, 96);
+    BOOST_CHECK_EQUAL(m.sector, sector);
+    // The torn sector: the entry at 96 is lost, the one at 100 survives.
+    ZeroRecordFrom(at_96);
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    const PosSigningDamagedHold hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 96);
+    BOOST_CHECK_EQUAL(hold.top, 100);
+    BOOST_CHECK(!HoldRefuses(50, 1000));
+    BOOST_CHECK(!HoldRefuses(95, 1000));
+    for (int h = 96; h <= 100; ++h) {
+        BOOST_CHECK(HoldRefuses(h, 1000));
+        BOOST_CHECK(PosSigningSignedAt(h));
+    }
+    BOOST_CHECK(!HoldRefuses(101, 1000));
+    // The rival of the lost signature at 96, after the restart: held.
+    const PosSignCheck rival = PosSigningCheckNow(Entry(PosSignKind::SHARE, 96, 0x61, 0), 1000);
+    BOOST_CHECK(!rival.ok);
+    BOOST_CHECK(rival.why.find("unreadable entry") != std::string::npos);
+    RemoveUnreadableCopies();
+}
+
+// Before an entry is written, the newest mark names the sector the append
+// starts in, a low at or below every entry with a byte in that sector or after
+// it, and a high at or above every entry; it is written (and only then) when
+// the one on disk does not already say so: a new sector, a height above its
+// high, or one below its low.
+BOOST_AUTO_TEST_CASE(the_height_mark_names_the_sector_each_append_starts_in)
+{
+    Fresh();
+    struct Written {
+        uint64_t end; //!< where the entry ends in the file
+        int height;
+    };
+    std::vector<Written> written;
+    const std::vector<std::pair<int, size_t>> appends{
+        {10, 0}, {10, 20}, {11, 0}, {11, 30}, {9, 0}, {12, 10}, {12, 40}, {8, 0}, {12, 0}, {13, 50}, {13, 0}, {7, 2},
+        {14, 70}, {14, 0}, {14, 0}, {11, 5}, {15, 0},
+    };
+    unsigned char tag = 0x20;
+    for (const auto& [height, inputs] : appends) {
+        const uint64_t before = fs::exists(RecordFile()) ? fs::file_size(RecordFile()) : 0;
+        const std::vector<unsigned char> mark_before = fs::exists(MarkFile()) ? FileBytes(MarkFile()) : std::vector<unsigned char>{};
+        const MarkSlotSeen old = mark_before.empty() ? MarkSlotSeen{} : NewestMarkSlot();
+        BOOST_REQUIRE(PosSigningRecordAppend(Entry(PosSignKind::SHARE, height, tag++, inputs)));
+        const uint64_t after = fs::file_size(RecordFile());
+        written.push_back({after, height});
+        const uint64_t sector = before == 0 ? 0 : (before - 1) / 4096;
+        const MarkSlotSeen m = NewestMarkSlot();
+        BOOST_REQUIRE(m.whole);
+        int lowest = height;
+        int highest = height;
+        for (const Written& w : written) {
+            highest = std::max(highest, w.height);
+            if (w.end > sector * 4096) lowest = std::min(lowest, w.height);
+        }
+        BOOST_CHECK_EQUAL(m.sector, sector);
+        BOOST_CHECK_LE(m.low, lowest);
+        BOOST_CHECK_GE(m.high, highest);
+        // Written only when the one on disk did not cover this append.
+        const bool covered = old.whole && old.sector == sector && height >= old.low && height <= old.high;
+        BOOST_CHECK_MESSAGE((FileBytes(MarkFile()) == mark_before) == covered,
+                            strprintf("append at %d from byte %u: mark %s", height, (unsigned)before,
+                                      covered ? "rewritten though it covered the append" : "not written though it did not cover it"));
+    }
+    BOOST_CHECK_GT(fs::file_size(RecordFile()), 3 * 4096U);
+}
+
+// The mark is written before an entry it does not cover, into the slot not
+// holding the newest. A write cut short by a power loss damages only that
+// slot; the other covers every entry written, and the next write goes into the
+// damaged slot again.
+BOOST_AUTO_TEST_CASE(the_height_mark_alternates_its_slots_and_survives_a_torn_one)
+{
+    Fresh();
+    BOOST_CHECK(!PosSigningRecordHeightMark());
+    BOOST_CHECK(!fs::exists(MarkFile()));
+    // The first entry writes the whole file: the first slot holds the mark,
+    // the second is not written yet.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 60, 0x50, 0)));
+    std::vector<unsigned char> m = FileBytes(MarkFile());
+    BOOST_REQUIRE_EQUAL(m.size(), 8192U);
+    MarkSlotSeen s0 = SeeMarkSlot(m, 0);
+    MarkSlotSeen s1 = SeeMarkSlot(m, 1);
+    BOOST_CHECK(s0.whole);
+    BOOST_CHECK_EQUAL(s0.high, 60);
+    BOOST_CHECK_EQUAL(s0.low, 60);
+    BOOST_CHECK_EQUAL(s0.sector, 0U);
+    BOOST_CHECK(!s1.whole);
+    // Another entry at that height, or of unknown height, writes nothing.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::PROPOSAL, 60, 0x51, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::PARTIAL, -1, 0x53, 0)));
+    BOOST_CHECK(FileBytes(MarkFile()) == m);
+    // One below the mark's low goes into the other slot, its low lowered.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 58, 0x52, 0)));
+    m = FileBytes(MarkFile());
+    s0 = SeeMarkSlot(m, 0);
+    s1 = SeeMarkSlot(m, 1);
+    BOOST_CHECK(s0.whole && s0.high == 60 && s0.low == 60);
+    BOOST_CHECK(s1.whole && s1.high == 60 && s1.low == 58 && s1.seq == s0.seq + 1);
+    // Each greater height goes into the slot not holding the newest.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 61, 0x54, 0)));
+    m = FileBytes(MarkFile());
+    s0 = SeeMarkSlot(m, 0);
+    s1 = SeeMarkSlot(m, 1);
+    BOOST_CHECK(s0.whole && s0.high == 61 && s0.low == 58 && s0.seq == s1.seq + 1);
+    BOOST_CHECK(s1.whole && s1.high == 60);
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 62, 0x55, 0)));
+    m = FileBytes(MarkFile());
+    s0 = SeeMarkSlot(m, 0);
+    s1 = SeeMarkSlot(m, 1);
+    BOOST_CHECK(s0.whole && s0.high == 61);
+    BOOST_CHECK(s1.whole && s1.high == 62 && s1.seq == s0.seq + 1);
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 62);
+
+    // A write for 63 cut short in the first slot, before anything at 63
+    // reached the record: the second slot holds the mark.
+    TearMarkSlot(0);
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_REQUIRE(PosSigningRecordHeightMark());
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 62);
+    // The next write goes into the damaged slot, never over the newest.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 63, 0x56, 0)));
+    m = FileBytes(MarkFile());
+    s0 = SeeMarkSlot(m, 0);
+    s1 = SeeMarkSlot(m, 1);
+    BOOST_CHECK(s0.whole && s0.high == 63 && s0.seq == s1.seq + 1);
+    BOOST_CHECK(s1.whole && s1.high == 62);
+
+    // A write for 64 cut short in the second slot, and the record's last
+    // entry (at 63) unreadable: the first slot bounds the hold.
+    TearMarkSlot(1);
+    FlipByteFromEnd(1);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_REQUIRE(PosSigningRecordHeightMark());
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 63);
+    const PosSigningDamagedHold hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 58); // the lowest height in the record's one sector
+    BOOST_CHECK_EQUAL(hold.top, 63);
+    BOOST_CHECK(HoldRefuses(63, 1000));
+    BOOST_CHECK(HoldRefuses(58, 1000));
+    BOOST_CHECK(!HoldRefuses(64, 1000));
+    BOOST_CHECK(PosSigningGetDamagedHold().active);
+    // The next write again goes into the damaged slot.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 64, 0x58, 0)));
+    m = FileBytes(MarkFile());
+    s0 = SeeMarkSlot(m, 0);
+    s1 = SeeMarkSlot(m, 1);
+    BOOST_CHECK(s0.whole && s0.high == 63);
+    BOOST_CHECK(s1.whole && s1.high == 64 && s1.seq == s0.seq + 1);
+    RemoveUnreadableCopies();
+}
+
+// A mark file with neither slot whole means the storage lost what it had
+// synced: the start is refused, as for a record damaged before its last
+// entry, and nothing is rewritten or copied. So is a file of another size, a
+// mark of another chain, or one of a newer format. Moved aside, the node starts
+// on the record alone, and its next entry writes a mark again.
+BOOST_AUTO_TEST_CASE(a_height_mark_with_no_whole_slot_stops_the_start)
+{
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 70, 0x60, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 71, 0x61, 0)));
+    const std::vector<unsigned char> record = FileBytes(RecordFile());
+    const std::vector<unsigned char> mark = FileBytes(MarkFile());
+    std::string error;
+    TearMarkSlot(0);
+    TearMarkSlot(1);
+    BOOST_CHECK(!Reload(error));
+    BOOST_CHECK_MESSAGE(error.find("height mark") != std::string::npos && error.find("damaged in both") != std::string::npos, error);
+    BOOST_CHECK(FileBytes(RecordFile()) == record);
+    // With an unreadable last entry as well: refused before any copy or rewrite.
+    FlipByteFromEnd(1);
+    const std::vector<unsigned char> damaged = FileBytes(RecordFile());
+    BOOST_CHECK(!Reload(error));
+    BOOST_CHECK_MESSAGE(error.find("damaged in both") != std::string::npos, error);
+    BOOST_CHECK(FileBytes(RecordFile()) == damaged);
+    BOOST_CHECK_EQUAL(UnreadableCopies(), 0U);
+    FlipByteFromEnd(1);
+    BOOST_CHECK(FileBytes(RecordFile()) == record);
+    // A file of another size.
+    WriteFileBytes(MarkFile(), std::vector<unsigned char>(mark.begin(), mark.begin() + 4096));
+    BOOST_CHECK(!Reload(error));
+    BOOST_CHECK_MESSAGE(error.find("damaged in both") != std::string::npos, error);
+    // A whole slot of a newer format.
+    WriteFileBytes(MarkFile(), mark);
+    WriteMarkSlot(0, 2, GENESIS, 100, 71, 70, 0);
+    BOOST_CHECK(!Reload(error));
+    BOOST_CHECK_MESSAGE(error.find("newer version") != std::string::npos, error);
+    // A whole slot of another chain.
+    WriteFileBytes(MarkFile(), mark);
+    WriteMarkSlot(1, 1, Hash32(0xdd), 100, 71, 70, 0);
+    BOOST_CHECK(!Reload(error));
+    BOOST_CHECK_MESSAGE(error.find("belongs to another chain") != std::string::npos, error);
+    // The file as it was starts.
+    WriteFileBytes(MarkFile(), mark);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 71);
+    // Moved aside: the record alone, no hold, and a new mark with the next entry.
+    fs::remove(MarkFile());
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_CHECK(!PosSigningRecordHeightMark());
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 72, 0x62, 0)));
+    BOOST_REQUIRE(PosSigningRecordHeightMark());
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 72);
+}
+
+// A clean record written before the height mark existed starts with no hold,
+// and its first entry writes a mark that covers every entry it holds, even
+// when that entry is at a lower height. From then on the slots take turns, and
+// the mark bounds the hold of an unreadable last entry.
+BOOST_AUTO_TEST_CASE(a_record_from_before_the_height_mark_gets_one_with_its_next_entry)
+{
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 80, 0x70, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 81, 0x71, 0)));
+    fs::remove(MarkFile()); // as an earlier version leaves the data directory
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_CHECK(!PosSigningGetDamagedHold().active);
+    BOOST_CHECK(!PosSigningRecordHeightMark());
+    BOOST_CHECK(!fs::exists(MarkFile()));
+    BOOST_CHECK(PosSigningCheckNow(Entry(PosSignKind::SHARE, 82, 0x72, 0), 1000).ok);
+    BOOST_CHECK(!fs::exists(MarkFile())); // a check writes nothing
+    // The first entry, below the record's highest height, writes the mark at
+    // that height, with the lowest height in the record's last sector.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 79, 0x73, 0)));
+    BOOST_REQUIRE(PosSigningRecordHeightMark());
+    BOOST_CHECK_EQUAL(*PosSigningRecordHeightMark(), 81);
+    std::vector<unsigned char> m = FileBytes(MarkFile());
+    BOOST_REQUIRE_EQUAL(m.size(), 8192U);
+    BOOST_CHECK(SeeMarkSlot(m, 0).whole);
+    BOOST_CHECK_EQUAL(SeeMarkSlot(m, 0).high, 81);
+    BOOST_CHECK_EQUAL(SeeMarkSlot(m, 0).low, 79);
+    BOOST_CHECK(!SeeMarkSlot(m, 1).whole);
+    // Then the slots take turns.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 82, 0x72, 0)));
+    m = FileBytes(MarkFile());
+    BOOST_CHECK(SeeMarkSlot(m, 0).whole && SeeMarkSlot(m, 0).high == 81);
+    BOOST_CHECK(SeeMarkSlot(m, 1).whole && SeeMarkSlot(m, 1).high == 82);
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 83, 0x74, 0)));
+    m = FileBytes(MarkFile());
+    BOOST_CHECK(SeeMarkSlot(m, 0).whole && SeeMarkSlot(m, 0).high == 83);
+    BOOST_CHECK(SeeMarkSlot(m, 1).whole && SeeMarkSlot(m, 1).high == 82);
+    // A last entry then found unreadable is held from the lowest height in the
+    // record's last sector up to the mark.
+    FlipByteFromEnd(1);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    BOOST_REQUIRE(PosSigningGetDamagedHold().active);
+    BOOST_CHECK_EQUAL(PosSigningGetDamagedHold().floor, 79);
+    BOOST_CHECK_EQUAL(PosSigningGetDamagedHold().top, 83);
+    RemoveUnreadableCopies();
+}
+
+// A record with no height mark that ends with an unreadable entry: nothing
+// bounds the lost entries' heights, above or below (appends are not in height
+// order). No finite range is invented: every height is held, each until a
+// certificate at it reaches the node or its own bound runs out, whatever is
+// asked or signed elsewhere. No mark is written while that hold lasts, so a
+// later start holds as much; its stand-in says so, and a restart holds every
+// height again. The same holds for a mark that does not describe the record
+// (an entry above its high: written past it), which is removed, and for an
+// earlier version's stand-in.
+BOOST_AUTO_TEST_CASE(a_record_with_no_height_mark_holds_every_height_until_each_is_decided)
+{
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 90, 0x80, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 91, 0x81, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 92, 0x82, 0)));
+    FlipByteFromEnd(1);
+    fs::remove(MarkFile());
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    PosSigningDamagedHold hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 0);
+    BOOST_CHECK_EQUAL(hold.top, -1);
+    BOOST_CHECK((StandIns() == std::vector<std::pair<int, unsigned char>>{{0, 2}}));
+    for (const int h : {5, 89, 91, 92, 93, 1000, 100000}) {
+        BOOST_CHECK(HoldRefuses(h, 1000));
+        BOOST_CHECK(PosSigningSignedAt(h));
+    }
+    // A certificate at 1000 decides 1000 alone.
+    Certify(0x83, 1000, 0x00, 0, PosCertRoute::CERTIFICATE);
+    BOOST_CHECK(!HoldHolds(1000));
+    BOOST_CHECK(HoldHolds(999) && HoldHolds(1001) && HoldHolds(92));
+    // Entries go on being written, with no mark.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 1000, 0x83, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 88, 0x84, 0)));
+    BOOST_CHECK(!fs::exists(MarkFile()));
+    BOOST_CHECK(!PosSigningRecordHeightMark());
+    // Its own bound frees a height alone.
+    PosSigningSetNetwork([](const uint256&) {}, []() { return 1; });
+    const int64_t bound = hold.bound_ms;
+    BOOST_CHECK(HoldRefuses(93, 2000));
+    BOOST_CHECK(!HoldRefuses(93, 2000 + bound));
+    BOOST_CHECK(HoldRefuses(94, 2000 + bound));
+    BOOST_CHECK(HoldRefuses(92, 2000 + bound));
+    PosSigningSetNetwork(nullptr, nullptr);
+    // A restart: still every height, still no mark.
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 0);
+    BOOST_CHECK_EQUAL(hold.top, -1);
+    BOOST_CHECK(!fs::exists(MarkFile()));
+    for (const int h : {88, 92, 93, 2000}) BOOST_CHECK(HoldRefuses(h, 1000));
+    RemoveUnreadableCopies();
+
+    // A mark that does not describe the record (its slots name heights below
+    // an entry the record holds) bounds nothing: the same hold, and the mark
+    // is removed.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 70, 0x60, 0)));
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 71, 0x61, 0)));
+    WriteMarkSlot(0, 1, GENESIS, 50, 60, 60, 0);
+    WriteMarkSlot(1, 1, GENESIS, 51, 60, 60, 0);
+    FlipByteFromEnd(1);
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 0);
+    BOOST_CHECK_EQUAL(hold.top, -1);
+    BOOST_CHECK(!fs::exists(MarkFile()));
+    BOOST_CHECK(HoldRefuses(71, 1000));
+    BOOST_CHECK(HoldRefuses(65, 1000));
+    RemoveUnreadableCopies();
+
+    // A stand-in of an earlier version (no tag): it held from its height with
+    // no bound above; the lost entries may be below it too. Every height.
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 75, 0x62, 0)));
+    PosSigningEntry earlier;
+    earlier.kind = (uint8_t)PosSignKind::UNREADABLE;
+    earlier.height = 75;
+    earlier.time = 1;
+    BOOST_CHECK(PosSigningRecordAppend(earlier));
+    BOOST_REQUIRE_MESSAGE(Reload(error), error);
+    hold = PosSigningGetDamagedHold();
+    BOOST_REQUIRE(hold.active);
+    BOOST_CHECK_EQUAL(hold.floor, 0);
+    BOOST_CHECK_EQUAL(hold.top, -1);
+    BOOST_CHECK(!fs::exists(MarkFile()));
+    BOOST_CHECK(HoldRefuses(74, 1000));
+    BOOST_CHECK(HoldRefuses(76, 1000));
+}
+
+// Write before sign: when the mark cannot be written, nothing reaches the
+// record, and the member signs nothing more. Whatever the test ends with, it
+// leaves no shutdown request, misc warning or failed record behind.
+BOOST_AUTO_TEST_CASE(no_entry_reaches_the_record_above_a_mark_that_cannot_be_raised)
+{
+    struct Cleanup {
+        ~Cleanup()
+        {
+            std::error_code ec;
+            fs::remove_all(MarkFile(), ec);
+            AbortShutdown();
+            SetMiscWarning(Untranslated(""));
+            PosSigningRecordResetForTesting();
+        }
+    } cleanup;
+    (void)InitShutdownState();
+    AbortShutdown();
+    Fresh();
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::SHARE, 110, 0xa0, 0)));
+    const std::vector<unsigned char> record = FileBytes(RecordFile());
+    fs::remove(MarkFile());
+    BOOST_REQUIRE(fs::create_directory(MarkFile())); // the mark cannot be written in place
+    // Covered by the mark already (the same sector, at its height): no write
+    // is needed, and the entry is written.
+    BOOST_CHECK(PosSigningRecordAppend(Entry(PosSignKind::PROPOSAL, 110, 0xa1, 0)));
+    const std::vector<unsigned char> at_mark = FileBytes(RecordFile());
+    BOOST_CHECK(at_mark.size() > record.size());
+    // Above it: the write fails first, and the record is left as it was.
+    BOOST_CHECK(!PosSigningRecordAppend(Entry(PosSignKind::SHARE, 111, 0xa2, 0)));
+    BOOST_CHECK(FileBytes(RecordFile()) == at_mark);
+    BOOST_CHECK(ShutdownRequested());
+    BOOST_CHECK(!PosSigningCheckNow(Entry(PosSignKind::SHARE, 112, 0xa3, 0), 1000).ok);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
