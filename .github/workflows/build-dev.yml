@@ -145,3 +145,35 @@ jobs:
           name: sequentia-dev-${{ env.TARGET }}
           path: |
             *.zip
+
+  build_and_test_qt:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ccache build-essential libtool autotools-dev automake pkg-config bsdmainutils python3 libboost-dev libevent-dev libsqlite3-dev libdb++-dev qtbase5-dev qttools5-dev qttools5-dev-tools libqrencode-dev
+          sudo /usr/sbin/update-ccache-symlinks
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: build_and_test_qt-x86_64-pc-linux-gnu
+          max-size: 1G
+          append-timestamp: false
+
+      - name: Build desktop wallet and Qt tests
+        env:
+          PATH: /usr/lib/ccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          NOWARN_CXXFLAGS: -Wno-deprecated -Wno-unused-result
+        run: |
+          ./autogen.sh
+          ./configure --with-gui=qt5 --enable-any-asset-fees --enable-tests --disable-bench --without-miniupnpc --without-natpmp --with-incompatible-bdb
+          make -C src -j$(nproc) qt/sequentia-qt qt/test/test_sequentia-qt
+
+      - name: Run Qt test suite (headless offscreen)
+        run: |
+          QT_QPA_PLATFORM=offscreen src/qt/test/test_sequentia-qt
