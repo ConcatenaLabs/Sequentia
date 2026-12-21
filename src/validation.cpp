@@ -995,8 +995,9 @@ static std::optional<bool> PosJudgeCertified(const CBlockIndex* pindex, int pare
 
 //! SEQUENTIA PoS: record a block's certified answer. The comparator reads
 //! m_pos_certified, so a block whose answer changes is taken out of every
-//! candidate set first and put back afterwards. An unknown answer is held as
-//! certified (see CBlockIndex::m_pos_cert_known).
+//! candidate set first and put back afterwards, and every chainstate's
+//! m_candidate_eligibility_epoch is raised (#450). An unknown answer is held
+//! as certified (see CBlockIndex::m_pos_cert_known).
 static void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, std::optional<bool> verdict)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
@@ -1008,6 +1009,7 @@ static void PosSetCertified(ChainstateManager& chainman, CBlockIndex* pindex, st
         std::vector<CChainState*> holders;
         for (CChainState* chainstate : chainman.GetAll()) {
             if (chainstate->setBlockIndexCandidates.erase(pindex)) holders.push_back(chainstate);
+            ++chainstate->m_candidate_eligibility_epoch;
         }
         pindex->m_pos_certified = certified;
         pindex->m_pos_cert_known = verdict.has_value();
@@ -1062,12 +1064,14 @@ void PosRefreshCertifiedKeys(ChainstateManager& chainman, CBlockIndex* registry_
     // quorum its children must reach is known; no other block's is.
     if (registry_tip) registry_tip->m_pos_child_quorum = PosSlotQuorumAt(StakeRegistry::GetInstance(), registry_tip->nHeight + 1);
     // The comparator reads m_pos_certified, so no block may change it while it
-    // sits in a candidate set: empty the sets, re-measure, insert again.
+    // sits in a candidate set: empty the sets, re-measure, insert again. The
+    // order changes, so the epochs are raised too (#450).
     std::vector<std::pair<CChainState*, std::vector<CBlockIndex*>>> candidates;
     for (CChainState* chainstate : chainman.GetAll()) {
         candidates.emplace_back(chainstate, std::vector<CBlockIndex*>(chainstate->setBlockIndexCandidates.begin(),
                                                                       chainstate->setBlockIndexCandidates.end()));
         chainstate->setBlockIndexCandidates.clear();
+        ++chainstate->m_candidate_eligibility_epoch;
     }
     for (const auto& [hash, pindex] : chainman.m_blockman.m_block_index) {
         bool by_parent = false;
@@ -10696,6 +10700,11 @@ bool CChainState::ActivateBestChain(BlockValidationState& state, std::shared_ptr
             // Lock transaction pool for at least as long as it takes for connectTrace to be consumed
             LOCK(MempoolMutex());
             CBlockIndex* starting_tip = m_chain.Tip();
+            // SEQUENTIA (#450): the immediately-final block this activation
+            // starts from, while it is on the active chain (see below).
+            const CBlockIndex* starting_final = g_pos_immediate_final_height >= 0
+                ? m_blockman.LookupBlockIndex(g_pos_immediate_final_hash) : nullptr;
+            if (starting_final && !m_chain.Contains(starting_final)) starting_final = nullptr;
             bool blocks_connected = false;
             do {
                 // We absolutely may not unlock cs_main until we've made forward progress
@@ -10735,6 +10744,33 @@ bool CChainState::ActivateBestChain(BlockValidationState& state, std::shared_ptr
                     break;
                 }
             } while (!m_chain.Tip() || (starting_tip && CBlockIndexWorkComparator()(m_chain.Tip(), starting_tip)));
+            // SEQUENTIA (#450): leave setBlockIndexCandidates complete for the
+            // tip that cs_main is about to be released with. Two exits leave
+            // blocks that sort above the tip outside it, and CheckBlockIndex
+            // below, or any other thread's, would abort on them.
+            //
+            // - A stall (fStall) after a reorganization has disconnected
+            //   blocks. The loop otherwise keeps cs_main until the tip is back
+            //   at or above where it started, but a stall ends it at once, with
+            //   the tip below the blocks just disconnected and below side
+            //   branches pruned while the old tip stood. None of them is a
+            //   candidate, and neither is the lowered tip itself.
+            // - A reorganization that took the immediately-final block off the
+            //   active chain (only a finality reconciliation release lets one
+            //   through the gate). It lowers the finalized point, so rivals the
+            //   gate refused under the old point, and FindMostWorkChain erased,
+            //   may be activatable now.
+            //
+            // Not under the activated fork choice, which rolls back on purpose
+            // and keeps its own candidates (RequiredFinalityCandidate), and only
+            // on the active chainstate, whose set CheckBlockIndex holds to this.
+            if (this == &m_chainman.ActiveChainstate() && m_chain.Tip() &&
+                !(g_con_pos && PosFinalityActiveAt(m_chain.Height() + 1)) &&
+                ((starting_tip && CBlockIndexWorkComparator()(m_chain.Tip(), starting_tip)) ||
+                 (starting_final && !m_chain.Contains(starting_final)))) {
+                if (m_chain.Tip()->IsValid(BLOCK_VALID_TRANSACTIONS)) setBlockIndexCandidates.insert(m_chain.Tip());
+                ReaddBlockIndexCandidates();
+            }
             if (!blocks_connected) {
                 if (!m_finality_walk || ShutdownRequested()) return true;
                 pindexMostWork = nullptr;
@@ -10795,6 +10831,10 @@ bool CChainState::PreciousBlock(BlockValidationState& state, CBlockIndex* pindex
             nBlockReverseSequenceId = -1;
         }
         nLastPreciousChainwork = m_chain.Tip()->nChainWork;
+        // SEQUENTIA (#450): the block takes a new place in the comparator's
+        // order, and the pruning below can take out of the set a block that
+        // must be back in it once the tip is lower.
+        ++m_candidate_eligibility_epoch;
         setBlockIndexCandidates.erase(pindex);
         pindex->nSequenceId = nBlockReverseSequenceId;
         if (nBlockReverseSequenceId > std::numeric_limits<int32_t>::min()) {
@@ -10837,25 +10877,49 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
     // build a map once so that we can look up candidate blocks by chain
     // work as we go.
     std::multimap<const arith_uint256, CBlockIndex *> candidate_blocks_by_work;
+    // We don't need to put anything in our active chain into the multimap,
+    // because those candidates will be found and considered as we disconnect.
+    // Instead, consider only non-active-chain blocks that have at least as
+    // much work as where we expect the new tip to end up.
+    const auto may_become_candidate = [&](const CBlockIndex* candidate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        return !m_chain.Contains(candidate) &&
+               ((g_con_pos && PosFinalityActiveAt(candidate->nHeight)) ||
+                !CBlockIndexWorkComparator()(candidate, pindex->pprev)) &&
+               candidate->IsValid(BLOCK_VALID_TRANSACTIONS) &&
+               candidate->HaveTxsDownloaded();
+    };
+    // SEQUENTIA (#450): the map is a snapshot, and cs_main is released between
+    // two disconnections. A block that becomes connectable in such a gap
+    // (ReceivedBlockTransactions) is put in setBlockIndexCandidates only if it
+    // sorts above the tip then, and a map built before does not hold it; once
+    // the walk takes the tip below it, it sorts above the tip outside the set,
+    // and CheckBlockIndex, which every block or header arriving in a later gap
+    // runs, aborts on it. This is the ordinary case when the anchor watcher
+    // drops blocks whose Bitcoin anchor was replaced: peers that already
+    // followed the replacement relay their new branch, which forks below the
+    // dropped blocks, during the walk. A block whose failure marks are
+    // cleared in a gap (ClearBlockFailureFlags) is left out the same way, and
+    // a block can move in the comparator's order, or leave the set while
+    // still connectable (PreciousBlock, PosSetCertified). Each such change
+    // raises m_candidate_eligibility_epoch, and at each disconnection by which
+    // it has moved, the walk maps again, from the whole index, the blocks that
+    // may become candidates.
+    uint64_t candidates_mapped_at_epoch{0};
+    const auto map_future_candidates = [&]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        candidate_blocks_by_work.clear();
+        for (const auto& entry : m_blockman.m_block_index) {
+            CBlockIndex* candidate = entry.second;
+            if (may_become_candidate(candidate)) {
+                candidate_blocks_by_work.insert(std::make_pair(candidate->nChainWork, candidate));
+            }
+        }
+        candidates_mapped_at_epoch = m_candidate_eligibility_epoch;
+    };
 
     {
         LOCK(cs_main);
         ResetFinalityBranches();
-        for (const auto& entry : m_blockman.m_block_index) {
-            CBlockIndex *candidate = entry.second;
-            // We don't need to put anything in our active chain into the
-            // multimap, because those candidates will be found and considered
-            // as we disconnect.
-            // Instead, consider only non-active-chain blocks that have at
-            // least as much work as where we expect the new tip to end up.
-            if (!m_chain.Contains(candidate) &&
-                    ((g_con_pos && PosFinalityActiveAt(candidate->nHeight)) ||
-                     !CBlockIndexWorkComparator()(candidate, pindex->pprev)) &&
-                    candidate->IsValid(BLOCK_VALID_TRANSACTIONS) &&
-                    candidate->HaveTxsDownloaded()) {
-                candidate_blocks_by_work.insert(std::make_pair(candidate->nChainWork, candidate));
-            }
-        }
+        map_future_candidates();
     }
 
     // Disconnect (descendants of) pindex, and mark them invalid.
@@ -10926,11 +10990,28 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
             m_blockman.m_dirty_blockindex.insert(to_mark_failed);
         }
 
+        // SEQUENTIA (#450): map again if, since the map was built, a change
+        // in a gap may have made a block outside it one that must be a
+        // candidate once the tip is lower (see map_future_candidates). One
+        // pass over the block index per such disconnection, so a walk during
+        // which nothing changes costs what it did.
+        if (m_candidate_eligibility_epoch != candidates_mapped_at_epoch) map_future_candidates();
+
         // Add any equal or more work headers to setBlockIndexCandidates
         auto candidate_it = g_con_pos && g_pos_finality_height > 0 ? candidate_blocks_by_work.begin() :
             candidate_blocks_by_work.lower_bound(invalid_walk_tip->pprev->nChainWork);
         while (candidate_it != candidate_blocks_by_work.end()) {
-            if ((g_con_pos && PosFinalityActiveAt(candidate_it->second->nHeight)) ||
+            // SEQUENTIA (#450): a mapped block can lose its body or fail while
+            // cs_main is released (DiscardBlocksData drops a rival's body when
+            // the per-peer storage cap evicts it, or when the peer that sent it
+            // sent blocks that failed). It is no candidate then, and putting it
+            // in the set would break the invariant from the other side: a block
+            // without data never sits in setBlockIndexCandidates. If its body
+            // comes back, ReceivedBlockTransactions raises
+            // m_candidate_eligibility_epoch and the walk maps it again.
+            if (!candidate_it->second->IsValid(BLOCK_VALID_TRANSACTIONS) || !candidate_it->second->HaveTxsDownloaded()) {
+                candidate_it = candidate_blocks_by_work.erase(candidate_it);
+            } else if ((g_con_pos && PosFinalityActiveAt(candidate_it->second->nHeight)) ||
                 !CBlockIndexWorkComparator()(candidate_it->second, invalid_walk_tip->pprev)) {
                 setBlockIndexCandidates.insert(candidate_it->second);
                 candidate_it = candidate_blocks_by_work.erase(candidate_it);
@@ -10943,8 +11024,6 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
         // iterations, or, if it's the last one, call InvalidChainFound on it.
         to_mark_failed = invalid_walk_tip;
     }
-
-    CheckBlockIndex();
 
     {
         LOCK(cs_main);
@@ -10988,6 +11067,11 @@ bool CChainState::InvalidateBlock(BlockValidationState& state, CBlockIndex* pind
         InvalidChainFound(to_mark_failed);
     }
 
+    // SEQUENTIA (#450): check the index once the clean-up above has run, not
+    // before it, or the check itself observes the error that clean-up exists
+    // to keep unobservable.
+    CheckBlockIndex();
+
     // Only notify about a new block tip if the active chain was modified.
     if (pindex_was_in_chain) {
         uiInterface.NotifyBlockTip(GetSynchronizationState(IsInitialBlockDownload()), to_mark_failed->pprev);
@@ -11011,6 +11095,9 @@ void CChainState::ClearBlockFailureFlags(CBlockIndex* pindex, std::vector<CBlock
     AssertLockHeld(cs_main);
 
     ResetFinalityBranches();
+    // SEQUENTIA (#450): a block cleared here that sorts below the tip is left
+    // out of setBlockIndexCandidates, and must be put in once the tip is lower.
+    ++m_candidate_eligibility_epoch;
     int nHeight = pindex->nHeight;
 
     // Remove the invalidity flag from this block and all its descendants.
@@ -11152,6 +11239,10 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
 
     if (pindexNew->pprev == nullptr || pindexNew->pprev->HaveTxsDownloaded()) {
         // If pindexNew is the genesis block or all parents are BLOCK_VALID_TRANSACTIONS.
+        // SEQUENTIA (#450): each block linked below becomes connectable, and one
+        // that sorts below the tip is left out of setBlockIndexCandidates, and
+        // must be put in once the tip is lower.
+        ++m_candidate_eligibility_epoch;
         std::deque<CBlockIndex*> queue;
         queue.push_back(pindexNew);
 

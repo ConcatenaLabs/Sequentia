@@ -8,10 +8,16 @@
 #include <consensus/validation.h>
 #include <sync.h>
 #include <rpc/blockchain.h>
+#include <script/script.h>
 #include <test/util/chainstate.h>
 #include <test/util/setup_common.h>
+#include <util/time.h>
 #include <validation.h>
+#include <validationinterface.h>
 
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -149,6 +155,233 @@ BOOST_FIXTURE_TEST_CASE(chainstate_update_tip, TestChain100Setup)
     // validation chain.
     BOOST_CHECK(block_added);
     BOOST_CHECK_EQUAL(curr_tip, ::g_best_block);
+}
+
+namespace {
+//! The walks below, set from the callback queue bound Q
+//! (MAX_BLOCKS_IN_VALIDATION_QUEUE). Each disconnection queues one block
+//! callback, and before each disconnection InvalidateBlock waits, without
+//! cs_main, for the queue to drain whenever more than Q block callbacks are
+//! pending. So the callback of disconnection k has returned before
+//! disconnection k + Q + 1 starts. The walk disconnects L = 2Q + 20 blocks,
+//! down to the fork point, and the branch on the fork point is K = Q + 8
+//! blocks long:
+//! - the change, made at the first callback, comes with at most Q + 1 blocks
+//!   disconnected, the tip at least Q + 19 blocks above the fork point, so the
+//!   branch top sorts below the tip;
+//! - the tip falls below the branch top at disconnection L - K + 1 = Q + 13,
+//!   and the callbacks of disconnections Q + 13 to L - Q - 1 = Q + 19 return
+//!   before the last disconnection, L, starts: each of these K - Q - 1 = 7
+//!   checks the candidate set during the walk with the branch top above the
+//!   tip.
+constexpr int QUEUE_BOUND{static_cast<int>(MAX_BLOCKS_IN_VALIDATION_QUEUE)};
+constexpr int WALK_LENGTH{2 * QUEUE_BOUND + 20};
+constexpr int BRANCH_LENGTH{QUEUE_BOUND + 8};
+constexpr int MIN_CHECKS_TOP_ABOVE_TIP{BRANCH_LENGTH - QUEUE_BOUND - 1};
+
+//! Changes the block index once, at the first block disconnection it is told
+//! of, on the scheduler thread: the way a block from a peer, or an operator's
+//! reconsiderblock, reaches the node while InvalidateBlock has released
+//! cs_main between two disconnections. At each later disconnection it is told
+//! of, while the walk still runs and the branch top sorts above the tip, it
+//! checks, as any thread taking cs_main in that gap may, that the branch top
+//! is a candidate for the tip, and runs CheckBlockIndex.
+//!
+//! It cannot deadlock with the walk, which runs on the test's thread. It takes
+//! cs_main and nothing else the walk holds. InvalidateBlock holds
+//! m_chainstate_mutex, which nothing here takes; it waits for this queue only
+//! without cs_main; and nothing it does with cs_main held waits for this
+//! queue. The change, made with cs_main held, must not wait for this queue or
+//! take m_chainstate_mutex either: AcceptBlock and ResetBlockFailureFlags do
+//! neither, PreciousBlock would (through ActivateBestChain).
+class ChangeIndexMidWalk final : public CValidationInterface
+{
+public:
+    //! Run with cs_main held; returns whether it made the change.
+    using Change = std::function<bool()>;
+
+    ChangeIndexMidWalk(CChainState& chainstate, Change change, const CBlockIndex* walk_end, const uint256& top)
+        : m_chainstate{chainstate}, m_change{std::move(change)}, m_walk_end{walk_end}, m_top{top} {}
+
+    void BlockDisconnected(const std::shared_ptr<const CBlock>&, const CBlockIndex*) override
+    {
+        LOCK(::cs_main);
+        const bool walking{m_chainstate.m_chain.Contains(m_walk_end)};
+        if (!m_changed) {
+            m_changed = true;
+            m_change_made = m_change();
+            m_changed_during_walk = walking;
+            CBlockIndex* const top{m_chainstate.m_blockman.LookupBlockIndex(m_top)};
+            m_top_below_tip_when_changed = top && top->nChainWork < m_chainstate.m_chain.Tip()->nChainWork;
+            m_top_candidate_when_changed = top && m_chainstate.setBlockIndexCandidates.count(top) > 0;
+            m_chainstate.CheckBlockIndex();
+            return;
+        }
+        CBlockIndex* const top{m_chainstate.m_blockman.LookupBlockIndex(m_top)};
+        if (!walking || !top || top->nChainWork <= m_chainstate.m_chain.Tip()->nChainWork) return;
+        ++m_checks_top_above_tip;
+        // Counted for the test to report, rather than left to the assertion
+        // in CheckBlockIndex, which would abort the run.
+        if (m_chainstate.setBlockIndexCandidates.count(top) == 0) {
+            ++m_top_missing_above_tip;
+            return;
+        }
+        m_chainstate.CheckBlockIndex();
+    }
+
+    std::atomic<bool> m_change_made{false};
+    std::atomic<bool> m_changed_during_walk{false};
+    std::atomic<bool> m_top_below_tip_when_changed{false};
+    std::atomic<bool> m_top_candidate_when_changed{false};
+    std::atomic<int> m_checks_top_above_tip{0};
+    std::atomic<int> m_top_missing_above_tip{0};
+
+private:
+    CChainState& m_chainstate;
+    const Change m_change;
+    const CBlockIndex* const m_walk_end;
+    const uint256 m_top;
+    bool m_changed GUARDED_BY(::cs_main){false};
+};
+
+//! Mines `length` blocks on the tip. Their coinbases pay OP_TRUE, so that none
+//! of them is a block mineBlocks would make on the same parent.
+void MineBranch(TestChain100Setup& setup, int length)
+{
+    for (int i = 0; i < length; ++i) {
+        setup.CreateAndProcessBlock({}, CScript() << OP_TRUE);
+        SetMockTime(GetTime() + 1);
+    }
+}
+
+//! Invalidates `walk_end`, the first block above the fork point, with
+//! `change` made during the walk (ChangeIndexMidWalk), and checks that the
+//! branch top `top` was a candidate whenever it sorted above the tip, both
+//! during the walk and after it, and that fork choice then adopts it.
+void InvalidateWithChangeMidWalk(CChainState& chainstate, CBlockIndex* walk_end, const uint256& top,
+                                 ChangeIndexMidWalk::Change change)
+{
+    const int fork_height{walk_end->nHeight - 1};
+
+    // Nothing queued earlier stands between the walk and the subscriber.
+    SyncWithValidationInterfaceQueue();
+    const auto subscriber = std::make_shared<ChangeIndexMidWalk>(chainstate, std::move(change), walk_end, top);
+    RegisterSharedValidationInterface(subscriber);
+
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, walk_end));
+
+    SyncWithValidationInterfaceQueue();
+    UnregisterSharedValidationInterface(subscriber);
+
+    // Made during the walk, with the branch top below the tip: no candidate.
+    BOOST_REQUIRE(subscriber->m_change_made.load());
+    BOOST_CHECK(subscriber->m_changed_during_walk.load());
+    BOOST_CHECK(subscriber->m_top_below_tip_when_changed.load());
+    BOOST_CHECK(!subscriber->m_top_candidate_when_changed.load());
+
+    // The case under test: a candidate as soon as the walk, still running,
+    // has taken the tip below it.
+    BOOST_CHECK_GE(subscriber->m_checks_top_above_tip.load(), MIN_CHECKS_TOP_ABOVE_TIP);
+    BOOST_CHECK_EQUAL(subscriber->m_top_missing_above_tip.load(), 0);
+
+    {
+        LOCK(::cs_main);
+        CBlockIndex* const top_index{chainstate.m_blockman.LookupBlockIndex(top)};
+        BOOST_REQUIRE(top_index);
+        BOOST_CHECK_EQUAL(chainstate.m_chain.Height(), fork_height);
+        BOOST_CHECK(chainstate.setBlockIndexCandidates.count(top_index) > 0);
+    }
+    chainstate.CheckBlockIndex();
+
+    // Fork choice adopts the branch.
+    BOOST_REQUIRE(chainstate.ActivateBestChain(state));
+    BOOST_CHECK_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Tip()->GetBlockHash()), top);
+}
+} // namespace
+
+//! InvalidateBlock makes a block that arrives during its walk, sorting below
+//! the tip, a candidate for the tip as soon as the walk takes the tip below
+//! it (#450), not only once the walk is done.
+//!
+//! The block is the top of a branch on the fork point whose other blocks the
+//! node holds. It arrives at the first disconnection, so a map of future
+//! candidates built before the walk does not hold it. If the walk does not
+//! map it, it is missing from setBlockIndexCandidates once the tip is below
+//! it, and CheckBlockIndex, which every block or header arriving then runs,
+//! aborts on "setBlockIndexCandidates.count(pindex) ||
+//! PosFinalityGateRefuses(pindex)". The anchor watcher meets this whenever
+//! peers relay the branch that replaces the blocks it is dropping.
+BOOST_FIXTURE_TEST_CASE(invalidateblock_keeps_block_arriving_mid_walk_a_candidate, TestChain100Setup)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    CChainState& chainstate = chainman.ActiveChainstate();
+    const int fork_height = WITH_LOCK(::cs_main, return chainstate.m_chain.Height());
+
+    // The branch, whose top block is kept from the node for now.
+    MineBranch(*this, BRANCH_LENGTH - 1);
+    const auto top = std::make_shared<const CBlock>(CreateBlock({}, CScript() << OP_TRUE, chainstate));
+    CBlockIndex* const branch_root = WITH_LOCK(::cs_main, return chainstate.m_chain[fork_height + 1]);
+    BOOST_REQUIRE(branch_root);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), fork_height + BRANCH_LENGTH - 1);
+
+    // A longer active chain on the fork point, with the branch below it and
+    // every block of it valid again.
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, branch_root));
+    mineBlocks(WALK_LENGTH);
+    WITH_LOCK(::cs_main, chainstate.ResetBlockFailureFlags(branch_root));
+    CBlockIndex* const walk_end = WITH_LOCK(::cs_main, return chainstate.m_chain[fork_height + 1]);
+    BOOST_REQUIRE(walk_end);
+    BOOST_REQUIRE(walk_end != branch_root);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), fork_height + WALK_LENGTH);
+
+    InvalidateWithChangeMidWalk(chainstate, walk_end, top->GetHash(),
+                                [&chainstate, top]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                                    BlockValidationState accept_state;
+                                    CBlockIndex* pindex{nullptr};
+                                    bool new_block{false};
+                                    return CheckBlock(*top, accept_state, Params().GetConsensus()) &&
+                                           chainstate.AcceptBlock(top, accept_state, &pindex, /*fRequested=*/true, nullptr, &new_block);
+                                });
+}
+
+//! InvalidateBlock makes a block whose failure marks are cleared during its
+//! walk (an operator's reconsiderblock), sorting below the tip, a candidate
+//! for the tip as soon as the walk takes the tip below it (#450).
+//!
+//! The branch on the fork point was invalidated before the walk, so a map of
+//! future candidates built before the walk holds none of it, and clearing its
+//! marks gives none of its blocks a new sequence id. If the walk does not map
+//! it again, its blocks are missing from setBlockIndexCandidates once the tip
+//! is below them, as in the case above.
+BOOST_FIXTURE_TEST_CASE(invalidateblock_keeps_branch_revived_mid_walk_a_candidate, TestChain100Setup)
+{
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    CChainState& chainstate = chainman.ActiveChainstate();
+    const int fork_height = WITH_LOCK(::cs_main, return chainstate.m_chain.Height());
+
+    // The branch, invalidated.
+    MineBranch(*this, BRANCH_LENGTH);
+    CBlockIndex* const branch_root = WITH_LOCK(::cs_main, return chainstate.m_chain[fork_height + 1]);
+    BOOST_REQUIRE(branch_root);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), fork_height + BRANCH_LENGTH);
+    const uint256 top = WITH_LOCK(::cs_main, return chainstate.m_chain.Tip()->GetBlockHash());
+    BlockValidationState state;
+    BOOST_REQUIRE(chainstate.InvalidateBlock(state, branch_root));
+
+    // A longer active chain on the fork point.
+    mineBlocks(WALK_LENGTH);
+    CBlockIndex* const walk_end = WITH_LOCK(::cs_main, return chainstate.m_chain[fork_height + 1]);
+    BOOST_REQUIRE(walk_end);
+    BOOST_REQUIRE(walk_end != branch_root);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return chainstate.m_chain.Height()), fork_height + WALK_LENGTH);
+
+    InvalidateWithChangeMidWalk(chainstate, walk_end, top,
+                                [&chainstate, branch_root]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                                    chainstate.ResetBlockFailureFlags(branch_root);
+                                    return branch_root->IsValid(BLOCK_VALID_TRANSACTIONS);
+                                });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

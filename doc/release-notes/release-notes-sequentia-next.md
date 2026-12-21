@@ -53,6 +53,28 @@ memory during a reindex or a deep reorganization; transaction notifications do
 not count toward it. A drop also no longer waits once its last block is
 disconnected.
 
+## The block-index check no longer aborts while the node follows a Bitcoin reorganization
+
+A node running with `-checkblockindex`, the default on regtest, could abort
+while its anchor watcher dropped blocks whose Bitcoin anchor had been replaced,
+or during an `invalidateblock` call:
+`Assertion 'setBlockIndexCandidates.count(pindex) || PosFinalityGateRefuses(pindex)' failed`.
+Peers that had already followed the replacement relayed their new branch during
+the drop. A block that arrived while it sorted below the tip became a candidate
+for the tip only once the drop had finished, and so did a block that
+`reconsiderblock` revived during the drop. The check, which runs whenever a
+block or a header arrives and once more at the end of the drop, could find such
+a block missing before then. Such blocks now become candidates as soon as the
+tip falls below them, and the drop runs its own check after its clean-up.
+
+Two other cases left a block that should be a candidate for the tip outside
+the candidate set, on any node. One was a reorganization that stalled, waiting
+for the Bitcoin node, after it had disconnected blocks. The other was a
+finality reconciliation release, after which a rival branch that the finality
+gate had refused under the old finalized point was not considered again until
+a new block arrived on it. In both cases the node now restores the candidate
+set before it moves on.
+
 ## A standard transaction weighs at most half a block
 
 The Sequentia chains cap a block at 400,000 weight, but a node relayed and

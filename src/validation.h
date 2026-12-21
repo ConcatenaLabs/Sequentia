@@ -972,6 +972,20 @@ public:
      */
     std::set<CBlockIndex*, node::CBlockIndexWorkComparator> setBlockIndexCandidates;
 
+    /**
+     * SEQUENTIA (#450): raised, under cs_main, by every change that can make a
+     * block outside setBlockIndexCandidates one the set must hold once the tip
+     * is lower: a block becoming connectable (ReceivedBlockTransactions), its
+     * failure marks cleared (ClearBlockFailureFlags), or a block put elsewhere
+     * in CBlockIndexWorkComparator's order, or taken out of the set while still
+     * connectable (PreciousBlock, PosSetCertified, PosRefreshCertifiedKeys).
+     * InvalidateBlock lowers the tip one disconnection at a time and releases
+     * cs_main in between; it maps the blocks that may become candidates once
+     * before the walk, and again at each disconnection by which this has
+     * moved. Never lowered.
+     */
+    uint64_t m_candidate_eligibility_epoch GUARDED_BY(::cs_main){0};
+
     //! @returns A reference to the in-memory cache of the UTXO set.
     CCoinsViewCache& CoinsTip() EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
@@ -1139,8 +1153,11 @@ public:
      *  activation-time finality gate erases rival-branch candidates it skips
      *  (mirroring the missing-data path), so when the reconciliation monitor
      *  releases the finalized point the approved branch must be made a
-     *  candidate again before ActivateBestChain can adopt it. One O(index)
-     *  scan per release event. */
+     *  candidate again before ActivateBestChain can adopt it. ActivateBestChain
+     *  also calls it before it releases cs_main with the tip below where the
+     *  activation started (a stall after a reorganization's disconnections),
+     *  or after a reorganization took the immediately-final block off the
+     *  active chain (#450). One O(index) scan per such event. */
     void ReaddBlockIndexCandidates() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Replay blocks that aren't fully applied to the database. */
