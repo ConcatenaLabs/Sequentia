@@ -229,6 +229,7 @@ BITCOIN_CORE_H = \
   outputtype.h \
   pegins.h \
   policy/discount.h \
+  policy/btcpaywait.h \
   policy/feerate.h \
   policy/fees.h \
   policy/packages.h \

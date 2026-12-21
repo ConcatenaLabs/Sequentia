@@ -32,6 +32,7 @@
 #include <node/ui_interface.h>
 #include <pegins.h>
 #include <node/utxo_snapshot.h>
+#include <policy/btcpaywait.h>
 #include <policy/policy.h>
 #include <policy/rbf.h>
 #include <policy/settings.h>
@@ -719,6 +720,8 @@ static void BtcPayRelay(const std::vector<CTransactionRef>& txs)
     if (relay) relay(txs);
 }
 
+static bool HasBtcPaymentRecords(const CTransaction& tx);
+
 //! Once `txid` is back in the mempool: put its dependents back after it, through
 //! the mempool's checks and limits, parents before children, as a same-txid
 //! replacement does (AcceptToMemoryPool). One whose inputs the new branch spent
@@ -728,10 +731,12 @@ static std::vector<CTransactionRef> BtcPaymentRestoreDependents(CChainState& cs,
 {
     std::list<CTransactionRef> rest;
     std::vector<CTransactionRef> back_in;
+    int first_seen{-1};
     {
         LOCK(g_btcpay_pending_mutex);
         auto it = g_btcpay_pending.find(txid);
         if (it == g_btcpay_pending.end() || it->second.dependents.empty()) return back_in;
+        first_seen = it->second.first_seen;
         for (const CTransactionRef& d : it->second.dependents) {
             g_btcpay_dependent_of.erase(d->GetHash());
             g_btcpay_pending_bytes -= BtcPayTxBytes(d) + BTCPAY_PENDING_ENTRY_BYTES;
@@ -751,6 +756,27 @@ static std::vector<CTransactionRef> BtcPaymentRestoreDependents(CChainState& cs,
                 progress = true;
             } else {
                 ++d;
+            }
+        }
+    }
+    // A dependent can itself carry a stale proof, or spend an unconfirmed
+    // proof coin. Preserve it under the same caps instead of losing it when
+    // the restored root leaves the waiting set. Plain followers stay with it.
+    for (const auto& tx : rest) {
+        if (HasBtcPaymentRecords(*tx)) {
+            BtcPaymentNotePending(tx);
+            LOCK(g_btcpay_pending_mutex);
+            const auto held = g_btcpay_pending.find(tx->GetHash());
+            if (held != g_btcpay_pending.end() && first_seen >= 0 &&
+                (held->second.first_seen < 0 || held->second.first_seen > first_seen)) {
+                held->second.first_seen = first_seen;
+            }
+        } else {
+            for (const auto& in : tx->vin) {
+                if (in.m_is_pegin || in.prevout.hash == txid) continue;
+                const auto root = BtcPaymentIsWaiting(in.prevout.hash)
+                    ? std::optional<uint256>{in.prevout.hash} : BtcPaymentDependentRoot(in.prevout.hash);
+                if (root && BtcPaymentNoteDependent(*root, tx)) break;
             }
         }
     }
@@ -14002,8 +14028,6 @@ struct BtcPayAttacher {
     std::map<int, Sidechain::Bitcoin::CBlockHeader> headers;
     //! When the current tick's budget is spent.
     int64_t deadline{0};
-    //! The chain tip the waiting claims' lock coins were last checked at.
-    uint256 swept_seq_tip;
     //! Claims displaced by a block that are not tried at this tip: a coin they
     //! spend (a lock coin or another) is spent on the active chain.
     std::set<uint256> untried;
@@ -14796,15 +14820,17 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
     if (!cs.GetMempool()) return;
     CTxMemPool& pool = *cs.GetMempool();
     uint256 seq_tip;
+    uint64_t pool_sequence;
     {
-        LOCK(cs_main);
+        LOCK2(cs_main, pool.cs);
         const CBlockIndex* tip = cs.m_chain.Tip();
         if (!tip || !Params().GetConsensus().BtcPaymentActiveAt(tip->nHeight + 1)) return;
         seq_tip = tip->GetBlockHash();
+        pool_sequence = pool.GetSequence();
     }
     BtcPayAttacher& a = g_btcpay_attacher;
     // A waiting claim whose lock coin is spent on the active chain can never be
-    // mined on it: forgotten at once, whenever the chain tip moves. In chunks,
+    // mined on it: forgotten on the next sweep. In chunks,
     // the chain lock released between them. A lock coin that another waiting
     // claim creates is not spent but not made yet, so a chain of claims a
     // reorganization evicted waits together; the child of a displaced claim
@@ -14819,13 +14845,15 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
     // gives it back its fee's rank: it keeps the displaced rank until a try
     // puts it in the mempool, so a claim that cannot be mined never ranks above
     // one that can, whatever spends its coins.
-    if (seq_tip != a.swept_seq_tip) {
-        a.swept_seq_tip = seq_tip;
+    std::map<uint256, CTransactionRef> may_return;
+    std::set<COutPoint> available;
+    {
+        // Rebuild on every tick: eviction and expiry can remove an ancestor
+        // without either chain tip changing.
         std::vector<std::pair<uint256, std::vector<COutPoint>>> held;
         //! Displaced claims -> the coins they spend without a record.
         std::map<uint256, std::vector<COutPoint>> displaced;
         //! Waiting claims that are not displaced: what a chained claim waits on.
-        std::set<uint256> may_return;
         {
             LOCK(g_btcpay_pending_mutex);
             held.reserve(g_btcpay_pending.size());
@@ -14835,8 +14863,8 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
                     // So do the transactions kept to follow it back: a claim
                     // whose lock a plain transaction in the middle of a chain
                     // makes waits with the claim that transaction follows.
-                    may_return.insert(txid);
-                    for (const CTransactionRef& d : p.dependents) may_return.insert(d->GetHash());
+                    if (p.tx) may_return.emplace(txid, p.tx);
+                    for (const CTransactionRef& d : p.dependents) may_return.emplace(d->GetHash(), d);
                     continue;
                 }
                 std::vector<COutPoint>& others = displaced[txid];
@@ -14848,10 +14876,37 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
                 }
             }
         }
-        a.untried.clear();
-        constexpr size_t SWEEP_CHUNK = 500;
         int64_t longest_us = 0;
         const int64_t sweep_start = GetTimeMicros();
+        // Snapshot actual outpoints, including output bounds in the mempool
+        // view. Mempool conflicts remain subject to normal replacement policy.
+        std::set<COutPoint> needed;
+        for (const auto& [id, tx] : may_return) {
+            for (const auto& in : tx->vin) if (!in.m_is_pegin) needed.insert(in.prevout);
+        }
+        for (const auto& [id, locks] : held) needed.insert(locks.begin(), locks.end());
+        for (const auto& [id, others] : displaced) needed.insert(others.begin(), others.end());
+        constexpr size_t SWEEP_CHUNK = 500;
+        auto coin = needed.begin();
+        while (coin != needed.end()) {
+            LOCK2(cs_main, pool.cs);
+            if (cs.m_chain.Tip()->GetBlockHash() != seq_tip) return;
+            const int64_t held_from = GetTimeMicros();
+            CCoinsViewMemPool view(&cs.CoinsTip(), pool);
+            for (size_t n = 0; n < SWEEP_CHUNK && coin != needed.end(); ++n, ++coin) {
+                Coin found;
+                if (view.GetCoin(*coin, found) && !found.IsSpent() && !found.out.scriptPubKey.IsUnspendable()) {
+                    available.insert(*coin);
+                }
+            }
+            longest_us = std::max(longest_us, GetTimeMicros() - held_from);
+        }
+        const auto live_order = BtcPayment::LiveWaitingOrder(may_return, available, {});
+        const std::set<uint256> live(live_order.begin(), live_order.end());
+        for (auto it = may_return.begin(); it != may_return.end();) {
+            if (!live.count(it->first)) it = may_return.erase(it); else ++it;
+        }
+        a.untried.clear();
         size_t forgotten = 0;
         for (size_t at = 0; at < held.size(); at += SWEEP_CHUNK) {
             std::vector<std::pair<uint256, COutPoint>> spent;
@@ -14860,13 +14915,20 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             {
                 LOCK2(cs_main, pool.cs);
                 const int64_t held_from = GetTimeMicros();
-                const auto gone = [&](const COutPoint& o) {
-                    return cs.CoinsTip().AccessCoin(o).IsSpent() && !pool.exists(GenTxid::Txid(o.hash));
-                };
+                if (cs.m_chain.Tip()->GetBlockHash() != seq_tip) return;
+                // A moving mempool must not cause a false prune or prevent
+                // retries indefinitely. Defer pruning until a stable snapshot.
+                if (pool.GetSequence() != pool_sequence) break;
+                const auto gone = [&](const COutPoint& o) { return !available.count(o); };
                 for (size_t k = at; k < std::min(held.size(), at + SWEEP_CHUNK); ++k) {
                     bool any_spent = false;
+                    if (!displaced.count(held[k].first) && !live.count(held[k].first)) {
+                        spent.emplace_back(held[k].first, held[k].second.empty() ? COutPoint() : held[k].second.front());
+                        continue;
+                    }
+                    if (!displaced.count(held[k].first)) continue;
                     for (const COutPoint& lock : held[k].second) {
-                        if (gone(lock) && !may_return.count(lock.hash)) {
+                        if (gone(lock)) {
                             spent.emplace_back(held[k].first, lock);
                             any_spent = true;
                             break;
@@ -14883,6 +14945,9 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
                 }
                 longest_us = std::max(longest_us, GetTimeMicros() - held_from);
             }
+            LOCK2(cs_main, pool.cs);
+            if (cs.m_chain.Tip()->GetBlockHash() != seq_tip) return;
+            if (pool.GetSequence() != pool_sequence) break;
             LOCK(g_btcpay_pending_mutex);
             for (const uint256& txid : freed) {
                 if (auto p = g_btcpay_pending.find(txid); p != g_btcpay_pending.end()) {
@@ -14902,7 +14967,7 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
                     continue;
                 }
                 ++forgotten;
-                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s no longer waits: its lock coin %s is spent on the active chain\n",
+                LogPrint(BCLog::MEMPOOL, "BtcPayment: %s no longer waits: its lock coin %s or another input has no live source on the active chain, in the mempool or among waiting parents\n",
                          txid.ToString(), lock.ToString());
                 BtcPaymentForget(txid);
             }
@@ -14930,6 +14995,19 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
         order.reserve(by_fee.size());
         for (const auto& e : by_fee) order.push_back(std::get<2>(e));
         pending.insert(order.begin(), order.end());
+    }
+    {
+        const auto parents_first = BtcPayment::LiveWaitingOrder(may_return, available, order);
+        std::vector<uint256> live_pending;
+        for (const auto& id : parents_first) if (pending.count(id)) live_pending.push_back(id);
+        auto next = live_pending.begin();
+        std::vector<uint256> sorted;
+        sorted.reserve(order.size());
+        for (const auto& id : order) {
+            if (!may_return.count(id)) sorted.push_back(id);
+            else if (next != live_pending.end()) sorted.push_back(*next++);
+        }
+        order = std::move(sorted);
     }
     for (auto t = a.tried.begin(); t != a.tried.end();) {
         if (!pending.count(t->first)) t = a.tried.erase(t); else ++t;
@@ -15021,10 +15099,28 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
         if (!pending.count(txid) || a.untried.count(txid)) continue;
         (ClaimMayComplete(a, g_btcpay_info.at(txid)) ? may : cannot).push_back(txid);
     }
+    const auto ready = [&](const uint256& txid) {
+        const auto variants = variants_of(txid);
+        if (variants.empty()) return false;
+        LOCK2(cs_main, pool.cs);
+        if (pool.exists(GenTxid::Txid(txid))) return true;
+        CCoinsViewMemPool view(&cs.CoinsTip(), pool);
+        const CTransaction& tx = *variants.front();
+        const auto proofs = BtcPayProofInputs(tx);
+        for (size_t i = 0; i < tx.vin.size(); ++i) {
+            if (tx.vin[i].m_is_pegin) continue;
+            Coin coin;
+            if (!view.GetCoin(tx.vin[i].prevout, coin) || coin.IsSpent()) return false;
+            // Existing relay policy requires a confirmed proof-bearing coin.
+            if (proofs.count(i) && coin.nHeight == MEMPOOL_HEIGHT) return false;
+        }
+        return true;
+    };
     const auto state = std::make_pair(a.btc_tip, seq_tip);
     for (const std::vector<uint256>* group : {&may, &cannot}) {
         for (const uint256& txid : *group) {
             if (ShutdownRequested() || GetTimeMillis() > deadline) return report(", stopped at its budget");
+            if (!ready(txid)) continue;
             if (auto t = a.tried.find(txid); t != a.tried.end() && t->second == state) continue;
             ++worked;
             if (WITH_LOCK(pool.cs, return pool.exists(GenTxid::Txid(txid)))) {
@@ -15087,7 +15183,7 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             if (wit == g_btcpay_waiting.end()) continue;
             BtcPayWaiting& waiting = wit->second;
             if (ShutdownRequested() || GetTimeMillis() > deadline) return report(", stopped at its budget");
-            if (waiting.searched == state) continue;
+            if (waiting.searched == state || !ready(txid)) continue;
             if (waiting.tried_at != state) {
                 waiting.tried.clear();
                 waiting.tried_at = state;
@@ -15175,6 +15271,7 @@ void BtcPaymentReattachTick(ChainstateManager& chainman)
             const BtcPayClaimInfo& info = g_btcpay_info.at(txid);
             if (info.low > a.btc_height - BTCPAY_SEARCH_BLOCKS) continue;
             if (ShutdownRequested() || GetTimeMillis() > deadline) return report(", stopped at its budget");
+            if (!ready(txid)) continue;
             bool done = false;
             try {
                 done = SearchBelowWindow(a, cs, txid, info, wit->second, candidates);
