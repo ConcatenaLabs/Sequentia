@@ -1825,6 +1825,34 @@ class Coin;
 bool CheckPosPotClaim(const CTransaction& tx, const std::vector<Coin>& spent_coins,
                       int spend_height, std::string& reason);
 
+/** How a claim built by claimpoolrewards pays the network fee and the
+ *  claimer's margin, both in one fee asset. A construction choice, not a
+ *  consensus rule: the claim is checked by CheckPosPotClaim before it is sent.
+ *  The two come from the outputs of rounds the claim continues (`rounds_room`
+ *  between them, each round's room already bounded by the rules) and from the
+ *  fee asset's pot output of value `pot` (0: none), of which the rules let the
+ *  claim take `pot_room`; together at most `cap`, the withhold cap. So that
+ *  every output relays, the pot output either keeps at least `pot_dust` or,
+ *  when the claim may take all of it, goes; and the margin is 0 or at least
+ *  `margin_dust`. The margin is as large as that allows. A margin that would
+ *  fall below `margin_dust` is not taken: it stays in the pot output (or the
+ *  rounds' outputs), unless the fee alone would leave the pot output below
+ *  `pot_dust`; the claim then takes the whole pot output, and the atoms it
+ *  holds beyond the fee go to the fee.
+ *
+ *  Every input is an amount in the fee asset, so nonnegative: a negative input
+ *  gives nullopt. Amounts are expected within MoneyRange, but any value up to
+ *  INT64_MAX is planned without overflow. nullopt also when no take covers
+ *  `fee`. */
+struct PosClaimTake {
+    int64_t fee{0};         //!< the fee output: `fee`, plus what a pot output taken whole holds beyond it, too little for a margin
+    int64_t margin{0};      //!< the claimer's output (0: none)
+    int64_t from_pot{0};    //!< taken from the pot output (all of it: the output goes)
+    int64_t from_rounds{0}; //!< taken from the continuing rounds' outputs
+};
+std::optional<PosClaimTake> PosPlanClaimTake(int64_t fee, int64_t cap, int64_t margin_dust, int64_t rounds_room,
+                                             int64_t pot, int64_t pot_room, int64_t pot_dust);
+
 /** The (signer, policy) a payout-record script names, or nullopt. */
 std::optional<std::pair<CPubKey, PosPayoutPolicy>> ParsePayoutScript(const CScript& script);
 std::optional<std::pair<CPubKey, PosPayoutPolicy>> PayoutFromTxOut(const CTxOut& out);

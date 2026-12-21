@@ -2720,6 +2720,555 @@ BOOST_AUTO_TEST_CASE(pos_split_round_claims)
     g_pos_split_epoch = saved_epoch;
 }
 
+// The fee and margin claimpoolrewards takes (PosPlanClaimTake), on the claim
+// that closes a round (#486): a closing round needs a pot output only for what
+// CheckPosPotClaim makes it keep, so the take may use all of it, and a pot
+// output it does leave stays above dust. Every plan is checked against the
+// rule every validator runs.
+BOOST_AUTO_TEST_CASE(pos_split_round_closing_take)
+{
+    // The planner alone. Continuing rounds may give up 1000; the pot holds 30.
+    {
+        // The pot may go whole (its rounds may give up all 30): it does.
+        const auto t = PosPlanClaimTake(/*fee=*/100, /*cap=*/500, /*margin_dust=*/14, /*rounds_room=*/1000,
+                                        /*pot=*/30, /*pot_room=*/30, /*pot_dust=*/24);
+        BOOST_REQUIRE(t);
+        BOOST_CHECK_EQUAL(t->fee, 100);
+        BOOST_CHECK_EQUAL(t->margin, 400);
+        BOOST_CHECK_EQUAL(t->from_pot, 30);
+        BOOST_CHECK_EQUAL(t->from_rounds, 470);
+    }
+    {
+        // One atom of it must stay: the pot keeps its dust threshold instead.
+        const auto t = PosPlanClaimTake(100, 500, 14, 1000, 30, 29, 24);
+        BOOST_REQUIRE(t);
+        BOOST_CHECK_EQUAL(t->margin, 400);
+        BOOST_CHECK_EQUAL(t->from_pot, 6);
+        BOOST_CHECK_EQUAL(t->from_rounds, 494);
+    }
+    // Nothing reaches the fee.
+    BOOST_CHECK(!PosPlanClaimTake(100, 500, 14, 50, 0, 0, 24));
+    // A pot below dust that must keep an atom cannot be left, nor taken whole.
+    BOOST_CHECK(!PosPlanClaimTake(5, 30, 14, 0, 20, 19, 24));
+    // Amounts are never negative: a negative input, whichever, is refused.
+    {
+        const int64_t base[7] = {100, 500, 14, 1000, 30, 30, 24};
+        BOOST_REQUIRE(PosPlanClaimTake(base[0], base[1], base[2], base[3], base[4], base[5], base[6]));
+        for (int i = 0; i < 7; ++i) {
+            for (const int64_t bad : {int64_t{-1}, std::numeric_limits<int64_t>::min()}) {
+                int64_t a[7];
+                for (int j = 0; j < 7; ++j) a[j] = base[j];
+                a[i] = bad;
+                BOOST_CHECK_MESSAGE(!PosPlanClaimTake(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+                                    strprintf("input %d set to %d was planned", i, bad));
+            }
+        }
+    }
+    // Amounts up to INT64_MAX are planned without overflow, the cap bounding
+    // the take.
+    {
+        const int64_t top = std::numeric_limits<int64_t>::max();
+        // Both ranges' tops pass INT64_MAX: the pot goes whole.
+        auto t = PosPlanClaimTake(100, top, 14, top, top, top, 24);
+        BOOST_REQUIRE(t);
+        BOOST_CHECK_EQUAL(t->fee, 100);
+        BOOST_CHECK_EQUAL(t->margin, top - 100);
+        BOOST_CHECK_EQUAL(t->from_pot, top);
+        BOOST_CHECK_EQUAL(t->from_rounds, 0);
+        // A pot that must keep its dust threshold, beside rounds of INT64_MAX.
+        t = PosPlanClaimTake(100, 1000, 14, top, top, top - 24, 24);
+        BOOST_REQUIRE(t);
+        BOOST_CHECK_EQUAL(t->fee, 100);
+        BOOST_CHECK_EQUAL(t->margin, 900);
+        BOOST_CHECK_EQUAL(t->from_pot, 1000);
+        BOOST_CHECK_EQUAL(t->from_rounds, 0);
+        // No pot: the rounds give it all.
+        t = PosPlanClaimTake(100, 1000, 14, top, 0, 0, 24);
+        BOOST_REQUIRE(t);
+        BOOST_CHECK_EQUAL(t->margin, 900);
+        BOOST_CHECK_EQUAL(t->from_pot, 0);
+        BOOST_CHECK_EQUAL(t->from_rounds, 1000);
+        // A fee of INT64_MAX leaves no room for a margin beside it.
+        t = PosPlanClaimTake(top, top, 14, top, 0, 0, 24);
+        BOOST_REQUIRE(t);
+        BOOST_CHECK_EQUAL(t->fee, top);
+        BOOST_CHECK_EQUAL(t->margin, 0);
+        BOOST_CHECK_EQUAL(t->from_rounds, top);
+        // A fee above the cap, however much there is to take.
+        BOOST_CHECK(!PosPlanClaimTake(top, top - 1, 0, top, top, top, 0));
+    }
+
+    const int saved_v2 = g_pos_records_v2_height;
+    const int saved_epoch = g_pos_split_epoch;
+    g_pos_records_v2_height = 100;
+    g_pos_split_epoch = 20;
+    StakeRegistry& registry = StakeRegistry::GetInstance();
+    registry.Clear();
+
+    // A pool of two, weights 100 and 50: one bucket, so the claim that makes
+    // the round also closes it.
+    CKey pool_key, member_key, keeper_key;
+    pool_key.MakeNewKey(true);
+    member_key.MakeNewKey(true);
+    keeper_key.MakeNewKey(true);
+    const CPubKey pool = pool_key.GetPubKey(), member = member_key.GetPubKey();
+    registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
+    registry.AddUtxoStake(member, 50, {}, /*height=*/10);
+    registry.AddUtxoDelegation(member, pool, /*height=*/12);
+    BOOST_REQUIRE_EQUAL(registry.ParticipantsBefore(pool, 200).size(), 2U);
+    BOOST_REQUIRE_EQUAL(PosRoundBucketCount(2), 1);
+
+    const CAsset asset(uint256S("22"));
+    const CScript pot_script = BuildPotScript(pool);
+    const CScript margin_script = GetScriptForDestination(WitnessV0KeyHash(keeper_key.GetPubKey().GetID()));
+    const COutPoint pot_in(uint256S("a1"), 0);
+
+    // The claim claimpoolrewards builds for one pot of `value` (epoch 10) and
+    // a network fee of `fee`, as it builds it: payouts, the pot output if any
+    // is left, the margin if any, the fee.
+    struct Claim {
+        std::optional<PosClaimTake> take;
+        CMutableTransaction tx;
+        std::vector<Coin> coins;
+        int64_t unpaid{0};
+        int64_t allowance{0};
+        int64_t left{0};
+    };
+    const auto build = [&](int64_t value, int64_t fee, int64_t margin_dust, int64_t pot_dust) {
+        Claim c;
+        c.coins.emplace_back(CTxOut(asset, value, pot_script), 200, true);
+        PosRound round;
+        round.epoch = 10;
+        round.weight = 150;
+        round.signer_weight = 100;
+        round.distributable = value;
+        round.buckets = 1;
+        round.salt = PosRoundSalt({pot_in});
+        round.paid.assign(1, 0);
+        c.tx.nVersion = 2;
+        c.tx.vin.emplace_back(pot_in);
+        int64_t paid = 0;
+        for (const auto& [controller, cut] : PosRoundBucketOwed(pool, round, 0)) {
+            c.tx.vout.emplace_back(asset, cut, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+            paid += cut;
+        }
+        c.unpaid = value - paid;
+        c.allowance = paid / POS_SPLIT_WITHHOLD_RATIO;
+        c.take = PosPlanClaimTake(fee, c.allowance, margin_dust, 0, c.unpaid, c.allowance, pot_dust);
+        if (!c.take) return c;
+        c.left = c.unpaid - c.take->from_pot;
+        if (c.left > 0) c.tx.vout.emplace_back(asset, c.left, pot_script);
+        if (c.take->margin > 0) c.tx.vout.emplace_back(asset, c.take->margin, margin_script);
+        c.tx.vout.emplace_back(asset, c.take->fee, CScript());
+        return c;
+    };
+    const auto check = [&](const Claim& c, const std::string& expect) {
+        std::string reason;
+        const bool ok = CheckPosPotClaim(CTransaction(c.tx), c.coins, /*spend_height=*/400, reason);
+        if (expect.empty()) {
+            BOOST_CHECK_MESSAGE(ok, reason);
+        } else {
+            BOOST_CHECK_MESSAGE(!ok && reason.find(expect) != std::string::npos, "expected '" + expect + "', got '" + reason + "'");
+        }
+    };
+    // The relay dust thresholds of the margin (P2WPKH) and pot outputs at the
+    // default -dustrelayfee, and at 3,000 atoms/kvB.
+    const std::vector<std::pair<int64_t, int64_t>> dusts{{14, 24}, {399, 708}};
+
+    {
+        // The shares divide the pot exactly: what the round leaves is its
+        // allowance to the atom, and the take uses all of it. The pot output
+        // goes; a take capped one atom short of it covered nothing.
+        const Claim c = build(51403542, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 514035);
+        BOOST_CHECK_EQUAL(c.allowance, 514035);
+        BOOST_CHECK_EQUAL(c.take->from_pot, c.unpaid);
+        BOOST_CHECK_EQUAL(c.left, 0);
+        BOOST_CHECK_EQUAL(c.take->fee, 300);
+        BOOST_CHECK_EQUAL(c.take->margin, 514035 - 300);
+        check(c, "");
+    }
+    {
+        // Pots of the form 100q + 99 leave one atom less than the allowance:
+        // the take stops at the pot, whatever the cap.
+        const Claim c = build(65200099, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 652000);
+        BOOST_CHECK_EQUAL(c.allowance, 652001);
+        BOOST_CHECK_EQUAL(c.left, 0);
+        BOOST_CHECK_EQUAL(c.take->fee + c.take->margin, 652000);
+        check(c, "");
+    }
+    {
+        // A crumb: the division leaves one atom the round must re-pot, below
+        // dust on its own. The pot keeps exactly its dust threshold, out of
+        // the margin.
+        const Claim c = build(65200001, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 652001);
+        BOOST_CHECK_EQUAL(c.allowance, 652000);
+        BOOST_CHECK_EQUAL(c.left, 24);
+        BOOST_CHECK_EQUAL(c.take->fee, 300);
+        BOOST_CHECK_EQUAL(c.take->margin, 652001 - 24 - 300);
+        check(c, "");
+        // The crumb cannot go to the margin instead: the round must re-pot it
+        // (and the margin would break the withhold cap too).
+        Claim all = c;
+        all.tx.vout.erase(all.tx.vout.end() - 3);
+        all.tx.vout[all.tx.vout.size() - 2].nValue = c.take->margin + c.left;
+        check(all, "re-pots");
+        // A one-atom pot is valid; only relay refuses it as dust.
+        Claim one = c;
+        one.tx.vout[one.tx.vout.size() - 3].nValue = 1;
+        one.tx.vout[one.tx.vout.size() - 2].nValue = c.take->margin + c.left - 1;
+        check(one, "");
+    }
+    {
+        // A fee leaving too little beyond it for a margin: the fee alone, the
+        // rest left in the pot.
+        const Claim c = build(65200001, 652000 - 23 - 10, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.take->margin, 0);
+        BOOST_CHECK_EQUAL(c.take->fee, 652000 - 23 - 10);
+        BOOST_CHECK_EQUAL(c.left, 34);
+        check(c, "");
+        // A fee that would leave the pot below dust, which must keep an atom:
+        // no claim relays.
+        BOOST_CHECK(!build(65200001, 652000 - 20, 14, 24).take);
+    }
+    {
+        // A fee within dust of the whole pot, which may go: the pot goes and
+        // the fee takes what is too little for a margin.
+        const Claim c = build(51403542, 514035 - 10, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.take->margin, 0);
+        BOOST_CHECK_EQUAL(c.take->fee, 514035);
+        BOOST_CHECK_EQUAL(c.left, 0);
+        check(c, "");
+    }
+    {
+        // The smallest round there is: both shares at the minimum payout. At
+        // the default dust its pot stays; at a high one nothing relays.
+        const Claim c = build(3031, 5, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 31);
+        BOOST_CHECK_EQUAL(c.take->fee, 5);
+        BOOST_CHECK_EQUAL(c.take->margin, 0);
+        BOOST_CHECK_EQUAL(c.left, 26);
+        check(c, "");
+        BOOST_CHECK(!build(3031, 5, 399, 708).take);
+    }
+    // Every pot value: a plan exists, passes the rule, and every output it
+    // leaves relays.
+    for (const auto& [margin_dust, pot_dust] : dusts) {
+        for (int64_t value = 65200000; value < 65200300; ++value) {
+            const int64_t fee = 300;
+            const Claim c = build(value, fee, margin_dust, pot_dust);
+            BOOST_REQUIRE(c.take);
+            check(c, "");
+            BOOST_CHECK(c.left == 0 || c.left >= pot_dust);
+            BOOST_CHECK(c.take->margin == 0 || c.take->margin >= margin_dust);
+            BOOST_CHECK(c.take->fee >= fee);
+            BOOST_CHECK(c.take->margin > 0 || c.take->fee < fee + margin_dust);
+            BOOST_CHECK(c.take->fee + c.take->margin <= c.allowance);
+            BOOST_CHECK_EQUAL(c.take->from_rounds, 0);
+        }
+    }
+
+    // Several rounds closing in one claim: one pot output in the asset holds
+    // what they all leave, and the claim may take 1/99 of what each pays. Pots
+    // of epochs 10, 11, ... make one round of one bucket each.
+    const auto build_closing = [&](const std::vector<int64_t>& values, int64_t fee, int64_t margin_dust, int64_t pot_dust) {
+        Claim c;
+        c.tx.nVersion = 2;
+        std::map<CPubKey, int64_t> payments;
+        int64_t delivered = 0;
+        for (size_t i = 0; i < values.size(); ++i) {
+            const COutPoint in(uint256S(strprintf("d%u", i + 1)), 0);
+            const int height = 200 + 20 * (int)i;
+            c.coins.emplace_back(CTxOut(asset, values[i], pot_script), height, true);
+            c.tx.vin.emplace_back(in);
+            PosRound round;
+            round.epoch = (uint32_t)(height / 20);
+            round.weight = 150;
+            round.signer_weight = 100;
+            round.distributable = values[i];
+            round.buckets = 1;
+            round.salt = PosRoundSalt({in});
+            round.paid.assign(1, 0);
+            int64_t paid = 0;
+            for (const auto& [controller, cut] : PosRoundBucketOwed(pool, round, 0)) {
+                payments[controller] += cut;
+                paid += cut;
+            }
+            c.unpaid += values[i] - paid;
+            c.allowance += paid / POS_SPLIT_WITHHOLD_RATIO;
+            delivered += paid;
+        }
+        for (const auto& [controller, amount] : payments) {
+            c.tx.vout.emplace_back(asset, amount, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+        }
+        c.take = PosPlanClaimTake(fee, std::min(delivered / POS_SPLIT_WITHHOLD_RATIO, c.allowance), margin_dust,
+                                  /*rounds_room=*/0, c.unpaid, c.allowance, pot_dust);
+        if (!c.take) return c;
+        c.left = c.unpaid - c.take->from_pot;
+        if (c.left > 0) c.tx.vout.emplace_back(asset, c.left, pot_script);
+        if (c.take->margin > 0) c.tx.vout.emplace_back(asset, c.take->margin, margin_script);
+        c.tx.vout.emplace_back(asset, c.take->fee, CScript());
+        return c;
+    };
+    {
+        // A round divided exactly and one a pot one atom short of its cap:
+        // between them the pot output may go whole, and does.
+        const Claim c = build_closing({51403542, 65200099}, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 514035 + 652000);
+        BOOST_CHECK_EQUAL(c.allowance, 514035 + 652001);
+        BOOST_CHECK_EQUAL(c.left, 0);
+        BOOST_CHECK_EQUAL(c.take->fee, 300);
+        BOOST_CHECK_EQUAL(c.take->margin, 514035 + 652000 - 300);
+        check(c, "");
+    }
+    {
+        // Two crumbs: the rounds must re-pot an atom each, and their one pot
+        // output keeps the dust threshold.
+        const Claim c = build_closing({65200001, 65200001}, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 2 * 652001);
+        BOOST_CHECK_EQUAL(c.allowance, 2 * 652000);
+        BOOST_CHECK_EQUAL(c.left, 24);
+        BOOST_CHECK_EQUAL(c.take->fee, 300);
+        BOOST_CHECK_EQUAL(c.take->margin, 2 * 652001 - 24 - 300);
+        check(c, "");
+        // One atom re-potted covers one round's crumb, not both.
+        Claim one = c;
+        one.tx.vout[one.tx.vout.size() - 3].nValue = 1;
+        one.tx.vout[one.tx.vout.size() - 2].nValue = c.take->margin + c.left - 1;
+        check(one, "re-pots");
+    }
+    {
+        // A round divided exactly beside a crumb: one pot output, at dust.
+        const Claim c = build_closing({51403542, 65200001}, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 514035 + 652001);
+        BOOST_CHECK_EQUAL(c.allowance, 514035 + 652000);
+        BOOST_CHECK_EQUAL(c.left, 24);
+        BOOST_CHECK_EQUAL(c.take->margin, 514035 + 652001 - 24 - 300);
+        check(c, "");
+    }
+    for (const auto& [margin_dust, pot_dust] : dusts) {
+        for (int64_t value = 65200000; value < 65200100; ++value) {
+            const Claim c = build_closing({value, 51403542 + value % 7}, 300, margin_dust, pot_dust);
+            BOOST_REQUIRE(c.take);
+            check(c, "");
+            BOOST_CHECK(c.left == 0 || c.left >= pot_dust);
+            BOOST_CHECK(c.take->margin == 0 || c.take->margin >= margin_dust);
+            BOOST_CHECK(c.take->fee + c.take->margin <= c.allowance);
+        }
+    }
+
+    // A round that continues beside one that closes, in one asset: the take
+    // draws on the closing rounds' pot output and on the continuing round down
+    // to its dust threshold. Spent rounds of two buckets, the pool in one and
+    // its member in the other.
+    {
+        uint256 salt;
+        bool split = false;
+        for (int i = 1; i < 256 && !split; ++i) {
+            salt = uint256S(strprintf("%x", i));
+            split = PosRoundBucket(salt, pool, 2) != PosRoundBucket(salt, member, 2);
+        }
+        BOOST_REQUIRE(split);
+        const int b_pool = PosRoundBucket(salt, pool, 2), b_member = 1 - b_pool;
+        const auto make_round = [&](uint32_t epoch, int64_t distributable) {
+            PosRound r;
+            r.epoch = epoch;
+            r.weight = 150;
+            r.signer_weight = 100;
+            r.distributable = distributable;
+            r.buckets = 2;
+            r.salt = salt;
+            r.paid.assign(1, 0);
+            return r;
+        };
+        struct Mixed {
+            Claim c;
+            int64_t round_out{0};  //!< the continuing round's output
+            int64_t round_keep{0}; //!< what CheckPosPotClaim makes it keep
+        };
+        // Round `cont` (epoch 10, unpaid) pays the member's bucket and
+        // continues; round `closing` (epoch 9) paid the pool's bucket in a
+        // claim that took its 1/99, and closes paying the member's. The output
+        // order is claimpoolrewards': payout, round, pot, margin, fee.
+        const auto build_mixed = [&](int64_t cont_dist, int64_t closing_dist, int64_t fee, int64_t margin_dust,
+                                     int64_t pot_dust, int64_t round_dust) {
+            Mixed m;
+            Claim& c = m.c;
+            c.tx.nVersion = 2;
+            const PosRound cont = make_round(10, cont_dist);
+            PosRound closing = make_round(9, closing_dist);
+            int64_t pool_cut = 0;
+            for (const auto& e : PosRoundBucketOwed(pool, closing, b_pool)) pool_cut += e.second;
+            closing.SetPaid(b_pool);
+            const int64_t closing_value = closing_dist - pool_cut - pool_cut / POS_SPLIT_WITHHOLD_RATIO;
+            c.coins.emplace_back(CTxOut(asset, cont_dist, BuildRoundScript(pool, cont)), 300, false);
+            c.coins.emplace_back(CTxOut(asset, closing_value, BuildRoundScript(pool, closing)), 300, false);
+            c.tx.vin.emplace_back(COutPoint(uint256S("e1"), 0));
+            c.tx.vin.emplace_back(COutPoint(uint256S("e2"), 0));
+            int64_t cont_paid = 0, closing_paid = 0;
+            for (const auto& e : PosRoundBucketOwed(pool, cont, b_member)) cont_paid += e.second;
+            for (const auto& e : PosRoundBucketOwed(pool, closing, b_member)) closing_paid += e.second;
+            c.tx.vout.emplace_back(asset, cont_paid + closing_paid, GetScriptForDestination(WitnessV0KeyHash(member.GetID())));
+            PosRound next = cont;
+            next.SetPaid(b_member);
+            const int64_t remainder = cont_dist - cont_paid;
+            const int64_t rounds_room = std::max<int64_t>(0, std::min(cont_paid / POS_SPLIT_WITHHOLD_RATIO, remainder - round_dust));
+            m.round_keep = remainder - cont_paid / POS_SPLIT_WITHHOLD_RATIO;
+            c.unpaid = closing_value - closing_paid;
+            const int64_t pot_room = closing_paid / POS_SPLIT_WITHHOLD_RATIO;
+            c.allowance = cont_paid / POS_SPLIT_WITHHOLD_RATIO + pot_room;
+            const int64_t cap = std::min((cont_paid + closing_paid) / POS_SPLIT_WITHHOLD_RATIO, c.allowance);
+            c.take = PosPlanClaimTake(fee, cap, margin_dust, rounds_room, c.unpaid, pot_room, pot_dust);
+            if (!c.take) return m;
+            m.round_out = remainder - c.take->from_rounds;
+            c.tx.vout.emplace_back(asset, m.round_out, BuildRoundScript(pool, next));
+            c.left = c.unpaid - c.take->from_pot;
+            if (c.left > 0) c.tx.vout.emplace_back(asset, c.left, pot_script);
+            if (c.take->margin > 0) c.tx.vout.emplace_back(asset, c.take->margin, margin_script);
+            c.tx.vout.emplace_back(asset, c.take->fee, CScript());
+            return m;
+        };
+        {
+            // The closing round leaves a crumb: its pot output keeps the dust
+            // threshold, the continuing round gives up all it may, and the
+            // margin has the rest of the cap.
+            const Mixed m = build_mixed(1000000, 1000000, 300, 14, 24, 31);
+            BOOST_REQUIRE(m.c.take);
+            BOOST_REQUIRE_EQUAL(m.c.tx.vout.size(), 5U);
+            BOOST_CHECK_EQUAL(m.c.unpaid, 3334);
+            BOOST_CHECK_EQUAL(m.c.take->from_pot, 3310);
+            BOOST_CHECK_EQUAL(m.c.left, 24);
+            BOOST_CHECK_EQUAL(m.c.take->from_rounds, 3333);
+            BOOST_CHECK_EQUAL(m.round_out, 666667);
+            BOOST_CHECK_EQUAL(m.round_out, m.round_keep);
+            BOOST_CHECK_EQUAL(m.c.take->fee, 300);
+            BOOST_CHECK_EQUAL(m.c.take->margin, 6343);
+            check(m.c, "");
+            // An atom more from the continuing round is an atom too many.
+            Claim over = m.c;
+            over.tx.vout[1].nValue = m.round_out - 1;
+            over.tx.vout[3].nValue = m.c.take->margin + 1;
+            check(over, "leaves a round");
+        }
+        {
+            // The closing round leaves exactly what it may give up: its pot
+            // output goes whole.
+            const Mixed m = build_mixed(1000000, 999900, 300, 14, 24, 31);
+            BOOST_REQUIRE(m.c.take);
+            BOOST_CHECK_EQUAL(m.c.unpaid, 3333);
+            BOOST_CHECK_EQUAL(m.c.take->from_pot, 3333);
+            BOOST_CHECK_EQUAL(m.c.left, 0);
+            BOOST_CHECK_EQUAL(m.c.take->from_rounds, 3333);
+            BOOST_CHECK_EQUAL(m.round_out, m.round_keep);
+            BOOST_CHECK_EQUAL(m.c.take->margin, 6366);
+            check(m.c, "");
+        }
+        // The relay dust thresholds of the margin, pot and round outputs at the
+        // default -dustrelayfee and at 3,000 atoms/kvB.
+        const int64_t levels[2][3] = {{14, 24, 31}, {399, 708, 903}};
+        for (const auto& level : levels) {
+            for (int64_t k = 0; k < 100; ++k) {
+                const Mixed m = build_mixed(1000000 + 37 * k, 999900 + k, 300, level[0], level[1], level[2]);
+                BOOST_REQUIRE(m.c.take);
+                check(m.c, "");
+                BOOST_CHECK(m.round_out >= m.round_keep);
+                BOOST_CHECK(m.round_out >= level[2]);
+                BOOST_CHECK(m.c.left == 0 || m.c.left >= level[1]);
+                BOOST_CHECK(m.c.take->margin == 0 || m.c.take->margin >= level[0]);
+            }
+        }
+    }
+
+    // A first-generation claim (a pot below -posrecordsv2height): no rule keeps
+    // any of the fee asset in a pot, so the take may use all of it under the
+    // withhold cap. Output order as claimpoolrewards: payouts, margin, pot, fee.
+    const auto build_v1 = [&](int64_t value, int64_t fee, int64_t margin_dust, int64_t pot_dust) {
+        Claim c;
+        c.coins.emplace_back(CTxOut(asset, value, pot_script), /*height=*/50, true);
+        c.tx.nVersion = 2;
+        c.tx.vin.emplace_back(COutPoint(uint256S("c1"), 0));
+        const PosPotShares shares = PosComputePotShares(pool, {std::make_tuple(asset, value, 50)});
+        int64_t paid = 0;
+        for (const auto& [controller, by_asset] : shares.owed) {
+            const int64_t cut = by_asset.at(asset);
+            if (cut < POS_SPLIT_MIN_PAYOUT) continue;
+            c.tx.vout.emplace_back(asset, cut, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+            paid += cut;
+        }
+        c.unpaid = value - paid;
+        c.allowance = paid / POS_SPLIT_WITHHOLD_RATIO;
+        c.take = PosPlanClaimTake(fee, c.allowance, margin_dust, /*rounds_room=*/0, c.unpaid, c.allowance, pot_dust);
+        if (!c.take) return c;
+        c.left = c.unpaid - c.take->from_pot;
+        if (c.take->margin > 0) c.tx.vout.emplace_back(asset, c.take->margin, margin_script);
+        if (c.left > 0) c.tx.vout.emplace_back(asset, c.left, pot_script);
+        c.tx.vout.emplace_back(asset, c.take->fee, CScript());
+        return c;
+    };
+    {
+        // The shares divide the pot exactly: the take uses all it leaves.
+        const Claim c = build_v1(51403500, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 514035);
+        BOOST_CHECK_EQUAL(c.allowance, 514035);
+        BOOST_CHECK_EQUAL(c.left, 0);
+        BOOST_CHECK_EQUAL(c.take->fee, 300);
+        BOOST_CHECK_EQUAL(c.take->margin, 514035 - 300);
+        check(c, "");
+    }
+    {
+        // A pot one atom short of its withhold cap: it goes whole.
+        const Claim c = build_v1(65200099, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 652000);
+        BOOST_CHECK_EQUAL(c.allowance, 652001);
+        BOOST_CHECK_EQUAL(c.left, 0);
+        BOOST_CHECK_EQUAL(c.take->fee + c.take->margin, 652000);
+        check(c, "");
+    }
+    {
+        // A crumb over the cap: the pot output keeps its dust threshold, out
+        // of the margin.
+        const Claim c = build_v1(65200001, 300, 14, 24);
+        BOOST_REQUIRE(c.take);
+        BOOST_CHECK_EQUAL(c.unpaid, 652001);
+        BOOST_CHECK_EQUAL(c.allowance, 652000);
+        BOOST_CHECK_EQUAL(c.left, 24);
+        BOOST_CHECK_EQUAL(c.take->margin, 652001 - 24 - 300);
+        check(c, "");
+        // Taking the pot output into the margin too breaks the withhold cap.
+        Claim all = c;
+        all.tx.vout.erase(all.tx.vout.end() - 2);
+        all.tx.vout[all.tx.vout.size() - 2].nValue = c.take->margin + c.left;
+        check(all, "withholds");
+    }
+    for (const auto& [margin_dust, pot_dust] : dusts) {
+        for (int64_t value = 65200000; value < 65200300; ++value) {
+            const Claim c = build_v1(value, 300, margin_dust, pot_dust);
+            BOOST_REQUIRE(c.take);
+            check(c, "");
+            BOOST_CHECK(c.left == 0 || c.left >= pot_dust);
+            BOOST_CHECK(c.take->margin == 0 || c.take->margin >= margin_dust);
+            BOOST_CHECK(c.take->fee + c.take->margin <= c.allowance);
+        }
+    }
+
+    registry.Clear();
+    g_pos_records_v2_height = saved_v2;
+    g_pos_split_epoch = saved_epoch;
+}
+
 // Audit A12: block timestamps against the local clock (node policy).
 BOOST_AUTO_TEST_CASE(pos_clock_policy)
 {

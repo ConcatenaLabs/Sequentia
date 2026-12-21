@@ -3540,6 +3540,13 @@ static CAmount ClaimFeeInAsset(CAmount rfa, const CAsset& asset)
     return amount;
 }
 
+//! The least a round output can hold and relay in the claim's fee asset: its
+//! dust threshold, and never nothing.
+static int64_t RoundOutputFloor(const CAsset& asset, const CScript& round_script)
+{
+    return std::max<int64_t>(GetDustThreshold(CTxOut(asset, 1, round_script), ::dustRelayFee), 1);
+}
+
 //! SEQUENTIA split payouts, second generation: one claim paying, in every
 //! round of `signer` it can reach, the bucket of `target` (or, without a
 //! target, the unpaid bucket owed the most). New rounds are made from the
@@ -3599,6 +3606,15 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
         p.inputs = pots;
         plans.push_back(std::move(p));
     }
+    // Whether paying `bucket` of a round, `paid` in all, leaves a round output
+    // that relays in the claim's fee asset: none, as when it closes the round,
+    // or one of at least its dust threshold. (Relay checks dust in the fee
+    // asset only, which is chosen once the rounds are.)
+    const auto leaves_relayable = [&](const Plan& p, int bucket, int64_t paid) {
+        PosRound next = p.round;
+        next.SetPaid(bucket);
+        return next.Unpaid() == 0 || p.in_value - paid >= RoundOutputFloor(p.asset, BuildRoundScript(signer, next));
+    };
     // The bucket each round pays.
     std::vector<Plan> chosen;
     for (Plan& p : plans) {
@@ -3608,14 +3624,24 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
             p.owed = PosRoundBucketOwed(signer, p.round, p.bucket);
             if (!p.owed.count(*target)) continue; // nothing for the target here
         } else {
+            // The bucket owed the most, preferring one whose payment leaves a
+            // round output that relays (leaves_relayable). Shares do not depend
+            // on the order buckets are paid in.
+            bool best_relays = false;
             for (int b = 0; b < p.round.buckets; ++b) {
                 if (p.round.IsPaid(b)) continue;
                 auto owed = PosRoundBucketOwed(signer, p.round, b);
                 int64_t sum = 0;
                 for (const auto& e : owed) sum += e.second;
+                if (sum == 0) continue;
                 int64_t best = 0;
                 for (const auto& e : p.owed) best += e.second;
-                if (p.bucket < 0 || sum > best) { p.bucket = b; p.owed = std::move(owed); }
+                const bool relays = leaves_relayable(p, b, sum);
+                if (p.bucket < 0 || (relays && !best_relays) || (relays == best_relays && sum > best)) {
+                    p.bucket = b;
+                    p.owed = std::move(owed);
+                    best_relays = relays;
+                }
             }
             if (p.bucket < 0) continue;
         }
@@ -3630,12 +3656,54 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
             HexStr(signer), target ? " to that controller" : ""));
     }
 
+    // The fee is paid in the asset delivered most that this node accepts for
+    // fees, which has the most room. Relay holds every output in that asset to
+    // its dust threshold, so a round that would continue in it below its own
+    // is left out of this claim (the claim that closes it can pay the bucket),
+    // and the asset is chosen again without it.
+    CAsset fee_asset;
+    int64_t fee_room = -1;
+    std::map<CAsset, int64_t> delivered;
+    size_t held_back = 0;
+    while (!chosen.empty()) {
+        std::map<CAsset, int64_t> allowance;
+        delivered.clear();
+        for (const Plan& p : chosen) {
+            delivered[p.asset] += p.paid;
+            allowance[p.asset] += p.paid / POS_SPLIT_WITHHOLD_RATIO;
+        }
+        fee_room = -1;
+        for (const auto& [asset, amount] : delivered) {
+            if (ClaimFeeInAsset(1000, asset) < 0) continue;
+            const int64_t room = std::min(amount / POS_SPLIT_WITHHOLD_RATIO, allowance[asset]);
+            if (room > fee_room) { fee_room = room; fee_asset = asset; }
+        }
+        if (fee_room < 0) break;
+        const size_t before = chosen.size();
+        chosen.erase(std::remove_if(chosen.begin(), chosen.end(), [&](const Plan& p) {
+            return p.asset == fee_asset && !leaves_relayable(p, p.bucket, p.paid);
+        }), chosen.end());
+        if (chosen.size() == before) break;
+        held_back += before - chosen.size();
+    }
+    if (held_back > 0) {
+        wallet.WalletLogPrintf("claimpoolrewards: %u round(s) of pool %s left out of the claim: paying them now would leave a round output below the dust threshold\n", held_back, HexStr(signer));
+    }
+    if (chosen.empty()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+            "pool %s cannot pay%s now: every round it could pay would continue in an output below the dust "
+            "threshold, which relay refuses; such a bucket is paid by the claim that closes its round",
+            HexStr(signer), target ? " that controller" : " anything"));
+    }
+    if (fee_room < 0) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "none of the assets this claim pays out is one this node accepts for fees");
+    }
+
     CMutableTransaction mtx;
     mtx.nVersion = 2;
     mtx.nLockTime = (uint32_t)(spend_height - 1);
     std::vector<Coin> spent_coins;
     std::map<CPubKey, std::map<CAsset, int64_t>> payments;
-    std::map<CAsset, int64_t> delivered, allowance;
     for (const Plan& p : chosen) {
         for (const auto& [outpoint, ref] : p.inputs) {
             CTxIn in(outpoint);
@@ -3645,8 +3713,6 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
             spent_coins.emplace_back(CTxOut(ref.asset, ref.value, script), ref.height, ref.coinbase);
         }
         for (const auto& [controller, cut] : p.owed) payments[controller][p.asset] += cut;
-        delivered[p.asset] += p.paid;
-        allowance[p.asset] += p.paid / POS_SPLIT_WITHHOLD_RATIO;
     }
     int64_t delegators_paid = 0;
     for (const auto& [controller, by_asset] : payments) {
@@ -3656,46 +3722,45 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
             ++delegators_paid;
         }
     }
-    // The fee is paid in the asset delivered most that this node accepts for
-    // fees, which has the most room.
-    CAsset fee_asset;
-    int64_t fee_room = -1;
-    for (const auto& [asset, amount] : delivered) {
-        if (ClaimFeeInAsset(1000, asset) < 0) continue;
-        const int64_t room = std::min(amount / POS_SPLIT_WITHHOLD_RATIO, allowance[asset]);
-        if (room > fee_room) { fee_room = room; fee_asset = asset; }
-    }
-    if (fee_room < 0) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "none of the assets this claim pays out is one this node accepts for fees");
-    }
-    // Round outputs and closing pots, before the fee is sized.
+    // Round outputs and closing pots, before the fee is sized. A round that
+    // continues must keep its value less 1/99 of what it pays (CheckPosPotClaim)
+    // and, to relay, at least its dust threshold (one in the fee asset that
+    // would not was left out above); the rest may go to the fee and margin. A
+    // round that closes has no round output to keep: what it does not pay goes
+    // into the asset's pot output, of which the claim may take up to 1/99 of
+    // what the closing rounds pay -- the whole output when that much covers
+    // it, and then the output goes (PosPlanClaimTake).
     const CScript pot_script = BuildPotScript(signer);
     std::map<CAsset, int64_t> repot;
-    std::vector<std::pair<size_t, int64_t>> fee_sources; // output index, how much it may give up
+    std::vector<std::pair<size_t, int64_t>> round_sources; // output index, how much it may give up
+    int64_t rounds_room = 0, pot_room = 0;
     for (const Plan& p : chosen) {
         PosRound next = p.round;
         next.SetPaid(p.bucket);
         const int64_t remainder = p.in_value - p.paid;
         if (next.Unpaid() > 0) {
-            mtx.vout.push_back(CTxOut(p.asset, remainder, BuildRoundScript(signer, next)));
-            if (p.asset == fee_asset) fee_sources.emplace_back(mtx.vout.size() - 1, p.paid / POS_SPLIT_WITHHOLD_RATIO);
+            const CScript round_script = BuildRoundScript(signer, next);
+            mtx.vout.push_back(CTxOut(p.asset, remainder, round_script));
+            if (p.asset != fee_asset) continue;
+            const int64_t room = std::min(p.paid / POS_SPLIT_WITHHOLD_RATIO, remainder - RoundOutputFloor(p.asset, round_script));
+            if (room > 0) {
+                round_sources.emplace_back(mtx.vout.size() - 1, room);
+                rounds_room += room;
+            }
         } else {
             repot[p.asset] += remainder;
+            if (p.asset == fee_asset) pot_room += p.paid / POS_SPLIT_WITHHOLD_RATIO;
         }
     }
     std::map<CAsset, size_t> repot_index;
-    for (const auto& [asset, amount] : repot) {
-        mtx.vout.push_back(CTxOut(asset, amount, pot_script));
-        repot_index[asset] = mtx.vout.size() - 1;
-    }
-    if (repot_index.count(fee_asset)) {
-        int64_t closing_allowance = 0;
-        for (const Plan& p : chosen) {
-            PosRound next = p.round;
-            next.SetPaid(p.bucket);
-            if (p.asset == fee_asset && next.Unpaid() == 0) closing_allowance += p.paid / POS_SPLIT_WITHHOLD_RATIO;
+    for (auto it = repot.begin(); it != repot.end();) {
+        if (it->second <= 0) {
+            it = repot.erase(it);
+            continue;
         }
-        fee_sources.emplace_back(repot_index[fee_asset], closing_allowance);
+        mtx.vout.push_back(CTxOut(it->first, it->second, pot_script));
+        repot_index[it->first] = mtx.vout.size() - 1;
+        ++it;
     }
 
     CCoinControl coin_control;
@@ -3713,20 +3778,34 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
     }
     std::visit(SetBlindingPubKeyVisitor(CPubKey()), margin_dest);
     const CScript margin_script = GetScriptForDestination(margin_dest);
-    int64_t margin = fee_room - fee;
-    if (margin < GetDustThreshold(CTxOut(fee_asset, 1, margin_script), ::dustRelayFee)) margin = 0;
-    int64_t to_take = fee + margin;
-    for (const auto& [index, room] : fee_sources) {
-        const int64_t take = std::min(to_take, std::min(room, mtx.vout[index].nValue.GetAmount() - 1));
-        if (take <= 0) continue;
-        mtx.vout[index].nValue = mtx.vout[index].nValue.GetAmount() - take;
-        to_take -= take;
-    }
-    if (to_take > 0) {
+    const int64_t pot_value = repot.count(fee_asset) ? repot.at(fee_asset) : 0;
+    const std::optional<PosClaimTake> take = PosPlanClaimTake(
+        fee, fee_room, GetDustThreshold(CTxOut(fee_asset, 1, margin_script), ::dustRelayFee), rounds_room,
+        pot_value, pot_room, GetDustThreshold(CTxOut(fee_asset, 1, pot_script), ::dustRelayFee));
+    if (!take) {
         throw JSONRPCError(RPC_WALLET_ERROR, "the rounds cannot cover their own claim fee yet; claim again later");
     }
-    if (margin > 0) mtx.vout.push_back(CTxOut(fee_asset, margin, margin_script));
-    mtx.vout.push_back(CTxOut(fee_asset, fee, CScript()));
+    int64_t to_take = take->from_rounds;
+    for (const auto& [index, room] : round_sources) {
+        const int64_t give = std::min(to_take, room);
+        if (give <= 0) break;
+        mtx.vout[index].nValue = mtx.vout[index].nValue.GetAmount() - give;
+        to_take -= give;
+    }
+    if (take->from_pot > 0) {
+        // The pot output follows every round output, so taking it out moves
+        // none of the indexes used above.
+        const size_t index = repot_index.at(fee_asset);
+        repot[fee_asset] -= take->from_pot;
+        if (repot[fee_asset] == 0) {
+            mtx.vout.erase(mtx.vout.begin() + index);
+            repot.erase(fee_asset);
+        } else {
+            mtx.vout[index].nValue = repot[fee_asset];
+        }
+    }
+    if (take->margin > 0) mtx.vout.push_back(CTxOut(fee_asset, take->margin, margin_script));
+    mtx.vout.push_back(CTxOut(fee_asset, take->fee, CScript()));
 
     std::string claim_reason;
     if (!CheckPosPotClaim(CTransaction(mtx), spent_coins, spend_height, claim_reason)) {
@@ -3750,8 +3829,8 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
     for (const auto& e : repot) rep.pushKV(e.first.GetHex(), ValueFromAmount(e.second));
     result.pushKV("distributed", dist);
     result.pushKV("repotted", rep);
-    result.pushKV("fee", ValueFromAmount(fee));
-    result.pushKV("margin", ValueFromAmount(margin));
+    result.pushKV("fee", ValueFromAmount(take->fee));
+    result.pushKV("margin", ValueFromAmount(take->margin));
     result.pushKV("delegators_paid", delegators_paid);
     return result;
 }
@@ -3948,8 +4027,11 @@ RPCHelpMan claimpoolrewards()
             FormatMoney(fee_rate_estimate), (int)POS_SPLIT_WITHHOLD_RATIO, FormatMoney(fee_room)));
     }
 
-    // This wallet's margin: whatever the cap allows beyond the fee. Below the
-    // dust floor it is not worth an output; it stays in the pot.
+    // This wallet's margin: whatever the cap allows beyond the fee, out of what
+    // the fee asset leaves after the payouts. No first-generation rule keeps
+    // any of that in a pot, so the claim may take all of it under the cap; but
+    // a pot output it leaves must clear the dust threshold, and so must the
+    // margin, or the margin stays in the pot (PosPlanClaimTake).
     bilingual_str dest_error;
     CTxDestination margin_dest;
     if (!pwallet->GetNewDestination(pwallet->m_default_address_type, "", margin_dest, dest_error)) {
@@ -3957,23 +4039,22 @@ RPCHelpMan claimpoolrewards()
     }
     std::visit(SetBlindingPubKeyVisitor(CPubKey()), margin_dest);
     const CScript margin_script = GetScriptForDestination(margin_dest);
-    int64_t margin = fee_room - fee_rate_estimate;
-    const CAmount margin_dust = GetDustThreshold(CTxOut(fee_asset, 1, margin_script), ::dustRelayFee);
-    if (margin < margin_dust) margin = 0;
-
     const int64_t fee_swept = shares.swept.count(fee_asset) ? shares.swept.at(fee_asset) : 0;
-    const int64_t fee_leftover = fee_swept - (paid.count(fee_asset) ? paid.at(fee_asset) : 0)
-                                 - fee_rate_estimate - margin;
-    if (fee_leftover < 0) {
+    const int64_t fee_unpaid = fee_swept - (paid.count(fee_asset) ? paid.at(fee_asset) : 0);
+    const std::optional<PosClaimTake> take = PosPlanClaimTake(
+        fee_rate_estimate, fee_room, GetDustThreshold(CTxOut(fee_asset, 1, margin_script), ::dustRelayFee),
+        /*rounds_room=*/0, fee_unpaid, /*pot_room=*/fee_room, GetDustThreshold(CTxOut(fee_asset, 1, pot_script), ::dustRelayFee));
+    if (!take) {
         throw JSONRPCError(RPC_WALLET_ERROR,
             "the pot cannot cover its own claim fee yet; claim again once more has accrued");
     }
-    if (margin > 0) mtx.vout.push_back(CTxOut(fee_asset, margin, margin_script));
+    const int64_t fee_leftover = fee_unpaid - take->from_pot;
+    if (take->margin > 0) mtx.vout.push_back(CTxOut(fee_asset, take->margin, margin_script));
     if (fee_leftover > 0) {
         mtx.vout.push_back(CTxOut(fee_asset, fee_leftover, pot_script));
         repot[fee_asset] += fee_leftover;
     }
-    mtx.vout.push_back(CTxOut(fee_asset, fee_rate_estimate, CScript())); // the explicit fee output
+    mtx.vout.push_back(CTxOut(fee_asset, take->fee, CScript())); // the explicit fee output
 
     // 4) Self-check with the SAME function every validator runs, before
     //    anything leaves this node: a claim this check rejects would poison the
@@ -4018,8 +4099,8 @@ RPCHelpMan claimpoolrewards()
     for (const auto& e : repot) rep.pushKV(e.first.GetHex(), ValueFromAmount(e.second));
     result.pushKV("distributed", dist);
     result.pushKV("repotted", rep);
-    result.pushKV("fee", ValueFromAmount(fee_rate_estimate));
-    result.pushKV("margin", ValueFromAmount(margin));
+    result.pushKV("fee", ValueFromAmount(take->fee));
+    result.pushKV("margin", ValueFromAmount(take->margin));
     result.pushKV("delegators_paid", delegators_paid);
     return result;
 },
