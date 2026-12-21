@@ -202,7 +202,8 @@ void CTxMemPool::UpdateForDescendants(txiter updateIt, cacheMap& cachedDescendan
     mapTx.modify(updateIt, update_descendant_state(modifySize, modifyFee, modifyCount));
 }
 
-void CTxMemPool::UpdateTransactionsFromBlock(const std::vector<uint256> &vHashesToUpdate, uint64_t ancestor_size_limit, uint64_t ancestor_count_limit)
+void CTxMemPool::UpdateTransactionsFromBlock(const std::vector<uint256> &vHashesToUpdate, uint64_t ancestor_size_limit, uint64_t ancestor_count_limit,
+                                             std::vector<ReorgRetryTx>* removed)
 {
     AssertLockHeld(cs);
     // For each entry in vHashesToUpdate, store the set of in-mempool, but not
@@ -248,13 +249,122 @@ void CTxMemPool::UpdateTransactionsFromBlock(const std::vector<uint256> &vHashes
         UpdateForDescendants(it, mapMemPoolDescendantsToUpdate, setAlreadyIncluded, descendants_to_remove, ancestor_size_limit, ancestor_count_limit);
     }
 
+    // SEQUENTIA (#464): each entry over the limits goes with its descendants,
+    // as removeRecursive takes them, all in one removal, so that `removed` can
+    // receive what goes while it is still in the mempool, parents first.
+    setEntries to_remove;
     for (const auto& txid : descendants_to_remove) {
-        // This txid may have been removed already in a prior call to removeRecursive.
-        // Therefore we ensure it is not yet removed already.
         if (const std::optional<txiter> txiter = GetIter(txid)) {
-            removeRecursive((*txiter)->GetTx(), MemPoolRemovalReason::SIZELIMIT);
+            CalculateDescendants(*txiter, to_remove);
         }
     }
+    if (removed) {
+        std::vector<txiter> ordered(to_remove.begin(), to_remove.end());
+        std::sort(ordered.begin(), ordered.end(), [](txiter x, txiter y) {
+            return x->GetCountWithAncestors() < y->GetCountWithAncestors();
+        });
+        for (txiter it : ordered) removed->push_back(ReorgRetryFromEntry(*it));
+    }
+    RemoveStaged(to_remove, false, MemPoolRemovalReason::SIZELIMIT);
+}
+
+ReorgRetryTx ReorgRetryFromEntry(const CTxMemPoolEntry& entry)
+{
+    double fee, size;
+    CompareTxMemPoolEntryByDescendantScore().GetModFeeAndSize(entry, fee, size);
+    return ReorgRetryTx{entry.GetSharedTx(), size > 0 ? fee / size : 0};
+}
+
+size_t ReorgRetryTxUsage(const CTransactionRef& tx)
+{
+    if (!tx) return 0;
+    // RecursiveDynamicUsage(tx) is what CTxMemPoolEntry counts: the shared
+    // pointer, the inputs and outputs and their scripts, without the witness.
+    size_t usage = RecursiveDynamicUsage(tx) + RecursiveDynamicUsage(tx->witness);
+    for (const CTxIn& in : tx->vin) {
+        usage += memusage::DynamicUsage(in.assetIssuance.nAmount.vchCommitment) +
+                 memusage::DynamicUsage(in.assetIssuance.nInflationKeys.vchCommitment);
+    }
+    for (const CTxOut& out : tx->vout) {
+        usage += memusage::DynamicUsage(out.nAsset.vchCommitment) +
+                 memusage::DynamicUsage(out.nValue.vchCommitment) +
+                 memusage::DynamicUsage(out.nNonce.vchCommitment);
+    }
+    return usage;
+}
+
+//! SEQUENTIA (#464): what a kept transaction costs besides the transaction
+//! itself: its nodes in the two maps that hold it.
+static constexpr size_t REORG_RETRY_ENTRY_BYTES{256};
+
+void CTxMemPool::KeepForReorgRetry(std::vector<ReorgRetryTx>&& txs, size_t max_count, size_t max_usage)
+{
+    AssertLockHeld(cs);
+    size_t dropped{0};
+    for (ReorgRetryTx& t : txs) {
+        if (!t.tx) continue;
+        const uint256 txid = t.tx->GetHash();
+        if (m_reorg_retry.count(txid)) continue;
+        const uint64_t order = m_reorg_retry_next++;
+        const size_t usage = ReorgRetryTxUsage(t.tx) + REORG_RETRY_ENTRY_BYTES;
+        m_reorg_retry_drop_order.emplace(std::make_pair(t.score, ~order), txid);
+        m_reorg_retry_usage += usage;
+        m_reorg_retry.emplace(txid, ReorgRetryKept{std::move(t), order, usage, m_reorg_retry_blocks});
+        // A newcomer that ranks lowest is dropped at once.
+        while (!m_reorg_retry_drop_order.empty() &&
+               (m_reorg_retry.size() > max_count || m_reorg_retry_usage > max_usage)) {
+            const auto lowest = m_reorg_retry_drop_order.begin();
+            const auto it = m_reorg_retry.find(lowest->second);
+            m_reorg_retry_usage -= it->second.usage;
+            m_reorg_retry.erase(it);
+            m_reorg_retry_drop_order.erase(lowest);
+            ++dropped;
+        }
+    }
+    if (dropped) {
+        LogPrint(BCLog::MEMPOOL, "Reorg retry: %u transaction(s) dropped to keep at most %u, in %u bytes; %u kept, in %u bytes\n",
+                 dropped, max_count, max_usage, m_reorg_retry.size(), m_reorg_retry_usage);
+    }
+}
+
+std::vector<ReorgRetryTx> CTxMemPool::TakeReorgRetry()
+{
+    AssertLockHeld(cs);
+    std::vector<std::pair<uint64_t, ReorgRetryTx>> by_order;
+    by_order.reserve(m_reorg_retry.size());
+    for (auto& kept : m_reorg_retry) {
+        // The blocks connected since it was kept, on top of the age it had.
+        kept.second.entry.age += m_reorg_retry_blocks - kept.second.kept_at;
+        by_order.emplace_back(kept.second.order, std::move(kept.second.entry));
+    }
+    m_reorg_retry.clear();
+    m_reorg_retry_drop_order.clear();
+    m_reorg_retry_usage = 0;
+    std::sort(by_order.begin(), by_order.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    std::vector<ReorgRetryTx> txs;
+    txs.reserve(by_order.size());
+    for (auto& t : by_order) txs.push_back(std::move(t.second));
+    return txs;
+}
+
+void CTxMemPool::NoteReorgRetryBack(const std::vector<CTransactionRef>& txs)
+{
+    AssertLockHeld(cs);
+    // Bounded by the mempool: what has left it since it was noted is not
+    // announced any more.
+    std::vector<CTransactionRef> pooled;
+    pooled.reserve(m_reorg_retry_back.size() + txs.size());
+    for (CTransactionRef& tx : m_reorg_retry_back) {
+        if (mapTx.count(tx->GetHash())) pooled.push_back(std::move(tx));
+    }
+    pooled.insert(pooled.end(), txs.begin(), txs.end());
+    m_reorg_retry_back = std::move(pooled);
+}
+
+std::vector<CTransactionRef> CTxMemPool::TakeReorgRetryBack()
+{
+    LOCK(cs);
+    return std::exchange(m_reorg_retry_back, {});
 }
 
 bool CTxMemPool::CalculateAncestorsAndCheckLimits(size_t entry_size,
@@ -837,6 +947,9 @@ void CTxMemPool::removeFailing(const std::function<bool(const CTransaction&)>& f
 void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* p_block_index_new)
 {
     AssertLockHeld(cs);
+    // SEQUENTIA (#464): one more block connected; every kept transaction is a
+    // block older (ReorgRetryTx::age).
+    ++m_reorg_retry_blocks;
     std::vector<const CTxMemPoolEntry*> entries;
     for (const auto& tx : vtx)
     {
@@ -908,6 +1021,10 @@ void CTxMemPool::_clear()
     lastRollingFeeUpdate = GetTime();
     blockSinceLastRollingFeeBump = false;
     rollingMinimumFeeRate = 0;
+    m_reorg_retry.clear();
+    m_reorg_retry_drop_order.clear();
+    m_reorg_retry_usage = 0;
+    m_reorg_retry_back.clear();
     ++nTransactionsUpdated;
 }
 

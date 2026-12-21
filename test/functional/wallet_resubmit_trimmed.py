@@ -62,9 +62,12 @@ class WalletResubmitTrimmedTest(BitcoinTestFramework):
         # The test reads the wallet's log lines; the per-line rate limit would
         # drop them silently once the rounds have logged a megabyte. A chain
         # with fees in any asset sets no -maxtxfee by default; the last round
-        # needs one.
+        # needs one. -maxreorgretrytx=0 turns off the mempool's own retry of
+        # what a reorganization trims (mempool_reorg_trimmed.py), which would
+        # put c1..c5 back before the wallet does: this test is about the
+        # wallet's hand-back.
         self.extra_args = [["-con_default_blinded_addresses=0", "-txindex=1", "-walletrbf=1",
-                            "-ratelimitlogging=0", "-maxtxfee=0.1"]]
+                            "-ratelimitlogging=0", "-maxtxfee=0.1", "-maxreorgretrytx=0"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()

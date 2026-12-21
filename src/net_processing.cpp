@@ -1844,6 +1844,8 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
     WITH_LOCK(m_btcpay_claims_mutex, ++m_btcpay_tip_epoch);
     SetBestHeight(pindexNew->nHeight);
     SetServiceFlagsIBDCache(!fInitialDownload);
+    // SEQUENTIA (#464): taken at every tip, so that nothing piles up.
+    const std::vector<CTransactionRef> reorg_retry_back = m_mempool.TakeReorgRetryBack();
 
     // Don't relay inventory during initial block download.
     if (fInitialDownload) return;
@@ -1869,6 +1871,19 @@ void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlock
             for (const uint256& hash : reverse_iterate(vHashes)) {
                 peer.m_blocks_for_headers_relay.push_back(hash);
             }
+        }
+    }
+
+    // SEQUENTIA (#464): what the reorganization retry put back in the mempool
+    // as this tip connected (CTxMemPool::KeepForReorgRetry) is offered to every
+    // peer again: a peer that followed the same reorganization lost it too, and
+    // the filter of what it already knows would skip it otherwise
+    // (CNode::PushTxInventory).
+    if (!reorg_retry_back.empty()) {
+        LOCK(cs_main);
+        for (const CTransactionRef& tx : reorg_retry_back) {
+            if (!m_mempool.exists(GenTxid::Txid(tx->GetHash()))) continue;
+            _RelayTransaction(tx->GetHash(), tx->GetWitnessHash(), /*reannounce=*/true);
         }
     }
 

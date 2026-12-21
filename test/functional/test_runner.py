@@ -428,6 +428,7 @@ BASE_SCRIPTS = [
     'wallet_avoidreuse.py --legacy-wallet',
     'wallet_avoidreuse.py --descriptors',
     'mempool_reorg.py',
+    'mempool_reorg_trimmed.py',
     'mempool_persist.py',
     # ELEMENTS: discounted Confidential Transactions
     'feature_discount_ct.py',

@@ -565,6 +565,9 @@ struct PackageMempoolAcceptResult
  *                                It is also used to determine when the entry expires.
  * @param[in]  bypass_limits      When true, don't enforce mempool fee and capacity limits.
  * @param[in]  test_accept        When true, run validation checks but don't submit to mempool.
+ * @param[in]  allow_replacement  SEQUENTIA: when false, a transaction that spends a coin a pooled
+ *                                transaction spends is refused ("bip125-replacement-disallowed")
+ *                                and replaces nothing.
  *
  * @returns a MempoolAcceptResult indicating whether the transaction was accepted/rejected with reason.
  */
@@ -674,7 +677,8 @@ bool BtcPayTxValidForNewBlock(const CTransaction& tx, const CCoinsViewCache& vie
                               uint32_t anchor_height, const uint256& anchor_hash, std::string& reason);
 
 MempoolAcceptResult AcceptToMemoryPool(CChainState& active_chainstate, const CTransactionRef& tx,
-                                       int64_t accept_time, bool bypass_limits, bool test_accept)
+                                       int64_t accept_time, bool bypass_limits, bool test_accept,
+                                       bool allow_replacement = true)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**

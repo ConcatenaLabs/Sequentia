@@ -222,6 +222,22 @@ descendants. Block production resumes from the last still-valid Sequentia block,
 whose anchor is still canonical on Bitcoin, and disconnected transactions return
 to the mempool. Rebuilt blocks anchor to Bitcoin's new best chain.
 
+A drop re-orders transactions; it never drops them. Pooled transactions that
+spend the returning ones can have more unconfirmed ancestors than the mempool's
+limits allow (`-limitancestorcount`, 25 by default) until a block mines the
+parents again, and so can the top of a chain the drop returns whole. The node
+keeps what those limits take out of the mempool, up to `-maxreorgretrytx`
+transactions (1,000 by default) and 20 MB of memory, witnesses and proofs
+counted, ranked by fee rate as the mempool ranks them for eviction. Whenever
+blocks connect, it submits them again through the mempool's ordinary checks,
+parents first, and announces to every peer whatever comes back. A transaction
+is dropped when the mempool refuses it for any other reason, when a pooled
+transaction spends one of its coins (the retry never replaces anything), or
+when it still does not fit once 60 blocks have connected since it was kept,
+every connected block counted. What spends a dropped transaction is still
+tried, so it comes back when a block mined the one dropped. Nothing is kept
+across a restart, and no consensus rule is involved.
+
 When Bitcoin returns to a branch it showed before, the blocks the watcher
 invalidated for that branch are valid again. The watcher keeps every block it
 invalidated in a recovery set (the block index marks them, so a restart keeps

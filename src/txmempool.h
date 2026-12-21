@@ -434,6 +434,27 @@ enum class MemPoolRemovalReason {
     REPLACED,    //!< Removed for replacement
 };
 
+/** SEQUENTIA (#464): how many transactions the reorganization retry keeps at
+ *  most by default (-maxreorgretrytx; CTxMemPool::KeepForReorgRetry). */
+static constexpr unsigned int DEFAULT_MAX_REORG_RETRY_TX{1000};
+
+/**
+ * SEQUENTIA (#464): a transaction a reorganization took out of the mempool for
+ * the ancestor or descendant limits, kept to be submitted again once blocks
+ * connect (CTxMemPool::KeepForReorgRetry).
+ */
+struct ReorgRetryTx {
+    CTransactionRef tx;
+    //! Fee per virtual byte, in the reference unit: the kept set drops the
+    //! lowest first. A pooled transaction's is the score by which the mempool
+    //! evicts it (CompareTxMemPoolEntryByDescendantScore).
+    double score{0};
+    //! The blocks connected since it was first kept, waits included: each
+    //! connected block counts once (CTxMemPool::removeForBlock), however many
+    //! connect before the retry runs; a disconnected block counts nothing.
+    uint64_t age{0};
+};
+
 /**
  * CTxMemPool stores valid-according-to-the-current-best-chain transactions
  * that may be included in the next block.
@@ -625,6 +646,29 @@ private:
      */
     std::set<uint256> m_unbroadcast_txids GUARDED_BY(cs);
 
+    /** SEQUENTIA (#464): a transaction KeepForReorgRetry keeps. */
+    struct ReorgRetryKept {
+        ReorgRetryTx entry;
+        uint64_t order;    //!< larger when kept later
+        size_t usage;      //!< the memory it holds
+        uint64_t kept_at;  //!< m_reorg_retry_blocks when kept
+    };
+    //! SEQUENTIA (#464): the transactions kept for the reorganization retry, by
+    //! transaction id (see KeepForReorgRetry).
+    std::map<uint256, ReorgRetryKept> m_reorg_retry GUARDED_BY(cs);
+    //! Each kept transaction by (score, ~order): the first is dropped first, so
+    //! the lowest score and, among equal scores, the latest kept.
+    std::map<std::pair<double, uint64_t>, uint256> m_reorg_retry_drop_order GUARDED_BY(cs);
+    size_t m_reorg_retry_usage GUARDED_BY(cs){0};
+    uint64_t m_reorg_retry_next GUARDED_BY(cs){0};
+    //! The blocks connected so far (removeForBlock), the clock of each kept
+    //! transaction's age (ReorgRetryTx::age). It only ever grows: a
+    //! reorganization that lowers the height takes nothing off it.
+    uint64_t m_reorg_retry_blocks GUARDED_BY(cs){0};
+    //! What the retry put back in the mempool, to be announced to peers
+    //! (TakeReorgRetryBack).
+    std::vector<CTransactionRef> m_reorg_retry_back GUARDED_BY(cs);
+
 
     /**
      * Helper function to calculate all in-mempool ancestors of staged_ancestors and apply ancestor
@@ -774,9 +818,14 @@ public:
      *     bytes of an entry and its ancestors
      * @param[in] ancestor_count_limit     The maximum allowed number of
      *     transactions including the entry and its ancestors.
+     * @param[out] removed                 SEQUENTIA (#464): when given,
+     *     receives each transaction removed for the limits, with the
+     *     descendants removed with it, parents first, as KeepForReorgRetry
+     *     keeps them.
      */
     void UpdateTransactionsFromBlock(const std::vector<uint256>& vHashesToUpdate,
-            uint64_t ancestor_size_limit, uint64_t ancestor_count_limit) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main) LOCKS_EXCLUDED(m_epoch);
+            uint64_t ancestor_size_limit, uint64_t ancestor_count_limit,
+            std::vector<ReorgRetryTx>* removed = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main) LOCKS_EXCLUDED(m_epoch);
 
     /** Try to calculate all in-mempool ancestors of entry.
      *  (these are all calculated including the tx itself)
@@ -912,6 +961,42 @@ public:
         return m_unbroadcast_txids.count(txid) != 0;
     }
 
+    /**
+     * SEQUENTIA (#464): keep `txs`, which a reorganization took out of the
+     * mempool for the ancestor or descendant limits, to be submitted again
+     * (TakeReorgRetry). Such a transaction was valid and pooled, and is valid
+     * again once blocks mine enough of what the reorganization put back; this
+     * node's wallets hand back their own, and nothing else submits one.
+     *
+     * At most `max_count` transactions and `max_usage` bytes of memory are
+     * kept: over either, the lowest score is dropped first and, among equal
+     * scores, the latest kept (so a child before its parent when `txs` comes
+     * parents first). The memory counted is all a kept transaction holds,
+     * witness and proofs included (ReorgRetryTxUsage). A transaction kept
+     * already is not kept twice. Each keeps its age, and ages with every block
+     * connected from now on. Kept in memory only: a restart forgets them.
+     */
+    void KeepForReorgRetry(std::vector<ReorgRetryTx>&& txs, size_t max_count, size_t max_usage) EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    /** SEQUENTIA (#464): every kept transaction, in the order kept, with its
+     *  age brought up to date; none is kept afterwards. */
+    std::vector<ReorgRetryTx> TakeReorgRetry() EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    /** SEQUENTIA (#464): how many transactions are kept. */
+    size_t ReorgRetryCount() const EXCLUSIVE_LOCKS_REQUIRED(cs)
+    {
+        AssertLockHeld(cs);
+        return m_reorg_retry.size();
+    }
+
+    /** SEQUENTIA (#464): note transactions the retry put back in the mempool,
+     *  to be announced to peers once validation's locks are released. */
+    void NoteReorgRetryBack(const std::vector<CTransactionRef>& txs) EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    /** SEQUENTIA (#464): the transactions noted by NoteReorgRetryBack, and none
+     *  noted afterwards. Some may have left the mempool since. */
+    std::vector<CTransactionRef> TakeReorgRetryBack();
+
     /** Guards this internal counter for external reporting */
     uint64_t GetAndIncrementSequence() const EXCLUSIVE_LOCKS_REQUIRED(cs) {
         return m_sequence_number++;
@@ -997,6 +1082,18 @@ public:
         return !it || visited(*it);
     }
 };
+
+/** SEQUENTIA (#464): a pooled transaction as CTxMemPool::KeepForReorgRetry
+ *  keeps it, scored as the mempool scores it for eviction. */
+ReorgRetryTx ReorgRetryFromEntry(const CTxMemPoolEntry& entry);
+
+/** SEQUENTIA (#464): the memory a transaction kept for the reorganization
+ *  retry holds, as CTxMemPool::KeepForReorgRetry counts it against its bound:
+ *  its inputs and outputs as the mempool counts them (CTxMemPoolEntry), and
+ *  also what that count leaves out, its witness (signatures, peg-in proofs,
+ *  issuance, range and surjection proofs: most of a confidential
+ *  transaction's size) and its asset, value and nonce commitments. */
+size_t ReorgRetryTxUsage(const CTransactionRef& tx);
 
 /**
  * CCoinsView that brings transactions from a mempool into view.

@@ -11,6 +11,7 @@
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
+#include <limits>
 #include <vector>
 
 BOOST_FIXTURE_TEST_SUITE(mempool_tests, TestingSetup)
@@ -784,6 +785,227 @@ BOOST_AUTO_TEST_CASE(MempoolAncestryTests)
     pool.GetTransactionAncestry(td->GetHash(), ancestors, descendants);
     BOOST_CHECK_EQUAL(ancestors, 4ULL);
     BOOST_CHECK_EQUAL(descendants, 4ULL);
+}
+
+BOOST_AUTO_TEST_CASE(MempoolReorgRetryUpdateFromBlockTest)
+{
+    // SEQUENTIA (#464): what UpdateTransactionsFromBlock removes for the
+    // ancestor limits is handed to the caller, parents first, with the
+    // mempool's eviction score.
+    TestMemPoolEntryHelper entry;
+    CTxMemPool pool;
+    LOCK2(cs_main, pool.cs);
+    // p returns from a disconnected block; c1 and c2 were pooled on top of it.
+    const CTransactionRef p = make_tx(/*output_values=*/{10 * COIN});
+    const CTransactionRef c1 = make_tx(/*output_values=*/{9 * COIN}, /*inputs=*/{p});
+    const CTransactionRef c2 = make_tx(/*output_values=*/{8 * COIN}, /*inputs=*/{c1});
+    const auto pool_them = [&]() EXCLUSIVE_LOCKS_REQUIRED(::cs_main, pool.cs) {
+        pool.clear();
+        pool.addUnchecked(entry.Fee(1000LL).FromTx(c1));
+        pool.addUnchecked(entry.Fee(1000LL).FromTx(c2));
+        pool.addUnchecked(entry.Fee(1000LL).FromTx(p));
+    };
+    const uint64_t no_size_limit = std::numeric_limits<uint64_t>::max();
+
+    // Two ancestors at most, c2 included: c2 goes.
+    pool_them();
+    std::vector<ReorgRetryTx> removed;
+    pool.UpdateTransactionsFromBlock({p->GetHash()}, no_size_limit, /*ancestor_count_limit=*/2, &removed);
+    BOOST_CHECK_EQUAL(pool.size(), 2U);
+    BOOST_CHECK(!pool.exists(GenTxid::Txid(c2->GetHash())));
+    BOOST_REQUIRE_EQUAL(removed.size(), 1U);
+    BOOST_CHECK(removed[0].tx == c2);
+    BOOST_CHECK(removed[0].score > 0);
+    BOOST_CHECK_EQUAL(removed[0].age, 0U);
+
+    // One at most: c1 goes, and c2 with it, after it.
+    pool_them();
+    removed.clear();
+    pool.UpdateTransactionsFromBlock({p->GetHash()}, no_size_limit, /*ancestor_count_limit=*/1, &removed);
+    BOOST_CHECK_EQUAL(pool.size(), 1U);
+    BOOST_REQUIRE_EQUAL(removed.size(), 2U);
+    BOOST_CHECK(removed[0].tx == c1);
+    BOOST_CHECK(removed[1].tx == c2);
+
+    // Without a vector to fill, the same removal.
+    pool_them();
+    pool.UpdateTransactionsFromBlock({p->GetHash()}, no_size_limit, /*ancestor_count_limit=*/1);
+    BOOST_CHECK_EQUAL(pool.size(), 1U);
+    BOOST_CHECK(pool.exists(GenTxid::Txid(p->GetHash())));
+}
+
+BOOST_AUTO_TEST_CASE(MempoolReorgRetryKeepTest)
+{
+    // SEQUENTIA (#464): the transactions kept for the reorganization retry.
+    CTxMemPool pool;
+    LOCK(pool.cs);
+    const CTransactionRef a = make_tx(/*output_values=*/{1 * COIN});
+    const CTransactionRef b = make_tx(/*output_values=*/{2 * COIN});
+    const CTransactionRef c = make_tx(/*output_values=*/{3 * COIN});
+    const size_t no_limit = std::numeric_limits<size_t>::max();
+    const auto take = [&]() EXCLUSIVE_LOCKS_REQUIRED(pool.cs) {
+        std::vector<CTransactionRef> txs;
+        for (const ReorgRetryTx& t : pool.TakeReorgRetry()) txs.push_back(t.tx);
+        return txs;
+    };
+
+    // Kept once each, in the order kept, and none once taken.
+    pool.KeepForReorgRetry({{a, 3.0}, {b, 1.0}, {a, 5.0}}, no_limit, no_limit);
+    BOOST_CHECK_EQUAL(pool.ReorgRetryCount(), 2U);
+    std::vector<ReorgRetryTx> taken = pool.TakeReorgRetry();
+    BOOST_REQUIRE_EQUAL(taken.size(), 2U);
+    BOOST_CHECK(taken[0].tx == a);
+    BOOST_CHECK_EQUAL(taken[0].score, 3.0);
+    BOOST_CHECK(taken[1].tx == b);
+    BOOST_CHECK_EQUAL(pool.ReorgRetryCount(), 0U);
+    BOOST_CHECK(pool.TakeReorgRetry().empty());
+
+    // Over the count, the lowest score goes first.
+    pool.KeepForReorgRetry({{a, 3.0}, {b, 1.0}, {c, 2.0}}, 2, no_limit);
+    BOOST_CHECK(take() == std::vector<CTransactionRef>({a, c}));
+    // A newcomer that ranks lowest is not kept.
+    pool.KeepForReorgRetry({{a, 3.0}, {c, 2.0}}, 2, no_limit);
+    pool.KeepForReorgRetry({{b, 1.0}}, 2, no_limit);
+    BOOST_CHECK(take() == std::vector<CTransactionRef>({a, c}));
+    // Among equal scores, the latest kept goes first: a child before its parent.
+    pool.KeepForReorgRetry({{a, 1.0}, {b, 1.0}, {c, 1.0}}, 2, no_limit);
+    BOOST_CHECK(take() == std::vector<CTransactionRef>({a, b}));
+
+    // The memory bound.
+    pool.KeepForReorgRetry({{a, 1.0}}, no_limit, /*max_usage=*/1);
+    BOOST_CHECK_EQUAL(pool.ReorgRetryCount(), 0U);
+
+    // The age it had is kept with the transaction.
+    ReorgRetryTx tried{a, 1.0};
+    tried.age = 7;
+    pool.KeepForReorgRetry({tried}, no_limit, no_limit);
+    taken = pool.TakeReorgRetry();
+    BOOST_REQUIRE_EQUAL(taken.size(), 1U);
+    BOOST_CHECK_EQUAL(taken[0].age, 7U);
+
+    // Cleared with the mempool.
+    pool.KeepForReorgRetry({{a, 1.0}}, no_limit, no_limit);
+    pool.NoteReorgRetryBack({a});
+    pool.clear();
+    BOOST_CHECK_EQUAL(pool.ReorgRetryCount(), 0U);
+    BOOST_CHECK(pool.TakeReorgRetryBack().empty());
+
+    // What the retry put back is taken once; what has left the mempool since
+    // it was noted is not.
+    pool.NoteReorgRetryBack({a});
+    pool.NoteReorgRetryBack({b});
+    BOOST_CHECK(pool.TakeReorgRetryBack() == std::vector<CTransactionRef>({b}));
+    BOOST_CHECK(pool.TakeReorgRetryBack().empty());
+}
+
+BOOST_AUTO_TEST_CASE(MempoolReorgRetryAgeTest)
+{
+    // SEQUENTIA (#464): a kept transaction's age is the number of blocks
+    // connected since it was first kept, each counted as it connects
+    // (removeForBlock), however many connect before the retry takes the kept
+    // set; it carries over when the retry keeps it again.
+    CTxMemPool pool;
+    LOCK(pool.cs);
+    const CTransactionRef a = make_tx(/*output_values=*/{1 * COIN});
+    const CTransactionRef b = make_tx(/*output_values=*/{2 * COIN});
+    const size_t no_limit = std::numeric_limits<size_t>::max();
+    const auto connect_blocks = [&](unsigned int blocks) EXCLUSIVE_LOCKS_REQUIRED(pool.cs) {
+        for (unsigned int i = 0; i < blocks; ++i) pool.removeForBlock({}, /*nBlockHeight=*/i + 1);
+    };
+
+    // Blocks connected before it is kept do not count.
+    connect_blocks(5);
+    pool.KeepForReorgRetry({{a, 1.0}}, no_limit, no_limit);
+    std::vector<ReorgRetryTx> taken = pool.TakeReorgRetry();
+    BOOST_REQUIRE_EQUAL(taken.size(), 1U);
+    BOOST_CHECK_EQUAL(taken[0].age, 0U);
+
+    // Three blocks connected before the retry runs (one step of a
+    // reorganization connects several): three blocks older, not one.
+    pool.KeepForReorgRetry(std::move(taken), no_limit, no_limit);
+    connect_blocks(3);
+    taken = pool.TakeReorgRetry();
+    BOOST_REQUIRE_EQUAL(taken.size(), 1U);
+    BOOST_CHECK_EQUAL(taken[0].age, 3U);
+
+    // Kept again, it carries its age on; a newcomer starts from none. Taking
+    // the kept set ages nothing by itself.
+    pool.KeepForReorgRetry(std::move(taken), no_limit, no_limit);
+    connect_blocks(2);
+    pool.KeepForReorgRetry({{b, 1.0}}, no_limit, no_limit);
+    connect_blocks(1);
+    taken = pool.TakeReorgRetry();
+    BOOST_REQUIRE_EQUAL(taken.size(), 2U);
+    BOOST_CHECK(taken[0].tx == a);
+    BOOST_CHECK_EQUAL(taken[0].age, 6U);
+    BOOST_CHECK(taken[1].tx == b);
+    BOOST_CHECK_EQUAL(taken[1].age, 1U);
+    pool.KeepForReorgRetry(std::move(taken), no_limit, no_limit);
+    taken = pool.TakeReorgRetry();
+    BOOST_REQUIRE_EQUAL(taken.size(), 2U);
+    BOOST_CHECK_EQUAL(taken[0].age, 6U);
+    BOOST_CHECK_EQUAL(taken[1].age, 1U);
+
+    // Clearing the mempool forgets the kept set, and later keeps start from
+    // none again.
+    pool.KeepForReorgRetry({{a, 1.0}}, no_limit, no_limit);
+    connect_blocks(4);
+    pool.clear();
+    connect_blocks(1);
+    pool.KeepForReorgRetry({{a, 1.0}}, no_limit, no_limit);
+    connect_blocks(2);
+    taken = pool.TakeReorgRetry();
+    BOOST_REQUIRE_EQUAL(taken.size(), 1U);
+    BOOST_CHECK_EQUAL(taken[0].age, 2U);
+}
+
+BOOST_AUTO_TEST_CASE(MempoolReorgRetryWitnessUsageTest)
+{
+    // SEQUENTIA (#464): the kept set's memory bound counts each part of a
+    // transaction's witness, which the mempool's count of a transaction
+    // (RecursiveDynamicUsage, CTxMemPoolEntry) leaves out: script witness,
+    // peg-in witness, issuance range proofs, range and surjection proofs.
+    CTxMemPool pool;
+    LOCK(pool.cs);
+    const size_t no_limit = std::numeric_limits<size_t>::max();
+    const CTransactionRef funding = make_tx(/*output_values=*/{2 * COIN});
+    const CTransactionRef bare = make_tx(/*output_values=*/{1 * COIN}, /*inputs=*/{funding});
+    const std::vector<unsigned char> proof(100000, 0x42);
+    // Far above what `bare` holds, far below any one 100 kB witness part.
+    const size_t max_usage = 20000;
+    BOOST_CHECK(ReorgRetryTxUsage(bare) < max_usage);
+    pool.KeepForReorgRetry({{bare, 1.0}}, no_limit, max_usage);
+    BOOST_CHECK_EQUAL(pool.ReorgRetryCount(), 1U);
+    pool.TakeReorgRetry();
+
+    for (int part = 0; part < 6; ++part) {
+        CMutableTransaction mtx(*bare);
+        mtx.witness.vtxinwit.resize(mtx.vin.size());
+        mtx.witness.vtxoutwit.resize(mtx.vout.size());
+        switch (part) {
+        case 0: mtx.witness.vtxinwit[0].scriptWitness.stack = {proof}; break;
+        case 1: mtx.witness.vtxinwit[0].m_pegin_witness.stack = {proof}; break;
+        case 2: mtx.witness.vtxinwit[0].vchIssuanceAmountRangeproof = proof; break;
+        case 3: mtx.witness.vtxinwit[0].vchInflationKeysRangeproof = proof; break;
+        case 4: mtx.witness.vtxoutwit[0].vchRangeproof = proof; break;
+        case 5: mtx.witness.vtxoutwit[0].vchSurjectionproof = proof; break;
+        }
+        const CTransactionRef heavy = MakeTransactionRef(std::move(mtx));
+        BOOST_TEST_MESSAGE("witness part " << part);
+        BOOST_CHECK(ReorgRetryTxUsage(heavy) >= ReorgRetryTxUsage(bare) + proof.size());
+        // Over the bound with it: not kept.
+        pool.KeepForReorgRetry({{heavy, 1.0}}, no_limit, max_usage);
+        BOOST_CHECK_EQUAL(pool.ReorgRetryCount(), 0U);
+        // Within a bound that holds it: kept.
+        pool.KeepForReorgRetry({{heavy, 1.0}}, no_limit, 2 * proof.size());
+        BOOST_CHECK_EQUAL(pool.ReorgRetryCount(), 1U);
+        pool.TakeReorgRetry();
+    }
+
+    // An output's asset commitment counts too.
+    CMutableTransaction committed(*bare);
+    committed.vout[0].nAsset.vchCommitment.assign(33, 0x0a);
+    BOOST_CHECK(ReorgRetryTxUsage(MakeTransactionRef(std::move(committed))) >= ReorgRetryTxUsage(bare) + 33);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -33,6 +33,8 @@ static inline size_t RecursiveDynamicUsage(const CScriptWitness& scriptWit) {
 static inline size_t RecursiveDynamicUsage(const CTxInWitness& txInWit) {
     size_t mem = RecursiveDynamicUsage(txInWit.scriptWitness);
     mem += RecursiveDynamicUsage(txInWit.m_pegin_witness);
+    mem += memusage::DynamicUsage(txInWit.vchIssuanceAmountRangeproof);
+    mem += memusage::DynamicUsage(txInWit.vchInflationKeysRangeproof);
     return mem;
 }
 
