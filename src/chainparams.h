@@ -182,10 +182,10 @@ protected:
     //! SEQUENTIA: see SeedFeeWhitelist().
     bool m_seed_fee_whitelist{true};
     std::vector<uint8_t> vFixedSeeds;
-    bool fDefaultConsistencyChecks;
-    bool fRequireStandard;
-    bool m_is_test_chain;
-    bool m_is_mockable_chain;
+    bool fDefaultConsistencyChecks{false};
+    bool fRequireStandard{true};
+    bool m_is_test_chain{false};
+    bool m_is_mockable_chain{false};
     CCheckpointData checkpointData;
     MapAssumeutxo m_assumeutxo_data;
     ChainTxData chainTxData;

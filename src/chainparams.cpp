@@ -2624,6 +2624,7 @@ public:
         fDefaultConsistencyChecks = false;
         fRequireStandard = true;
         m_is_test_chain = false;
+        m_is_mockable_chain = false;
 
         m_assumed_blockchain_size = 3;
         m_assumed_chain_state_size = 1;
