@@ -478,4 +478,20 @@ BOOST_AUTO_TEST_CASE(testnet_payout_notice_check_uses_the_pinned_value)
     SelectParams(CBaseChainParams::REGTEST);
 }
 
+//! Liquid v1 must initialize m_is_mockable_chain explicitly (false), rather than
+//! leaving it uninitialized when IsMockableChain() is queried.
+BOOST_AUTO_TEST_CASE(liquidv1_is_not_mockable)
+{
+    const std::string prev_chain = Params().NetworkIDString();
+    struct RestoreChain {
+        std::string chain;
+        ~RestoreChain() { SelectParams(chain); }
+    } restore{prev_chain};
+
+    ArgsManager args;
+    const auto params = CreateChainParams(args, CBaseChainParams::LIQUID1);
+    BOOST_CHECK(!params->IsTestChain());
+    BOOST_CHECK(!params->IsMockableChain());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -17,6 +17,7 @@
 #include <vrf.h>
 #include <bls.h>
 #include <consensus/params.h>
+#include <consensus/validation.h>
 #include <crypto/common.h>
 #include <crypto/sha256.h>
 #include <hash.h>
@@ -2344,6 +2345,229 @@ std::optional<PosClaimTake> PosPlanClaimTake(int64_t fee, int64_t cap, int64_t m
     take.from_pot = (may_drop && total >= pot) ? pot : std::min(total, std::max<int64_t>(partial, 0));
     take.from_rounds = total - take.from_pot;
     return take;
+}
+
+int64_t PosClaimInputWeight()
+{
+    return (int64_t)::GetSerializeSize(CTxIn(COutPoint(uint256(), 0)), PROTOCOL_VERSION) * WITNESS_SCALE_FACTOR;
+}
+
+int64_t PosClaimOutputWeight(const CAsset& asset, const CScript& script)
+{
+    return (int64_t)::GetSerializeSize(CTxOut(asset, 1, script), PROTOCOL_VERSION) * WITNESS_SCALE_FACTOR;
+}
+
+int64_t PosClaimFixedWeight()
+{
+    // The empty transaction's counts take a byte each; up to 65,535 they take
+    // three, two more each.
+    return GetTransactionWeight(CTransaction(CMutableTransaction())) + 4 * WITNESS_SCALE_FACTOR +
+           PosClaimOutputWeight(CAsset(), CScript()) +
+           PosClaimOutputWeight(CAsset(), CScript() << OP_1 << std::vector<unsigned char>(WITNESS_V1_TAPROOT_SIZE, 0));
+}
+
+size_t PosClaimMaxPots(int64_t max_weight)
+{
+    return max_weight > 0 ? (size_t)(max_weight / 2 / PosClaimInputWeight()) : 0;
+}
+
+void PosSortPotsOldestFirst(std::vector<std::pair<COutPoint, PosPotRef>>& pots)
+{
+    std::sort(pots.begin(), pots.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.second.height, a.first) < std::tie(b.second.height, b.first);
+    });
+}
+
+void PosSortPotsByWorth(std::vector<std::pair<COutPoint, PosPotRef>>& pots,
+                        const std::function<int64_t(const PosPotRef&)>& worth)
+{
+    // Each pot's worth once (it may cost a lookup), then the pots in its order.
+    std::vector<std::pair<int64_t, std::pair<COutPoint, PosPotRef>>> ranked;
+    ranked.reserve(pots.size());
+    for (auto& pot : pots) ranked.emplace_back(worth(pot.second), std::move(pot));
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return std::tie(a.second.second.height, a.second.first) < std::tie(b.second.second.height, b.second.first);
+    });
+    pots.clear();
+    for (auto& e : ranked) pots.push_back(std::move(e.second));
+}
+
+void PosKeepOldestPots(std::vector<std::pair<COutPoint, PosPotRef>>& pots, size_t max_pots)
+{
+    PosSortPotsOldestFirst(pots);
+    if (pots.size() > max_pots) pots.resize(max_pots);
+}
+
+void PosKeepLargestPots(std::vector<std::pair<COutPoint, PosPotRef>>& pots, size_t max_pots)
+{
+    PosSortPotsByWorth(pots, [](const PosPotRef& ref) { return ref.value; });
+    if (pots.size() > max_pots) pots.resize(max_pots);
+    PosSortPotsOldestFirst(pots);
+}
+
+PosClaimPots PosSelectClaimPotsV1(const CPubKey& signer, const std::vector<std::pair<COutPoint, PosPotRef>>& pots,
+                                  int64_t max_weight, size_t max_pots)
+{
+    const int64_t input_weight = PosClaimInputWeight();
+    const CScript pot_script = BuildPotScript(signer);
+    PosClaimPots sel;
+    sel.weight = PosClaimFixedWeight();
+    std::map<CPubKey, std::map<CAsset, int64_t>> owed; // over the pots taken
+    std::set<CAsset> swept;
+    for (const auto& pot : pots) {
+        // A pot adds an input, at most a pot output and a payment per
+        // delegator, so no weight below comes near overflow, whatever
+        // `max_weight` is; shares are summed saturating.
+        const int64_t room = max_weight - sel.weight;
+        if (sel.taken.size() >= max_pots || room < input_weight) break;
+        const PosPotRef& ref = pot.second;
+        const PosPotShares shares = PosComputePotShares(signer, {std::make_tuple(ref.asset, ref.value, ref.height)});
+        int64_t add = input_weight;
+        if (!swept.count(ref.asset)) add += PosClaimOutputWeight(ref.asset, pot_script);
+        for (const auto& [controller, by_asset] : shares.owed) {
+            if (add > room) break;
+            const auto known = owed.find(controller);
+            for (const auto& [asset, cut] : by_asset) {
+                int64_t before = 0;
+                if (known != owed.end()) {
+                    const auto it = known->second.find(asset);
+                    if (it != known->second.end()) before = it->second;
+                }
+                // A share that reaches the minimum with this pot is a new payment.
+                if (before < POS_SPLIT_MIN_PAYOUT && SaturatingAdd(before, cut) >= POS_SPLIT_MIN_PAYOUT) {
+                    add += PosClaimOutputWeight(asset, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+                }
+            }
+        }
+        if (add > room) continue; // the next claim, or none, can take it
+        sel.weight += add;
+        swept.insert(ref.asset);
+        for (const auto& [controller, by_asset] : shares.owed) {
+            for (const auto& [asset, cut] : by_asset) {
+                int64_t& sum = owed[controller][asset];
+                sum = SaturatingAdd(sum, cut);
+            }
+        }
+        sel.taken.push_back(pot);
+    }
+    PosSortPotsOldestFirst(sel.taken);
+    return sel;
+}
+
+PosClaimSelection PosSelectClaimRounds(const std::vector<PosClaimRound>& rounds, const std::set<CAsset>& fee_assets,
+                                       int64_t max_weight, size_t max_rounds, bool fee_first)
+{
+    const int64_t input_weight = PosClaimInputWeight();
+    // What round `r` adds to a claim of `weight` whose shared outputs are
+    // `counted`, its shared outputs new to the claim put in `outputs`; nullopt
+    // when that takes the claim past `max_weight`. `add` never passes `room` by
+    // more than one output's weight, so no sum below can overflow.
+    const auto adds = [&](const PosClaimRound& r, int64_t weight, const std::set<std::pair<CAsset, CScript>>& counted,
+                          std::set<std::pair<CAsset, CScript>>& outputs) -> std::optional<int64_t> {
+        const int64_t room = max_weight - weight;
+        if (room < 0 || r.inputs > (uint64_t)(room / input_weight)) return std::nullopt;
+        int64_t add = (int64_t)r.inputs * input_weight;
+        for (const auto& out : r.shared) {
+            if (counted.count(out) || !outputs.insert(out).second) continue;
+            add += PosClaimOutputWeight(out.first, out.second);
+            if (add > room) return std::nullopt;
+        }
+        for (const auto& out : r.own) {
+            add += PosClaimOutputWeight(out.first, out.second);
+            if (add > room) return std::nullopt;
+        }
+        return add;
+    };
+    std::vector<bool> held(rounds.size(), false);
+    // The round of `fee_assets` with the most room that relays and fits on its
+    // own (the first of those with as much), for a claim to take first.
+    const auto fee_round = [&]() -> std::optional<size_t> {
+        std::optional<size_t> best;
+        if (max_rounds == 0) return best;
+        for (size_t i = 0; i < rounds.size(); ++i) {
+            const PosClaimRound& r = rounds[i];
+            if (held[i] || !r.relays || !fee_assets.count(r.asset)) continue;
+            std::set<std::pair<CAsset, CScript>> outputs;
+            if (!adds(r, PosClaimFixedWeight(), {}, outputs)) continue;
+            if (!best || r.paid / POS_SPLIT_WITHHOLD_RATIO > rounds[*best].paid / POS_SPLIT_WITHHOLD_RATIO) best = i;
+        }
+        return best;
+    };
+    std::optional<size_t> first;
+    bool first_chosen = false;
+    if (fee_first) {
+        first = fee_round();
+        first_chosen = true;
+    }
+    PosClaimSelection sel;
+    while (true) {
+        // The rounds that fit: the first round, if there is one, then the
+        // others in order.
+        sel.taken.clear();
+        sel.left_out = 0;
+        sel.weight = PosClaimFixedWeight();
+        std::set<std::pair<CAsset, CScript>> counted;
+        const auto take = [&](size_t i) {
+            std::set<std::pair<CAsset, CScript>> outputs; // shared outputs new to the claim
+            const std::optional<int64_t> add = sel.taken.size() < max_rounds
+                                                   ? adds(rounds[i], sel.weight, counted, outputs)
+                                                   : std::nullopt;
+            if (!add) {
+                ++sel.left_out; // the next claim can pay it
+                return;
+            }
+            sel.weight += *add;
+            counted.insert(outputs.begin(), outputs.end());
+            sel.taken.push_back(i);
+        };
+        if (first) take(*first);
+        for (size_t i = 0; i < rounds.size(); ++i) {
+            if (!held[i] && i != first) take(i);
+        }
+        std::sort(sel.taken.begin(), sel.taken.end());
+
+        // The fee asset: the accepted one with the most room.
+        sel.fee_asset.reset();
+        sel.fee_room = -1;
+        sel.delivered.clear();
+        std::map<CAsset, int64_t> allowance;
+        for (const size_t i : sel.taken) {
+            const PosClaimRound& r = rounds[i];
+            sel.delivered[r.asset] = SaturatingAdd(sel.delivered[r.asset], r.paid);
+            allowance[r.asset] = SaturatingAdd(allowance[r.asset], r.paid / POS_SPLIT_WITHHOLD_RATIO);
+        }
+        for (const auto& [asset, amount] : sel.delivered) {
+            if (!fee_assets.count(asset)) continue;
+            const int64_t room = std::min(amount / POS_SPLIT_WITHHOLD_RATIO, allowance[asset]);
+            if (room > sel.fee_room) {
+                sel.fee_room = room;
+                sel.fee_asset = asset;
+            }
+        }
+        if (!sel.fee_asset) {
+            // None of the rounds taken is in an accepted asset: take one that
+            // is first, if any fits, and the others beside it. That round
+            // relays, so it is never held back, and the claim has a fee asset.
+            if (first_chosen) return sel;
+            first = fee_round();
+            first_chosen = true;
+            if (!first) return sel;
+            continue;
+        }
+
+        // A round that would continue in the fee asset below its dust
+        // threshold is held back, and the rounds are chosen again.
+        bool again = false;
+        for (const size_t i : sel.taken) {
+            if (rounds[i].asset == *sel.fee_asset && !rounds[i].relays) {
+                held[i] = true;
+                ++sel.held_back;
+                again = true;
+            }
+        }
+        if (!again) return sel;
+    }
 }
 
 //! A uniform 64-bit draw from the block's election seed, domain-separated by tag.

@@ -196,6 +196,34 @@ static bool ParseXOnlyField(const std::string& hex, const std::string& name, XOn
     return true;
 }
 
+bool ParseSupervisionTargetScript(const std::string& target,
+                                  const SupervisionAddressDecoder& decode_address,
+                                  CScript& script, std::string& error, bool& bad_address)
+{
+    bad_address = false;
+    if (target.empty()) {
+        error = "target scriptPubKey must not be empty";
+        return false;
+    }
+    if (IsHex(target)) {
+        const std::vector<unsigned char> raw = ParseHex(target);
+        script = CScript(raw.begin(), raw.end());
+        std::vector<std::vector<unsigned char>> solutions;
+        const TxoutType type = Solver(script, solutions);
+        if (raw.size() == 32 && (type == TxoutType::NONSTANDARD || type == TxoutType::NULL_DATA)) {
+            error = "target looks like a 32-byte target hash rather than a scriptPubKey; pass the holder's address or scriptPubKey instead";
+            return false;
+        }
+        return true;
+    }
+    if (!decode_address(target, script)) {
+        error = "target is neither an address nor a scriptPubKey";
+        bad_address = true;
+        return false;
+    }
+    return true;
+}
+
 bool SupervisionRecordFromFields(const std::string& kind, const std::string& asset, const std::string& target,
                                  const std::string& old_key, const SupervisionAddressDecoder& decode_address,
                                  SupervisionRecord& record, std::string& error, bool& bad_address)
@@ -233,14 +261,9 @@ bool SupervisionRecordFromFields(const std::string& kind, const std::string& ass
     } else if (kind == "pause") {
         // Every script for this asset, so there is no target to name.
         record.target = SUPERVISION_PAUSE_TARGET;
-    } else if (IsHex(target)) {
-        const std::vector<unsigned char> raw = ParseHex(target);
-        record.target = SupervisionTargetHash(CScript(raw.begin(), raw.end()));
     } else {
         CScript script;
-        if (!decode_address(target, script)) {
-            error = "target is neither an address nor a scriptPubKey";
-            bad_address = true;
+        if (!ParseSupervisionTargetScript(target, decode_address, script, error, bad_address)) {
             return false;
         }
         record.target = SupervisionTargetHash(script);

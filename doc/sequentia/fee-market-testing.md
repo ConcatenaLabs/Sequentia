@@ -241,10 +241,11 @@ is not a detail:
 - **Fees are paid to whoever produces the block.** On a shared network that is
   somebody else's node, so the money is gone. The budget, not the clock, is what
   ends a run.
-- **The block is 400,000 weight** — about 99,000 vB of transactions every 60
-  seconds, or roughly 5,940,000 vB an hour to keep full. At a Bitcoin-mainnet-like
-  2 US cents per vB that is around $120,000 an hour of value; at the 0.05 cents of
-  a quiet Bitcoin, a few thousand.
+- **The block is 400,000 weight** — about 90,000 vB of transactions every 60
+  seconds once the producer has kept room for its coinbase and the committee
+  certificate, or roughly 5,400,000 vB an hour to keep full. At a
+  Bitcoin-mainnet-like 2 US cents per vB that is around $108,000 an hour of value;
+  at the 0.05 cents of a quiet Bitcoin, a few thousand.
 - **A full block is a full block for everyone.** Holding a shared testnet at a fee
   floor is something to announce to the other operators first, not to discover
   together.

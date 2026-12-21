@@ -973,20 +973,25 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     }
 
     // Check tx-size (non-standard if transaction weight is > MAX_STANDARD_TX_WEIGHT)
+    // SEQUENTIA: sized for a MAX_STANDARD_TX_WEIGHT of half a Sequentia block.
+    // This suite serializes transactions as Bitcoin does (no flags byte; an
+    // output is its value and script).
+    BOOST_CHECK_EQUAL(MAX_STANDARD_TX_WEIGHT, 200000U);
+    BOOST_REQUIRE(!g_con_elementsmode);
     t.vin.clear();
-    t.vin.resize(2438); // size per input (empty scriptSig): 41 bytes
-    t.vout[0].scriptPubKey = CScript() << OP_RETURN << std::vector<unsigned char>(19, 0); // output size: 30 bytes
-    // tx header:                12 bytes =>     48 vbytes
-    // 2438 inputs: 2438*41 = 99958 bytes => 399832 vbytes
-    //    1 output:              30 bytes =>    120 vbytes
-    //                      ===============================
-    //                                total: 400000 vbytes
-    BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(t)), 400000);
+    t.vin.resize(1218); // size per input (empty scriptSig): 41 bytes
+    t.vout[0].scriptPubKey = CScript() << OP_RETURN << std::vector<unsigned char>(39, 0); // output size: 50 bytes
+    // tx header:                12 bytes =>     48 WU
+    // 1218 inputs: 1218*41 = 49938 bytes => 199752 WU
+    //    1 output:              50 bytes =>    200 WU
+    //                      ===========================
+    //                                total: 200000 WU
+    BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(t)), MAX_STANDARD_TX_WEIGHT);
     CheckIsStandard(t);
 
-    // increase output size by one byte, so we end up with 400004 vbytes
-    t.vout[0].scriptPubKey = CScript() << OP_RETURN << std::vector<unsigned char>(20, 0); // output size: 31 bytes
-    BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(t)), 400004);
+    // increase output size by one byte, so we end up with 200004 WU
+    t.vout[0].scriptPubKey = CScript() << OP_RETURN << std::vector<unsigned char>(40, 0); // output size: 51 bytes
+    BOOST_CHECK_EQUAL(GetTransactionWeight(CTransaction(t)), MAX_STANDARD_TX_WEIGHT + 4);
     CheckIsNotStandard(t, "tx-size");
 
     // Check bare multisig (standard if policy flag fIsBareMultisigStd is set)

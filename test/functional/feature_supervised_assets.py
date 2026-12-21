@@ -449,6 +449,23 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         assert_equal(status["frozen"], False)
         assert_equal(status["freezable"], True)
 
+        # Passing the holder's raw scriptPubKey hashes to the same target as the address,
+        # while passing a 32-byte targethash (or empty hex) is refused rather than silently
+        # hashing the hash into a dead freeze record (#444).
+        holder_spk = self.nodes[1].getaddressinfo(holder)["scriptPubKey"]
+        assert_equal(node.isassetfrozen(asset, holder_spk)["targethash"], status["targethash"])
+        utxo = self.funding_outpoint(node)
+        sh_addr = node.getsupervisionrecordhash("freeze", asset, holder, None, utxo["txid"], utxo["vout"])["sighash"]
+        sh_spk = node.getsupervisionrecordhash("freeze", asset, holder_spk, None, utxo["txid"], utxo["vout"])["sighash"]
+        assert_equal(sh_spk, sh_addr)
+        dummy_sig = "11" * 64
+        for bad_target in (status["targethash"], "6a" + "11" * 31, ""):
+            assert_raises_rpc_error(-8, "scriptPubKey", node.getsupervisionrecordhash,
+                                    "freeze", asset, bad_target, None, utxo["txid"], utxo["vout"])
+            assert_raises_rpc_error(-8, "scriptPubKey", node.buildsupervisionrecord,
+                                    "freeze", asset, bad_target, None, dummy_sig)
+            assert_raises_rpc_error(-8, "scriptPubKey", node.isassetfrozen, asset, bad_target)
+
         self.freeze_txid, self.freeze_target = self.record_tx(
             node, "freeze", asset, holder, self.operational)
         self.generate(node, 1)
