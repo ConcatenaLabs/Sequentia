@@ -12,16 +12,20 @@ the same anchor against the same parent block, so the public endpoint sees a
 flood of *identical* requests, throttles, and the nodes stall in ConnectTip
 "waiting for parent chain daemon" — the chain never advances past the first block.
 
-This proxy fixes that with two things:
-  * a short-TTL response cache keyed by (method, params): 100 nodes asking the
-    same getblockheader/getblockhash/getbestblockhash within the TTL get one
-    upstream call, not 100;
-  * per-key in-flight de-duplication: simultaneous identical misses (the block-1
-    validation burst) wait on one upstream call instead of stampeding it.
+This proxy prevents upstream stampedes without holding stale chain state:
+  * per-key in-flight coalescing (singleflight): simultaneous identical calls
+    (e.g. a 100-node validation burst) share one upstream call instead of
+    stampeding it;
+  * a short-TTL response cache ONLY for immutable content-addressed replies
+    (raw hex from getblockheader(..., false), getblock(..., 0), and non-verbose
+    getrawtransaction). Chain-state replies (verbose getblockheader,
+    getblockhash, getbestblockhash, getblockcount, getblockchaininfo,
+    getchaintips, verbose getblock, etc.) are never cached after the upstream
+    call completes, so a parent reorg cannot serve a stale verdict after a
+    node's anchor watcher has dropped the branch.
 
-The parent (Bitcoin testnet) only changes every ~10 minutes, so a 10 s TTL is
-far fresher than the anchor needs. Auth headers are ignored (the public endpoint
-needs none) — point the nodes' -mainchainrpcuser/-password at anything.
+Auth headers are ignored (the public endpoint needs none) — point the nodes'
+-mainchainrpcuser/-password at anything.
 
 What it keeps about its callers: the time each client address last made a
 call, in memory only, for a day (SEEN_TTL), for at most SEEN_MAX addresses
@@ -45,6 +49,7 @@ Run it and leave it open:  python3 testnet-rpc-cache-proxy.py
 import http.server
 import json
 import os
+import re
 import socketserver
 import subprocess
 import threading
@@ -67,10 +72,11 @@ UA = "curl/8.5.0"
 TTL = 10.0                       # seconds a cached result stays fresh
 UPSTREAM_TIMEOUT = 25            # curl -m
 
-_cache = {}                      # key -> (expiry, result_obj)
-_locks = {}                      # key -> Lock (in-flight dedup)
+_cache = {}                      # key -> (expiry, result_obj) for immutable replies only
+_inflight = {}                   # key -> _InFlight (singleflight coalescing)
 _guard = threading.Lock()
-_stats = {"hits": 0, "upstream": 0}
+_stats = {"hits": 0, "coalesced": 0, "upstream": 0}
+CACHE_MAX = 10000                # bound cached immutable entries
 
 SEEN_TTL = 86400.0               # seconds a caller's last-call time is kept
 SEEN_MAX = int(os.environ.get("SEQ_PROXY_SEEN_MAX", "100000"))  # addresses kept at most
@@ -148,12 +154,71 @@ def _denied(method):
     return m in _DENY or any(m.startswith(p) for p in _DENY_PREFIX)
 
 
-def _key_lock(key):
-    with _guard:
-        lk = _locks.get(key)
-        if lk is None:
-            lk = _locks[key] = threading.Lock()
-        return lk
+class _InFlight:
+    """One upstream RPC call shared by all callers that arrive while it runs."""
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.outcome = None          # JSON-RPC dict rendered with each caller's id
+        self.waiters = 0             # followers attached under _guard
+
+
+def _is_false_or_zero(val):
+    return val is False or (isinstance(val, int) and not isinstance(val, bool) and val == 0)
+
+
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def _is_hex_str(val):
+    return isinstance(val, str) and len(val) > 0 and len(val) % 2 == 0 and _HEX_RE.match(val) is not None
+
+
+def _proxy_error(code, message, rid=None, jsonrpc=None):
+    if jsonrpc == "2.0":
+        return {"jsonrpc": "2.0", "error": {"code": code, "message": message}, "id": rid}
+    return {"result": None, "error": {"code": code, "message": message}, "id": rid}
+
+
+def _valid_rpc_envelope(parsed, req_version):
+    if not isinstance(parsed, dict):
+        return False
+    if "jsonrpc" in parsed and req_version is not None and parsed["jsonrpc"] != req_version:
+        return False
+    has_result = "result" in parsed and parsed["result"] is not None
+    has_error = "error" in parsed and parsed["error"] is not None
+    if has_result and has_error:
+        return False
+    if has_error:
+        return isinstance(parsed["error"], dict)
+    return "result" in parsed and parsed.get("error") is None
+
+
+def _cacheable(method, params):
+    """True only for positional content-addressed raw-hex requests whose replies
+    cannot change on a parent chain reorganisation. Named dict parameters are
+    excluded because Bitcoin Core accepts positional overrides inside named
+    objects. Chain-state queries (verbose getblockheader, getblockhash,
+    getbestblockhash, getblockcount, getblockchaininfo, getchaintips, verbose
+    getblock/getrawtransaction) are never cached after completion."""
+    if not isinstance(method, str) or not isinstance(params, list):
+        return False
+    if method == "getblockheader":
+        return len(params) >= 2 and params[1] is False
+    if method == "getblock":
+        return len(params) >= 2 and _is_false_or_zero(params[1])
+    if method == "getrawtransaction":
+        return len(params) == 1 or (len(params) >= 2 and _is_false_or_zero(params[1]))
+    return False
+
+
+def _prune_cache(now, keep_at_most=None):
+    for k in [k for k, (exp, _) in _cache.items() if exp <= now]:
+        del _cache[k]
+    limit = CACHE_MAX if keep_at_most is None else max(0, keep_at_most)
+    if len(_cache) > limit:
+        for k, _ in sorted(_cache.items(), key=lambda kv: kv[1][0])[:len(_cache) - limit]:
+            del _cache[k]
 
 
 def _upstream(body):
@@ -164,7 +229,7 @@ def _upstream(body):
     if EXTRA_HEADER:
         cmd += ["-H", EXTRA_HEADER]
     cmd.append(TARGET)
-    p = subprocess.run(cmd, input=body, capture_output=True)
+    p = subprocess.run(cmd, input=body, capture_output=True, timeout=UPSTREAM_TIMEOUT + 5)
     return p.stdout
 
 
@@ -211,39 +276,86 @@ class H(http.server.BaseHTTPRequestHandler):
         try:
             req = json.loads(body)
         except Exception:
-            return _upstream(body) or b'{"result":null,"error":{"code":-1,"message":"proxy: bad request"},"id":null}'
+            return json.dumps({"result": None, "error": {"code": -32700, "message": "proxy: bad request"}, "id": None}).encode()
         if isinstance(req, list):                      # batch bypasses the deny-check; refuse it
             return b'{"result":null,"error":{"code":-32600,"message":"proxy: batch not permitted"},"id":null}'
+        if not isinstance(req, dict):
+            return b'{"result":null,"error":{"code":-32600,"message":"proxy: invalid request"},"id":null}'
 
         method, params, rid = req.get("method"), req.get("params", []), req.get("id")
+        req_version = req.get("jsonrpc")
         if _denied(method):
-            return json.dumps({"result": None, "error": {"code": -32601, "message": "proxy: method not permitted"}, "id": rid}).encode()
-        key = json.dumps([method, params], sort_keys=True)
+            return json.dumps(_proxy_error(-32601, "proxy: method not permitted", rid, req_version)).encode()
+        key = json.dumps([req_version, method, params], sort_keys=True)
+        cacheable = _cacheable(method, params)
         now = time.time()
 
-        ent = _cache.get(key)
-        if ent and ent[0] > now:
-            _stats["hits"] += 1
-            return _with_id(ent[1], rid)
+        with _guard:
+            if cacheable:
+                ent = _cache.get(key)
+                if ent and ent[0] > now:
+                    _stats["hits"] += 1
+                    return _with_id(ent[1], rid)
+            flight = _inflight.get(key)
+            leader = flight is None
+            if leader:
+                flight = _InFlight()
+                _inflight[key] = flight
+            else:
+                flight.waiters += 1
 
-        lk = _key_lock(key)
-        with lk:                                        # dedup the stampede
-            ent = _cache.get(key)
-            if ent and ent[0] > time.time():
-                _stats["hits"] += 1
-                return _with_id(ent[1], rid)
+        if not leader:
+            if not flight.done.wait(timeout=UPSTREAM_TIMEOUT + 10):
+                return json.dumps(_proxy_error(-1, "proxy: upstream timeout", rid, req_version)).encode()
+            with _guard:
+                _stats["coalesced"] += 1
+            outcome = flight.outcome or _proxy_error(-1, "proxy: upstream error", rid, req_version)
+            return _with_id(outcome, rid)
+
+        outcome = _proxy_error(-1, "proxy: upstream error", rid, req_version)
+        try:
             raw = _upstream(body)
-            _stats["upstream"] += 1
-            if _stats["upstream"] % 50 == 0:
-                print("upstream=%d  cache_hits=%d  cached_keys=%d"
-                      % (_stats["upstream"], _stats["hits"], len(_cache)), flush=True)
-            try:
-                obj = json.loads(raw)
-            except Exception:
-                return raw or b'{"result":null,"error":{"code":-1,"message":"proxy: empty upstream"},"id":null}'
-            if isinstance(obj, dict) and obj.get("error") is None:   # cache successes only
-                _cache[key] = (time.time() + TTL, obj)
-            return _with_id(obj, rid)
+            if not raw:
+                outcome = _proxy_error(-1, "proxy: empty upstream", rid, req_version)
+            else:
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    parsed = None
+                if _valid_rpc_envelope(parsed, req_version):
+                    outcome = parsed
+                else:
+                    outcome = _proxy_error(-1, "proxy: invalid upstream response", rid, req_version)
+
+            can_store = (
+                cacheable
+                and "result" in outcome
+                and outcome.get("error") is None
+                and _is_hex_str(outcome.get("result"))
+            )
+            with _guard:
+                _stats["upstream"] += 1
+                upstream_n = _stats["upstream"]
+                hits_n = _stats["hits"]
+                coalesced_n = _stats["coalesced"]
+                if can_store and CACHE_MAX > 0:
+                    now_done = time.time()
+                    if key not in _cache and len(_cache) >= CACHE_MAX:
+                        _prune_cache(now_done, keep_at_most=CACHE_MAX - 1)
+                    _cache[key] = (now_done + TTL, outcome)
+                cached_n = len(_cache)
+            if upstream_n % 50 == 0:
+                print("upstream=%d  cache_hits=%d  coalesced=%d  cached_keys=%d"
+                      % (upstream_n, hits_n, coalesced_n, cached_n), flush=True)
+        except Exception:
+            outcome = _proxy_error(-1, "proxy: upstream error", rid, req_version)
+        finally:
+            flight.outcome = outcome
+            with _guard:
+                if _inflight.get(key) is flight:
+                    del _inflight[key]
+            flight.done.set()
+        return _with_id(outcome, rid)
 
     def log_message(self, *a):
         pass
