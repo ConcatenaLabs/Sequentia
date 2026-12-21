@@ -39,6 +39,7 @@ qt_test_test_sequentia_qt_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES) $(BITCOI
 
 qt_test_test_sequentia_qt_SOURCES = \
   init/bitcoin-qt.cpp \
+  qt/readlink_chk_fix.c \
   qt/test/apptests.cpp \
   qt/test/idlestaketests.cpp \
   qt/test/stakingsteptests.cpp \
