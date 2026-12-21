@@ -1310,6 +1310,144 @@ static bool PosStakeRegistrationPopFailsNextBlock(const CTransaction& tx, int ne
 static bool PosStakeRegistrationDuplicates(const CTransaction& tx, int height,
                                            const Consensus::Params& params);
 
+//! SEQUENTIA (#464): the reorganization retry (CTxMemPool::KeepForReorgRetry)
+//! keeps at most -maxreorgretrytx transactions, in no more memory than the
+//! transactions a reorganization may hold while it disconnects blocks.
+static size_t ReorgRetryMaxCount()
+{
+    return (size_t)std::max<int64_t>(0, gArgs.GetIntArg("-maxreorgretrytx", DEFAULT_MAX_REORG_RETRY_TX));
+}
+static constexpr size_t REORG_RETRY_MAX_USAGE{size_t{MAX_DISCONNECTED_TX_POOL_SIZE} * 1000};
+//! The connected blocks a kept transaction has to fit again, counted from when
+//! it was first kept (ReorgRetryTx::age): an hour of 60-second blocks. What
+//! spends a transaction the reorganization put back fits again once a block
+//! mines it; when blocks are full, a deep reorganization's returned
+//! transactions take about as many blocks to mine as it disconnected.
+static constexpr uint64_t REORG_RETRY_BLOCKS{60};
+
+//! SEQUENTIA (#464): submit again, at a tip that connected blocks made, what a
+//! reorganization took out of the mempool for the ancestor or descendant
+//! limits (CTxMemPool::KeepForReorgRetry): a block that mines what the
+//! reorganization put back lowers the count of what spends it. Each goes
+//! through the mempool's checks and limits as a transaction a peer relays does
+//! (AcceptToMemoryPool, fees and size limit included), parents before
+//! children, and is let back only if it replaces nothing. One refused again
+//! for the limits alone waits for the next tip, and so does what spends it,
+//! untried, until REORG_RETRY_BLOCKS blocks have connected since it was kept;
+//! one refused for anything else is dropped. What spends a dropped transaction
+//! is still tried: a block may have mined the dropped one, and then it is
+//! valid; if not, the mempool refuses it for its missing inputs. A transaction
+//! that spends a coin a pooled transaction spends is dropped untried, and so is
+//! one that a transaction kept after it conflicts with: what entered the
+//! mempool since is never replaced. Each one let back is announced to peers
+//! once validation's locks are released (CTxMemPool::TakeReorgRetryBack). No
+//! consensus rule is involved.
+static void ReorgRetrySubmit(CChainState& chainstate, CTxMemPool& pool)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main, pool.cs)
+{
+    AssertLockHeld(::cs_main);
+    AssertLockHeld(pool.cs);
+    assert(chainstate.GetMempool() == &pool);
+    std::vector<ReorgRetryTx> kept = pool.TakeReorgRetry();
+    if (kept.empty()) return;
+    const size_t n = kept.size();
+
+    // A transaction kept after another that spends one of its coins entered
+    // the mempool once the other had left it: the later one stands. A peg-in's
+    // coin counts as any other, as the mempool counts it (mapNextTx).
+    std::map<COutPoint, size_t> latest_spender;
+    for (size_t i = 0; i < n; ++i) {
+        for (const CTxIn& in : kept[i].tx->vin) {
+            latest_spender[in.prevout] = i; // `kept` is in the order kept
+        }
+    }
+    // Parents before children: a later removal can keep a transaction's parent
+    // after it. Kahn's order over the kept set, ties in the order kept. A
+    // peg-in spends a Bitcoin coin, which no kept transaction made.
+    std::map<uint256, size_t> position;
+    for (size_t i = 0; i < n; ++i) position.emplace(kept[i].tx->GetHash(), i);
+    std::vector<std::vector<size_t>> children(n);
+    std::vector<size_t> parents_left(n, 0);
+    std::set<size_t> ready;
+    for (size_t i = 0; i < n; ++i) {
+        for (const CTxIn& in : kept[i].tx->vin) {
+            if (in.m_is_pegin) continue;
+            const auto p = position.find(in.prevout.hash);
+            if (p == position.end() || p->second == i) continue;
+            children[p->second].push_back(i);
+            ++parents_left[i];
+        }
+        if (parents_left[i] == 0) ready.insert(i);
+    }
+
+    // Whether a kept transaction it spends waits.
+    std::vector<bool> parent_waits(n, false);
+    std::vector<CTransactionRef> back;
+    std::vector<ReorgRetryTx> wait;
+    size_t dropped{0}, already{0};
+    while (!ready.empty()) {
+        const size_t i = *ready.begin();
+        ready.erase(ready.begin());
+        ReorgRetryTx& t = kept[i];
+        const uint256 txid = t.tx->GetHash();
+        // Whether it is in the mempool once tried, and whether it waits.
+        bool pooled = false;
+        bool waits = false;
+        std::string drop;
+        bool superseded = false;
+        bool conflicts = false;
+        // Every coin it spends, as MemPoolAccept looks for conflicts.
+        for (const CTxIn& in : t.tx->vin) {
+            if (latest_spender[in.prevout] != i) superseded = true;
+            const auto spender = pool.mapNextTx.find(in.prevout);
+            if (spender != pool.mapNextTx.end() && spender->second->GetHash() != txid) conflicts = true;
+        }
+        if (superseded) {
+            drop = "a transaction kept after it spends a coin it spends";
+        } else if (parent_waits[i]) {
+            waits = true;
+        } else if (pool.exists(GenTxid::Txid(txid))) {
+            pooled = true; // submitted again by another way meanwhile
+            ++already;
+        } else if (conflicts) {
+            drop = "a pooled transaction spends a coin it spends";
+        } else {
+            // A conflict found here refuses it rather than replacing anything
+            // ("bip125-replacement-disallowed"); none is left after the check
+            // above, made under the same locks.
+            const MempoolAcceptResult r = AcceptToMemoryPool(chainstate, t.tx, GetTime(), /*bypass_limits=*/false,
+                                                             /*test_accept=*/false, /*allow_replacement=*/false);
+            if (r.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+                pooled = true;
+                back.push_back(t.tx);
+            } else if (r.m_state.GetRejectReason() == "too-long-mempool-chain") {
+                waits = true;
+            } else {
+                drop = r.m_state.ToString();
+            }
+        }
+        if (waits && t.age >= REORG_RETRY_BLOCKS) {
+            waits = false;
+            drop = strprintf("still over the limits %u blocks after it was kept", t.age);
+        }
+        for (const size_t c : children[i]) {
+            if (waits) parent_waits[c] = true;
+            if (--parents_left[c] == 0) ready.insert(c);
+        }
+        if (waits) {
+            wait.push_back(std::move(t));
+        } else if (!pooled) {
+            ++dropped;
+            LogPrint(BCLog::MEMPOOL, "Reorg retry: %s dropped: %s\n", txid.ToString(), drop);
+        }
+    }
+    const size_t waiting = wait.size();
+    if (!wait.empty()) pool.KeepForReorgRetry(std::move(wait), ReorgRetryMaxCount(), REORG_RETRY_MAX_USAGE);
+    if (!back.empty()) pool.NoteReorgRetryBack(back);
+    LogPrint(BCLog::MEMPOOL, "Reorg retry: at height %d, %u of %u kept transaction(s) back in the mempool, %u there already, %u wait, %u dropped\n",
+             chainstate.m_chain.Height(), back.size(), n, already, waiting, dropped);
+}
+
 void CChainState::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool, const CBlockIndex* final_tip)
@@ -1334,13 +1472,9 @@ void CChainState::MaybeUpdateMempoolForReorg(
     const bool btcpay_hold = fAddToMempool && judged_tip &&
                              m_params.GetConsensus().BtcPaymentActiveAt(judged_tip->nHeight + 1);
     unsigned diverted = 0;
-    // A held claim's descendants follow it back (6.3): each transaction of the
-    // disconnected blocks refused only because a held claim (or a transaction
-    // kept to follow one) made its inputs, and the pooled descendants that
-    // removeRecursive takes with either. `root_of` maps each to its claim.
-    std::map<uint256, uint256> root_of;
-    unsigned followers = 0;
-    const auto keep_pooled_descendants = [&](const CTransaction& tx, const uint256& root) EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs) {
+    // The pooled descendants that removeRecursive takes with `tx`, which is
+    // not in the mempool, parents first.
+    const auto pooled_descendants = [&](const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs) {
         CTxMemPool::setEntries children, all;
         for (uint32_t n = 0; n < tx.vout.size(); ++n) {
             const auto next = m_mempool->mapNextTx.find(COutPoint(tx.GetHash(), n));
@@ -1352,7 +1486,16 @@ void CChainState::MaybeUpdateMempoolForReorg(
         std::sort(ordered.begin(), ordered.end(), [](CTxMemPool::txiter x, CTxMemPool::txiter y) {
             return x->GetCountWithAncestors() < y->GetCountWithAncestors();
         });
-        for (CTxMemPool::txiter e : ordered) {
+        return ordered;
+    };
+    // A held claim's descendants follow it back (6.3): each transaction of the
+    // disconnected blocks refused only because a held claim (or a transaction
+    // kept to follow one) made its inputs, and the pooled descendants that
+    // removeRecursive takes with either. `root_of` maps each to its claim.
+    std::map<uint256, uint256> root_of;
+    unsigned followers = 0;
+    const auto keep_pooled_descendants = [&](const CTransaction& tx, const uint256& root) EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs) {
+        for (CTxMemPool::txiter e : pooled_descendants(tx)) {
             if (BtcPaymentNoteDependent(root, e->GetSharedTx())) {
                 root_of.emplace(e->GetTx().GetHash(), root);
                 ++followers;
@@ -1365,6 +1508,28 @@ void CChainState::MaybeUpdateMempoolForReorg(
         root_of[tx->GetHash()] = tx->GetHash();
         keep_pooled_descendants(*tx, tx->GetHash());
     };
+    // SEQUENTIA (#464): a reorganization re-orders transactions, never drops
+    // them, and the ancestor and descendant limits would drop those that only
+    // the order of their return puts over them. Kept to be submitted again as
+    // blocks connect (ReorgRetrySubmit): a transaction of the disconnected
+    // blocks refused for the limits alone, one refused because it spends what
+    // such a one made, the pooled descendants the removal takes with either,
+    // and what UpdateTransactionsFromBlock removes for the limits below.
+    const bool retry_on = fAddToMempool && ReorgRetryMaxCount() > 0;
+    std::vector<ReorgRetryTx> retry;
+    std::set<uint256> retry_made;
+    const auto keep_for_retry = [&](const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs) {
+        const int64_t vsize = std::max<int64_t>(1, GetVirtualTransactionSize(*tx));
+        retry.push_back(ReorgRetryTx{tx, (double)BtcPayFeeValue(*tx) / (double)vsize});
+        retry_made.insert(tx->GetHash());
+        for (CTxMemPool::txiter e : pooled_descendants(*tx)) retry.push_back(ReorgRetryFromEntry(*e));
+    };
+    const auto spends_kept = [&](const CTransaction& tx) {
+        for (const CTxIn& in : tx.vin) {
+            if (!in.m_is_pegin && retry_made.count(in.prevout.hash)) return true;
+        }
+        return false;
+    };
     auto it = disconnectpool.queuedTx.get<insertion_order>().rbegin();
     while (it != disconnectpool.queuedTx.get<insertion_order>().rend()) {
         if (divert && HasBtcPaymentRecords(**it) && BtcPayProofAbove(**it, final_tip->m_anchor_height)) {
@@ -1375,16 +1540,23 @@ void CChainState::MaybeUpdateMempoolForReorg(
             continue;
         }
         // ignore validation errors in resurrected transactions
-        if (!fAddToMempool || (*it)->IsCoinBase() ||
-            AcceptToMemoryPool(*this, *it, GetTime(),
-                /*bypass_limits=*/true, /*test_accept=*/false).m_result_type !=
-                    MempoolAcceptResult::ResultType::VALID) {
+        bool accepted = false;
+        bool over_limits = false;
+        if (fAddToMempool && !(*it)->IsCoinBase()) {
+            const MempoolAcceptResult back = AcceptToMemoryPool(*this, *it, GetTime(),
+                /*bypass_limits=*/true, /*test_accept=*/false);
+            accepted = back.m_result_type == MempoolAcceptResult::ResultType::VALID;
+            over_limits = !accepted && back.m_state.GetRejectReason() == "too-long-mempool-chain";
+        }
+        if (!accepted) {
             // If the transaction doesn't make it in to the mempool, remove any
             // transactions that depend on it (which would now be orphans).
             // SEQUENTIA: a bitcoin-payment claim is kept for re-attachment (6.3),
             // and a transaction spending what a held claim made follows it.
+            bool btcpay_kept = false;
             if (btcpay_hold && HasBtcPaymentRecords(**it)) {
                 hold_claim(*it);
+                btcpay_kept = true;
             } else if (btcpay_hold && !(*it)->IsCoinBase()) {
                 std::optional<uint256> root;
                 for (const CTxIn& in : (*it)->vin) {
@@ -1398,7 +1570,11 @@ void CChainState::MaybeUpdateMempoolForReorg(
                     root_of.emplace((*it)->GetHash(), *root);
                     ++followers;
                     keep_pooled_descendants(**it, *root);
+                    btcpay_kept = true;
                 }
+            }
+            if (retry_on && !btcpay_kept && !(*it)->IsCoinBase() && (over_limits || spends_kept(**it))) {
+                keep_for_retry(*it);
             }
             m_mempool->removeRecursive(**it, MemPoolRemovalReason::REORG);
         } else if (m_mempool->exists(GenTxid::Txid((*it)->GetHash()))) {
@@ -1422,7 +1598,14 @@ void CChainState::MaybeUpdateMempoolForReorg(
     // the disconnectpool that were added back and cleans up the mempool state.
     const uint64_t ancestor_count_limit = gArgs.GetIntArg("-limitancestorcount", DEFAULT_ANCESTOR_LIMIT);
     const uint64_t ancestor_size_limit = gArgs.GetIntArg("-limitancestorsize", DEFAULT_ANCESTOR_SIZE_LIMIT) * 1000;
-    m_mempool->UpdateTransactionsFromBlock(vHashUpdate, ancestor_size_limit, ancestor_count_limit);
+    m_mempool->UpdateTransactionsFromBlock(vHashUpdate, ancestor_size_limit, ancestor_count_limit,
+                                           retry_on ? &retry : nullptr);
+    if (!retry.empty()) {
+        const size_t found = retry.size();
+        m_mempool->KeepForReorgRetry(std::move(retry), ReorgRetryMaxCount(), REORG_RETRY_MAX_USAGE);
+        LogPrint(BCLog::MEMPOOL, "Reorg retry: %u transaction(s) the ancestor or descendant limits keep out of the mempool, to be submitted again as blocks connect; %u kept\n",
+                 found, m_mempool->ReorgRetryCount());
+    }
 
     // Predicate to use for filtering transactions in removeForReorg.
     // Checks whether the transaction is still final and, if it spends a coinbase output, mature.
@@ -1629,13 +1812,13 @@ public:
         /** Parameters for single transaction mempool validation. */
         static ATMPArgs SingleAccept(const CChainParams& chainparams, int64_t accept_time,
                                      bool bypass_limits, std::vector<COutPoint>& coins_to_uncache,
-                                     bool test_accept) {
+                                     bool test_accept, bool allow_bip125_replacement) {
             return ATMPArgs{/* m_chainparams */ chainparams,
                             /* m_accept_time */ accept_time,
                             /* m_bypass_limits */ bypass_limits,
                             /* m_coins_to_uncache */ coins_to_uncache,
                             /* m_test_accept */ test_accept,
-                            /* m_allow_bip125_replacement */ true,
+                            /* m_allow_bip125_replacement */ allow_bip125_replacement,
                             /* m_package_submission */ false,
             };
         }
@@ -2822,7 +3005,8 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 } // anon namespace
 
 MempoolAcceptResult AcceptToMemoryPool(CChainState& active_chainstate, const CTransactionRef& tx,
-                                       int64_t accept_time, bool bypass_limits, bool test_accept)
+                                       int64_t accept_time, bool bypass_limits, bool test_accept,
+                                       bool allow_replacement)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     AssertLockHeld(::cs_main);
@@ -2831,7 +3015,8 @@ MempoolAcceptResult AcceptToMemoryPool(CChainState& active_chainstate, const CTr
     CTxMemPool& pool{*active_chainstate.GetMempool()};
 
     std::vector<COutPoint> coins_to_uncache;
-    auto args = MemPoolAccept::ATMPArgs::SingleAccept(chainparams, accept_time, bypass_limits, coins_to_uncache, test_accept);
+    auto args = MemPoolAccept::ATMPArgs::SingleAccept(chainparams, accept_time, bypass_limits, coins_to_uncache, test_accept,
+                                                      allow_replacement);
     const MempoolAcceptResult result = MemPoolAccept(pool, active_chainstate).AcceptSingleTransaction(tx, args);
     // SEQUENTIA: a same-txid replacement by another payment proof (6.2) evicts
     // the pooled transaction's descendants with it, though they still spend
@@ -3324,7 +3509,7 @@ static bool BtcPayEarlyTest(CChainState& cs, const std::vector<CTransactionRef>&
     bool ok;
     if (txs.size() == 1) {
         auto args = MemPoolAccept::ATMPArgs::SingleAccept(cs.m_params, GetTime(), /*bypass_limits=*/false, coins_to_uncache,
-                                                          /*test_accept=*/true);
+                                                          /*test_accept=*/true, /*allow_bip125_replacement=*/true);
         args.m_btcpay_next_anchor = &target;
         const MempoolAcceptResult r = MemPoolAccept(pool, cs).AcceptSingleTransaction(txs[0], args);
         ok = r.m_result_type == MempoolAcceptResult::ResultType::VALID;
@@ -10600,6 +10785,12 @@ bool CChainState::ActivateBestChainStep(BlockValidationState& state, CBlockIndex
         // any disconnected transactions back to the mempool.
         MaybeUpdateMempoolForReorg(disconnectpool, true);
     }
+    // SEQUENTIA (#464): blocks connected, with the mempool consistent with the
+    // new tip again; what a reorganization kept out of the mempool for the
+    // ancestor or descendant limits may fit now. Each block connected here
+    // aged the kept transactions by one as it connected (removeForBlock),
+    // however many this step connected.
+    if (m_mempool && m_chain.Tip() != pindexFork) ReorgRetrySubmit(*this, *m_mempool);
     if (m_mempool) m_mempool->check(this->m_chain.Tip(), this->CoinsTip(), this->m_chain.Height() + 1);
 
     CheckForkWarningConditions();
