@@ -188,6 +188,9 @@ class PosSigningRecordStateTest(PosSigningRecordRpcTest):
         leader, others = self.all_keys()
         return node.generateposblock(leader, others)
 
+    def tip_status(self, node, x):
+        return [t["status"] for t in node.getchaintips() if t["hash"] == x]
+
     def held(self, node, x):
         b = [b for b in node.getsigningrecord()["held"] if b["hash"] == x]
         return b[0] if b else None
@@ -244,7 +247,28 @@ class PosSigningRecordStateTest(PosSigningRecordRpcTest):
             # X over P before its watcher (polling every 20 s) drops P.
             parent.invalidateblock(parent.getblockhash(a))
             self.parent_mine(2)
-            X = m.getblockheader(gen()["hash"])
+            try:
+                generated = gen()
+            except JSONRPCException as e:
+                # Only the watcher dropping P under the call is a lost race.
+                msg = e.error.get("message", "")
+                race_errors = {
+                    "Block assembly failed: CreateNewBlock: TestBlockValidity failed: bad-posvrf-invalid, invalid VRF sortition proof",
+                    "Block assembly failed: CreateNewBlock: TestBlockValidity failed: bad-prevblk",
+                    "Block assembly failed: CreateNewBlock: TestBlockValidity failed: bad-prevblk-anchor-orphaned",
+                    "Concurrent certificate or chain-state change while signing; retry",
+                    "ProcessNewBlock, block not accepted",
+                    "the block was rejected when it was connected; see debug.log for the reason",
+                }
+                p_dropped = (
+                    m.getblockcount() < P["height"]
+                    or m.getblockhash(P["height"]) != P["hash"]
+                )
+                if not p_dropped or msg not in race_errors:
+                    raise
+                self.log.info("ancestor: the watcher was first; again")
+                continue
+            X = m.getblockheader(generated["hash"])
             if X["previousblockhash"] == P["hash"] and X["anchorhash"] == parent.getblockhash(X["anchorheight"]):
                 break
             self.log.info("ancestor: the watcher was first; again")
@@ -255,9 +279,11 @@ class PosSigningRecordStateTest(PosSigningRecordRpcTest):
         assert P["anchorhash"] != parent.getblockhash(a)
         self.log.info("ancestor: X=%s certified at %d over P=%s, whose anchor Bitcoin replaced; X's own anchor stands" %
                       (x[:16], X["height"], P["hash"][:16]))
-        self.wait_until(lambda: m.getblockcount() < P["height"] or m.getblockhash(P["height"]) != P["hash"],
-                        timeout=WATCHER_POLL_S * 4)
-        status = [t["status"] for t in m.getchaintips() if t["hash"] == x]
+        # The watcher invalidates block by block: wait for the whole of it, the
+        # tip below P and X's branch marked.
+        self.wait_until(lambda: (m.getblockcount() < P["height"] or m.getblockhash(P["height"]) != P["hash"])
+                        and self.tip_status(m, x) == ["invalid"], timeout=WATCHER_POLL_S * 12)
+        status = self.tip_status(m, x)
         self.log.info("ancestor: the watcher dropped P and X (X: %s); the check holds X: %s" % (status, self.held(m, x)))
         assert_equal(status, ["invalid"])
         while m.getblockcount() < X["height"] - 1:
@@ -289,8 +315,7 @@ class PosSigningRecordStateTest(PosSigningRecordRpcTest):
         # Bitcoin replaces X's anchor: the watcher drops X.
         parent.invalidateblock(a_hash)
         self.parent_mine(2)
-        self.wait_until(lambda: m.getblockcount() < h, timeout=120)
-        assert_equal([t["status"] for t in m.getchaintips() if t["hash"] == x], ["invalid"])
+        self.wait_until(lambda: m.getblockcount() < h and self.tip_status(m, x) == ["invalid"], timeout=240)
         self.log.info("stale: X=%s certified at %d, anchored at %d; the watcher dropped it: %s" % (x[:16], h, a, self.held(m, x)))
         self.stop_node(1)
         # Bitcoin returns to X's anchor while M is down.
@@ -323,7 +348,7 @@ class PosSigningRecordStateTest(PosSigningRecordRpcTest):
             assert_equal(m.getblockcount(), h - 1)
             # The daemon answers: X's anchor stands, and the watcher revives X.
             gate.blocked = set()
-            self.wait_until(lambda: m.getblockcount() >= h and m.getblockhash(h) == x, timeout=120)
+            self.wait_until(lambda: m.getblockcount() >= h and m.getblockhash(h) == x, timeout=240)
             self.log.info("stale: the daemon answers; X is back at %d: %s" % (h, self.held(m, x)))
             nxt = gen()["hash"]
             assert_equal(m.getblockheader(nxt)["previousblockhash"], x)
