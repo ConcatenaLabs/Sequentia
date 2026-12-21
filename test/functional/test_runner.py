@@ -491,6 +491,7 @@ BASE_SCRIPTS = [
     'rpc_signrawtransaction_simplicity.py',
     'feature_block_script_failure_label.py',
     'mempool_simplicity_annex.py',
+    'mempool_max_standard_weight.py',
     'p2p_invalid_messages.py',
     'p2p_invalid_tx.py',
     'feature_assumevalid.py',
