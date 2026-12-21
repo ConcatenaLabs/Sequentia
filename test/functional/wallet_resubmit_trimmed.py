@@ -433,6 +433,7 @@ class WalletResubmitTrimmedTest(BitcoinTestFramework):
         self.wait_until(lambda: self.pooled(c) == [True] * 5, timeout=30)
         # The recheck summary is written after SubmitTxMemoryPoolAndRelay
         # returns; wait for w2's completion line before reading the log.
+
         def w2_finished_after_w():
             sw = self.all_sweeps_since(offset)
             w_back = next((i for i, (name, s) in enumerate(sw)
