@@ -290,12 +290,6 @@ void BumpFee(TransactionView& view, const uint256& txid, bool expectDisabled, st
 //     QT_QPA_PLATFORM=xcb     src/qt/test/test_bitcoin-qt  # Linux
 //     QT_QPA_PLATFORM=windows src/qt/test/test_bitcoin-qt  # Windows
 //     QT_QPA_PLATFORM=cocoa   src/qt/test/test_bitcoin-qt  # macOS
-//! The node announces a loaded wallet while it holds its wallets lock, and the
-//! GUI thread takes that lock too: the Assets page's wallet RPCs do, while a
-//! wallet's view is built. Here the GUI thread, handling the first wallet's
-//! walletAdded, starts loading a second wallet and takes the lock while that
-//! one's announcement is under way. Nothing in the announcement may wait for the
-//! GUI thread then, or neither ever goes on (QTEST_FUNCTION_TIMEOUT ends it).
 //! A wallet unload (unloadwallet) reaches the controller as a queued removal.
 //! Close All Wallets can take the model out of the list, and delete it, before
 //! that removal arrives (here B's unload arrives just after Close All removed
@@ -413,11 +407,17 @@ void TestRemoveAndDeleteWalletUnknownAndDuplicate(interfaces::Node& node, Client
     QVERIFY(!tracked_alive);
 }
 
+//! The GUI thread takes the node's wallets lock: the wallet RPCs of the Assets
+//! and Staking pages do, while a wallet's view is built and on every refresh.
+//! Here the GUI thread, handling the first wallet's walletAdded, starts loading
+//! a second wallet and takes the wallets lock while that one's announcement is
+//! under way. The announcement must neither hold that lock nor wait for the GUI
+//! thread, or neither ever goes on (QTEST_FUNCTION_TIMEOUT ends it).
 void TestLoadWhileGuiTakesWalletsLock(interfaces::Node& node, ClientModel& clientModel, const PlatformStyle* platformStyle)
 {
     std::atomic<bool> second_announced{false};
     // Registered before the controller's own hook, so it runs first in each
-    // announcement, with the lock already held.
+    // announcement, before the controller's hook is reached.
     auto marker = node.walletLoader().handleLoadWallet([&](std::unique_ptr<interfaces::Wallet> wallet) {
         if (wallet->getWalletName() == "load_b") second_announced = true;
     });
