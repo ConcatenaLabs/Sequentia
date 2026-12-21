@@ -23,6 +23,7 @@
 #include <tinyformat.h>
 #include <util/threadnames.h>
 
+#include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -520,6 +521,7 @@ enum class SyscallSandboxAction {
 class SeccompPolicyBuilder
 {
     std::set<uint32_t> allowed_syscalls;
+    bool allow_readonly_openat{false};
 
 public:
     SeccompPolicyBuilder()
@@ -756,6 +758,11 @@ public:
         allowed_syscalls.insert(__NR_nanosleep);       // high-resolution sleep
     }
 
+    void AllowReadOnlyOpenAt()
+    {
+        allow_readonly_openat = true;
+    }
+
     void AllowUmask()
     {
         allowed_syscalls.insert(__NR_umask); // set file mode creation mask
@@ -778,6 +785,26 @@ public:
         for (const uint32_t allowed_syscall : allowed_syscalls) {
             // See ALLOW_SYSCALL in seccomp-bpf.h referenced above.
             bpf_policy.push_back(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, allowed_syscall, 0, 1));
+            bpf_policy.push_back(BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW));
+        }
+        if (allow_readonly_openat && !allowed_syscalls.count(__NR_openat)) {
+            // Allow openat(..., flags) only for pure read-only opens (no write,
+            // create, truncate, append, or unnamed tmpfile flags). On Linux x86_64
+            // (little-endian), the 32-bit int flags argument sits in the low word
+            // of seccomp_data.args[2].
+            static_assert(O_RDONLY == 0, "Expected O_RDONLY == 0 on Linux x86_64");
+            constexpr uint32_t disallow_flags =
+                O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND
+#ifdef O_TMPFILE
+                | (O_TMPFILE & ~O_DIRECTORY)
+#endif
+                ;
+            constexpr uint32_t openat_flags_offset =
+                static_cast<uint32_t>(offsetof(struct seccomp_data, args) + 2 * sizeof(uint64_t));
+            bpf_policy.push_back(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, __NR_openat, 0, 4));
+            bpf_policy.push_back(BPF_STMT(BPF_LD + BPF_W + BPF_ABS, openat_flags_offset));
+            bpf_policy.push_back(BPF_STMT(BPF_ALU + BPF_AND + BPF_K, disallow_flags));
+            bpf_policy.push_back(BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, O_RDONLY, 0, 1));
             bpf_policy.push_back(BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW));
         }
         switch (default_action) {
@@ -904,6 +931,11 @@ void SetSyscallSandboxPolicy(SyscallSandboxPolicy syscall_policy)
         seccomp_policy_builder.AllowFileSystem();
         break;
     case SyscallSandboxPolicy::VALIDATION_SCRIPT_CHECK: // Thread: scriptch.<N>
+        // glibc 2.39's allocator calls openat(..., O_RDONLY|O_CLOEXEC) on
+        // /sys/devices/system/cpu/online (malloc arena creation when >8 worker
+        // threads contend) and /proc/sys/vm/overcommit_memory (non-main heap
+        // shrink during thread exit via __libc_thread_freeres).
+        seccomp_policy_builder.AllowReadOnlyOpenAt();
         break;
     case SyscallSandboxPolicy::SHUTOFF: // Thread: main thread (state: shutoff)
         seccomp_policy_builder.AllowFileSystem();
