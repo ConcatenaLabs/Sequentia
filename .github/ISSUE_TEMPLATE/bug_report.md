@@ -1,41 +1,64 @@
 ---
 name: Bug report
-about: Create a report to help us improve (use this for suspected bugs only, if not sure, open a regular issue below)
+about: Report a bug in the Sequentia node, command-line tools or desktop wallet
 title: ''
-labels: Bug
+labels: bug
 assignees: ''
 
 ---
 
-<!-- This issue tracker is only for technical issues related to Bitcoin Core.
+<!--
+This tracker is for the code in this repository: the Sequentia node, its
+command-line tools and the desktop wallet (`sequentia-qt`, in `src/qt/`).
 
-General bitcoin questions and/or support requests are best directed to the Bitcoin StackExchange at https://bitcoin.stackexchange.com.
+SECURITY: do not report a vulnerability here. Report it privately:
+https://github.com/ConcatenaLabs/Sequentia/blob/master/SECURITY.md
 
-For reporting security issues, please read instructions at https://bitcoincore.org/en/contact/.
+Before pasting output or logs, remove passwords, private keys and personal data.
+-->
 
-If the node is "stuck" during sync or giving "block checksum mismatch" errors, please ensure your hardware is stable by running memtest and observe CPU temperature with a load-test tool such as linpack before creating an issue! -->
+## What happened
 
-<!-- Describe the issue -->
+<!-- Describe the problem. Add screenshots for a desktop wallet problem. -->
 
-**Expected behavior**
+## What you expected
 
-<!--- What behavior did you expect? -->
+## Steps to reproduce
 
-**Actual behavior**
+<!-- List the steps, and say how often they reproduce the problem. -->
 
-<!--- What was the actual behavior (provide screenshots if the issue is GUI-related)? -->
+1.
 
-**To reproduce**
+## Environment
 
-<!--- How reliably can you reproduce the issue, what are the steps to do so? -->
+- Chain (`testnet`, which is `-chain=test`, or `regtest`; name a custom chain such as `elementsregtest`):
+- Program (`sequentiad` or `sequentia-qt`) and version (`-version`):
+- Source of the binary (release download, or self-built at which commit):
+- Operating system and version:
 
-**System information**
+## Node state
 
-<!-- What version of Bitcoin Core are you using, where did you get it (website, self-compiled, etc)? -->
+<!-- Paste the output of each command (`sequentia-cli <command>`, or the console
+in the desktop wallet). If the node does not start, say so. -->
 
-<!-- What type of machine are you observing the error on (OS/CPU and disk type)? -->
+`getblockchaininfo`:
 
-<!-- GUI-related issue? What is your operating system and its version? If Linux, what is your desktop environment and graphical shell? -->
+```
+```
 
-<!-- Any extra information that might be useful in the debugging process. -->
-<!--- This is normally the contents of a `debug.log` or `config.log` file. Raw text or a link to a pastebin type site are preferred. -->
+`getanchorstatus`:
+
+```
+```
+
+`getposfinality` (if the problem concerns block production or finality):
+
+```
+```
+
+## Log excerpts
+
+<!-- The lines of `debug.log` around the time of the problem. -->
+
+```
+```
