@@ -797,10 +797,10 @@ struct PosFinalityNetwork {
             fork.Path(*chain.Tip()).status != AnchorStanding::Unknown);
     }
 
-    int Prune(const PosForkView& fork)
+    int Prune(PosForkView& fork)
     {
         int last = g_pos_finality_height-1;
-        for (auto* p : fork.standing) if (chain.Contains(p)) last = std::max(last,p->nHeight);
+        if (const auto* p = fork.HighestProof(chain)) last = std::max(last,p->nHeight);
         if (fork.incomplete) return last;
         const bool rollback = uint32_t(last) < pruned || (!pruned_block.IsNull() &&
             (!chain[pruned] || chain[pruned]->GetBlockHash() != pruned_block || !stores.final.Get(pruned_block)));

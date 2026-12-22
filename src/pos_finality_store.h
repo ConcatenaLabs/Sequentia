@@ -7,22 +7,44 @@
 #include <util/hasher.h>
 #include <chrono>
 #include <list>
+#include <map>
+#include <optional>
 #include <unordered_map>
 
 using PosIdentity = std::pair<CPubKey, uint32_t>;
 using PosCompetition = std::pair<uint32_t, uint256>;
 
+/** The fields of a retained final proof that fork choice reads. */
+struct PosFinalProofEntry {
+    uint256 block;
+    uint32_t height{0}, epoch{0};
+};
+
 /** Stores take verified inputs. The owner serializes transitions under cs_main.
  * Byte strings use the same exact decoders on receipt and on reload. */
 class PosFinalProofStore {
     CDBWrapper& db;
+    struct Position { uint32_t height, epoch; };
+    // Owned by the store, so reset/reindex/teardown cannot retain entries.
+    // Populated atomically on first enumeration and maintained after commits.
+    // Signatures and member bits stay on disk, where Get reads them.
+    mutable std::optional<std::map<uint256,Position>> entries;
+    std::optional<std::pair<uint64_t,PosFinalProofEntry>> last_put;
+    void LoadCache() const;
 public:
     uint64_t revision{0};
     explicit PosFinalProofStore(CDBWrapper& d) : db(d) {}
+    // Drop cached entries when the block index is unloaded for reset/reindex.
+    void ResetCache() { entries.reset(); last_put.reset(); ++revision; }
     bool Put(const PosFinalProof& proof);
-    void ForEach(const std::function<void(const PosFinalProof&)>& visit) const;
+    void ForEach(const std::function<void(const PosFinalProofEntry&)>& visit) const;
+    // The latest write and the revision it produced. A caller that saw the
+    // preceding revision needs no enumeration to learn what changed.
+    const std::optional<std::pair<uint64_t,PosFinalProofEntry>>& LastPut() const { return last_put; }
+    // False only when no row exists. Never reads the disk.
+    bool MayContain(const uint256& hash) const { return !entries || entries->count(hash); }
     std::optional<PosFinalProof> Get(const uint256& hash) const;
-    bool Prune(uint32_t tip, const std::function<bool(const PosFinalProof&)>& active_or_standing_or_conflict);
+    bool Prune(uint32_t tip, const std::function<bool(const PosFinalProofEntry&)>& active_or_standing_or_conflict);
 };
 
 class CChain;

@@ -6,6 +6,7 @@
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <validation.h>
+#include <algorithm>
 #include <unordered_set>
 
 namespace {
@@ -56,6 +57,7 @@ PosAnchorPath PosForkView::Path(const CBlockIndex& b)
         if (a.status == AnchorStanding::Stale || path.status == AnchorStanding::Standing) path.status = a.status;
         path.depth = path.status == AnchorStanding::Standing ? std::min(path.depth,a.depth) : -1;
         paths[item] = path;
+        unknown_paths |= path.status == AnchorStanding::Unknown;
     }
     return path;
 }
@@ -63,7 +65,14 @@ PosAnchorPath PosForkView::Path(const CBlockIndex& b)
 void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints, const CChain* active)
 {
     paths.clear();
+    unknown_paths = false;
     standing.clear();
+    finality_indexed = false;
+    finality_by_height.clear();
+    highest_proof = nullptr;
+    evaluated_tip = active ? active->Tip() : nullptr;
+    extendable = false;
+    finality_checks = 0;
     rival_checks = 0;
     conflicting.clear();
     disqualified.clear();
@@ -107,6 +116,8 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
         standing.push_back(q);
         if (!disqualified.count(q) && (!best || Stronger(q,best))) best = q;
     }
+    extendable = active && side.empty() && standing.size() == proofs.size();
+    if (active) IndexFinality(*active);
     if (roots.size() < 2) return;
     std::string preimage{"SEQ/CONFLICT_SET/1"};
     for (const auto& [height,hash] : roots) preimage += "|" + ToString(height) + ":" + hash;
@@ -115,20 +126,104 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     conflict_id = HexStr(digest);
 }
 
+void PosForkView::IndexFinality(const CChain& active)
+{
+    // Build a suffix maximum using the exact reporting order: anchor depth,
+    // then lowest proof height. Disqualified standing proofs count too.
+    finality_indexed = false;
+    highest_proof = nullptr;
+    index_covers_standing = true;
+    index_base_height = std::max(0,g_pos_finality_height);
+    const int count = active.Height() < index_base_height ? 0 : active.Height()-index_base_height+1;
+    finality_by_height.assign(count,PosProofResult{});
+    for (auto p : standing) {
+        ++finality_checks;
+        if (!active.Contains(p)) {
+            index_covers_standing = false;
+            continue;
+        }
+        if (!highest_proof || p->nHeight > highest_proof->nHeight) highest_proof = p;
+        if (p->nHeight >= index_base_height) finality_by_height[p->nHeight-index_base_height] = {p,Path(*p)};
+    }
+    PosProofResult selected;
+    for (int i = count-1; i >= 0; --i) {
+        const auto candidate = finality_by_height[i];
+        if (candidate.proof && (!selected.proof || candidate.path.depth >= selected.path.depth))
+            selected = candidate;
+        finality_by_height[i] = selected;
+    }
+    finality_tip = active.Tip();
+    finality_indexed = true;
+}
+
+void PosForkView::EnsureIndex(const CChain& active)
+{
+    // Standalone callers may Evaluate without an active chain, or switch
+    // chains between queries. Cache against the tip, never the CChain address.
+    const bool same_base = finality_indexed && index_base_height == std::max(0,g_pos_finality_height);
+    if (same_base && finality_tip == active.Tip()) return;
+    if (same_base && index_covers_standing && finality_tip && active.Contains(finality_tip)) {
+        // Blocks above the indexed tip carry no standing proof.
+        if (active.Height() >= index_base_height) finality_by_height.resize(active.Height()-index_base_height+1);
+        finality_tip = active.Tip();
+        return;
+    }
+    IndexFinality(active);
+}
+
+bool PosForkView::CanExtend(const CChain& active) const
+{
+    // The epoch is monotone along a chain, so equal epochs at both tips
+    // exclude an escape block between them.
+    return extendable && !unknown_paths && !incomplete && evaluated_tip && active.Contains(evaluated_tip) &&
+        active.Tip()->finality_epoch == evaluated_tip->finality_epoch;
+}
+
+bool PosForkView::Extend(const CChain& active, const CBlockIndex* proof)
+{
+    if (!CanExtend(active)) return false;
+    EnsureIndex(active);
+    if (!index_covers_standing) return false;
+    if (proof && highest_proof && proof->nHeight <= highest_proof->nHeight) {
+        // Rewriting a proof that already stands changes nothing. Standing
+        // proofs on a single chain are in height order.
+        const auto it = std::lower_bound(standing.begin(),standing.end(),proof->nHeight,
+            [](const CBlockIndex* p,int height){return p->nHeight < height;});
+        if (it == standing.end() || *it != proof) return false;
+        proof = nullptr;
+    }
+    if (proof) {
+        if (!PosFinalityActiveAt(proof->nHeight) || !active.Contains(proof) ||
+            (highest_proof && proof->finality_epoch != highest_proof->finality_epoch)) return false;
+        const auto path = Path(*proof);
+        if (path.status != AnchorStanding::Standing) return false;
+        // Path depth never increases with height and ties select the lowest
+        // proof, so entries up to the previous highest proof cannot change.
+        const int from = highest_proof ? highest_proof->nHeight+1 : index_base_height;
+        for (int h = from; h <= proof->nHeight; ++h) finality_by_height[h-index_base_height] = {proof,path};
+        standing.push_back(proof);
+        best = highest_proof = proof;
+    }
+    evaluated_tip = active.Tip();
+    return true;
+}
+
+const CBlockIndex* PosForkView::HighestProof(const CChain& active)
+{
+    EnsureIndex(active);
+    return highest_proof;
+}
+
 PosProofResult PosForkView::Finality(const CBlockIndex& b, const CChain& active)
 {
     PosProofResult result{nullptr,Path(b)};
     result.path.depth = -1;
     if (!PosFinalityActiveAt(b.nHeight) || !active.Contains(&b)) return result;
-    for (auto d : standing) {
-        if (d->nHeight < b.nHeight || !active.Contains(d)) continue;
-        const auto path = Path(*d);
-        if (!result.proof || path.depth > result.path.depth ||
-            (path.depth == result.path.depth && (d->nHeight < result.proof->nHeight ||
-             (d->nHeight == result.proof->nHeight && d->GetBlockHash() < result.proof->GetBlockHash()))))
-            result = {d,path};
-    }
-    return result;
+    EnsureIndex(active);
+    if (b.nHeight < index_base_height) return result;
+    const size_t i = b.nHeight-index_base_height;
+    if (i >= finality_by_height.size() || !finality_by_height[i].proof) return result;
+    return finality_by_height[i];
 }
 
 bool PosForkView::Acknowledge(PosFinalityStores& stores, const std::string& id)
@@ -203,7 +298,14 @@ CBlockIndex* PosForkView::Select(CBlockIndex* checkpoint, const std::vector<CBlo
 struct PosForkCache {
     using Ref = std::pair<uint32_t,uint256>;
     using Key = std::tuple<uint256,uint64_t,uint64_t,uint64_t,int>;
-    std::optional<Key> evaluated;
+    // The key the view answers for, and the key an extension can start from.
+    // The second survives changes that cannot alter the evaluated proofs.
+    std::optional<Key> evaluated, extension_base;
+    void Invalidate()
+    {
+        evaluated.reset();
+        extension_base.reset();
+    }
     std::optional<std::pair<int,uint256>> bitcoin, previous;
     uint64_t generation{0};
     std::map<Ref,PosAnchorPath> anchors;
@@ -214,7 +316,8 @@ struct PosForkCache {
         constexpr size_t limit = 4096;
         if (anchors.size() <= limit) return;
         const CBlockIndex* tip = active.Tip();
-        if (tip && tip == trimmed_tip && anchors.size() <= trimmed_anchors) return;
+        // Extending the trimmed chain only adds entries to keep.
+        if (tip && trimmed_tip && anchors.size() <= trimmed_anchors && active.Contains(trimmed_tip)) return;
         // A standing path needs every activated ancestor. Only cached
         // entries outside that path consume the side branch allowance.
         std::set<Ref> keep;
@@ -243,7 +346,13 @@ struct PosForkCache {
 void PosInvalidateFork(PosFinalityStores& stores)
 {
     // Local validity changes do not invalidate Bitcoin verdicts.
-    if (stores.fork_cache) stores.fork_cache->evaluated.reset();
+    if (stores.fork_cache) stores.fork_cache->Invalidate();
+}
+
+void PosInvalidateForkBlock(PosFinalityStores& stores, const uint256& block)
+{
+    if (stores.final.MayContain(block)) PosInvalidateFork(stores);
+    else if (stores.fork_cache) stores.fork_cache->evaluated.reset();
 }
 
 static PosForkCache& AnchorCache(PosFinalityStores& stores)
@@ -278,7 +387,7 @@ static PosForkCache& AnchorCache(PosFinalityStores& stores)
             }
             cache.previous = tip;
         }
-        cache.evaluated.reset();
+        cache.Invalidate();
         cache.bitcoin = tip;
         cache.generation = generation;
     }
@@ -374,23 +483,46 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     auto& view = cache.view;
     const bool reuse = cache.evaluated == key && (cached_only || !view.incomplete);
     std::vector<const CBlockIndex*> proofs;
-    auto load_proofs = [&] {
-        stores.final.ForEach([&](const auto& proof) {
-            const auto* b = manager.m_blockman.LookupBlockIndex(proof.block);
-            if (b && b->nHeight == int(proof.height) && b->finality_epoch == proof.epoch &&
-                b->IsValid(BLOCK_VALID_TRANSACTIONS) && !IsEscapeBlock(b)) proofs.push_back(b);
+    auto eligible = [&](const PosFinalProofEntry& proof) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        const CBlockIndex* b = manager.m_blockman.LookupBlockIndex(proof.block);
+        const bool usable = b && b->nHeight == int(proof.height) && b->finality_epoch == proof.epoch &&
+            b->IsValid(BLOCK_VALID_TRANSACTIONS) && !IsEscapeBlock(b);
+        return usable ? b : nullptr;
+    };
+    // An excluded row can become eligible later without a store change.
+    bool all_eligible = true;
+    auto load_proofs = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        cache.extension_base.reset();
+        stores.final.ForEach([&](const PosFinalProofEntry& proof) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+            if (const auto* b = eligible(proof)) proofs.push_back(b);
+            else all_eligible = false;
         });
     };
+    // Extend the previous evaluation when only the tip advanced and at most
+    // one proof was written. Everything else is evaluated in full.
+    const CBlockIndex* appended = nullptr;
+    auto can_extend = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        if (!cache.extension_base || !view.CanExtend(active)) return false;
+        const auto& [base_tip,base_revision,base_ack,base_checkpoints,base_activation] = *cache.extension_base;
+        if (base_ack != std::get<2>(key) || base_checkpoints != std::get<3>(key) ||
+            base_activation != std::get<4>(key)) return false;
+        if (base_revision == stores.final.revision) return true;
+        const auto& last = stores.final.LastPut();
+        if (!last || last->first != stores.final.revision || base_revision+1 != last->first) return false;
+        appended = eligible(last->second);
+        return appended != nullptr;
+    };
+    const bool extend = !reuse && can_extend();
     if (!reuse) {
         cache.evaluated.reset();
-        load_proofs();
+        if (!extend) load_proofs();
     }
     using Ref = PosForkCache::Ref;
     std::set<Ref,std::greater<Ref>> missing;
     std::unordered_set<const CBlockIndex*> seen;
     auto collect = [&](const CBlockIndex* b) {
         while (tip && b && PosFinalityActiveAt(b->nHeight) && seen.insert(b).second) {
-            if (reuse && view.paths.count(b) && view.paths.at(b).status != AnchorStanding::Unknown) break;
+            if ((reuse || extend) && view.paths.count(b) && view.paths.at(b).status != AnchorStanding::Unknown) break;
             const Ref ref{b->m_anchor_height,b->m_anchor_hash};
             if (!cache.anchors.count(ref)) missing.insert(ref);
             b = b->pprev;
@@ -428,22 +560,27 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
         // Reconcile the observation through the same continuity guard before
         // publishing paths. A clean extension preserves completed verdicts.
         AnchorCache(stores);
-        if (reuse) load_proofs();
+        if (reuse || extend) load_proofs();
     }
-    if (!reuse || changed) {
+    if (extend && !changed) {
+        cache.extension_base.reset();
+        // Without a base the repeated call evaluates in full.
+        if (!view.Extend(active,appended)) return PosCurrentFork(manager,branches,query,cached_only);
+        view.Path(*active.Tip());
+        cache.evaluated = cache.extension_base = key;
+    } else if (!reuse || changed) {
         view.Evaluate(std::move(proofs),GetConfiguredPosCheckpoints(),&active);
         view.acknowledged.clear();
         if (!stores.db.Read(ACK,view.acknowledged) && stores.db.Exists(ACK)) throw dbwrapper_error("damaged conflict acknowledgement");
         if (active.Tip()) view.Path(*active.Tip());
         cache.evaluated = key;
+        if (all_eligible) cache.extension_base = key;
     }
     // Keep cached-only evaluations until a refreshed verdict invalidates them.
     // A synchronous evaluation can retry missing dependencies immediately.
-    view.incomplete = cached_only && (changed || !missing.empty() ||
-        std::any_of(view.paths.begin(),view.paths.end(),[](const auto& entry) {
-            return entry.second.status == AnchorStanding::Unknown;
-        }));
-    if (changed || (!cached_only && resolved != missing.size())) cache.evaluated.reset();
+    view.incomplete = cached_only && (changed || !missing.empty() || view.HasUnknownPaths());
+    if (changed) cache.Invalidate();
+    else if (!cached_only && resolved != missing.size()) cache.evaluated.reset();
     return view;
 }
 
@@ -459,14 +596,13 @@ void PosNoteActivation(PosFinalityStores& stores, const CChain& active, int64_t 
     if (stores.startup_btc < 0) stores.startup_btc = btc;
 }
 
-bool PosEscapeStall(PosFinalityStores& stores, const CChain& active, const PosForkView& view,
+bool PosEscapeStall(PosFinalityStores& stores, const CChain& active, PosForkView& view,
                     int64_t btc, int64_t wall, std::chrono::steady_clock::time_point now)
 {
     const auto* tip = active.Tip();
     if (!tip || !PosFinalityActiveAt(tip->nHeight)) return false;
     PosNoteActivation(stores,active,btc,now);
-    const CBlockIndex* proof = nullptr;
-    for (auto p : view.standing) if (active.Contains(p) && (!proof || p->nHeight > proof->nHeight)) proof = p;
+    const CBlockIndex* proof = view.HighestProof(active);
     if (IsEscapeBlock(tip) && !proof) return true;
     auto start = stores.started;
     auto anchor = stores.startup_btc;

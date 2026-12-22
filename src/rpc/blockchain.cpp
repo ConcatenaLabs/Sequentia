@@ -1080,8 +1080,7 @@ static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, con
             certified = engine.Decision(engine.Scope(*block->pprev)).Certified(block->GetBlockHash());
         }
         if (summary) {
-            const CBlockIndex* last = nullptr;
-            for (auto p : view.standing) if (active.Contains(p) && (!last || last->nHeight < p->nHeight)) last = p;
+            const CBlockIndex* last = view.HighestProof(active);
             result.pushKV("poscertified",false);
             result.pushKV("finalized_height",last ? last->nHeight : -1);
             if (last) result.pushKV("finalized_hash",last->GetBlockHash().GetHex());

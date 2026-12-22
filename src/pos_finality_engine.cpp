@@ -858,7 +858,10 @@ bool PosFinalityEngine::Waited(const CBlockIndex& b, const PosDecision& d, const
     if (!synced || !view.enabled || !active.Contains(&b) || !view.standing(b) || !d.Certified(hash) ||
         d.Winner() != hash || IsEscapeBlock(&b) || view.final(b)) return fail();
     for (auto p = b.pprev; p && PosFinalityActiveAt(p->nHeight); p = p->pprev) {
-        if (!IsEscapeBlock(p) && !view.final(*p)) return fail();
+        // Finality is ancestor-closed on the active chain. Keep checking the
+        // unfinalized escape suffix, but never revisit the finalized prefix.
+        if (view.final(*p)) break;
+        if (!IsEscapeBlock(p)) return fail();
     }
     const auto gen = d.candidates.at(hash).cert->first;
     auto& w = waits[key];

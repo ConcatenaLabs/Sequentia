@@ -7567,7 +7567,7 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
         const auto epoch = pindex->finality_epoch;
         const bool escape = IsEscapeBlock(pindex);
         PosSetArchiveMetadata(*pindex, archives);
-        if (epoch != pindex->finality_epoch || escape != archives.escape) PosInvalidateFork(stores);
+        if (epoch != pindex->finality_epoch || escape != archives.escape) PosInvalidateForkBlock(stores,pindex->GetBlockHash());
         auto failure = [&](const char* reason) {
             return scratch_undo ? state.Error(reason) : AbortNode(state,reason);
         };
@@ -11474,7 +11474,7 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
     }
     pindexNew->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
     if (g_con_pos && PosFinalityActiveAt(pindexNew->nHeight) && m_chainman.m_pos_stores)
-        PosInvalidateFork(*m_chainman.m_pos_stores);
+        PosInvalidateForkBlock(*m_chainman.m_pos_stores,pindexNew->GetBlockHash());
     m_blockman.m_dirty_blockindex.insert(pindexNew);
 
     if (pindexNew->pprev == nullptr || pindexNew->pprev->HaveTxsDownloaded()) {
@@ -12928,7 +12928,10 @@ void CChainState::UnloadBlockIndex()
     nBlockSequenceId = 1;
     ResetFinalityBranches();
     m_pruned_floor = nullptr;
-    if (m_chainman.m_pos_stores) m_chainman.m_pos_stores->fork_cache.reset();
+    if (m_chainman.m_pos_stores) {
+        m_chainman.m_pos_stores->fork_cache.reset();
+        m_chainman.m_pos_stores->final.ResetCache();
+    }
     setBlockIndexCandidates.clear();
 }
 

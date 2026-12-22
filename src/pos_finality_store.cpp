@@ -84,20 +84,36 @@ bool PosFinalProofStore::Put(const PosFinalProof& proof)
     batch.Write(Key('F',proof.block),PosEncode(proof));
     if (!db.WriteBatch(batch,true)) return false;
     ++revision;
+    last_put.emplace(revision,PosFinalProofEntry{proof.block,proof.height,proof.epoch});
+    if (entries) {
+        try {
+            (*entries)[proof.block] = {proof.height,proof.epoch};
+        } catch (...) {
+            entries.reset();
+            throw;
+        }
+    }
     return true;
 }
 std::optional<PosFinalProof> PosFinalProofStore::Get(const uint256& hash) const
 {
     return Load<PosFinalProof>(db, Key('F', hash));
 }
-bool PosFinalProofStore::Prune(uint32_t tip, const std::function<bool(const PosFinalProof&)>& retain)
+bool PosFinalProofStore::Prune(uint32_t tip, const std::function<bool(const PosFinalProofEntry&)>& retain)
 {
+    LoadCache();
     CDBBatch batch(db);
-    Scan<uint256, PosBytes>(db, 'F', [&](const auto& hash, const auto& raw) {
-        auto f = PosDecode<PosFinalProof>(raw);
-        if (tip > uint64_t(f.height) + 1440 && !retain(f)) batch.Erase(Key('F', hash));
-    });
+    std::vector<uint256> removed;
+    for (const auto& [hash,at] : *entries) {
+        if (tip > uint64_t(at.height) + 1440 && !retain({hash,at.height,at.epoch})) {
+            batch.Erase(Key('F',hash));
+            removed.push_back(hash);
+        }
+    }
+    if (removed.empty()) return true;
     if (!db.WriteBatch(batch, true)) return false;
+    for (const auto& hash : removed) entries->erase(hash);
+    last_put.reset();
     ++revision;
     return true;
 }
@@ -489,11 +505,20 @@ PosSnapshot<PosFSigSync> PosEvidenceAndConflictStore::Snapshot(const GetPosFSigs
     return out;
 }
 
-void PosFinalProofStore::ForEach(const std::function<void(const PosFinalProof&)>& visit) const
+void PosFinalProofStore::LoadCache() const
 {
+    if (entries) return;
+    std::map<uint256,Position> loaded;
     Scan<uint256,PosBytes>(db,'F',[&](const auto& hash,const auto& raw) {
-        auto proof = PosDecode<PosFinalProof>(raw);
+        const auto proof = PosDecode<PosFinalProof>(raw);
         if (proof.block != hash) throw dbwrapper_error("incorrect proof index");
-        visit(proof);
+        loaded.emplace(hash,Position{proof.height,proof.epoch});
     });
+    entries = std::move(loaded);
+}
+
+void PosFinalProofStore::ForEach(const std::function<void(const PosFinalProofEntry&)>& visit) const
+{
+    LoadCache();
+    for (const auto& [hash,at] : *entries) visit({hash,at.height,at.epoch});
 }

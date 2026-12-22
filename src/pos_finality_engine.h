@@ -80,6 +80,7 @@ struct PosAssembly {
 struct PosSigningView {
     int64_t now; // monotonic milliseconds
     bool enabled;
+    // final must be ancestor-closed on the active chain (PosForkView::Finality).
     PosPredicate final, standing;
     PosFinalityJournal::Incomparable anchors;
 };
