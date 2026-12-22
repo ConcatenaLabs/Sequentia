@@ -958,7 +958,11 @@ against the same limits and disconnects the sender. For a child of the active
 tip the committee comes from the tip's stake state. Where the parent's
 committee is unknown, the node keeps only a body it requested from that peer
 and drops any other without a trace. A body for a header already held is
-refused when the certificate it carries fails, and the header stays. These
+refused when the certificate it carries fails, and the header stays. A compact
+block meets the check before the node rebuilds a body from it, and a forged
+certificate in one disconnects the sender as in any other message. An address
+or subnet that has spent its failure limit has its unrequested bodies ignored,
+compact or full; a body the node asked for is always examined. These
 are admission rules for peers. Blocks from RPC, local production and the
 node's own block files skip them, and no refusal marks a block invalid.
 
