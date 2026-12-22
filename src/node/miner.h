@@ -163,6 +163,9 @@ private:
     uint64_t nBlockTx;
     uint64_t nBlockSigOpsCost;
     CAmountMap feeMap;
+    uint64_t m_fee_output_weight{0};
+    uint64_t AdditionalFeeWeight(const CAmountMap& fees) const;
+
     CTxMemPool::setEntries inBlock;
     //! SEQUENTIA PoS: the stake records the block's transactions create and
     //! spend so far (PosCheckTxRecords).

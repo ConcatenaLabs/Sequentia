@@ -3,6 +3,10 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <core_io.h>
+#include <coins.h>
+#include <primitives/block.h>
+#include <txdb.h>
+#include <txmempool.h>
 #include <issuance.h>
 #include <key.h>
 #include <policy/policy.h>
@@ -1257,6 +1261,89 @@ BOOST_AUTO_TEST_CASE(decoded_issuances_are_read_per_input)
     BOOST_CHECK_EQUAL(reissuance["asset"].get_str(), decl.asset.GetHex());
     BOOST_CHECK(!reissuance.exists("token"));
     BOOST_CHECK(!reissuance.exists("supervised"));
+}
+
+struct SupervisionScratchGuard {
+    SupervisionRegistry registry;
+    SupervisionRegistry* previous{SupervisionRegistry::t_scratch};
+    SupervisionScratchGuard() { SupervisionRegistry::t_scratch = &registry; }
+    ~SupervisionScratchGuard() { SupervisionRegistry::t_scratch = previous; }
+};
+
+BOOST_AUTO_TEST_CASE(rebuild_rotations_in_height_order_with_reused_key)
+{
+    SupervisionHeightGuard height_guard;
+    g_supervision_height = 1;
+    SupervisionScratchGuard scratch;
+    const auto desc = MakeDescriptor();
+    SupervisionDeclaration decl;
+    MakeSupervisedIssuance(desc, decl);
+    CCoinsViewDB db{"supervision-rebuild", 1 << 20, true, false};
+    CCoinsViewCache view(&db);
+    view.AddCoin(COutPoint(uint256S("04"), 0),
+                 Coin(CTxOut(decl.asset, 0, BuildSupervisionScript(decl.asset, desc)), 1, false), false);
+    const XOnlyPubKey a = desc.operational_key, b = MakeKey(3), c = MakeKey(4);
+    const auto add_rotation = [&](const char* hash, unsigned int height, const XOnlyPubKey& old_key,
+                                  const XOnlyPubKey& new_key) {
+        SupervisionRecord record;
+        record.asset = decl.asset;
+        record.kind = SupervisionRecordKind::ROTATE_OPERATIONAL;
+        record.old_key = old_key;
+        record.signature.resize(64);
+        record.SetNewKey(new_key);
+        view.AddCoin(COutPoint(uint256S(hash), 0),
+                     Coin(CTxOut(decl.asset, 0, BuildSupervisionRecordScript(record)), height, false), false);
+    };
+    add_rotation("02", 2, a, b);
+    add_rotation("03", 3, b, a);
+    add_rotation("01", 4, a, c);
+    view.SetBestBlock(uint256S("05"));
+    BOOST_REQUIRE(view.Flush());
+    BOOST_REQUIRE(RebuildSupervisionRegistry(db));
+    BOOST_REQUIRE(scratch.registry.OperationalKey(decl.asset));
+    BOOST_CHECK(*scratch.registry.OperationalKey(decl.asset) == c);
+    BOOST_REQUIRE(RebuildSupervisionRegistry(db));
+    BOOST_CHECK(*scratch.registry.OperationalKey(decl.asset) == c);
+}
+
+BOOST_AUTO_TEST_CASE(declaration_sweep_rechecks_explicit_outputs)
+{
+    SupervisionScratchGuard scratch;
+    SupervisionDeclaration decl;
+    CMutableTransaction issuance = MakeSupervisedIssuance(MakeDescriptor(), decl);
+    CBlock block;
+    BOOST_CHECK(!BlockHasSupervisionUpdates(block));
+    block.vtx.push_back(MakeTransactionRef(issuance));
+    BOOST_CHECK(BlockHasSupervisionUpdates(block));
+
+    CCoinsView base;
+    CCoinsViewCache view(&base);
+    const COutPoint prevout(uint256S("10"), 0);
+    view.AddCoin(prevout, Coin(CTxOut(decl.asset, 10, CScript() << OP_TRUE), 1, false), false);
+    CMutableTransaction spend;
+    spend.vin.emplace_back(prevout);
+    spend.vout.emplace_back(decl.asset, 10, CScript() << OP_TRUE);
+    BOOST_CHECK(!SupervisionInvalidates(CTransaction(spend), view, scratch.registry));
+    scratch.registry.AddAsset(decl);
+    BOOST_CHECK(!SupervisionInvalidates(CTransaction(spend), view, scratch.registry));
+    spend.vout[0].nValue.vchCommitment.assign(33, 0);
+    spend.vout[0].nValue.vchCommitment[0] = 8;
+    BOOST_CHECK(SupervisionInvalidates(CTransaction(spend), view, scratch.registry));
+
+    // Before registration the same outputs do not trigger supervision policy.
+    SupervisionRegistry empty;
+    BOOST_CHECK(!SupervisionInvalidates(CTransaction(spend), view, empty));
+
+    auto& pool = *m_node.mempool;
+    LOCK(pool.cs);
+    const auto tx = MakeTransactionRef(spend);
+    pool.addUnchecked(TestMemPoolEntryHelper().FromTx(tx));
+    pool.removeStaleSupervision(view);
+    BOOST_CHECK_EQUAL(pool.size(), 0U);
+    spend.vout[0].nValue = CConfidentialValue(10);
+    spend.vout[0].nAsset.vchCommitment.assign(33, 0);
+    spend.vout[0].nAsset.vchCommitment[0] = 10;
+    BOOST_CHECK(SupervisionInvalidates(CTransaction(spend), view, scratch.registry));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

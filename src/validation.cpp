@@ -2097,6 +2097,27 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         }
     }
 
+    // Declaration outputs become supervised only after confirmation. Keep
+    // descendants out until then, including descendants surviving a reorg.
+    if (SupervisionActive(m_active_chainstate.m_chain.Height() + 1)) {
+        std::vector<const CTxMemPoolEntry*> pending;
+        std::set<uint256> visited;
+        for (const auto& in : tx.vin) {
+            if (in.m_is_pegin) continue;
+            if (const auto parent = m_pool.GetIter(in.prevout.hash)) pending.push_back(&**parent);
+        }
+        while (!pending.empty()) {
+            const auto* parent = pending.back();
+            pending.pop_back();
+            if (!visited.insert(parent->GetTx().GetHash()).second) continue;
+            bool malformed = false;
+            if (SupervisionFromTx(parent->GetTx(), malformed) || malformed) {
+                return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
+            }
+            for (const auto& ancestor : parent->GetMemPoolParentsConst()) pending.push_back(&ancestor.get());
+        }
+    }
+
     // And now do PAK checks. Filtered by next blocks' enforced list
     if (chainparams.GetEnforcePak()) {
         if (!IsPAKValidTx(tx, GetActivePAKList(m_active_chainstate.m_chain.Tip(), chainparams.GetConsensus()), chainparams.ParentGenesisBlockHash(), chainparams.GetConsensus().pegged_asset)) {
@@ -2897,8 +2918,18 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
     LOCK(m_pool.cs);
 
     // Do all PreChecks first and fail fast to avoid running expensive script checks when unnecessary.
+    std::set<uint256> package_declarations;
     for (Workspace& ws : workspaces) {
-        if (!PreChecks(args, ws)) {
+        bool spends_declaration = false;
+        if (SupervisionActive(m_active_chainstate.m_chain.Height() + 1)) {
+            for (const auto& in : ws.m_ptx->vin) {
+                if (!in.m_is_pegin && package_declarations.count(in.prevout.hash)) spends_declaration = true;
+            }
+        }
+        if (spends_declaration) {
+            ws.m_state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
+        }
+        if (spends_declaration || !PreChecks(args, ws)) {
             package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
             // Exit early to avoid doing pointless work. Update the failed tx result; the rest are unfinished.
             results.emplace(ws.m_ptx->GetWitnessHash(), MempoolAcceptResult::Failure(ws.m_state));
@@ -2909,6 +2940,8 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
         // replacements, we don't need to track the coins spent. Note that this logic will need to be
         // updated if package replace-by-fee is allowed in the future.
         assert(!args.m_allow_bip125_replacement);
+        bool malformed = false;
+        if (SupervisionFromTx(*ws.m_ptx, malformed) || malformed) package_declarations.insert(ws.m_ptx->GetHash());
         m_viewmempool.PackageAddTransaction(ws.m_ptx);
     }
 
@@ -10228,22 +10261,15 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         // TestBlockValidity -- so every producer skips its slot and the chain
         // stops making blocks. It runs after the registry update, because that
         // is when the answer it needs becomes true, and only when the block
-        // carried a record, so an ordinary block pays nothing for it.
+        // carried a declaration or record, so an ordinary block pays nothing for it.
         // Drop what this block confirmed from the private submission queue, and
         // expire anything that has waited too long (src/supervision_submit.h).
         SupervisionSubmissionQueue::GetInstance().Update(blockConnecting, pindexNew->nHeight);
 
         if (m_mempool) {
-            bool carries_records = false;
-            for (const CTransactionRef& tx : blockConnecting.vtx) {
-                for (const CTxOut& out : tx->vout) {
-                    if (ParseSupervisionRecordScript(out.scriptPubKey)) { carries_records = true; break; }
-                }
-                if (carries_records) break;
-            }
-            // A spend of a record is an unfreeze, which can only widen what is
-            // allowed, so it needs no eviction pass of its own.
-            if (carries_records) {
+            // Spending a freeze only widens policy; declarations and records
+            // can invalidate transactions without spending their inputs.
+            if (BlockHasSupervisionUpdates(blockConnecting)) {
                 LOCK(m_mempool->cs);
                 CCoinsViewMemPool mempool_view(&CoinsTip(), *m_mempool);
                 m_mempool->removeStaleSupervision(mempool_view);

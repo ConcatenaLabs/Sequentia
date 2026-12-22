@@ -143,6 +143,15 @@ class AnyAssetFeeTest(BitcoinTestFramework):
             assetlabel="gasset",
             fee_asset_label="gasset")
 
+        # Fee metadata is indexed by transaction, independently of how many
+        # distinct assets the coinbase must collect.
+        template = self.nodes[0].getblocktemplate({"rules": ["segwit"]})
+        for entry in template["transactions"]:
+            tx = self.nodes[0].decoderawtransaction(entry["data"])
+            fee = sum(out["value"] for out in tx["vout"]
+                      if out["scriptPubKey"]["type"] == "fee")
+            assert_equal(entry["fee"], int(fee * 100000000))
+
         self.generatetoaddress(self.nodes[0], 1, self.node0_address)
         self.sync_all()
 

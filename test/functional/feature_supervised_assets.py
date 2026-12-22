@@ -351,6 +351,17 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         }])[0]
 
         txid = self.send_raw(node, issued["hex"])
+        # All outputs of a pending declaration wait for confirmation, including
+        # ordinary fee-asset change. Ordinary issuance descendants still relay.
+        pending = node.getrawtransaction(txid, True)
+        output = next(out for out in pending["vout"] if out.get("asset") == issued["asset"]
+                      and out.get("value") == Decimal("1000"))
+        child = node.createrawtransaction([{"txid": txid, "vout": output["n"]}],
+                                         [{node.getnewaddress(): Decimal("1000"), "asset": issued["asset"]}])
+        child = node.signrawtransactionwithwallet(child)["hex"]
+        result = node.testmempoolaccept([child])[0]
+        assert_equal(result["allowed"], False)
+        assert_equal(result["reject-reason"], "supervision-unconfirmed-declaration")
         self.generate(node, 1)
         self.sync_all()
 
@@ -940,6 +951,20 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         assert_raises_rpc_error(-8, "supervision records only",
                                 node.submitsupervisionrecord, ordinary)
 
+        nonfinal = tx_from_hex(raw)
+        nonfinal.nLockTime = node.getblockcount() + 100
+        nonfinal.vin[0].nSequence = 0xfffffffe
+        assert_raises_rpc_error(-26, "non-final", node.submitsupervisionrecord,
+                                nonfinal.serialize().hex())
+        assert_equal(node.getsupervisionsubmissions(), [])
+        relative = tx_from_hex(raw)
+        relative.nVersion = 2
+        relative.vin[0].nSequence = 0xffff
+        assert_raises_rpc_error(-26, "non-BIP68-final", node.submitsupervisionrecord,
+                                relative.serialize().hex())
+        assert_equal(node.getsupervisionsubmissions(), [])
+        assert node.testmempoolaccept([raw])[0]["allowed"]
+
         submitted = node.submitsupervisionrecord(raw)
         txid = submitted["txid"]
         assert_equal(submitted["queued"], 1)
@@ -1030,6 +1055,15 @@ class SupervisedAssetsTest(BitcoinTestFramework):
             "blind": False,
         }])[0]
         txid = self.send_raw(node, issued["hex"])
+        pending = node.getrawtransaction(txid, True)
+        output = next(out for out in pending["vout"] if out.get("asset") == issued["asset"]
+                      and out.get("value") == Decimal("10"))
+        child = node.createrawtransaction([{"txid": txid, "vout": output["n"]}],
+                                         [{node.getnewaddress(): Decimal("10"), "asset": issued["asset"]}])
+        child = node.fundrawtransaction(child, {"fee_asset": self.policy_asset})["hex"]
+        child = node.signrawtransactionwithwallet(child)["hex"]
+        result = node.testmempoolaccept([child])[0]
+        assert result["allowed"], result
         self.generate(node, 1)
         self.sync_all()
 

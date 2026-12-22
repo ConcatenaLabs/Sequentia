@@ -18,7 +18,9 @@
 #include <util/strencodings.h>
 #include <version.h>
 
+#include <algorithm>
 #include <string>
+#include <tuple>
 
 int g_supervision_height = 0;
 
@@ -576,6 +578,16 @@ bool IsSupervisionOutput(const CTxOut& out)
     return false;
 }
 
+bool BlockHasSupervisionUpdates(const CBlock& block)
+{
+    for (const auto& tx : block.vtx) {
+        for (const auto& out : tx->vout) {
+            if (ParseSupervisionScript(out.scriptPubKey) || ParseSupervisionRecordScript(out.scriptPubKey)) return true;
+        }
+    }
+    return false;
+}
+
 bool SupervisionInvalidates(const CTransaction& tx, CCoinsView& view,
                             const SupervisionRegistry& registry)
 {
@@ -586,6 +598,15 @@ bool SupervisionInvalidates(const CTransaction& tx, CCoinsView& view,
     std::string err;
     if (!CheckSupervisionRecords(tx, registry, err)) return true;
 
+    bool touches_supervised = false;
+    for (const CTxIn& in : tx.vin) {
+        if (in.assetIssuance.IsNull() || in.assetIssuance.assetBlindingNonce.IsNull()) continue;
+        CAsset asset;
+        CalculateAsset(asset, in.assetIssuance.assetEntropy);
+        if (!registry.IsSupervised(asset)) continue;
+        touches_supervised = true;
+        if (!in.assetIssuance.nAmount.IsExplicit()) return true;
+    }
     for (unsigned int i = 0; i < tx.vin.size(); ++i) {
         if (tx.vin[i].m_is_pegin) continue;
         Coin coin;
@@ -595,11 +616,17 @@ bool SupervisionInvalidates(const CTransaction& tx, CCoinsView& view,
         if (!CheckSupervisionRecordSpend(tx.vin[i], coin.out, registry, err)) return true;
 
         if (!coin.out.nAsset.IsExplicit()) continue;
+        touches_supervised |= registry.IsSupervised(coin.out.nAsset.GetAsset());
         if (!registry.IsFrozen(coin.out.nAsset.GetAsset(),
                                SupervisionTargetHash(coin.out.scriptPubKey))) {
             continue;
         }
         if (IsSingleOwnerSpend(tx, i, coin.out.scriptPubKey)) return true;
+    }
+    if (touches_supervised) {
+        for (const auto& out : tx.vout) {
+            if (!out.nAsset.IsExplicit() || !out.nValue.IsExplicit()) return true;
+        }
     }
     return false;
 }
@@ -705,7 +732,12 @@ bool RebuildSupervisionRegistry(CCoinsView& view)
 
     // Two passes, because a rotation is meaningless until its asset is known,
     // and the UTXO set has no order. Declarations first, then the records.
-    std::vector<SupervisionRecord> records;
+    struct StoredRecord {
+        unsigned int height;
+        COutPoint outpoint;
+        SupervisionRecord record;
+    };
+    std::vector<StoredRecord> records;
     {
         std::unique_ptr<CCoinsViewCursor> cursor(view.Cursor());
         if (!cursor) return false;
@@ -725,45 +757,26 @@ bool RebuildSupervisionRegistry(CCoinsView& view)
                 continue;
             }
             if (auto record = ParseSupervisionRecordScript(coin.out.scriptPubKey)) {
-                records.push_back(*record);
+                records.push_back({coin.nHeight, key, *record});
             }
         }
     }
 
-    // Freezes are counted, so their order does not matter. Rotations do have an
-    // order, and the UTXO set does not record it, which is why each rotation
-    // names the key it replaces: they form a chain from the descriptor, and
-    // following it recovers the sequence without a timestamp.
-    std::vector<SupervisionRecord> rotations;
-    for (const SupervisionRecord& record : records) {
+    // Heights recover chain order even when a key is reused. Outpoints make
+    // the ordering deterministic across assets and roles within a block.
+    std::sort(records.begin(), records.end(), [](const StoredRecord& a, const StoredRecord& b) {
+        return std::tie(a.height, a.outpoint) < std::tie(b.height, b.outpoint);
+    });
+    for (const auto& stored : records) {
+        const auto& record = stored.record;
         if (record.kind == SupervisionRecordKind::FREEZE) {
             registry.AddFreeze(record.asset, record.target);
-        } else {
-            rotations.push_back(record);
+        } else if (!registry.Rotate(record.asset,
+                                    record.kind == SupervisionRecordKind::ROTATE_OPERATIONAL,
+                                    record.old_key, record.NewKey())) {
+            LogPrintf("Supervision: rotation records do not chain; registry cannot be rebuilt\n");
+            return false;
         }
-    }
-
-    bool progress = true;
-    while (progress && !rotations.empty()) {
-        progress = false;
-        for (auto it = rotations.begin(); it != rotations.end();) {
-            const bool operational_role = it->kind == SupervisionRecordKind::ROTATE_OPERATIONAL;
-            if (registry.Rotate(it->asset, operational_role, it->old_key, it->NewKey())) {
-                it = rotations.erase(it);
-                progress = true;
-            } else {
-                ++it;
-            }
-        }
-    }
-    if (!rotations.empty()) {
-        // Every rotation in the UTXO set was admitted by consensus against the
-        // then-current key, so the chain must close. A leftover means the UTXO
-        // set and the rules that produced it disagree, and continuing would run
-        // a node whose freeze authority is not the chain's.
-        LogPrintf("Supervision: %u rotation records do not chain; registry cannot be rebuilt\n",
-                  (unsigned)rotations.size());
-        return false;
     }
     return true;
 }
