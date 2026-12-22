@@ -192,7 +192,7 @@ bool PosSyncQuorum(size_t target,const std::vector<CNetAddr>& completed)
 std::pair<std::string,std::string> PosFailureKeys(const CNetAddr& address, NodeId peer)
 {
     if (!address.IsRoutable()) {
-        const auto connection = "peer/" + std::to_string(peer);
+        const auto connection = strprintf("peer/%d", peer);
         return {connection,connection};
     }
     // The leading bits of an overlay key say nothing about who operates it.
