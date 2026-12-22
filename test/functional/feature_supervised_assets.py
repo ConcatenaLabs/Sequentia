@@ -54,7 +54,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.key import ECKey, compute_xonly_pubkey, generate_privkey, sign_schnorr, tweak_add_privkey
 from test_framework.address import program_to_witness
-from test_framework.messages import CTxInWitness, CTxOutWitness, tx_from_hex
+from test_framework.messages import CTxInWitness, CTxOut, CTxOutAsset, CTxOutWitness, tx_from_hex
 from test_framework.script import SIGHASH_DEFAULT, TaprootSignatureHash, taproot_construct
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -212,6 +212,40 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         funded = node.fundrawtransaction(raw, {"fee_asset": self.policy_asset})["hex"]
         return self.send_raw(node, funded)
 
+    def spend_outputs(self, node, parent_hex, amounts, blind=False):
+        """Build and sign a spend of `parent_hex`'s outputs carrying `amounts`.
+
+        `amounts` lists (asset, value) pairs, one of them in the policy asset,
+        which pays the fee. The parent need not have been broadcast. With `blind`
+        every output but the fee is confidential. Returns the hex and the
+        (asset, value) pairs of the new outputs.
+        """
+        fee = Decimal("0.001")
+        parent = node.decoderawtransaction(parent_hex)
+        coins = [next(out for out in parent["vout"]
+                      if (out.get("asset"), out.get("value")) == wanted) for wanted in amounts]
+        left = [(asset, value - fee if asset == self.policy_asset else value) for asset, value in amounts]
+        outputs = [{node.getnewaddress("", "blech32" if blind else "bech32"): value, "asset": asset}
+                   for asset, value in left]
+        raw = node.createrawtransaction([{"txid": parent["txid"], "vout": coin["n"]} for coin in coins],
+                                        outputs + [{"fee": fee}])
+        if blind:
+            explicit = ["00" * 32] * len(coins)
+            raw = node.rawblindrawtransaction(raw, explicit, [value for _, value in amounts],
+                                              [asset for asset, _ in amounts], explicit, "", False)
+        signed = node.signrawtransactionwithwallet(raw, [{
+            "txid": parent["txid"], "vout": coin["n"],
+            "scriptPubKey": coin["scriptPubKey"]["hex"], "amount": coin["value"],
+        } for coin in coins])
+        assert signed["complete"], signed
+        return signed["hex"], left
+
+    def assert_waits_for_declaration(self, node, txs):
+        """The last of `txs` is refused until a pending declaration confirms."""
+        result = node.testmempoolaccept(txs)[-1]
+        assert_equal(result["allowed"], False)
+        assert_equal(result["reject-reason"], "supervision-unconfirmed-declaration")
+
     # -- the test ---------------------------------------------------------
 
     def run_test(self):
@@ -350,9 +384,36 @@ class SupervisedAssetsTest(BitcoinTestFramework):
             "supervision": {"operationalkey": self.op_pub, "recoverykey": self.rec_pub},
         }])[0]
 
-        txid = self.send_raw(node, issued["hex"])
+        signed = node.signrawtransactionwithwallet(issued["hex"])
+        assert signed["complete"], signed
+        declaration = signed["hex"]
+
+        # Until the declaration confirms, an explicit descendant is accepted,
+        # and one with a blinded output waits: it would turn invalid at the
+        # confirmation. The same holds at any depth, and in a package.
+        coins = [(issued["asset"], Decimal("1000")), (self.policy_asset, Decimal("0.9"))]
+        explicit_child, child_coins = self.spend_outputs(node, declaration, coins)
+        blinded_child, _ = self.spend_outputs(node, declaration, coins, blind=True)
+        blinded_grandchild, _ = self.spend_outputs(node, explicit_child, child_coins, blind=True)
+        for result in node.testmempoolaccept([declaration, explicit_child]):
+            assert result.get("allowed"), result
+        self.assert_waits_for_declaration(node, [declaration, blinded_child])
+        self.assert_waits_for_declaration(node, [declaration, explicit_child, blinded_grandchild])
+
+        txid = node.sendrawtransaction(declaration)
+        result = node.testmempoolaccept([explicit_child])[0]
+        assert result["allowed"], result
+        self.assert_waits_for_declaration(node, [blinded_child])
+        # A package whose declaration is already in the mempool.
+        self.assert_waits_for_declaration(node, [explicit_child, blinded_grandchild])
+        child_txid = node.sendrawtransaction(explicit_child)
+        self.assert_waits_for_declaration(node, [blinded_grandchild])
+
+        # The declaration and its explicit child confirm in one block.
         self.generate(node, 1)
         self.sync_all()
+        block = node.getblock(node.getbestblockhash())
+        assert txid in block["tx"] and child_txid in block["tx"], block["tx"]
 
         # Decoded, the issuance names the asset it created, not the one the
         # ordinary derivation would give for the same outpoint and contract.
@@ -861,17 +922,32 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         self.generate(node, 1)
         self.sync_all()
 
-    def build_record_tx(self, node, kind, asset, target, signer, oldkey=None):
-        """Build and sign a record transaction without broadcasting it."""
+    def build_record_tx(self, node, kind, asset, target, signer, oldkey=None,
+                        fee=Decimal("0.001"), second_fee=False):
+        """Build and sign a record transaction without broadcasting it.
+
+        With `second_fee` it also pays a fee in the asset the record governs.
+        """
         utxo = self.funding_outpoint(node)
         sighash = node.getsupervisionrecordhash(
             kind, asset, target, oldkey, utxo["txid"], utxo["vout"])["sighash"]
         built = node.buildsupervisionrecord(kind, asset, target, oldkey, schnorr(signer, sighash))
-        raw = node.createrawtransaction(
-            [{"txid": utxo["txid"], "vout": utxo["vout"]}],
-            [{node.getnewaddress(): utxo["amount"] - Decimal("0.001")},
-             {"fee": Decimal("0.001")}])
+        # The record is signed over the first input, so another may follow it.
+        inputs = [{"txid": utxo["txid"], "vout": utxo["vout"]}]
+        outputs = [{node.getnewaddress(): utxo["amount"] - fee}]
+        if fee:
+            outputs.append({"fee": fee})
+        if second_fee:
+            coin = next(u for u in node.listunspent() if u["asset"] == asset and u["amount"] > 1)
+            inputs.append({"txid": coin["txid"], "vout": coin["vout"]})
+            outputs.append({node.getnewaddress(): coin["amount"] - Decimal("0.001"), "asset": asset})
+        raw = node.createrawtransaction(inputs, outputs)
         raw = node.addsupervisionrecordoutput(raw, built["script"], asset)
+        if second_fee:
+            # createrawtransaction builds one fee output only.
+            tx = tx_from_hex(raw)
+            tx.vout.append(CTxOut(100000, b"", CTxOutAsset(b"\x01" + bytes.fromhex(asset)[::-1])))
+            raw = tx.serialize().hex()
         signed = node.signrawtransactionwithwallet(raw)
         assert signed["complete"], signed
         return signed["hex"], built["targethash"]
@@ -939,6 +1015,28 @@ class SupervisedAssetsTest(BitcoinTestFramework):
         ordinary = node.signrawtransactionwithwallet(ordinary)["hex"]
         assert_raises_rpc_error(-8, "supervision records only",
                                 node.submitsupervisionrecord, ordinary)
+
+        nonfinal = tx_from_hex(raw)
+        nonfinal.nLockTime = node.getblockcount() + 100
+        nonfinal.vin[0].nSequence = 0xfffffffe
+        assert_raises_rpc_error(-26, "non-final", node.submitsupervisionrecord,
+                                nonfinal.serialize().hex())
+        assert_equal(node.getsupervisionsubmissions(), [])
+        relative = tx_from_hex(raw)
+        relative.nVersion = 2
+        relative.vin[0].nSequence = 0xffff
+        assert_raises_rpc_error(-26, "non-BIP68-final", node.submitsupervisionrecord,
+                                relative.serialize().hex())
+        assert_equal(node.getsupervisionsubmissions(), [])
+
+        # Nor does the channel take what the mempool would not for its fee.
+        two_fees, _ = self.build_record_tx(node, "freeze", asset, victim, self.operational, second_fee=True)
+        assert_raises_rpc_error(-26, "bad-txns-multiple-fee-assets", node.submitsupervisionrecord, two_fees)
+        assert_equal(node.getsupervisionsubmissions(), [])
+        no_fee, _ = self.build_record_tx(node, "freeze", asset, victim, self.operational, fee=Decimal("0"))
+        assert_raises_rpc_error(-26, "bad-txns-no-fee", node.submitsupervisionrecord, no_fee)
+        assert_equal(node.getsupervisionsubmissions(), [])
+        assert node.testmempoolaccept([raw])[0]["allowed"]
 
         submitted = node.submitsupervisionrecord(raw)
         txid = submitted["txid"]
@@ -1030,6 +1128,15 @@ class SupervisedAssetsTest(BitcoinTestFramework):
             "blind": False,
         }])[0]
         txid = self.send_raw(node, issued["hex"])
+        pending = node.getrawtransaction(txid, True)
+        output = next(out for out in pending["vout"] if out.get("asset") == issued["asset"]
+                      and out.get("value") == Decimal("10"))
+        child = node.createrawtransaction([{"txid": txid, "vout": output["n"]}],
+                                         [{node.getnewaddress(): Decimal("10"), "asset": issued["asset"]}])
+        child = node.fundrawtransaction(child, {"fee_asset": self.policy_asset})["hex"]
+        child = node.signrawtransactionwithwallet(child)["hex"]
+        result = node.testmempoolaccept([child])[0]
+        assert result["allowed"], result
         self.generate(node, 1)
         self.sync_all()
 

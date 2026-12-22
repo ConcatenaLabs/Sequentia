@@ -336,9 +336,8 @@ inline uint256 SupervisionKeyAsTarget(const XOnlyPubKey& key)
  *  `target` is the payload, read according to `kind`: for FREEZE it is the
  *  hash of the frozen scriptPubKey; for the rotations it is the new key. A
  *  rotation also carries `old_key`, the key it replaces, which is what lets the
- *  registry replay rotations from the UTXO set in any order: each record names
- *  its predecessor, so they chain from the descriptor rather than needing a
- *  timestamp the UTXO set does not keep.
+ *  registry verify each transition while replaying records by coin height.
+ *  A key can be reused, so predecessor keys alone do not determine the order.
  *
  *  `signature` is the ADMISSION signature, not a spend condition. See
  *  BuildSupervisionRecordScript for why the two are separate. */
@@ -739,7 +738,7 @@ bool IsSingleOwnerSpend(const CTransaction& tx, unsigned int n, const CScript& s
  *  argument rather than reading the script alone. */
 bool IsSupervisionOutput(const CTxOut& out);
 
-/** Whether a transaction is one a newly-confirmed record could have invalidated.
+/** Whether a newly confirmed declaration or record invalidates a transaction.
  *
  *  The failure this exists to prevent is specific and lethal. A spend that was
  *  valid on entry to the mempool becomes invalid the moment a freeze confirms,
@@ -749,15 +748,17 @@ bool IsSupervisionOutput(const CTxOut& out);
  *  every block template, and fails TestBlockValidity every time -- so every
  *  producer skips its slot and THE CHAIN STOPS MAKING BLOCKS.
  *
- *  Three things become stale this way, and all three are checked here: a spend
- *  of a script a new record froze; a record whose admission signature was
- *  written against a key a new rotation has retired; and an unfreeze signed by
- *  that same retired key.
+ *  This checks frozen spends, records and unfreezes signed by retired keys,
+ *  and blinded outputs or reissuances touching an asset newly registered by
+ *  a declaration.
  *
  *  `view` must resolve the transaction's inputs, including outputs created by
  *  other mempool entries, or a child of an evicted parent is missed. */
 bool SupervisionInvalidates(const CTransaction& tx, CCoinsView& view,
                             const SupervisionRegistry& registry);
+
+/** Whether a block can tighten supervision policy for queued transactions. */
+bool BlockHasSupervisionUpdates(const CBlock& block);
 
 /** Whether a validation failure was one supervision caused.
  *

@@ -181,8 +181,9 @@ The reply's `signwith` field says `recovery`, and only the recovery key's signat
 admitted — the operational key cannot rotate anything, not even itself. `rotaterecovery`
 replaces the recovery key, and is likewise signed by the recovery key.
 
-Each rotation names the key it replaces, so the chain of rotations can be replayed from the
-UTXO set in any order. `getsupervisedassets` reports both the keys the asset was issued
+Rotations are replayed from the UTXO set in block-height order. Each one names the key it
+replaces, which verifies every step of the replay and rejects a stale rotation, one signed
+against a key that has since been retired. `getsupervisedassets` reports both the keys the asset was issued
 with, which never change, and the current ones.
 
 ## Publishing a record without being front-run
@@ -198,6 +199,20 @@ sequentia-cli submitsupervisionrecord <hex>
 
 The producer holds the record privately for inclusion; `getsupervisionsubmissions` shows
 what it is holding. Producers accept these only from operators they have configured.
+
+A private submission must satisfy the same policy as a transaction entering the mempool: it
+must be final, with its relative locks met, and pay its fee in a single asset, worth at least
+the producer's minimum relay fee. To be included it must also pay at least the producer's
+minimum block fee rate (`-blockmintxfee`). One that fails mempool policy is refused when it is
+submitted, and nothing is queued.
+
+## Spending from an issuance before it confirms
+
+An asset becomes supervised when the block carrying its declaration connects. Until then,
+explicit transactions that spend the issuance's outputs, or descend from them, relay as usual.
+A descendant with a blinded output or a blinded reissuance amount is refused with
+`supervision-unconfirmed-declaration` and has to wait for the declaration to confirm, because
+from that block on a transaction moving or reissuing the asset must be explicit throughout.
 
 ## From the wallet, without a shell
 

@@ -37,6 +37,7 @@
 #include <confidential_validation.h>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace node {
@@ -149,6 +150,9 @@ void BlockAssembler::resetBlock()
     // These counters do not include coinbase tx
     nBlockTx = 0;
     feeMap = CAmountMap();
+    // Offers do not yet have a payout script; reserve a Taproot output.
+    m_fee_output_weight = WITNESS_SCALE_FACTOR * ::GetSerializeSize(
+        CTxOut(policyAsset, 1, CScript() << OP_1 << std::vector<unsigned char>(32, 0)), PROTOCOL_VERSION) + 2;
     m_pos_records = std::make_shared<PosRecordState>();
     m_submission_spent.clear();
     m_block_spent.clear();
@@ -237,6 +241,10 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     int64_t nTimeStart = GetTimeMicros();
 
     resetBlock();
+    // Include empty output witnesses and conservatively reserve the possible
+    // growth of the coinbase output-count CompactSize for each extra asset.
+    m_fee_output_weight = WITNESS_SCALE_FACTOR *
+        ::GetSerializeSize(CTxOut(policyAsset, 1, scriptPubKeyIn), PROTOCOL_VERSION) + 2;
 
     pblocktemplate.reset(new CBlockTemplate());
 
@@ -413,7 +421,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     if (feeMap.size() == 0) {
         feeMap[::policyAsset] = 0;
     }
-    int index = 0;
+    pblocktemplate->vTxFees[0] = 0;
     for (auto& fee : feeMap) {
         auto& feeAsset = fee.first;
         auto& feeAmount = fee.second;
@@ -438,8 +446,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
             }
         }
         coinbaseTx.vout.push_back(newTxOut);
-        pblocktemplate->vTxFees[index] = -feeAmount;
-        index++;
+        pblocktemplate->vTxFees[0] -= feeAmount;
     }
     for (auto& output : archives.vout) coinbaseTx.vout.push_back(std::move(output));
     // Non-consensus commitment output before finishing coinbase transaction
@@ -562,6 +569,25 @@ void BlockAssembler::onlyUnconfirmed(CTxMemPool::setEntries& testSet)
     }
 }
 
+uint64_t BlockAssembler::AdditionalFeeWeight(const CAmountMap& fees) const
+{
+    const size_t before = std::max<size_t>(1, feeMap.size());
+    const size_t after = std::max<size_t>(1, fees.size());
+    return (after - before) * (m_fee_output_weight + 8 * WITNESS_SCALE_FACTOR);
+}
+
+// The scalar fee metadata must remain representable even across assets.
+static bool TemplateFeesInRange(const CAmountMap& fees)
+{
+    CAmount total = 0;
+    for (const auto& fee : fees) {
+        const CAmount amount = fee.second;
+        if (amount < 0 || amount > std::numeric_limits<CAmount>::max() - total) return false;
+        total += amount;
+    }
+    return MoneyRange(fees);
+}
+
 bool BlockAssembler::TestPackage(uint64_t packageSize, int64_t packageSigOpsCost) const
 {
     // TODO: switch to weight-based accounting for packages instead of vsize-based accounting.
@@ -658,10 +684,13 @@ bool BlockAssembler::TestPackageBlockRules(const std::vector<CTxMemPool::txiter>
     for (CTxMemPool::txiter it : sorted) fees[it->GetFeeAsset()] += it->GetFee();
     CAmountMap reward = fees;
     reward[chainparams.GetConsensus().subsidy_asset] += GetBlockSubsidy(nHeight, chainparams.GetConsensus());
-    if (!MoneyRange(fees) || !MoneyRange(reward)) {
+    if (!TemplateFeesInRange(fees) || !MoneyRange(reward)) {
         LogPrint(BCLog::MEMPOOL, "CreateNewBlock: skipping a package that would put the block's fees out of range\n");
         return false;
     }
+    uint64_t package_weight = 0;
+    for (const auto it : sorted) package_weight += it->GetTxWeight();
+    if (nBlockWeight + package_weight + AdditionalFeeWeight(fees) >= nBlockMaxWeight) return false;
     if (!g_con_pos) return true;
     CCoinsViewMemPool view(&m_chainstate.CoinsTip(), m_mempool);
     for (CTxMemPool::txiter it : sorted) {
@@ -690,7 +719,10 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     nBlockWeight += iter->GetTxWeight();
     ++nBlockTx;
     nBlockSigOpsCost += iter->GetSigOpCost();
-    feeMap[iter->GetFeeAsset()] += iter->GetFee();
+    CAmountMap fees = feeMap;
+    fees[iter->GetFeeAsset()] += iter->GetFee();
+    nBlockWeight += AdditionalFeeWeight(fees);
+    feeMap = std::move(fees);
     inBlock.insert(iter);
     for (const CTxIn& in : iter->GetTx().vin) {
         if (!in.m_is_pegin) m_block_spent.insert(in.prevout);
@@ -785,6 +817,14 @@ void BlockAssembler::addSupervisionSubmissions()
         // TestBlockValidity and cost this producer its slot -- every slot, for
         // as long as it sat in the queue.
         if (!view.HaveInputs(*tx)) continue;
+        const auto accepted = AcceptToMemoryPool(m_chainstate, tx, GetTime(),
+                                                  /*bypass_limits=*/false, /*test_accept=*/true);
+        if (accepted.m_result_type != MempoolAcceptResult::ResultType::VALID) continue;
+        if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) continue;
+        if (!CheckSequenceLocks(m_chainstate.m_chain.Tip(), view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) continue;
+        std::string payment_reason;
+        if (!BtcPayTxValidForNewBlock(*tx, view, m_chainstate.m_chain.Tip(),
+                                    m_anchor_height, m_anchor_hash, payment_reason)) continue;
         TxValidationState state;
         CAmountMap fee_map;
         std::set<std::pair<uint256, COutPoint>> pegins_spent;
@@ -796,15 +836,20 @@ void BlockAssembler::addSupervisionSubmissions()
                       tx->GetHash().ToString(), state.ToString());
             continue;
         }
-        // The scripts too: these transactions never pass the mempool, so
-        // nothing else runs them, and a submission with a bad signature would
-        // fail every template this node builds until it expired.
+        // Check scripts against this block's flags as well as mempool policy.
         if (!CheckTemplateTxScripts(*tx, view, m_chainstate.m_chain.Tip(), chainparams.GetConsensus(), state)) {
             LogPrintf("Supervision: private submission %s fails its scripts (%s); skipping\n",
                       tx->GetHash().ToString(), state.ToString());
             continue;
         }
-        if (!MoneyRange(feeMap + fee_map)) continue;
+        if (fee_map.size() != 1 || !TemplateFeesInRange(feeMap + fee_map)) continue;
+        CAmountMap reward = feeMap + fee_map;
+        reward[chainparams.GetConsensus().subsidy_asset] += GetBlockSubsidy(nHeight, chainparams.GetConsensus());
+        if (!MoneyRange(reward)) continue;
+        const CAmount fee_value = g_con_any_asset_fees ?
+            ExchangeRateMap::GetInstance().ConvertAmountToValue(fee_map.begin()->second, fee_map.begin()->first).GetValue() :
+            fee_map.begin()->second;
+        if (fee_value < blockMinFeeRate.GetFee(GetVirtualTransactionSize(*tx))) continue;
         std::vector<Coin> spent;
         for (const CTxIn& in : tx->vin) {
             spent.push_back(in.m_is_pegin ? Coin() : view.AccessCoin(in.prevout));
@@ -816,13 +861,15 @@ void BlockAssembler::addSupervisionSubmissions()
                       tx->GetHash().ToString(), reason, debug);
             continue;
         }
-        const size_t weight = GetTransactionWeight(*tx);
-        if (nBlockWeight + weight >= nBlockMaxWeight) continue;
+        const size_t weight = GetTransactionWeight(*tx) + AdditionalFeeWeight(feeMap + fee_map);
+        const int64_t sigops = GetTransactionSigOpCost(*tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+        if (nBlockWeight + weight >= nBlockMaxWeight || nBlockSigOpsCost + sigops >= MAX_BLOCK_SIGOPS_COST) continue;
         *m_pos_records = std::move(records);
 
         pblocktemplate->block.vtx.emplace_back(tx);
-        pblocktemplate->vTxFees.push_back(0);
-        pblocktemplate->vTxSigOpsCost.push_back(GetLegacySigOpCount(*tx) * WITNESS_SCALE_FACTOR);
+        pblocktemplate->vTxFees.push_back(fee_map.begin()->second);
+        pblocktemplate->vTxSigOpsCost.push_back(sigops);
+        nBlockSigOpsCost += sigops;
         nBlockWeight += weight;
         ++nBlockTx;
         feeMap += fee_map;
@@ -1129,7 +1176,12 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
     const CAmountMap fees_after = feeMap + package_fees;
     CAmountMap reward = fees_after;
     reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
-    if (!MoneyRange(fees_after) || !MoneyRange(reward)) return skip("the block's fees would leave the valid range");
+    if (!TemplateFeesInRange(fees_after) || !MoneyRange(reward)) return skip("the block's fees would leave the valid range");
+    uint64_t package_weight = 0;
+    for (const auto& tx : txs) package_weight += GetTransactionWeight(*tx);
+    const uint64_t fee_weight = AdditionalFeeWeight(fees_after);
+    if (nBlockWeight + package_weight + fee_weight >= nBlockMaxWeight) return skip("no room for coinbase fee outputs");
+    nBlockWeight += fee_weight;
     view.Flush();
     for (size_t i = 0; i < txs.size(); ++i) {
         const CTransactionRef& tx = txs[i];

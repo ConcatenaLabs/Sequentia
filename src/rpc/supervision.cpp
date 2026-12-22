@@ -16,8 +16,9 @@
 #include <script/pegins.h>
 #include <supervision.h>
 #include <supervision_submit.h>
-#include <validation.h>
 #include <util/strencodings.h>
+#include <util/time.h>
+#include <validation.h>
 
 /* SEQUENTIA: RPCs for supervised assets (src/supervision.h).
  *
@@ -609,6 +610,12 @@ static RPCHelpMan submitsupervisionrecord()
             CChainState& chainstate = chainman.ActiveChainstate();
             height = chainstate.m_chain.Height();
 
+            const auto accepted = AcceptToMemoryPool(chainstate, tx, GetTime(),
+                                                      /*bypass_limits=*/false, /*test_accept=*/true);
+            if (accepted.m_result_type != MempoolAcceptResult::ResultType::VALID) {
+                throw JSONRPCError(RPC_VERIFY_REJECTED, accepted.m_state.ToString());
+            }
+
             // Validated against the tip before it is queued, and refused rather
             // than held if it fails. A queued transaction goes into every
             // template this node builds, so an invalid one would fail
@@ -627,8 +634,12 @@ static RPCHelpMan submitsupervisionrecord()
                                           nullptr, false, true, fedpegscripts)) {
                 throw JSONRPCError(RPC_VERIFY_REJECTED, state.ToString());
             }
-            // Nothing else runs the scripts of a transaction that skips the
-            // mempool; the block assembler re-runs them on every template.
+            if (fee_map.size() != 1) {
+                throw JSONRPCError(RPC_VERIFY_REJECTED,
+                    fee_map.empty() ? "bad-txns-no-fee" : "bad-txns-multiple-fee-assets");
+            }
+            // Also check the flags used by the next block. The assembler
+            // repeats this check against the tip when selecting submissions.
             if (!CheckTemplateTxScripts(*tx, view, chainstate.m_chain.Tip(), Params().GetConsensus(), state)) {
                 throw JSONRPCError(RPC_VERIFY_REJECTED, state.ToString());
             }

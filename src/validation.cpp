@@ -2042,6 +2042,36 @@ private:
     bool m_rbf{false};
 };
 
+//! SEQUENTIA: whether `tx` declares a supervised asset, well formed or not.
+static bool CarriesSupervisionDeclaration(const CTransaction& tx)
+{
+    bool malformed = false;
+    return SupervisionFromTx(tx, malformed).has_value() || malformed;
+}
+
+//! SEQUENTIA: whether `tx` has an output or a reissuance whose asset or amount
+//! cannot be read. A transaction moving or reissuing a supervised asset may have
+//! neither (src/supervision.h).
+static bool HasNonExplicitOutputOrReissuance(const CTransaction& tx)
+{
+    for (const CTxOut& out : tx.vout) {
+        if (!out.nAsset.IsExplicit() || !out.nValue.IsExplicit()) return true;
+    }
+    for (const CTxIn& in : tx.vin) {
+        if (in.assetIssuance.IsNull() || in.assetIssuance.assetBlindingNonce.IsNull()) continue;
+        if (!in.assetIssuance.nAmount.IsExplicit()) return true;
+    }
+    return false;
+}
+
+//! SEQUENTIA: whether any of these mempool entries declares a supervised asset.
+static bool AnySupervisionDeclaration(const CTxMemPool::setEntries& entries)
+{
+    return std::any_of(entries.begin(), entries.end(), [](const CTxMemPool::txiter& entry) {
+        return CarriesSupervisionDeclaration(entry->GetTx());
+    });
+}
+
 bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 {
     AssertLockHeld(cs_main);
@@ -2547,6 +2577,16 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-spends-conflicting-tx", *err_string);
     }
 
+    // SEQUENTIA: an asset becomes supervised when its declaration confirms, and
+    // from then on a transaction moving or reissuing it must be explicit
+    // throughout. A descendant of a pending declaration that is not would turn
+    // invalid at that moment with none of its inputs spent, so it waits for the
+    // confirmation. An explicit descendant stays valid and is accepted.
+    if (SupervisionActive(m_active_chainstate.m_chain.Height() + 1) &&
+        HasNonExplicitOutputOrReissuance(tx) && AnySupervisionDeclaration(ws.m_ancestors)) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
+    }
+
     m_rbf = !ws.m_conflicts.empty();
     return true;
 }
@@ -2897,8 +2937,27 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
     LOCK(m_pool.cs);
 
     // Do all PreChecks first and fail fast to avoid running expensive script checks when unnecessary.
+    // SEQUENTIA: PreChecks sees only the ancestors already in the mempool. These
+    // are the package's transactions that are a pending supervision declaration
+    // or descend from one, in the package or in the mempool; what spends them is
+    // held to the same rule as in PreChecks.
+    const bool supervision_active = SupervisionActive(m_active_chainstate.m_chain.Height() + 1);
+    std::set<uint256> declaration_lineage;
     for (Workspace& ws : workspaces) {
-        if (!PreChecks(args, ws)) {
+        bool accepted = PreChecks(args, ws);
+        if (accepted && supervision_active) {
+            const CTransaction& tx = *ws.m_ptx;
+            const bool descends = AnySupervisionDeclaration(ws.m_ancestors) ||
+                std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) {
+                    return !in.m_is_pegin && declaration_lineage.count(in.prevout.hash) > 0;
+                });
+            if (descends && HasNonExplicitOutputOrReissuance(tx)) {
+                accepted = ws.m_state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
+            } else if (descends || CarriesSupervisionDeclaration(tx)) {
+                declaration_lineage.insert(ws.m_hash);
+            }
+        }
+        if (!accepted) {
             package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
             // Exit early to avoid doing pointless work. Update the failed tx result; the rest are unfinished.
             results.emplace(ws.m_ptx->GetWitnessHash(), MempoolAcceptResult::Failure(ws.m_state));
@@ -10228,22 +10287,15 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         // TestBlockValidity -- so every producer skips its slot and the chain
         // stops making blocks. It runs after the registry update, because that
         // is when the answer it needs becomes true, and only when the block
-        // carried a record, so an ordinary block pays nothing for it.
+        // carried a declaration or record, so an ordinary block pays nothing for it.
         // Drop what this block confirmed from the private submission queue, and
         // expire anything that has waited too long (src/supervision_submit.h).
         SupervisionSubmissionQueue::GetInstance().Update(blockConnecting, pindexNew->nHeight);
 
         if (m_mempool) {
-            bool carries_records = false;
-            for (const CTransactionRef& tx : blockConnecting.vtx) {
-                for (const CTxOut& out : tx->vout) {
-                    if (ParseSupervisionRecordScript(out.scriptPubKey)) { carries_records = true; break; }
-                }
-                if (carries_records) break;
-            }
-            // A spend of a record is an unfreeze, which can only widen what is
-            // allowed, so it needs no eviction pass of its own.
-            if (carries_records) {
+            // Spending a freeze only widens policy; declarations and records
+            // can invalidate transactions without spending their inputs.
+            if (BlockHasSupervisionUpdates(blockConnecting)) {
                 LOCK(m_mempool->cs);
                 CCoinsViewMemPool mempool_view(&CoinsTip(), *m_mempool);
                 m_mempool->removeStaleSupervision(mempool_view);

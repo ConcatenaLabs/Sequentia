@@ -7,8 +7,10 @@
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
 #include <consensus/tx_verify.h>
+#include <consensus/validation.h>
 #include <node/miner.h>
 #include <policy/policy.h>
+#include <policy/value.h>
 #include <script/standard.h>
 #include <txmempool.h>
 #include <uint256.h>
@@ -21,6 +23,7 @@
 #include <test/util/setup_common.h>
 
 #include <memory>
+#include <set>
 
 #include <boost/test/unit_test.hpp>
 
@@ -558,6 +561,70 @@ BOOST_FIXTURE_TEST_CASE(CreateNewBlock_skips_immature_coinbase_spend, TestChain1
     BOOST_REQUIRE(tmpl);
     BOOST_REQUIRE_EQUAL(tmpl->block.vtx.size(), 2U);
     BOOST_CHECK(tmpl->block.vtx[1]->GetHash() == spend.GetHash());
+}
+
+struct FeeAssetsMinerSetup : public TestingSetup {
+    const CAsset m_saved_policy_asset{::policyAsset};
+    FeeAssetsMinerSetup() : TestingSetup("custom") { ::policyAsset = Params().GetConsensus().subsidy_asset; }
+    ~FeeAssetsMinerSetup() { ::policyAsset = m_saved_policy_asset; }
+};
+
+// SEQUENTIA: the coinbase claims each fee asset in an output of its own, so
+// every new fee asset a transaction brings makes the coinbase heavier. The
+// template must count that weight: here the coinbase outputs of the transactions
+// that fit weigh several times COINBASE_RESERVED_WEIGHT.
+BOOST_FIXTURE_TEST_CASE(CreateNewBlock_counts_the_coinbase_outputs_of_fee_assets, FeeAssetsMinerSetup)
+{
+    constexpr int NUM_ASSETS{120};
+    constexpr size_t BLOCK_WEIGHT_LIMIT{60000};
+    constexpr CAmount VALUE{COIN};
+    constexpr CAmount FEE{10000};
+    const CScript script = CScript() << OP_TRUE;
+
+    LOCK2(cs_main, m_node.mempool->cs);
+    CChainState& chainstate = m_node.chainman->ActiveChainstate();
+    for (int i = 1; i <= NUM_ASSETS; ++i) {
+        const CAsset asset(uint256S(strprintf("%x", 0x1000 + i)));
+        const COutPoint prevout(uint256S(strprintf("%x", 0x2000 + i)), 0);
+        chainstate.CoinsTip().AddCoin(prevout, Coin(CTxOut(asset, VALUE, script), 0, false), false);
+        CMutableTransaction tx;
+        tx.vin.emplace_back(prevout);
+        tx.vout.emplace_back(asset, VALUE - FEE, script);
+        tx.vout.emplace_back(asset, FEE, CScript());
+        m_node.mempool->addUnchecked(CTxMemPoolEntry(MakeTransactionRef(tx), FEE, asset, CValue(FEE), GetTime(),
+                                                     /*entry_height=*/0, /*spends_coinbase=*/false,
+                                                     /*sigops_cost=*/0, LockPoints(), {}));
+    }
+
+    BlockAssembler::Options options;
+    options.nBlockMaxWeight = BLOCK_WEIGHT_LIMIT;
+    options.blockMinFeeRate = blockMinFeeRate;
+    const std::unique_ptr<CBlockTemplate> tmpl =
+        BlockAssembler(chainstate, *m_node.mempool, Params(), options).CreateNewBlock(script);
+    BOOST_REQUIRE(tmpl);
+    const CBlock& block = tmpl->block;
+
+    // The limit, and not the supply of transactions, ended the selection.
+    const size_t included = block.vtx.size() - 1;
+    BOOST_CHECK(included > 1);
+    BOOST_CHECK(included < (size_t)NUM_ASSETS);
+    BOOST_CHECK(GetBlockWeight(block) <= (int64_t)BLOCK_WEIGHT_LIMIT);
+    BOOST_CHECK(GetBlockWeight(block) > (int64_t)BLOCK_WEIGHT_LIMIT * 3 / 4);
+
+    // One coinbase output for each fee asset, claiming that asset's fee.
+    std::set<CAsset> claimed;
+    for (const CTxOut& out : block.vtx[0]->vout) {
+        if (out.nValue.GetAmount() == 0) continue; // the witness commitment
+        BOOST_CHECK_EQUAL(out.nValue.GetAmount(), FEE);
+        claimed.insert(out.nAsset.GetAsset());
+    }
+    BOOST_CHECK_EQUAL(claimed.size(), included);
+    BOOST_CHECK(GetTransactionWeight(*block.vtx[0]) > (int64_t)(2 * node::COINBASE_RESERVED_WEIGHT));
+
+    BlockValidationState state;
+    BOOST_CHECK_MESSAGE(TestBlockValidity(state, Params(), chainstate, block, chainstate.m_chain.Tip(),
+                                          /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false),
+                        state.ToString());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
