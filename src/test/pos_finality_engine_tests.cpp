@@ -629,6 +629,155 @@ BOOST_AUTO_TEST_CASE(finality_index_matches_scan_across_forks)
     }
 }
 
+BOOST_AUTO_TEST_CASE(finality_extension_matches_full_evaluation)
+{
+    std::set<const CBlockIndex*> undecided;
+    PosForkView fork([&](const auto& b) {
+        if (undecided.count(&b)) return PosAnchorPath{};
+        return PosAnchorPath{AnchorStanding::Standing,1000-int(b.m_anchor_height)};
+    });
+    std::vector<const CBlockIndex*> proofs;
+    auto compare = [&] {
+        PosForkView cold(fork.judge);
+        cold.Evaluate(proofs,{},&chain);
+        BOOST_CHECK(fork.best == cold.best);
+        BOOST_CHECK(fork.standing == cold.standing);
+        BOOST_CHECK(fork.disqualified == cold.disqualified);
+        BOOST_CHECK(fork.conflicting == cold.conflicting);
+        BOOST_CHECK_EQUAL(fork.conflict_id,cold.conflict_id);
+        BOOST_CHECK(fork.HighestProof(chain) == cold.HighestProof(chain));
+        const CBlockIndex* highest = nullptr;
+        for (auto* p : cold.standing)
+            if (chain.Contains(p) && (!highest || p->nHeight > highest->nHeight)) highest = p;
+        BOOST_CHECK(fork.HighestProof(chain) == highest);
+        for (const auto& [hash,block] : blocks) {
+            const auto actual = fork.Finality(*block,chain), expected = cold.Finality(*block,chain);
+            BOOST_CHECK(actual.proof == expected.proof);
+            BOOST_CHECK(actual.path.status == expected.path.status);
+            BOOST_CHECK_EQUAL(actual.path.depth,expected.path.depth);
+            BOOST_CHECK_EQUAL(fork.Unresolved(*block),cold.Unresolved(*block));
+        }
+    };
+    auto evaluate = [&] {
+        fork.Evaluate(proofs,{},&chain);
+        compare();
+    };
+    auto* tip = x;
+    chain.SetTip(tip);
+    BOOST_CHECK(!fork.Extend(chain,nullptr));
+    evaluate();
+    // Ordinary extension. Neighbouring blocks share anchors, so depths tie,
+    // and gaps between proofs leave several heights to fill at once.
+    for (int i = 0; i < 30; ++i) {
+        tip = Add(tip);
+        tip->m_anchor_height = i/3;
+        chain.SetTip(tip);
+        if (i%4 == 1) compare(); // Queries between the tip change and the extension.
+        const CBlockIndex* proof = i%4 == 0 || i%7 == 0 ? tip->pprev : nullptr;
+        if (proof) proofs.push_back(proof);
+        BOOST_REQUIRE(fork.Extend(chain,proof));
+        BOOST_CHECK_EQUAL(fork.finality_checks,0U);
+        compare();
+    }
+    // Rewriting a standing proof changes nothing.
+    BOOST_CHECK(fork.Extend(chain,proofs.front()));
+    BOOST_CHECK(fork.Extend(chain,proofs.back()));
+    compare();
+    // A proof below the highest one requires a full evaluation.
+    auto* lower = chain[4];
+    BOOST_REQUIRE(std::find(proofs.begin(),proofs.end(),lower) == proofs.end());
+    BOOST_CHECK(!fork.Extend(chain,lower));
+    proofs.push_back(lower);
+    evaluate();
+    // So does an undecided anchor below the next extension.
+    auto* waiting = Add(tip);
+    undecided.insert(waiting);
+    chain.SetTip(waiting);
+    BOOST_CHECK(fork.Extend(chain,nullptr));
+    BOOST_CHECK(fork.Path(*waiting).status == AnchorStanding::Unknown);
+    BOOST_CHECK(!fork.Extend(chain,nullptr));
+    undecided.clear();
+    evaluate();
+    // Reorganization above every proof, then below the highest proof.
+    auto* sibling = Add(tip);
+    chain.SetTip(sibling);
+    BOOST_CHECK(!fork.Extend(chain,nullptr));
+    evaluate();
+    auto* highest = const_cast<CBlockIndex*>(fork.HighestProof(chain));
+    BOOST_REQUIRE(highest);
+    auto* branch = Add(highest->pprev);
+    chain.SetTip(branch);
+    BOOST_CHECK(!fork.Extend(chain,nullptr));
+    evaluate();
+    BOOST_CHECK(fork.HighestProof(chain) != highest);
+    // The former highest proof is now a side proof.
+    chain.SetTip(Add(branch));
+    BOOST_CHECK(!fork.Extend(chain,nullptr));
+    evaluate();
+    chain.SetTip(sibling);
+    evaluate();
+    BOOST_CHECK(fork.Extend(chain,nullptr));
+    // An escape block starts a new epoch. Extension resumes within it.
+    auto* escape = Add(sibling,true);
+    chain.SetTip(escape);
+    BOOST_CHECK(!fork.Extend(chain,nullptr));
+    evaluate();
+    auto* child = Add(escape);
+    chain.SetTip(child);
+    BOOST_CHECK(fork.Extend(chain,nullptr));
+    compare();
+    BOOST_CHECK(!fork.Extend(chain,child));
+    proofs.push_back(child);
+    evaluate();
+    auto* next = Add(child);
+    chain.SetTip(next);
+    proofs.push_back(next);
+    BOOST_CHECK(fork.Extend(chain,next));
+    compare();
+    // A side proof conflicts, and keeps later extensions on the full path.
+    BOOST_CHECK(!fork.Extend(chain,y));
+    proofs.push_back(y);
+    evaluate();
+    BOOST_CHECK(!fork.conflict_id.empty());
+    auto* last = Add(next);
+    chain.SetTip(last);
+    BOOST_CHECK(!fork.Extend(chain,last));
+    proofs.push_back(last);
+    evaluate();
+    BOOST_CHECK(fork.HighestProof(chain) == last);
+}
+
+BOOST_AUTO_TEST_CASE(finality_index_starts_at_activation)
+{
+    auto* a = Add(x);
+    auto* b = Add(a);
+    PosForkView fork(standing);
+    // The active chain ends below activation.
+    g_pos_finality_height = 3;
+    chain.SetTip(x);
+    fork.Evaluate({x},{},&chain);
+    BOOST_CHECK(!fork.HighestProof(chain));
+    BOOST_CHECK(!fork.Finality(*x,chain).proof);
+    // It reaches activation without and then with a proof.
+    fork.Evaluate({},{},&chain);
+    chain.SetTip(a);
+    BOOST_CHECK(fork.Extend(chain,nullptr));
+    BOOST_CHECK(!fork.HighestProof(chain));
+    chain.SetTip(b);
+    BOOST_CHECK(fork.Extend(chain,b));
+    BOOST_CHECK(fork.HighestProof(chain) == b);
+    BOOST_CHECK(fork.Finality(*b,chain).proof == b);
+    for (auto* p : {base,x,a}) {
+        const auto result = fork.Finality(*p,chain);
+        BOOST_CHECK(!result.proof);
+        BOOST_CHECK_EQUAL(result.path.depth,-1);
+    }
+    // A changed activation height rebuilds the index.
+    g_pos_finality_height = 1;
+    BOOST_CHECK(fork.Finality(*x,chain).proof == b);
+    BOOST_CHECK(fork.HighestProof(chain) == b);
+}
+
 BOOST_AUTO_TEST_CASE(waited_checks_unfinalized_escape_suffix)
 {
     auto* escape = Add(x,true);
@@ -1129,6 +1278,136 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_ten_thousand_proofs, TestChain100Setup)
     BOOST_CHECK_EQUAL(anchor_queries,1U);
 }
 
+BOOST_FIXTURE_TEST_CASE(fork_cache_extends_only_appended_proofs, TestChain100Setup)
+{
+    LOCK(cs_main);
+    auto& manager = *m_node.chainman;
+    auto& active = manager.ActiveChain();
+    struct Restore {
+        CChain& chain;
+        CBlockIndex* tip;
+        bool anchors{g_con_bitcoin_anchor}, validate{g_validate_anchor};
+        int activation{g_pos_finality_height};
+        ~Restore() {
+            chain.SetTip(tip);
+            g_con_bitcoin_anchor = anchors;
+            g_validate_anchor = validate;
+            g_pos_finality_height = activation;
+            SetMainchainValidatedTipForTesting({},-1,{});
+            SetAnchorStandingJudgeForTesting({});
+        }
+    } restore{active,active.Tip()};
+    g_con_bitcoin_anchor = g_validate_anchor = true;
+    g_pos_finality_height = active.Height()+1;
+    SetMainchainValidatedTipForTesting(uint256{1},1000,uint256{1});
+    SetAnchorStandingJudgeForTesting([](const auto& refs) {
+        return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Standing);
+    });
+    auto& store = manager.FinalityStores();
+    uint32_t created = 0;
+    auto add = [&](CBlockIndex* parent) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        CBlockHeader header;
+        header.hashPrevBlock = parent->GetBlockHash();
+        header.nTime = parent->nTime+1+created++;
+        header.nBits = parent->nBits;
+        auto* b = manager.m_blockman.AddToBlockIndex(header);
+        b->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+        b->m_anchor_height = b->nHeight/2;
+        b->m_anchor_hash = uint256{1};
+        PosInvalidateForkBlock(store,b->GetBlockHash());
+        return b;
+    };
+    auto put = [&](const CBlockIndex& b) {
+        PosFinalProof proof;
+        proof.height = b.nHeight;
+        proof.epoch = b.finality_epoch;
+        proof.block = b.GetBlockHash();
+        proof.parent = b.pprev->GetBlockHash();
+        proof.signers = {1,{1}};
+        proof.sig.resize(96);
+        BOOST_REQUIRE(store.final.Put(proof));
+    };
+    // Evaluate resets the work counter, so a surviving mark shows that the
+    // previous evaluation was extended.
+    constexpr size_t mark = 1000000;
+    auto& fork = PosCurrentFork(manager);
+    auto extended = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        fork.finality_checks = mark;
+        PosCurrentFork(manager);
+        const bool result = fork.finality_checks == mark;
+        std::vector<const CBlockIndex*> proofs;
+        store.final.ForEach([&](const auto& proof) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+            const auto* b = manager.m_blockman.LookupBlockIndex(proof.block);
+            if (b && b->finality_epoch == proof.epoch) proofs.push_back(b);
+        });
+        PosForkView cold(fork.judge);
+        cold.Evaluate(proofs,GetConfiguredPosCheckpoints(),&active);
+        BOOST_CHECK(fork.best == cold.best);
+        BOOST_CHECK(fork.standing == cold.standing);
+        BOOST_CHECK_EQUAL(fork.conflict_id,cold.conflict_id);
+        BOOST_CHECK(fork.HighestProof(active) == cold.HighestProof(active));
+        for (int h = g_pos_finality_height; h <= active.Height(); ++h) {
+            const auto actual = fork.Finality(*active[h],active), expected = cold.Finality(*active[h],active);
+            BOOST_CHECK(actual.proof == expected.proof);
+            BOOST_CHECK(actual.path.status == expected.path.status);
+            BOOST_CHECK_EQUAL(actual.path.depth,expected.path.depth);
+        }
+        return result;
+    };
+    // The sequence of an initial download: receive a block, store the proof
+    // it archives for its parent, then advance the tip.
+    auto* tip = add(active.Tip());
+    active.SetTip(tip);
+    BOOST_CHECK(extended());
+    for (int i = 0; i < 20; ++i) {
+        auto* child = add(tip);
+        BOOST_CHECK(extended());
+        put(*tip);
+        active.SetTip(child);
+        BOOST_CHECK(extended());
+        tip = child;
+    }
+    BOOST_CHECK_EQUAL(fork.standing.size(),20U);
+    // The same proof arriving again changes the revision only.
+    put(*tip->pprev);
+    BOOST_CHECK(extended());
+    // Two unseen writes, explicit invalidation, metadata of a proved block,
+    // a checkpoint, a new Bitcoin tip and pruning all evaluate in full.
+    auto* first = add(tip);
+    auto* second = add(first);
+    active.SetTip(second);
+    put(*tip);
+    put(*first);
+    BOOST_CHECK(!extended());
+    PosInvalidateFork(store);
+    BOOST_CHECK(!extended());
+    PosInvalidateForkBlock(store,first->GetBlockHash());
+    BOOST_CHECK(!extended());
+    std::string reason;
+    BOOST_REQUIRE(AddConfiguredPosCheckpoint(first->nHeight,first->GetBlockHash(),reason));
+    BOOST_CHECK(!extended());
+    ClearConfiguredPosCheckpoints();
+    BOOST_CHECK(!extended());
+    SetMainchainValidatedTipForTesting(uint256{2},1001,uint256{2},true);
+    BOOST_CHECK(!extended());
+    BOOST_REQUIRE(store.final.Prune(5000,[&](const auto& proof){return proof.block != tip->GetBlockHash();}));
+    BOOST_CHECK(!extended());
+    store.final.ResetCache();
+    BOOST_CHECK(!extended());
+    // Reorganization above the highest proof.
+    auto* sibling = add(first);
+    active.SetTip(sibling);
+    BOOST_CHECK(!extended());
+    // A side proof keeps every later change on the full path.
+    put(*second);
+    BOOST_CHECK(!extended());
+    auto* rival = add(sibling);
+    active.SetTip(rival);
+    put(*sibling);
+    BOOST_CHECK(!extended());
+    BOOST_CHECK(!fork.conflict_id.empty());
+}
+
 BOOST_AUTO_TEST_CASE(proof_cache_write_prune_and_reload)
 {
     const auto dir = gArgs.GetDataDirNet() / "proof-cache";
@@ -1149,6 +1428,15 @@ BOOST_AUTO_TEST_CASE(proof_cache_write_prune_and_reload)
         BOOST_REQUIRE(saved.final.Put(high));
         old.epoch = 2;
         BOOST_REQUIRE(saved.final.Put(old));
+        BOOST_REQUIRE(saved.final.LastPut());
+        BOOST_CHECK_EQUAL(saved.final.LastPut()->first,saved.final.revision);
+        BOOST_CHECK(saved.final.LastPut()->second.block == old.block);
+        BOOST_CHECK_EQUAL(saved.final.LastPut()->second.epoch,2U);
+        BOOST_CHECK(saved.final.MayContain(old.block));
+        BOOST_CHECK(!saved.final.MayContain(base->GetBlockHash()));
+        // Enumeration omits the payload. Get returns the complete row.
+        BOOST_REQUIRE(saved.final.Get(old.block));
+        BOOST_CHECK(PosEncode(*saved.final.Get(old.block)) == PosEncode(old));
         saved.final.ForEach([&](const auto& proof) {
             ++count;
             if (proof.block == old.block) BOOST_CHECK_EQUAL(proof.epoch,2U);
@@ -1159,6 +1447,8 @@ BOOST_AUTO_TEST_CASE(proof_cache_write_prune_and_reload)
         BOOST_CHECK_EQUAL(saved.final.revision,revision);
         BOOST_REQUIRE(saved.final.Prune(2000,[&](const auto& proof){return proof.block == high.block;}));
         BOOST_CHECK_EQUAL(saved.final.revision,revision+1);
+        BOOST_CHECK(!saved.final.LastPut());
+        BOOST_CHECK(!saved.final.MayContain(old.block));
         count = 0;
         saved.final.ForEach([&](const auto& proof) {
             ++count;
@@ -1167,6 +1457,7 @@ BOOST_AUTO_TEST_CASE(proof_cache_write_prune_and_reload)
         BOOST_CHECK_EQUAL(count,1U);
         BOOST_CHECK(!saved.final.Get(old.block));
         saved.final.ResetCache();
+        BOOST_CHECK(saved.final.MayContain(old.block));
         count = 0;
         saved.final.ForEach([&](const auto& proof) {
             ++count;
