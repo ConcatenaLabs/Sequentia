@@ -1,4 +1,5 @@
 // Distributed under the MIT software license, see COPYING.
+#include <banman.h>
 #include <block_proof.h>
 #include <blockencodings.h>
 #include <chain.h>
@@ -2420,6 +2421,7 @@ struct VerdictRecorder final : CValidationInterface {
 // A connected inbound peer that relays compact blocks.
 struct TestPeer {
     PeerManager& manager;
+    BanMan* banman;
     CNode node;
     static CAddress Address(uint32_t ip)
     {
@@ -2427,9 +2429,10 @@ struct TestPeer {
         raw.s_addr = htonl(ip);
         return CAddress{CService{CNetAddr{raw},8333},ServiceFlags(NODE_NETWORK | NODE_WITNESS)};
     }
-    TestPeer(PeerManager& peers, NodeId id)
-        : manager(peers), node{id,ServiceFlags(NODE_NETWORK | NODE_WITNESS),nullptr,Address(0x7f000100+uint32_t(id)),
-                               0,0,CAddress{},"",ConnectionType::INBOUND,false}
+    TestPeer(PeerManager& peers, NodeId id, BanMan* bans = nullptr)
+        : manager(peers), banman(bans),
+          node{id,ServiceFlags(NODE_NETWORK | NODE_WITNESS),nullptr,Address(0x5d000100+uint32_t(id)),
+               0,0,CAddress{},"",ConnectionType::INBOUND,false}
     {
         manager.InitializeNode(&node);
         const uint64_t services = NODE_NETWORK | NODE_WITNESS;
@@ -2478,7 +2481,7 @@ struct TestPeer {
             manager.SendMessages(&node);
         }
         node.fSuccessfullyConnected = true;
-        return node.fDisconnect;
+        return node.fDisconnect || (banman && banman->IsDiscouraged(node.addr));
     }
 };
 
@@ -2756,7 +2759,7 @@ BOOST_FIXTURE_TEST_CASE(compact_block_bad_certificate_punished, PeerBlockSetup)
     {
         // One failure, found when the transactions arrive: the committee
         // became known only after the compact block was taken up.
-        TestPeer peer(peers,60);
+        TestPeer peer(peers,60,m_node.banman.get());
         (void)peers.FetchBlock(peer.node.GetId(),*held_child);
         peer.Compact(*forged_child);
         BOOST_CHECK_GT(peer.Sent(NetMsgType::GETBLOCKTXN),0U);
@@ -2773,7 +2776,7 @@ BOOST_FIXTURE_TEST_CASE(compact_block_bad_certificate_punished, PeerBlockSetup)
     // Nine more on the compact block itself, from other addresses of the same
     // network group. Each is refused before a block is rebuilt from it.
     for (int i = 1; i < 10; ++i) {
-        TestPeer peer(peers,60+i);
+        TestPeer peer(peers,60+i,m_node.banman.get());
         peer.Compact(*forged);
         BOOST_CHECK_EQUAL(verdicts.Take(),"");
         BOOST_CHECK_EQUAL(peer.Sent(NetMsgType::GETBLOCKTXN),0U);
@@ -2783,7 +2786,7 @@ BOOST_FIXTURE_TEST_CASE(compact_block_bad_certificate_punished, PeerBlockSetup)
     {
         // The budget is spent: what was not asked for is ignored, unchecked,
         // compact or full, though the header is held.
-        TestPeer peer(peers,80);
+        TestPeer peer(peers,80,m_node.banman.get());
         peer.Compact(*forged);
         peer.Send(NetMsgType::BLOCK,*forged);
         peer.Compact(*certified);
