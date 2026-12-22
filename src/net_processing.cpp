@@ -439,6 +439,11 @@ private:
     void ProcessOrphanTx(std::set<uint256>& orphan_work_set) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_cs_orphans);
     /** Process a single headers message from a peer. */
     PosHeaderFailures m_pos_header_failures;
+    //! Whether `node`'s address and network group are within their budget of
+    //! failed certificate checks, and one more failure counted against both.
+    //! A `headers` message and a `block` message spend the same budget.
+    bool PosCertFailuresAllow(const CNode& node);
+    void PosCertFailureNoted(const CNode& node);
     void ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                                const std::vector<CBlockHeader>& headers,
                                bool via_compact_block, bool truncated = false);
@@ -1999,6 +2004,7 @@ struct ActiveBlockDelivery {
     bool via_full_block;
     bool new_source_entry;
     bool* checked;
+    bool* bad_certificate;
 };
 thread_local const ActiveBlockDelivery* g_active_block_delivery{nullptr};
 
@@ -2008,8 +2014,8 @@ class ActiveBlockDeliveryScope
     const ActiveBlockDelivery* m_prev;
 public:
     ActiveBlockDeliveryScope(const PeerManager* manager, const uint256& hash, NodeId peer,
-                             bool via_full_block, bool new_source_entry, bool* checked)
-        : m_delivery{manager, hash, peer, via_full_block, new_source_entry, checked},
+                             bool via_full_block, bool new_source_entry, bool* checked, bool* bad_certificate)
+        : m_delivery{manager, hash, peer, via_full_block, new_source_entry, checked, bad_certificate},
           m_prev(g_active_block_delivery)
     {
         g_active_block_delivery = &m_delivery;
@@ -2040,6 +2046,9 @@ void PeerManagerImpl::BlockChecked(const CBlock& block, const BlockValidationSta
         g_active_block_delivery->hash == hash) {
         if (g_active_block_delivery->checked) {
             *g_active_block_delivery->checked = true;
+        }
+        if (g_active_block_delivery->bad_certificate && state.GetRejectReason() == "bad-pos-finality-cert") {
+            *g_active_block_delivery->bad_certificate = true;
         }
         const NodeId sender = g_active_block_delivery->peer;
         const bool via_full_block = g_active_block_delivery->via_full_block;
@@ -2502,6 +2511,24 @@ void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, const CBlock& block, c
     m_connman.PushMessage(&pfrom, msgMaker.Make(nSendFlags, NetMsgType::BLOCKTXN, resp));
 }
 
+namespace {
+int64_t PosCertFailureClock()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
+
+bool PeerManagerImpl::PosCertFailuresAllow(const CNode& node)
+{
+    return m_pos_header_failures.Allow(node.addr.ToStringIP(), HexStr(node.addr.GetGroup({})), PosCertFailureClock());
+}
+
+void PeerManagerImpl::PosCertFailureNoted(const CNode& node)
+{
+    m_pos_header_failures.Failed(node.addr.ToStringIP(), HexStr(node.addr.GetGroup({})), PosCertFailureClock());
+}
+
 void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                                             const std::vector<CBlockHeader>& headers,
                                             bool via_compact_block, bool truncated)
@@ -2597,15 +2624,11 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
     const bool activated = g_con_pos && std::any_of(headers.begin(), headers.end(), [](const auto& h) {
         return PosFinalityActiveAt(h.block_height);
     });
-    const auto address = pfrom.addr.ToStringIP();
-    const auto subnet = HexStr(pfrom.addr.GetGroup({}));
-    auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count(); };
-    if (activated && !m_pos_header_failures.Allow(address, subnet, now())) return;
+    if (activated && !PosCertFailuresAllow(pfrom)) return;
     BlockValidationState state;
     bool all_duplicate = false;
     if (!m_chainman.ProcessNewBlockHeaders(headers, state, m_chainparams, &pindexLast, &all_duplicate)) {
-        if (state.GetRejectReason() == "bad-pos-finality-cert") m_pos_header_failures.Failed(address, subnet, now());
+        if (state.GetRejectReason() == "bad-pos-finality-cert") PosCertFailureNoted(pfrom);
         if (state.GetRejectReason() == "pos-header-needs-body") {
             LOCK(cs_main);
             auto& node = *State(pfrom.GetId());
@@ -3027,11 +3050,15 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
 {
     bool new_block{false};
     bool block_checked{false};
+    bool bad_certificate{false};
     {
         PosP2PBlockSenderScope sender_scope(node.GetId(), /*explicitly_requested=*/explicitly_requested);
-        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry, &block_checked);
+        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry, &block_checked, &bad_certificate);
         m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
     }
+    // SEQUENTIA: a certificate that failed on a block body counts against the
+    // sender exactly as one that failed on a header announcement.
+    if (bad_certificate) PosCertFailureNoted(node);
     LOCK(cs_main);
     CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(block->GetHash());
     const bool retained_body = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
@@ -4643,6 +4670,19 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // need it even when it's not a candidate for a new best tip.
             forceProcessing = IsBlockRequested(hash) || cert_requested;
             full_block_requested = IsFullBlockRequestedFromPeer(hash, pfrom.GetId()) || cert_requested;
+            // SEQUENTIA: a body this peer was not asked for, naming a header
+            // this node does not hold, is an announcement of that header. Its
+            // certificate is checked before anything is kept (validation.cpp
+            // PosCheckPeerBody), and an address that has spent its budget of
+            // failed checks is not checked for again until the window passes,
+            // as for a `headers` message. A body this node asked for is always
+            // looked at.
+            if (!full_block_requested && g_con_pos && PosFinalityActiveAt(pblock->block_height) &&
+                !m_chainman.m_blockman.LookupBlockIndex(hash) && !PosCertFailuresAllow(pfrom)) {
+                LogPrint(BCLog::NET, "unrequested block %s ignored: too many failed certificate checks from the address of peer=%d\n",
+                         hash.ToString(), pfrom.GetId());
+                return;
+            }
             RemoveBlockRequest(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and

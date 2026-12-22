@@ -951,6 +951,17 @@ Once a walk includes activated headers, the response fits 144 headers and
 download and resumes from the connected block. A failed certificate with
 known context counts against both address and subnet limits.
 
+A block body from a peer meets the same check as a header. Its certificate
+verifies against the parent's committee before the block gains an index
+entry, a place in the block files or any validation work. A failure counts
+against the same limits and disconnects the sender. For a child of the active
+tip the committee comes from the tip's stake state. Where the parent's
+committee is unknown, the node keeps only a body it requested from that peer
+and drops any other without a trace. A body for a header already held is
+refused when the certificate it carries fails, and the header stays. These
+are admission rules for peers. Blocks from RPC, local production and the
+node's own block files skip them, and no refusal marks a block invalid.
+
 An active archive pins the representative for a staker and height. Startup
 reconciles pins with the persisted chain. Without a pin the lowest admitted
 evidence identifier wins, with one replacement per sender per ten seconds.
