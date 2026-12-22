@@ -10630,8 +10630,9 @@ try {
     m_finality_walk.reset();
     LogPrintf("PoS: live fork decision unavailable: %s\n",e.what());
     return m_chain.Tip();
-} catch (const PosFinalityUnavailable&) {
+} catch (const PosFinalityUnavailable& e) {
     m_finality_walk.reset();
+    PosLogUnavailable(m_chainman,e);
     return m_chain.Tip();
 }
 

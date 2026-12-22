@@ -195,6 +195,12 @@ std::pair<std::string,std::string> PosFailureKeys(const CNetAddr& address, NodeI
         const auto connection = "peer/" + std::to_string(peer);
         return {connection,connection};
     }
+    // The leading bits of an overlay key say nothing about who operates it.
+    // A shared window would let one identity silence unrelated peers.
+    if (address.IsTor() || address.IsI2P() || address.IsCJDNS()) {
+        const auto id = address.ToStringIP();
+        return {id,id};
+    }
     return {address.ToStringIP(),HexStr(address.GetGroup({}))};
 }
 
@@ -464,6 +470,14 @@ struct PosFinalityNetwork {
     {
         if (valid) *valid = false;
         if (p.citations.empty() || p.gen == UINT32_MAX) return false;
+        PosBytes raw, stored;
+        try { raw = PosEncode(p); } catch (const std::ios_base::failure&) { return false; }
+        // Only a verified proof is stored. An identical replay needs no second
+        // verification; any other bytes under the same root take the full path.
+        if (stores.db.Read(Key('D',p.Key(genesis).second),stored) && stored == raw) {
+            if (valid) *valid = true;
+            return true;
+        }
         auto outer = Scope(p.height,p.citations.front().parent,true);
         if (!engine.VerifyCitations(outer,p,{true})) return false;
         for (const auto& e : p.records) {
@@ -480,7 +494,7 @@ struct PosFinalityNetwork {
         if (valid) *valid = true;
         if (!engine.AdmitConflict(s,p))
             return stores.db.Exists(Key('D',p.Key(genesis).second));
-        if (before >= p.gen) out.flood.emplace_back(POSCONFPRF,PosEncode(p));
+        if (before >= p.gen) out.flood.emplace_back(POSCONFPRF,std::move(raw));
         Changed(s,before,now,out);
         return true;
     }
@@ -1536,7 +1550,8 @@ bool PosCanPropose(ChainstateManager& manager,const CBlockIndex& tip) try
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
-} catch (const PosFinalityUnavailable&) {
+} catch (const PosFinalityUnavailable& error) {
+    PosLogUnavailable(manager,error);
     return {};
 }
 
@@ -1554,7 +1569,8 @@ bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
-} catch (const PosFinalityUnavailable&) {
+} catch (const PosFinalityUnavailable& error) {
+    PosLogUnavailable(manager,error);
     return {};
 }
 
@@ -1610,7 +1626,8 @@ std::optional<PosBytes> PosOrdinarySign(ChainstateManager& manager,const CBlock&
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
-} catch (const PosFinalityUnavailable&) {
+} catch (const PosFinalityUnavailable& error) {
+    PosLogUnavailable(manager,error);
     return {};
 }
 
@@ -1658,7 +1675,8 @@ std::optional<PosRoundCertMsg> PosOrdinaryAssemble(ChainstateManager& manager,co
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
-} catch (const PosFinalityUnavailable&) {
+} catch (const PosFinalityUnavailable& error) {
+    PosLogUnavailable(manager,error);
     return {};
 }
 
@@ -1924,6 +1942,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
-} catch (const PosFinalityUnavailable&) {
+} catch (const PosFinalityUnavailable& error) {
+    PosLogUnavailable(manager,error);
     return {};
 }

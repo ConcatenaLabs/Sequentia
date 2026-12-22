@@ -9,7 +9,8 @@
 #include <variant>
 
 class ChainstateManager;
-/** Proxy endpoints have no remote identity; isolate their connection budgets. */
+/** Address and group keys for the failure budgets. Proxy endpoints have no remote
+ * identity and are isolated by connection, Tor, I2P and CJDNS peers by address. */
 std::pair<std::string,std::string> PosFailureKeys(const CNetAddr&, NodeId);
 enum class PosNetworkResult { DROP, VERIFIED, BAD_SIGNATURE };
 size_t PosSyncTarget(bool custom,const std::vector<std::string>& connections,const std::vector<std::string>& added);

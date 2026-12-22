@@ -16,6 +16,7 @@
 #include <pos_finality_store.h>
 #include <pos_round_nominate.h>
 #include <pos_signing_record.h>
+#include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <util/string.h>
 #include <undo.h>
@@ -1018,6 +1019,13 @@ BOOST_FIXTURE_TEST_CASE(conflict_replay_preserves_signature_verdicts, FinalityNe
     auto invalid = proof;
     invalid.citations[0].cert.agg_sig.back() ^= 1;
     BOOST_CHECK(invalid.Key(genesis) == proof.Key(genesis));
+    // Without its parent the scope is unavailable. Only the stored bytes
+    // are recognized before the scope and the citations are examined.
+    const auto status = base->nStatus;
+    base->nStatus &= ~BLOCK_VALID_MASK;
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,bytes) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(invalid,genesis)) == PosNetworkResult::DROP);
+    base->nStatus = status;
     BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(invalid,genesis)) == PosNetworkResult::BAD_SIGNATURE);
     // Authenticate the changed certificate header so aggregate verification is reached.
     auto& citation = invalid.citations[0];
@@ -1075,11 +1083,9 @@ BOOST_AUTO_TEST_CASE(proxy_failure_budgets_are_independent)
         BOOST_CHECK(failures.Allow(good.first,good.second,10));
         BOOST_CHECK(failures.Allow(bad.first,bad.second,10000));
     }
-    for (const auto* host : {"8.8.8.8",
-         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion",
-         "udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p"}) {
+    {
         CNetAddr address;
-        BOOST_REQUIRE(LookupHost(host,address,false));
+        BOOST_REQUIRE(LookupHost("8.8.8.8",address,false));
         BOOST_REQUIRE(address.IsRoutable());
         const auto a = PosFailureKeys(address,1), b = PosFailureKeys(address,2);
         BOOST_CHECK(a == b);
@@ -1089,6 +1095,98 @@ BOOST_AUTO_TEST_CASE(proxy_failure_budgets_are_independent)
         BOOST_CHECK(!failures.Allow(b.first,b.second,10));
         BOOST_CHECK(!failures.Allow("another identity",b.second,10));
     }
+    // BIP155 network identifiers and address lengths of Tor v3, I2P and CJDNS.
+    for (const auto& [network,size] : std::vector<std::pair<uint8_t,size_t>>{{4,32},{5,32},{6,16}}) {
+        auto identity = [network=network,size=size](unsigned char last) {
+            PosBytes raw(size,0xfc);
+            raw.back() = last;
+            CDataStream stream(SER_NETWORK,PROTOCOL_VERSION | ADDRV2_FORMAT);
+            stream << network << raw;
+            CNetAddr address;
+            stream >> address;
+            return address;
+        };
+        const auto address = identity(1), neighbor = identity(2);
+        BOOST_REQUIRE(address.IsTor() || address.IsI2P() || address.IsCJDNS());
+        BOOST_REQUIRE(address.IsRoutable() && neighbor.IsRoutable());
+        BOOST_REQUIRE(address.GetGroup({}) == neighbor.GetGroup({}));
+        const auto a = PosFailureKeys(address,1), b = PosFailureKeys(address,2), other = PosFailureKeys(neighbor,3);
+        BOOST_CHECK(a == b);
+        BOOST_CHECK_EQUAL(a.first,address.ToStringIP());
+        PosHeaderFailures failures;
+        for (int i = 0; i < 10; ++i) failures.Failed(a.first,a.second,i);
+        BOOST_CHECK(!failures.Allow(b.first,b.second,10));
+        BOOST_CHECK(failures.Allow(other.first,other.second,10));
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(corrupt_generation_stops_signing, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    SetMockTime(base->GetBlockTime());
+    GetPosEvMsg range;
+    range.from = range.to = 1;
+    Stage(range);
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSEVSYNC,PosEncode(PosEvSync{})) == PosNetworkResult::VERIFIED);
+    Stores().startup_synced = true;
+    const auto first = Cert(*Add(Header(base))), second = Cert(*Add(Header(base)));
+    PosConflictProof proof;
+    proof.type = PosColdConflict::DUAL;
+    proof.height = 1;
+    proof.scope = first.parent;
+    proof.citations = {{first.parent,first.block,first.cert,{}},{second.parent,second.block,second.cert,{}}};
+    if (proof.citations[1].Key() < proof.citations[0].Key()) std::swap(proof.citations[0],proof.citations[1]);
+    BOOST_REQUIRE(State().healthy);
+    BOOST_REQUIRE(PosCanPropose(manager,*base));
+    // One byte cannot decode as a generation.
+    const auto row = std::make_pair(uint8_t{'G'},PosCompetition{1,proof.scope});
+    BOOST_REQUIRE(Stores().db.Write(row,uint8_t{0}));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(proof,genesis)) == PosNetworkResult::DROP);
+    BOOST_CHECK(!State().healthy);
+    BOOST_CHECK(!Stores().startup_synced);
+    BOOST_CHECK(!PosCanPropose(manager,*base));
+    // The failure stays latched even when the row can be read again.
+    BOOST_REQUIRE(Stores().db.Erase(row));
+    Stores().startup_synced = true;
+    BOOST_CHECK(!State().healthy);
+    BOOST_CHECK(!PosCanPropose(manager,*base));
+    SetMockTime(0);
+}
+
+BOOST_FIXTURE_TEST_CASE(unavailable_scope_logged_once_per_tip, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto* parent = Add(Header(base));
+    auto* first = Add(Header(parent));
+    auto* second = Add(Header(parent));
+    // The carried exclusion needs the committee after parent, which is missing.
+    for (auto* tip : {first,second}) {
+        Committee(tip);
+        tip->pos_archived_pairs.emplace_back(keys[0].GetPubKey(),2);
+    }
+    manager.ActiveChain().SetTip(first);
+    SetMockTime(first->GetBlockTime());
+    GetPosEvMsg range;
+    range.from = range.to = 1;
+    Stage(range);
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSEVSYNC,PosEncode(PosEvSync{})) == PosNetworkResult::VERIFIED);
+    Stores().startup_synced = true;
+    int lines = 0;
+    {
+        DebugLogHelper helper("missing carry committee",[&](const std::string* line) {
+            if (line) ++lines;
+            return false;
+        });
+        for (int i = 0; i < 3; ++i) BOOST_CHECK(!PosCanPropose(manager,*first));
+        BOOST_CHECK_EQUAL(lines,1);
+        manager.ActiveChain().SetTip(second);
+        for (int i = 0; i < 3; ++i) BOOST_CHECK(!PosCanPropose(manager,*second));
+        BOOST_CHECK_EQUAL(lines,2);
+    }
+    BOOST_CHECK(State().healthy);
+    BOOST_CHECK(Stores().startup_synced);
+    manager.ActiveChain().SetTip(base);
+    SetMockTime(0);
 }
 
 BOOST_FIXTURE_TEST_CASE(replaced_admission_preserves_conflict, FinalityNetworkSetup)
