@@ -79,6 +79,20 @@ bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
     return true;
 }
 
+bool PosAdmitPeerBlock(const BlockValidationState& header_check, bool requested, bool indexed,
+                       BlockValidationState& state)
+{
+    if (header_check.IsValid()) return true;
+    if (header_check.GetRejectReason() == "pos-header-needs-body") {
+        if (requested) return true;
+        return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "pos-block-unrequested",
+                             "a block body this peer was not asked for, whose certificate cannot be judged yet");
+    }
+    if (indexed && header_check.GetResult() != BlockValidationResult::BLOCK_MUTATED) return true;
+    state = header_check;
+    return false;
+}
+
 bool IsEscapeBlock(const CBlockIndex* p)
 {
     return p && PosFinalityActiveAt(p->nHeight) && (p->nStatus & BLOCK_POS_ESCAPE);

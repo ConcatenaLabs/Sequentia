@@ -55,6 +55,26 @@ bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
                          const std::optional<PosRoundCommitteeRecord>& committee, const uint256& genesis,
                          BlockValidationState& state);
 
+/** Whether a full block a peer delivered may take a block-index entry, a place
+ *  in the block files and validation work. `header_check` is the verdict of
+ *  the check a header announcement passes (PosCheckFinalHeader), run on the
+ *  header the body carries: a body is held to what an announcement is held to.
+ *
+ *  A certificate that cannot be judged yet (the parent's committee is not
+ *  known here) is let through only for a body this node asked that peer for,
+ *  the answer to an announcement that needed its body. `requested` says so.
+ *
+ *  `indexed`: the header is already held, so it passed this check when it was
+ *  admitted. Its body is refused only for the certificate it carries, which
+ *  the block hash does not cover; an answer this node cannot give yet (the
+ *  parent chain's time gap for the escape form) is left to the checks a held
+ *  block meets next.
+ *
+ *  Network admission only. A refusal marks nothing invalid and leaves no
+ *  trace: the same block is judged afresh whenever it is offered again. */
+bool PosAdmitPeerBlock(const BlockValidationState& header_check, bool requested, bool indexed,
+                       BlockValidationState& state);
+
 class CBlockUndo;
 struct PosArchives {
     bool escape{false};

@@ -1,7 +1,9 @@
 // Distributed under the MIT software license, see COPYING.
 #include <block_proof.h>
+#include <blockencodings.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <consensus/merkle.h>
 #include <consensus/validation.h>
 #include <hash.h>
 #include <key.h>
@@ -17,6 +19,7 @@
 #include <util/string.h>
 #include <undo.h>
 #include <validation.h>
+#include <validationinterface.h>
 #include <vrf.h>
 
 #include <boost/test/unit_test.hpp>
@@ -1969,6 +1972,586 @@ BOOST_AUTO_TEST_CASE(journal_parent_slots_and_anchor_release)
                 Sign(PosNominateDigest(genesis,2,e.parent,1,e.block,-1))});
         }));
     }
+}
+
+// The policy that admits a block body a peer delivered, over every verdict
+// the header check can give.
+BOOST_AUTO_TEST_CASE(peer_block_admission_policy)
+{
+    LOCK(cs_main);
+    auto cert = Ordinary(hashes[0],block.GetHash());
+    block.proof.solution = EncodePosRoundCertSolution(cert);
+    PosRoundCommitteeRecord c;
+    BOOST_REQUIRE_EQUAL(Verify(&c),1);
+    index[0].RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+    BlockValidationState verified, unknown, forged;
+    BOOST_REQUIRE(PosCheckFinalHeader(block,index[0],c,genesis,verified));
+    BOOST_REQUIRE(!PosCheckFinalHeader(block,index[0],{},genesis,unknown));
+    BOOST_REQUIRE_EQUAL(unknown.GetRejectReason(),"pos-header-needs-body");
+    cert.agg_sig[0] ^= 1;
+    cert.leader_sig = Sign(PosQuorumCertHdrDigest(genesis,1,hashes[0],0,block.GetHash(),cert.bitfield,cert.agg_sig));
+    block.proof.solution = EncodePosRoundCertSolution(cert);
+    BOOST_REQUIRE(!PosCheckFinalHeader(block,index[0],c,genesis,forged));
+    BOOST_REQUIRE_EQUAL(forged.GetRejectReason(),"bad-pos-finality-cert");
+
+    for (const bool requested : {false,true}) {
+        for (const bool indexed : {false,true}) {
+            // A verified certificate is admitted however the body arrived.
+            BlockValidationState ok;
+            BOOST_CHECK(PosAdmitPeerBlock(verified,requested,indexed,ok));
+            BOOST_CHECK(ok.IsValid());
+            // A forged one never is: asking for the body excuses nothing, and
+            // neither does holding its header.
+            BlockValidationState bad;
+            BOOST_CHECK(!PosAdmitPeerBlock(forged,requested,indexed,bad));
+            BOOST_CHECK(bad.GetResult() == BlockValidationResult::BLOCK_MUTATED);
+            BOOST_CHECK_EQUAL(bad.GetRejectReason(),"bad-pos-finality-cert");
+            // One that cannot be judged yet passes only as the answer to a request.
+            BlockValidationState pending;
+            BOOST_CHECK_EQUAL(PosAdmitPeerBlock(unknown,requested,indexed,pending),requested);
+            if (requested) {
+                BOOST_CHECK(pending.IsValid());
+            } else {
+                BOOST_CHECK(pending.GetResult() == BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE);
+                BOOST_CHECK_EQUAL(pending.GetRejectReason(),"pos-block-unrequested");
+            }
+        }
+    }
+
+    // The escape form's two further verdicts. A time gap this node cannot
+    // measure yet refuses a header it does not hold, as it refuses the
+    // announcement, and leaves a held one to the checks that follow. A gap
+    // that is too short is the certificate's failure in both cases.
+    BlockValidationState gap_unknown, too_soon;
+    gap_unknown.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE,"pos-escape-stall-unverifiable");
+    too_soon.Invalid(BlockValidationResult::BLOCK_MUTATED,"bad-pos-escape-stall-too-soon");
+    for (const bool requested : {false,true}) {
+        BlockValidationState fresh, held, fresh_soon, held_soon;
+        BOOST_CHECK(!PosAdmitPeerBlock(gap_unknown,requested,false,fresh));
+        BOOST_CHECK(fresh.GetResult() == BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE);
+        BOOST_CHECK_EQUAL(fresh.GetRejectReason(),"pos-escape-stall-unverifiable");
+        BOOST_CHECK(PosAdmitPeerBlock(gap_unknown,requested,true,held));
+        BOOST_CHECK(held.IsValid());
+        BOOST_CHECK(!PosAdmitPeerBlock(too_soon,requested,false,fresh_soon));
+        BOOST_CHECK(!PosAdmitPeerBlock(too_soon,requested,true,held_soon));
+        BOOST_CHECK(fresh_soon.GetResult() == BlockValidationResult::BLOCK_MUTATED);
+        BOOST_CHECK_EQUAL(held_soon.GetRejectReason(),"bad-pos-escape-stall-too-soon");
+    }
+}
+
+namespace {
+// A chainstate at the finality height with one staker, who certifies blocks,
+// and peers that speak to it through the message handler.
+struct PeerBlockSetup : TestingSetup {
+    struct Settings {
+        bool pos{g_con_pos}, vrf{g_pos_vrf}, bls{g_pos_bls}, pub{g_pos_public_committee};
+        bool heights{g_con_blockheightinheader}, signed_blocks{g_signed_blocks};
+        int size{g_pos_committee_size}, activation{g_pos_finality_height}, hardening{g_pos_hardening_height};
+        uint64_t minimum{g_pos_min_stake};
+        arith_uint256 work{nMinimumChainWork};
+        StakeRegistry* registry{StakeRegistry::t_scratch};
+        ~Settings()
+        {
+            SetMockTime(0);
+            StakeRegistry::t_scratch = registry;
+            nMinimumChainWork = work;
+            g_con_pos = pos;
+            g_pos_vrf = vrf;
+            g_pos_bls = bls;
+            g_pos_public_committee = pub;
+            g_con_blockheightinheader = heights;
+            g_signed_blocks = signed_blocks;
+            g_pos_committee_size = size;
+            g_pos_finality_height = activation;
+            g_pos_hardening_height = hardening;
+            g_pos_min_stake = minimum;
+            PosRoundCommitteesResetForTesting();
+        }
+    };
+    StakeRegistry local;
+    Settings settings;
+    const uint256 chain_genesis{Params().GetConsensus().hashGenesisBlock};
+    const PosBytes material = PosBytes(32,1);
+    CKey leader;
+    int seats{1};
+    ChainstateManager& chainman{*m_node.chainman};
+    CChainState& chainstate{chainman.ActiveChainstate()};
+    CBlockIndex* const tip{WITH_LOCK(cs_main, return chainstate.m_chain.Tip())};
+
+    PeerBlockSetup()
+    {
+        StakeRegistry::t_scratch = &local;
+        g_signed_blocks = g_con_pos = g_pos_vrf = g_pos_bls = g_pos_public_committee = g_con_blockheightinheader = true;
+        g_pos_min_stake = 0;
+        g_pos_finality_height = g_pos_hardening_height = 1;
+        g_pos_committee_size = 4;
+        // A body nobody asked for stops right after its header is accepted: what
+        // these tests observe is the index entry, not the rest of AcceptBlock.
+        nMinimumChainWork = ~arith_uint256();
+        leader.MakeNewKey(true);
+        local.SetStake(leader.GetPubKey(),100);
+        local.SetBls(leader.GetPubKey(),BlsDerivePubKey(material).value());
+        BOOST_REQUIRE(tip);
+    }
+
+    // A block on `parent` certified by the one staker; `forge` breaks the
+    // aggregate and has the leader sign the broken one, so the certificate
+    // still parses and only its signatures fail.
+    std::shared_ptr<CBlock> make(const CBlockIndex* parent, uint32_t time, bool forge,
+                                 const std::vector<CTransactionRef>& txs = {})
+    {
+        auto b = std::make_shared<CBlock>();
+        b->nVersion = 0x20000000;
+        b->hashPrevBlock = parent->GetBlockHash();
+        b->block_height = parent->nHeight+1;
+        b->nTime = time;
+        b->vtx = txs;
+        b->hashMerkleRoot = BlockMerkleRoot(*b);
+        b->proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
+        const uint256 hash = b->GetHash();
+        PosRoundCert q;
+        q.bitfield = {1};
+        q.seats = seats;
+        q.agg_sig = BlsSignIn(BlsDomain::PRECOMMIT,material,
+                              PosPrecommitDigest(chain_genesis,b->block_height,b->hashPrevBlock,0,hash)).value();
+        if (forge) q.agg_sig[0] ^= 1;
+        BOOST_REQUIRE(leader.Sign(PosQuorumCertHdrDigest(chain_genesis,b->block_height,b->hashPrevBlock,0,hash,
+                                                         q.bitfield,q.agg_sig),q.leader_sig));
+        b->proof.solution = EncodePosRoundCertSolution(q);
+        BOOST_REQUIRE(b->GetHash() == hash);
+        return b;
+    }
+
+    // The committee `parent`'s child is judged by, from the registry.
+    PosRoundCommitteeRecord CommitteeAfter(const CBlockIndex* parent)
+    {
+        PosRoundCommitteeRecord committee;
+        std::string reason;
+        (void)PosVerifyRoundCertificate(*make(parent,1,false),parent,local,reason,nullptr,&committee);
+        BOOST_REQUIRE_EQUAL(committee.seats.size(),1U);
+        return committee;
+    }
+
+    // The entry of a header alone, as a peer's admitted announcement leaves it.
+    CBlockIndex* Hold(const std::shared_ptr<CBlock>& b)
+    {
+        PosP2PBlockSenderScope sender(/*peer_id=*/7,/*explicitly_requested=*/true);
+        LOCK(cs_main);
+        BlockValidationState state;
+        CBlockIndex* held = nullptr;
+        BOOST_REQUIRE(chainstate.AcceptBlock(b,state,&held,/*fRequested=*/false,nullptr,nullptr));
+        BOOST_REQUIRE(held);
+        BOOST_REQUIRE_EQUAL(held->nStatus & (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA),0U);
+        return held;
+    }
+
+    // Distinct for every `tag`. A block with two of them passes every check up
+    // to CheckBlock's own, which gives a verdict nothing else gives.
+    static CTransactionRef Coinbase(int tag)
+    {
+        CMutableTransaction tx;
+        tx.vin.resize(1);
+        tx.vin[0].scriptSig = CScript() << tag << OP_0;
+        tx.vout.emplace_back(CAsset(),CAmount{0},CScript() << OP_TRUE);
+        return MakeTransactionRef(std::move(tx));
+    }
+};
+
+// What validation reported, for a block judged on a peer's delivery.
+struct VerdictRecorder final : CValidationInterface {
+    std::vector<std::string> reasons;
+    VerdictRecorder() { RegisterValidationInterface(this); }
+    ~VerdictRecorder() { UnregisterValidationInterface(this); }
+    void BlockChecked(const CBlock&, const BlockValidationState& state) override { reasons.push_back(state.GetRejectReason()); }
+    std::string Take()
+    {
+        const std::string all = Join(reasons,",");
+        reasons.clear();
+        return all;
+    }
+};
+
+// A connected inbound peer that relays compact blocks.
+struct TestPeer {
+    PeerManager& manager;
+    CNode node;
+    static CAddress Address(uint32_t ip)
+    {
+        in_addr raw{};
+        raw.s_addr = htonl(ip);
+        return CAddress{CService{CNetAddr{raw},8333},ServiceFlags(NODE_NETWORK | NODE_WITNESS)};
+    }
+    TestPeer(PeerManager& peers, NodeId id)
+        : manager(peers), node{id,ServiceFlags(NODE_NETWORK | NODE_WITNESS),nullptr,Address(0x7f000100+uint32_t(id)),
+                               0,0,CAddress{},"",ConnectionType::INBOUND,false}
+    {
+        manager.InitializeNode(&node);
+        const uint64_t services = NODE_NETWORK | NODE_WITNESS;
+        Send(NetMsgType::VERSION,PROTOCOL_VERSION,services,GetTime(),services,CService{});
+        Send(NetMsgType::VERACK);
+        BOOST_REQUIRE(node.fSuccessfullyConnected);
+        Send(NetMsgType::SENDCMPCT,true,uint64_t{2});
+    }
+    ~TestPeer() { manager.FinalizeNode(node); }
+
+    template <typename... Args>
+    void Send(const std::string& type, Args&&... args)
+    {
+        const auto msg = CNetMsgMaker(PROTOCOL_VERSION).Make(type,std::forward<Args>(args)...);
+        CDataStream data(msg.data,SER_NETWORK,PROTOCOL_VERSION);
+        std::atomic<bool> interrupt{false};
+        manager.ProcessMessage(node,type,data,std::chrono::microseconds{0},interrupt);
+    }
+    void Compact(const CBlock& b) { Send(NetMsgType::CMPCTBLOCK,CBlockHeaderAndShortTxIDs(b,true)); }
+    void Transactions(const CBlock& b, const CTransactionRef& tx)
+    {
+        BlockTransactions txn;
+        txn.blockhash = b.GetHash();
+        txn.txn = {tx};
+        Send(NetMsgType::BLOCKTXN,txn);
+    }
+    uint64_t Sent(const std::string& type)
+    {
+        CNodeStats stats;
+        node.CopyStats(stats);
+        return stats.mapSendBytesPerMsgCmd[type];
+    }
+    size_t InFlight()
+    {
+        CNodeStateStats stats;
+        BOOST_REQUIRE(manager.GetNodeStateStats(node.GetId(),stats));
+        return stats.vHeightInFlight.size();
+    }
+    // Whether the peer's conduct has earned it a disconnection. The handshake
+    // is masked so that sending does nothing beyond acting on that.
+    bool Dropped()
+    {
+        node.fSuccessfullyConnected = false;
+        {
+            LOCK(node.cs_sendProcessing);
+            manager.SendMessages(&node);
+        }
+        node.fSuccessfullyConnected = true;
+        return node.fDisconnect;
+    }
+};
+
+struct RegisteredPeers {
+    PeerManager& manager;
+    explicit RegisteredPeers(PeerManager& peers) : manager(peers) { RegisterValidationInterface(&manager); }
+    ~RegisteredPeers() { UnregisterValidationInterface(&manager); }
+};
+} // namespace
+
+// A block body a peer delivers gains no block-index entry and no place in the
+// block files before its certificate has passed what a header announcement
+// must pass. Driven through AcceptBlock on a chainstate, with the body tagged
+// as a peer's the way the message handler tags it.
+BOOST_FIXTURE_TEST_CASE(peer_block_gated_before_index, PeerBlockSetup)
+{
+    struct Outcome {
+        bool accepted;
+        BlockValidationState state;
+        CBlockIndex* index;
+    };
+    // peer < 0: a block of this node's own, as over RPC or from its producer.
+    auto deliver = [&](const std::shared_ptr<CBlock>& b, int64_t peer, bool asked, bool forced) {
+        std::optional<PosP2PBlockSenderScope> sender;
+        if (peer >= 0) sender.emplace(peer,asked);
+        LOCK(cs_main);
+        Outcome out;
+        CBlockIndex* accepted_index = nullptr;
+        out.accepted = chainstate.AcceptBlock(b,out.state,&accepted_index,forced,nullptr,nullptr);
+        out.index = chainman.m_blockman.LookupBlockIndex(b->GetHash());
+        return out;
+    };
+    auto entries = [&] { return WITH_LOCK(cs_main, return chainman.m_blockman.m_block_index.size()); };
+    auto status = [&](const CBlockIndex* p) { return WITH_LOCK(cs_main, return p->nStatus); };
+    auto stored = [&] { return WITH_LOCK(cs_main, return chainman.m_blockman.CalculateCurrentUsage()); };
+    auto refused = [&](const Outcome& out, const char* reason, BlockValidationResult result) {
+        BOOST_CHECK(!out.accepted);
+        BOOST_CHECK(out.state.GetResult() == result);
+        BOOST_CHECK_EQUAL(out.state.GetRejectReason(),reason);
+        BOOST_CHECK(out.index == nullptr);
+    };
+    const uint32_t base = static_cast<uint32_t>(tip->GetBlockTime())+3600;
+
+    // The seats the staker holds, from the committee the tip's state elects.
+    PosRoundCommitteeRecord committee;
+    {
+        std::string reason;
+        const auto probe = make(tip,base,false);
+        (void)PosVerifyRoundCertificate(*probe,tip,local,reason,nullptr,&committee);
+        BOOST_REQUIRE_EQUAL(committee.seats.size(),1U);
+        seats = committee.seats[0];
+        BOOST_REQUIRE_EQUAL(PosVerifyRoundCertificate(*make(tip,base,false),tip,local,reason,nullptr,&committee),seats);
+    }
+    const size_t entries_before = entries();
+    const uint64_t stored_before = stored();
+
+    // Nothing has recorded the tip's committee: it is read from the registry.
+    BOOST_REQUIRE(!PosRoundCommitteeOf(tip->GetBlockHash()));
+    const auto forged = make(tip,base,true);
+    refused(deliver(forged,7,false,false),"bad-pos-finality-cert",BlockValidationResult::BLOCK_MUTATED);
+    // Asked for, and forced through as a requested block: refused all the same.
+    refused(deliver(forged,7,true,true),"bad-pos-finality-cert",BlockValidationResult::BLOCK_MUTATED);
+    BOOST_CHECK_EQUAL(entries(),entries_before);
+    BOOST_CHECK_EQUAL(stored(),stored_before);
+
+    // The same block from this node itself reaches the index: the refusals
+    // above were the admission check's and nothing earlier in the path.
+    const auto own = deliver(forged,-1,false,false);
+    BOOST_CHECK(own.accepted);
+    BOOST_REQUIRE(own.index != nullptr);
+    BOOST_CHECK_EQUAL(entries(),entries_before+1);
+
+    // A certified block from a peer is admitted, asked for or not.
+    const auto certified = make(tip,base+1,false);
+    const auto admitted = deliver(certified,7,false,false);
+    BOOST_CHECK(admitted.accepted);
+    BOOST_REQUIRE(admitted.index != nullptr);
+    BOOST_CHECK_EQUAL(status(admitted.index) & BLOCK_FAILED_MASK,0U);
+    BOOST_CHECK_EQUAL(entries(),entries_before+2);
+
+    // With the committee on record, as after any child of the tip was judged,
+    // a body and a header announcement meet the same check with the same verdict.
+    PosRecordRoundCommittee(committee);
+    BOOST_REQUIRE(PosRoundCommitteeOf(tip->GetBlockHash()));
+    const auto forged_recorded = make(tip,base+2,true);
+    refused(deliver(forged_recorded,7,false,false),"bad-pos-finality-cert",BlockValidationResult::BLOCK_MUTATED);
+    {
+        BlockValidationState announced;
+        BOOST_CHECK(!chainman.ProcessNewBlockHeaders({forged_recorded->GetBlockHeader()},announced,Params()));
+        BOOST_CHECK(announced.GetResult() == BlockValidationResult::BLOCK_MUTATED);
+        BOOST_CHECK_EQUAL(announced.GetRejectReason(),"bad-pos-finality-cert");
+        BOOST_CHECK(WITH_LOCK(cs_main, return chainman.m_blockman.LookupBlockIndex(forged_recorded->GetHash())) == nullptr);
+    }
+    const auto certified_recorded = make(tip,base+3,false);
+    BOOST_CHECK(deliver(certified_recorded,7,false,false).index != nullptr);
+    BOOST_CHECK_EQUAL(entries(),entries_before+3);
+
+    // A header this node holds, and a body for it that carries another, forged
+    // certificate: the block hash is the same, the body is refused, and the
+    // refusal is the certificate's, so the entry is not marked failed.
+    const auto swapped = make(tip,base+1,true);
+    BOOST_REQUIRE(swapped->GetHash() == certified->GetHash());
+    const auto held = deliver(swapped,7,true,true);
+    BOOST_CHECK(!held.accepted);
+    BOOST_CHECK(held.state.GetResult() == BlockValidationResult::BLOCK_MUTATED);
+    BOOST_CHECK_EQUAL(held.state.GetRejectReason(),"bad-pos-finality-cert");
+    BOOST_REQUIRE(held.index == admitted.index);
+    BOOST_CHECK_EQUAL(status(held.index) & (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA),0U);
+
+    // A child of a block whose committee this node does not know: the
+    // certificate cannot be judged yet. Unasked, the body leaves nothing
+    // behind and costs the peer nothing; only the answer to this node's own
+    // request for it is let through.
+    BOOST_REQUIRE(!PosRoundCommitteeOf(certified->GetHash()));
+    const auto child = make(admitted.index,base+3601,false);
+    refused(deliver(child,7,false,false),"pos-block-unrequested",BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE);
+    BOOST_CHECK_EQUAL(entries(),entries_before+3);
+    BOOST_CHECK(deliver(child,7,true,false).index != nullptr);
+    BOOST_CHECK_EQUAL(entries(),entries_before+4);
+
+    // Not one byte reached the block files along the way.
+    BOOST_CHECK_EQUAL(stored(),stored_before);
+}
+
+// The admission check is the first thing a peer's body meets: a refused one is
+// not worked on by CheckBlock, and leaves nothing behind. The bodies here have
+// no transactions, so CheckBlock's verdict on them is its own.
+BOOST_FIXTURE_TEST_CASE(peer_block_refused_before_check_block, PeerBlockSetup)
+{
+    const uint32_t base = static_cast<uint32_t>(tip->GetBlockTime())+3600;
+    seats = CommitteeAfter(tip).seats[0];
+    const auto certified = make(tip,base,false);
+    CBlockIndex* const held = Hold(certified);
+    const auto entries = [&] { return WITH_LOCK(cs_main, return chainman.m_blockman.m_block_index.size()); };
+    const auto stored = [&] { return WITH_LOCK(cs_main, return chainman.m_blockman.CalculateCurrentUsage()); };
+    const size_t entries_before = entries();
+    const uint64_t stored_before = stored();
+
+    VerdictRecorder verdicts;
+    // peer < 0: a block of this node's own.
+    const auto process = [&](const std::shared_ptr<CBlock>& b, int64_t peer, bool asked) {
+        std::optional<PosP2PBlockSenderScope> sender;
+        if (peer >= 0) sender.emplace(peer,asked);
+        bool new_block = true;
+        BOOST_CHECK(!chainman.ProcessNewBlock(Params(),b,/*force_processing=*/true,&new_block));
+        BOOST_CHECK(!new_block);
+        BOOST_CHECK(!b->fChecked);
+        BOOST_CHECK_EQUAL(entries(),entries_before);
+        return verdicts.Take();
+    };
+
+    const auto forged = make(tip,base+1,true);
+    BOOST_CHECK_EQUAL(process(forged,7,false),"bad-pos-finality-cert");
+    BOOST_CHECK_EQUAL(process(forged,7,true),"bad-pos-finality-cert");
+    // The same body from this node itself does reach CheckBlock, and so does a
+    // certified one from a peer.
+    BOOST_CHECK_EQUAL(process(forged,-1,false),"bad-blk-length");
+    BOOST_CHECK_EQUAL(process(make(tip,base+2,false),7,false),"bad-blk-length");
+
+    // For a header already held, the certificate the body carries is judged.
+    const auto swapped = make(tip,base,true);
+    BOOST_REQUIRE(swapped->GetHash() == certified->GetHash());
+    BOOST_CHECK_EQUAL(process(swapped,7,true),"bad-pos-finality-cert");
+    BOOST_CHECK_EQUAL(process(certified,7,false),"bad-blk-length");
+
+    // One that cannot be judged yet reaches CheckBlock only as an answer.
+    const auto child = make(held,base+3600,false);
+    BOOST_CHECK_EQUAL(process(child,7,false),"pos-block-unrequested");
+    BOOST_CHECK_EQUAL(process(child,7,true),"bad-blk-length");
+
+    // No verdict above, CheckBlock's included, is kept as the block's.
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return held->nStatus) & (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA),0U);
+    BOOST_CHECK_EQUAL(stored(),stored_before);
+
+    // The precheck by itself, as the compact block path uses it.
+    LOCK(cs_main);
+    BlockValidationState fine, bad, pending;
+    BOOST_CHECK(chainman.PosPrecheckPeerBlock(*certified,false,fine));
+    BOOST_CHECK(fine.IsValid());
+    BOOST_CHECK(!chainman.PosPrecheckPeerBlock(*swapped,true,bad));
+    BOOST_CHECK(bad.GetResult() == BlockValidationResult::BLOCK_MUTATED);
+    BOOST_CHECK(!chainman.PosPrecheckPeerBlock(*child,false,pending));
+    BOOST_CHECK(pending.GetResult() == BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE);
+    BOOST_CHECK_EQUAL(chainman.m_blockman.m_block_index.size(),entries_before);
+}
+
+// A body this node asked a peer for stays asked for when it arrives as a
+// compact block and its transactions, or as the full block after the compact
+// one failed. The parent's committee is unknown throughout, so an answer is
+// let through to CheckBlock, which refuses it for its second coinbase, and
+// anything else is refused as unrequested.
+BOOST_FIXTURE_TEST_CASE(compact_block_keeps_request, PeerBlockSetup)
+{
+    const uint32_t base = static_cast<uint32_t>(tip->GetBlockTime())+3600;
+    seats = CommitteeAfter(tip).seats[0];
+    CBlockIndex* const parent = Hold(make(tip,base,false));
+    BOOST_REQUIRE(!PosRoundCommitteeOf(parent->GetBlockHash()));
+    std::vector<std::shared_ptr<CBlock>> blocks;
+    std::vector<CBlockIndex*> held;
+    for (int i = 0; i < 3; ++i) {
+        blocks.push_back(make(parent,base+3600+i,false,{Coinbase(2*i+1),Coinbase(2*i+2)}));
+        held.push_back(Hold(blocks.back()));
+    }
+    // The tip is recent, so blocks near it are fetched directly.
+    SetMockTime(tip->GetBlockTime());
+    PeerManager& peers = *m_node.peerman;
+    RegisteredPeers registered(peers);
+    VerdictRecorder verdicts;
+
+    {
+        // Asked for, and answered with a compact block that lacks a transaction.
+        TestPeer peer(peers,50);
+        (void)peers.FetchBlock(peer.node.GetId(),*held[0]);
+        peer.Compact(*blocks[0]);
+        BOOST_CHECK_GT(peer.Sent(NetMsgType::GETBLOCKTXN),0U);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"");
+        peer.Transactions(*blocks[0],blocks[0]->vtx[1]);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"bad-cb-multiple");
+        BOOST_CHECK_EQUAL(peer.InFlight(),0U);
+        // Not a fault a compact block is punished for.
+        BOOST_CHECK(!peer.Dropped());
+    }
+    {
+        // The transactions do not fit: the full block is asked for, while the
+        // failed compact one stays on the books.
+        TestPeer peer(peers,51);
+        (void)peers.FetchBlock(peer.node.GetId(),*held[1]);
+        peer.Compact(*blocks[1]);
+        BOOST_CHECK_EQUAL(peer.Sent(NetMsgType::GETDATA),0U);
+        peer.Transactions(*blocks[1],Coinbase(100));
+        BOOST_CHECK_GT(peer.Sent(NetMsgType::GETDATA),0U);
+        BOOST_CHECK_EQUAL(peer.InFlight(),1U);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"");
+        peer.Send(NetMsgType::BLOCK,*blocks[1]);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"bad-cb-multiple");
+    }
+    {
+        // Not asked for: nothing is rebuilt from it, whether or not the peer
+        // follows up with the block, and the peer is not at fault.
+        TestPeer peer(peers,52), other(peers,53);
+        other.Send(NetMsgType::BLOCK,*blocks[2]);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"pos-block-unrequested");
+        BOOST_CHECK(!other.Dropped());
+        peer.Compact(*blocks[2]);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"");
+        BOOST_CHECK_EQUAL(peer.Sent(NetMsgType::GETBLOCKTXN),0U);
+        BOOST_CHECK(!peer.Dropped());
+        // It announced the block all the same, and is now asked for the body.
+        BOOST_CHECK_GT(peer.Sent(NetMsgType::GETDATA),0U);
+        peer.Send(NetMsgType::BLOCK,*blocks[2]);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"bad-cb-multiple");
+    }
+}
+
+// A forged certificate on a header this node holds costs the sender its
+// connection when it comes in a compact block too, on either message of one,
+// and counts against the budget every other delivery counts against.
+BOOST_FIXTURE_TEST_CASE(compact_block_bad_certificate_punished, PeerBlockSetup)
+{
+    const uint32_t base = static_cast<uint32_t>(tip->GetBlockTime())+3600;
+    seats = CommitteeAfter(tip).seats[0];
+    const std::vector<CTransactionRef> txs{Coinbase(1),Coinbase(2)};
+    const auto certified = make(tip,base,false,txs);
+    const auto forged = make(tip,base,true,txs);
+    BOOST_REQUIRE(forged->GetHash() == certified->GetHash());
+    CBlockIndex* const held = Hold(certified);
+    // Held while its parent's committee was unknown, so not yet found out.
+    const auto forged_child = make(held,base+3600,true,{Coinbase(3),Coinbase(4)});
+    CBlockIndex* const held_child = Hold(forged_child);
+    SetMockTime(tip->GetBlockTime());
+    PeerManager& peers = *m_node.peerman;
+    RegisteredPeers registered(peers);
+    VerdictRecorder verdicts;
+
+    {
+        // One failure, found when the transactions arrive: the committee
+        // became known only after the compact block was taken up.
+        TestPeer peer(peers,60);
+        (void)peers.FetchBlock(peer.node.GetId(),*held_child);
+        peer.Compact(*forged_child);
+        BOOST_CHECK_GT(peer.Sent(NetMsgType::GETBLOCKTXN),0U);
+        BOOST_CHECK(!peer.Dropped());
+        PosRecordRoundCommittee(CommitteeAfter(held));
+        // Stands in for the parent having connected, for this delivery only.
+        const uint32_t status = WITH_LOCK(cs_main, return held->nStatus);
+        WITH_LOCK(cs_main, held->RaiseValidity(BLOCK_VALID_SCRIPTS));
+        peer.Transactions(*forged_child,forged_child->vtx[1]);
+        WITH_LOCK(cs_main, held->nStatus = status);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"bad-pos-finality-cert");
+        BOOST_CHECK(peer.Dropped());
+    }
+    // Nine more on the compact block itself, from other addresses of the same
+    // network group. Each is refused before a block is rebuilt from it.
+    for (int i = 1; i < 10; ++i) {
+        TestPeer peer(peers,60+i);
+        peer.Compact(*forged);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"");
+        BOOST_CHECK_EQUAL(peer.Sent(NetMsgType::GETBLOCKTXN),0U);
+        BOOST_CHECK_EQUAL(peer.InFlight(),0U);
+        BOOST_CHECK(peer.Dropped());
+    }
+    {
+        // The budget is spent: what was not asked for is ignored, unchecked,
+        // compact or full, though the header is held.
+        TestPeer peer(peers,80);
+        peer.Compact(*forged);
+        peer.Send(NetMsgType::BLOCK,*forged);
+        peer.Compact(*certified);
+        BOOST_CHECK_EQUAL(verdicts.Take(),"");
+        BOOST_CHECK_EQUAL(peer.Sent(NetMsgType::GETBLOCKTXN),0U);
+        BOOST_CHECK_EQUAL(peer.InFlight(),0U);
+        BOOST_CHECK(!peer.Dropped());
+        // What was asked for is still looked at, and still punished.
+        (void)peers.FetchBlock(peer.node.GetId(),*held);
+        peer.Compact(*forged);
+        BOOST_CHECK_EQUAL(peer.InFlight(),0U);
+        BOOST_CHECK(peer.Dropped());
+    }
+    BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return held->nStatus) & (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA),0U);
 }
 
 BOOST_AUTO_TEST_CASE(malformed_signing_output)

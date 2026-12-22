@@ -204,6 +204,12 @@ struct QueuedBlock {
     int height;
     /** Optional, used for CMPCTBLOCK downloads */
     std::unique_ptr<PartiallyDownloadedBlock> partialBlock;
+    /** SEQUENTIA: whether this node sent the peer a getdata for the block.
+     *  Holds however the body then arrives: a compact block taken up as the
+     *  answer leaves it set. A compact block the peer sent unasked opens an
+     *  entry without it, and asking for the transactions that one lacks does
+     *  not set it; falling back to the full block does. */
+    bool body_requested{false};
 };
 
 /**
@@ -417,6 +423,8 @@ private:
      * punish peers differently depending on whether the data was provided in a compact
      * block message or not. If the compact block had a valid header, but contained invalid
      * txs, the peer should not be punished. See BIP 152.
+     * SEQUENTIA: a failed finality certificate is the header's own failure, which the peer
+     * had to check before relaying, so it is punished however it arrived.
      *
      * @return Returns true if the peer was punished (probably disconnected)
      */
@@ -439,6 +447,15 @@ private:
     void ProcessOrphanTx(std::set<uint256>& orphan_work_set) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_cs_orphans);
     /** Process a single headers message from a peer. */
     PosHeaderFailures m_pos_header_failures;
+    //! Whether `node`'s address and network group are within their budget of
+    //! failed certificate checks, and one more failure counted against both.
+    //! Headers, blocks and compact blocks spend the same budget.
+    bool PosCertFailuresAllow(const CNode& node);
+    void PosCertFailureNoted(const CNode& node);
+    //! Whether a body `node` was not asked for is to be ignored, its
+    //! certificate unchecked, because that budget is spent. A body this node
+    //! asked for is always looked at.
+    bool PosIgnoreUnrequestedBody(const CNode& node, const CBlockHeader& header, bool requested);
     void ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                                const std::vector<CBlockHeader>& headers,
                                bool via_compact_block, bool truncated = false);
@@ -599,8 +616,12 @@ private:
     /** Have we requested this block from an outbound peer */
     bool IsBlockRequestedFromOutbound(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
-    /** Have we requested a full block (not a compact-block partialBlock entry) from this peer */
-    bool IsFullBlockRequestedFromPeer(const uint256& hash, NodeId nodeid) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Have we sent this peer a getdata for this block (QueuedBlock::body_requested) */
+    bool IsBodyRequestedFromPeer(const uint256& hash, NodeId nodeid) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Ask a peer that has this block in flight for the full block, in place of
+     *  a compact one, and record that its body was asked for. */
+    void RequestFullBlock(CNode& node, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Remove this block from our tracked requested blocks. Called if:
      *  - the block has been received from a peer
@@ -941,10 +962,10 @@ bool PeerManagerImpl::IsBlockRequestedFromOutbound(const uint256& hash)
     return false;
 }
 
-bool PeerManagerImpl::IsFullBlockRequestedFromPeer(const uint256& hash, NodeId nodeid) const
+bool PeerManagerImpl::IsBodyRequestedFromPeer(const uint256& hash, NodeId nodeid) const
 {
     for (auto range = mapBlocksInFlight.equal_range(hash); range.first != range.second; ++range.first) {
-        if (range.first->second.first == nodeid && !range.first->second.second->partialBlock) {
+        if (range.first->second.first == nodeid && range.first->second.second->body_requested) {
             return true;
         }
     }
@@ -1019,7 +1040,8 @@ bool PeerManagerImpl::BlockRequested(NodeId nodeid, const uint256& hash, int hei
     RemoveBlockRequest(hash, nodeid);
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {hash, height, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr)});
+            {hash, height, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&m_mempool) : nullptr),
+             /*body_requested=*/pit == nullptr});
     if (state->vBlocksInFlight.size() == 1) {
         // We're starting a block download (batch) from this peer.
         state->m_downloading_since = GetTime<std::chrono::microseconds>();
@@ -1552,7 +1574,7 @@ bool PeerManagerImpl::MaybePunishNodeForBlock(NodeId nodeid, const BlockValidati
     // The node is providing invalid data:
     case BlockValidationResult::BLOCK_CONSENSUS:
     case BlockValidationResult::BLOCK_MUTATED:
-        if (!via_compact_block) {
+        if (!via_compact_block || state.GetRejectReason() == "bad-pos-finality-cert") {
             Misbehaving(nodeid, 100, message);
             return true;
         }
@@ -1999,6 +2021,7 @@ struct ActiveBlockDelivery {
     bool via_full_block;
     bool new_source_entry;
     bool* checked;
+    bool* bad_certificate;
 };
 thread_local const ActiveBlockDelivery* g_active_block_delivery{nullptr};
 
@@ -2008,8 +2031,8 @@ class ActiveBlockDeliveryScope
     const ActiveBlockDelivery* m_prev;
 public:
     ActiveBlockDeliveryScope(const PeerManager* manager, const uint256& hash, NodeId peer,
-                             bool via_full_block, bool new_source_entry, bool* checked)
-        : m_delivery{manager, hash, peer, via_full_block, new_source_entry, checked},
+                             bool via_full_block, bool new_source_entry, bool* checked, bool* bad_certificate)
+        : m_delivery{manager, hash, peer, via_full_block, new_source_entry, checked, bad_certificate},
           m_prev(g_active_block_delivery)
     {
         g_active_block_delivery = &m_delivery;
@@ -2040,6 +2063,9 @@ void PeerManagerImpl::BlockChecked(const CBlock& block, const BlockValidationSta
         g_active_block_delivery->hash == hash) {
         if (g_active_block_delivery->checked) {
             *g_active_block_delivery->checked = true;
+        }
+        if (g_active_block_delivery->bad_certificate && state.GetRejectReason() == "bad-pos-finality-cert") {
+            *g_active_block_delivery->bad_certificate = true;
         }
         const NodeId sender = g_active_block_delivery->peer;
         const bool via_full_block = g_active_block_delivery->via_full_block;
@@ -2486,6 +2512,15 @@ static uint32_t GetFetchFlags(const CNode& pfrom) EXCLUSIVE_LOCKS_REQUIRED(cs_ma
     return nFetchFlags;
 }
 
+void PeerManagerImpl::RequestFullBlock(CNode& node, const uint256& hash)
+{
+    for (auto range = mapBlocksInFlight.equal_range(hash); range.first != range.second; ++range.first) {
+        if (range.first->second.first == node.GetId()) range.first->second.second->body_requested = true;
+    }
+    const std::vector<CInv> invs{CInv(MSG_BLOCK | GetFetchFlags(node), hash)};
+    m_connman.PushMessage(&node, CNetMsgMaker(node.GetCommonVersion()).Make(NetMsgType::GETDATA, invs));
+}
+
 void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, const CBlock& block, const BlockTransactionsRequest& req)
 {
     BlockTransactions resp(req);
@@ -2500,6 +2535,32 @@ void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, const CBlock& block, c
     const CNetMsgMaker msgMaker(pfrom.GetCommonVersion());
     int nSendFlags = State(pfrom.GetId())->fWantsCmpctWitness ? 0 : SERIALIZE_TRANSACTION_NO_WITNESS;
     m_connman.PushMessage(&pfrom, msgMaker.Make(nSendFlags, NetMsgType::BLOCKTXN, resp));
+}
+
+namespace {
+int64_t PosCertFailureClock()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
+
+bool PeerManagerImpl::PosCertFailuresAllow(const CNode& node)
+{
+    return m_pos_header_failures.Allow(node.addr.ToStringIP(), HexStr(node.addr.GetGroup({})), PosCertFailureClock());
+}
+
+void PeerManagerImpl::PosCertFailureNoted(const CNode& node)
+{
+    m_pos_header_failures.Failed(node.addr.ToStringIP(), HexStr(node.addr.GetGroup({})), PosCertFailureClock());
+}
+
+bool PeerManagerImpl::PosIgnoreUnrequestedBody(const CNode& node, const CBlockHeader& header, bool requested)
+{
+    if (requested || !g_con_pos || !PosFinalityActiveAt(header.block_height) || PosCertFailuresAllow(node)) return false;
+    LogPrint(BCLog::NET, "unrequested block %s ignored: too many failed certificate checks from the address of peer=%d\n",
+             header.GetHash().ToString(), node.GetId());
+    return true;
 }
 
 void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
@@ -2597,15 +2658,11 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
     const bool activated = g_con_pos && std::any_of(headers.begin(), headers.end(), [](const auto& h) {
         return PosFinalityActiveAt(h.block_height);
     });
-    const auto address = pfrom.addr.ToStringIP();
-    const auto subnet = HexStr(pfrom.addr.GetGroup({}));
-    auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count(); };
-    if (activated && !m_pos_header_failures.Allow(address, subnet, now())) return;
+    if (activated && !PosCertFailuresAllow(pfrom)) return;
     BlockValidationState state;
     bool all_duplicate = false;
     if (!m_chainman.ProcessNewBlockHeaders(headers, state, m_chainparams, &pindexLast, &all_duplicate)) {
-        if (state.GetRejectReason() == "bad-pos-finality-cert") m_pos_header_failures.Failed(address, subnet, now());
+        if (state.GetRejectReason() == "bad-pos-finality-cert") PosCertFailureNoted(pfrom);
         if (state.GetRejectReason() == "pos-header-needs-body") {
             LOCK(cs_main);
             auto& node = *State(pfrom.GetId());
@@ -3027,11 +3084,15 @@ void PeerManagerImpl::ProcessBlock(CNode& node, const std::shared_ptr<const CBlo
 {
     bool new_block{false};
     bool block_checked{false};
+    bool bad_certificate{false};
     {
         PosP2PBlockSenderScope sender_scope(node.GetId(), /*explicitly_requested=*/explicitly_requested);
-        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry, &block_checked);
+        ActiveBlockDeliveryScope delivery_scope(this, block->GetHash(), node.GetId(), via_full_block, new_source_entry, &block_checked, &bad_certificate);
         m_chainman.ProcessNewBlock(m_chainparams, block, force_processing, &new_block);
     }
+    // SEQUENTIA: a certificate that failed on a block body counts against the
+    // sender exactly as one that failed on a header announcement.
+    if (bad_certificate) PosCertFailureNoted(node);
     LOCK(cs_main);
     CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(block->GetHash());
     const bool retained_body = pindex && (pindex->nStatus & BLOCK_HAVE_DATA);
@@ -4308,9 +4369,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             if (requested_block_from_this_peer) {
                 // We requested this block for some reason, but our mempool will probably be useless
                 // so we just grab the block via normal getdata
-                std::vector<CInv> vInv(1);
-                vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(pfrom), cmpctblock.header.GetHash());
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
+                RequestFullBlock(pfrom, cmpctblock.header.GetHash());
             }
             return;
         }
@@ -4328,7 +4387,33 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         // We want to be a bit conservative just to be extra careful about DoS
         // possibilities in compact block processing...
-        if (pindex->nHeight <= m_chainman.ActiveChain().Height() + 2) {
+        bool reconstruct = pindex->nHeight <= m_chainman.ActiveChain().Height() + 2;
+        if (reconstruct) {
+            // SEQUENTIA: the header is held, but the block hash does not cover
+            // the certificate, so the one delivered here can be another. It is
+            // judged before anything is rebuilt from the message, on either
+            // path below; a blocktxn that completes the block later completes
+            // the header that passed here.
+            const bool body_requested = IsBodyRequestedFromPeer(pindex->GetBlockHash(), pfrom.GetId());
+            if (PosIgnoreUnrequestedBody(pfrom, cmpctblock.header, body_requested)) return;
+            BlockValidationState admission;
+            if (!m_chainman.PosPrecheckPeerBlock(cmpctblock.header, body_requested, admission)) {
+                LogPrint(BCLog::NET, "compact block %s from peer=%d not admitted: %s\n",
+                         pindex->GetBlockHash().ToString(), pfrom.GetId(), admission.ToString());
+                if (admission.GetResult() != BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE) {
+                    // Leave the block free to be fetched from another peer.
+                    RemoveBlockRequest(pindex->GetBlockHash(), pfrom.GetId());
+                    if (admission.GetRejectReason() == "bad-pos-finality-cert") PosCertFailureNoted(pfrom);
+                    MaybePunishNodeForBlock(pfrom.GetId(), admission, /*via_compact_block=*/true, "invalid certificate via cmpctblock");
+                    return;
+                }
+                // It cannot be judged yet, which is no fault of the peer's:
+                // take the message as the announcement of a header, and ask
+                // for the body.
+                reconstruct = false;
+            }
+        }
+        if (reconstruct) {
             if ((already_in_flight < MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK && nodestate->vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER) ||
                  requested_block_from_this_peer) {
                 std::list<QueuedBlock>::iterator* queuedBlockIt = nullptr;
@@ -4354,9 +4439,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 } else if (status == READ_STATUS_FAILED) {
                     if (first_in_flight)  {
                         // Duplicate txindexes, the block is now in-flight, so just request it
-                        std::vector<CInv> vInv(1);
-                        vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(pfrom), cmpctblock.header.GetHash());
-                        m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
+                        RequestFullBlock(pfrom, cmpctblock.header.GetHash());
                         return;
                     } else {
                         // Give up for this peer and wait for other peer(s)
@@ -4419,9 +4502,9 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             if (requested_block_from_this_peer) {
                 // We requested this block, but its far into the future, so our
                 // mempool will probably be useless - request the block normally
-                std::vector<CInv> vInv(1);
-                vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(pfrom), cmpctblock.header.GetHash());
-                m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
+                // SEQUENTIA: or its certificate cannot be judged without the
+                // body having been asked for.
+                RequestFullBlock(pfrom, cmpctblock.header.GetHash());
                 return;
             } else {
                 // If this was an announce-cmpctblock, we want the same treatment as a header message
@@ -4460,7 +4543,9 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // we have a chain with at least nMinimumChainWork), and we ignore
             // compact blocks with less work than our tip, it is safe to treat
             // reconstructed compact blocks as having been requested.
-            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false);
+            // SEQUENTIA: that is about processing it. This peer was not asked
+            // for the body, and rebuilding it does not make it so.
+            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false, /*explicitly_requested=*/false);
             LOCK(cs_main); // hold cs_main for CBlockIndex::IsValid()
             if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS)) {
                 // Clear download state for this block, which is in
@@ -4486,6 +4571,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
         std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
         bool fBlockRead = false;
+        bool body_requested = false;
         bool new_source = false;
         {
             LOCK(cs_main);
@@ -4534,9 +4620,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     // We keep the failed partialBlock to disallow processing another compact block announcement from the same
                     // peer for the same block. We let the full block download below continue under the same m_downloading_since
                     // timer.
-                    std::vector<CInv> invs;
-                    invs.push_back(CInv(MSG_BLOCK | GetFetchFlags(pfrom), resp.blockhash));
-                    m_connman.PushMessage(&pfrom, msgMaker.Make(NetMsgType::GETDATA, invs));
+                    RequestFullBlock(pfrom, resp.blockhash);
                 } else {
                     RemoveBlockRequest(resp.blockhash, pfrom.GetId());
                     LogPrint(BCLog::NET, "Peer %d sent us a compact block but it failed to reconstruct, waiting on first download to complete\n", pfrom.GetId());
@@ -4560,6 +4644,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // though the block was successfully read, and rely on the
                 // handling in ProcessNewBlock to ensure the block index is
                 // updated, etc.
+                body_requested = IsBodyRequestedFromPeer(resp.blockhash, pfrom.GetId()); // read before the request is removed
                 RemoveBlockRequest(resp.blockhash, pfrom.GetId()); // it is now an empty pointer
                 fBlockRead = true;
                 // mapBlockSource is used for potentially punishing peers and
@@ -4578,7 +4663,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // disk-space attacks), but this should be safe due to the
             // protections in the compact block handler -- see related comment
             // in compact block optimistic reconstruction handling.
-            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false);
+            ProcessBlock(pfrom, pblock, /*force_processing=*/true, new_source, /*via_full_block=*/false, /*explicitly_requested=*/body_requested);
         }
         return;
     }
@@ -4633,7 +4718,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         LogPrint(BCLog::NET, "received block %s peer=%d\n", pblock->GetHash().ToString(), pfrom.GetId());
 
         bool forceProcessing = false;
-        bool full_block_requested = false;
+        bool body_requested = false;
         bool new_source = false;
         const uint256 hash(pblock->GetHash());
         const bool cert_requested = PosCertificateService::GetInstance().ConsumeRequestedBlock(hash, pfrom.GetId());
@@ -4642,14 +4727,20 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // Always process the block if we requested it, since we may
             // need it even when it's not a candidate for a new best tip.
             forceProcessing = IsBlockRequested(hash) || cert_requested;
-            full_block_requested = IsFullBlockRequestedFromPeer(hash, pfrom.GetId()) || cert_requested;
+            body_requested = IsBodyRequestedFromPeer(hash, pfrom.GetId()) || cert_requested;
+            // SEQUENTIA: the certificate of a body this peer was not asked for
+            // is checked before anything is kept, whether or not its header is
+            // held (ChainstateManager::PosPrecheckPeerBlock). An address that
+            // has spent its budget of failed checks is not checked for again
+            // until the window passes, as for a `headers` message.
+            if (PosIgnoreUnrequestedBody(pfrom, *pblock, body_requested)) return;
             RemoveBlockRequest(hash, pfrom.GetId());
             // mapBlockSource is only used for punishing peers and setting
             // which peers send us compact blocks, so the race between here and
             // cs_main in ProcessNewBlock is fine.
             new_source = mapBlockSource.emplace(hash, std::make_pair(pfrom.GetId(), true)).second;
         }
-        ProcessBlock(pfrom, pblock, forceProcessing, new_source, /*via_full_block=*/true, /*explicitly_requested=*/full_block_requested);
+        ProcessBlock(pfrom, pblock, forceProcessing, new_source, /*via_full_block=*/true, /*explicitly_requested=*/body_requested);
         return;
     }
 

@@ -12230,6 +12230,70 @@ bool ChainstateManager::IsAnchorOrphaned(const CBlockIndex* pindex) const
     return root->nStatus & BLOCK_FAILED_ANCHOR;
 }
 
+//! SEQUENTIA: whether the block being accepted on this thread is a full block
+//! a peer delivered (PosP2PBlockSenderScope), as opposed to one this node
+//! produced, was handed over RPC, or reads back from its own block files.
+static bool PosPeerDeliversBlock()
+{
+    return PosCurrentP2PBlockSender() >= 0;
+}
+
+//! SEQUENTIA: admission of a full block a peer delivered at a height with
+//! explicit finality, before it gains a block-index entry, a place in the
+//! block files or any validation work.
+//!
+//! A header announcement is admitted only once its certificate has verified
+//! against the committee of its parent (PosCheckFinalHeader). A body carries
+//! the same header, so it is held to the same check, with the same verdicts
+//! and the same consequences for the peer; what a peer may not do with a
+//! `headers` message it may not do with a `block` message either.
+//!
+//! The committee is the one recorded for the parent. For a child of the
+//! active tip that nothing has recorded yet, it is read from the stake
+//! registry, which is the tip's state: the same committee, from the same
+//! source, the block is judged by when it connects.
+//!
+//! Where neither gives a committee the certificate cannot be judged yet, and
+//! PosAdmitPeerBlock lets through only a body this node asked that peer for.
+//!
+//! Network admission only: nothing here decides whether a block is valid.
+static bool PosCheckPeerBody(const CBlockHeader& header, const CBlockIndex& parent, const CBlockIndex* tip,
+                             const uint256& genesis, bool requested, bool indexed, BlockValidationState& state)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    AssertLockHeld(::cs_main);
+    BlockValidationState check;
+    const std::optional<PosRoundCommitteeRecord> committee = PosRoundCommitteeOf(parent.GetBlockHash());
+    if (!committee && &parent == tip) {
+        PosRoundCommitteeRecord live;
+        PosRoundCertForm form{PosRoundCertForm::QUORUM};
+        std::string reason;
+        if (PosVerifyRoundCertificate(header, &parent, StakeRegistry::GetInstance(), reason, &form, &live) < 0) {
+            check.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-pos-finality-cert");
+        } else if (form == PosRoundCertForm::ESCAPE) {
+            // The escape form also needs the parent chain's time gap, which the
+            // header check adds to the signatures verified above.
+            (void)PosCheckFinalHeader(header, parent, live, genesis, check);
+        }
+    } else {
+        (void)PosCheckFinalHeader(header, parent, committee, genesis, check);
+    }
+    return PosAdmitPeerBlock(check, requested, indexed, state);
+}
+
+bool ChainstateManager::PosPrecheckPeerBlock(const CBlockHeader& header, bool requested, BlockValidationState& state) const
+{
+    AssertLockHeld(::cs_main);
+    if (!g_con_pos) return true;
+    const CBlockIndex* held = m_blockman.LookupBlockIndex(header.GetHash());
+    const CBlockIndex* parent = held ? held->pprev : m_blockman.LookupBlockIndex(header.hashPrevBlock);
+    if (!parent || !PosFinalityActiveAt(parent->nHeight + 1)) return true;
+    if (parent->nStatus & BLOCK_FAILED_MASK) return true;
+    if (held && (held->nStatus & (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA))) return true;
+    return PosCheckPeerBody(header, *parent, ActiveChain().Tip(), Params().GetConsensus().hashGenesisBlock,
+                            requested, /*indexed=*/held != nullptr, state);
+}
+
 bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex, bool* duplicate, bool have_body)
 {
     AssertLockHeld(cs_main);
@@ -12290,9 +12354,20 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
             return false;
         }
 
-        if (g_con_pos && !have_body && PosFinalityActiveAt(pindexPrev->nHeight + 1)) {
-            if (!PosCheckFinalHeader(block, *pindexPrev, PosRoundCommitteeOf(block.hashPrevBlock),
-                                     chainparams.GetConsensus().hashGenesisBlock, state)) return false;
+        if (g_con_pos && PosFinalityActiveAt(pindexPrev->nHeight + 1)) {
+            if (!have_body) {
+                if (!PosCheckFinalHeader(block, *pindexPrev, PosRoundCommitteeOf(block.hashPrevBlock),
+                                         chainparams.GetConsensus().hashGenesisBlock, state)) return false;
+            } else if (PosPeerDeliversBlock()) {
+                // A body from a peer announces its header too. No index entry
+                // for it before it has passed what an announcement must pass.
+                if (!PosCheckPeerBody(block, *pindexPrev, ActiveChain().Tip(),
+                                      chainparams.GetConsensus().hashGenesisBlock, PosCurrentP2PBlockWasRequested(),
+                                      /*indexed=*/false, state)) {
+                    LogPrint(BCLog::VALIDATION, "%s: block %s from a peer not admitted: %s\n", __func__, hash.ToString(), state.ToString());
+                    return false;
+                }
+            }
         }
 
         /* Determine if this block descends from any block which has been found
@@ -12394,7 +12469,8 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
     CBlockIndex *pindexDummy = nullptr;
     CBlockIndex *&pindex = ppindex ? *ppindex : pindexDummy;
 
-    bool accepted_header{m_chainman.AcceptBlockHeader(block, state, m_params, &pindex, nullptr, true)};
+    bool header_held{false};
+    bool accepted_header{m_chainman.AcceptBlockHeader(block, state, m_params, &pindex, &header_held, true)};
     CheckBlockIndex();
 
     if (!accepted_header)
@@ -12437,6 +12513,21 @@ bool CChainState::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, Block
         // low-work blocks on a fake chain that we would never
         // request; don't process these.
         if (pindex->nChainWork < nMinimumChainWork) return true;
+    }
+
+    // SEQUENTIA: a header this node already holds was admitted with a
+    // certificate, but the block hash does not cover the certificate, so the
+    // body a peer delivers for it can carry another one. That one is judged
+    // here, before the body is checked, written or weighed, as it was for a
+    // header not held yet (AcceptBlockHeader). A refusal is the certificate's,
+    // not the block's: nothing is marked failed and the body is fetched again.
+    if (header_held && g_con_pos && pindex->pprev != nullptr && PosFinalityActiveAt(pindex->nHeight) &&
+        dbp == nullptr && PosPeerDeliversBlock()) {
+        if (!PosCheckPeerBody(block, *pindex->pprev, m_chainman.ActiveChain().Tip(),
+                              m_params.GetConsensus().hashGenesisBlock, PosCurrentP2PBlockWasRequested(),
+                              /*indexed=*/true, state)) {
+            return error("%s: %s", __func__, state.ToString());
+        }
     }
 
     if (m_params.GetConsensus().hashGenesisBlock != block.GetHash() &&
@@ -12604,7 +12695,11 @@ bool ChainstateManager::ProcessNewBlock(const CChainParams& chainparams, const s
         // malleability that cause CheckBlock() to fail; see e.g. CVE-2012-2459 and
         // https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2019-February/016697.html.  Because CheckBlock() is
         // not very expensive, the anti-DoS benefits of caching failure (of a definitely-invalid block) are not substantial.
-        bool ret = CheckBlock(*block, state, chainparams.GetConsensus());
+        //
+        // SEQUENTIA: a peer's body is worked on only once the certificate in its header has passed the admission
+        // check. A refusal there leaves no more behind than a CheckBlock() failure does.
+        bool ret = !PosPeerDeliversBlock() || PosPrecheckPeerBlock(*block, PosCurrentP2PBlockWasRequested(), state);
+        if (ret) ret = CheckBlock(*block, state, chainparams.GetConsensus());
         if (ret) {
             // Store to disk
             ret = ActiveChainstate().AcceptBlock(block, state, &pindex, force_processing, nullptr, new_block);

@@ -219,6 +219,17 @@ struct PosRivalPerPeerSetup : public RegTestingSetup {
         peerman.ProcessMessage(peer, NetMsgType::CMPCTBLOCK, stream, std::chrono::microseconds{0}, interrupt);
     }
 
+    void DeliverBlockTxnFromPeer(PeerManager& peerman, CNode& peer, const uint256& hash, const CTransactionRef& tx)
+    {
+        BlockTransactions txn;
+        txn.blockhash = hash;
+        txn.txn = {tx};
+        CDataStream stream{SER_NETWORK, PROTOCOL_VERSION};
+        stream << txn;
+        std::atomic<bool> interrupt{false};
+        peerman.ProcessMessage(peer, NetMsgType::BLOCKTXN, stream, std::chrono::microseconds{0}, interrupt);
+    }
+
     std::vector<CBlockIndex*> BuildAndStoreBranch(int64_t peer_id, const uint256& fork_hash, int len, bool valid_blocks, bool expect_stored = true)
     {
         std::vector<CBlockIndex*> indices;
@@ -1332,6 +1343,88 @@ BOOST_AUTO_TEST_CASE(cap_full_rejects_unsolicited_cmpctblock_tip_plus_two)
     UnregisterValidationInterface(&recorder);
     UnregisterValidationInterface(&peerman);
     peerman.FinalizeNode(peer_req);
+    peerman.FinalizeNode(peer);
+}
+
+// A full cap admits only a body this node asked the peer for. A compact block
+// the peer sent unasked does not become one when its transactions are fetched;
+// one that answers a request, or whose failure made this node ask for the full
+// block, does.
+BOOST_AUTO_TEST_CASE(cap_full_tells_requested_compact_blocks_apart)
+{
+    struct MockTimeGuard {
+        ~MockTimeGuard() { SetMockTime(0); }
+    } mock_time_guard;
+
+    ChainstateManager& chainman = *Assert(m_node.chainman);
+    PeerManager& peerman = *Assert(m_node.peerman);
+    const uint256 fork_hash = ConnectActiveChain(1);       // height 1
+    const uint256 active_tip_hash = ConnectActiveChain(4); // height 5
+
+    WITH_LOCK(::cs_main, chainman.PosSetRivalTrackingCapsForTesting(/*max_per_peer=*/3, /*max_total=*/3));
+    (void)BuildAndStoreBranch(/*peer_id=*/5, fork_hash, /*len=*/3, /*valid_blocks=*/true);
+
+    // Three tip + 2 blocks, each with a transaction the mempool does not have.
+    const auto tip_plus_1_blk = MakeBlock(active_tip_hash, /*valid=*/true);
+    const auto unasked_blk = MakeBlock(tip_plus_1_blk->GetHash(), /*valid=*/false);
+    const auto asked_blk = MakeBlock(tip_plus_1_blk->GetHash(), /*valid=*/false);
+    const auto fallback_blk = MakeBlock(tip_plus_1_blk->GetHash(), /*valid=*/false);
+    SetMockTime(WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()->GetBlockTime()));
+
+    in_addr addr_raw{};
+    addr_raw.s_addr = htonl(0x7f000028);
+    const ServiceFlags services{NODE_NETWORK | NODE_WITNESS};
+    CNode peer{
+        /*id=*/40,
+        /*nLocalServicesIn=*/services,
+        /*sock=*/nullptr,
+        /*addrIn=*/CAddress{CService{CNetAddr{addr_raw}, 8333}, services},
+        /*nKeyedNetGroupIn=*/40,
+        /*nLocalHostNonceIn=*/0,
+        /*addrBindIn=*/CAddress{},
+        /*addrNameIn=*/std::string{},
+        /*conn_type_in=*/ConnectionType::INBOUND,
+        /*inbound_onion=*/false};
+    HandshakePeer(peerman, peer);
+    EnableCompactBlocks(peerman, peer);
+    RegisterValidationInterface(&peerman);
+
+    const auto index_of = [&](const std::shared_ptr<const CBlock>& blk) {
+        const CBlockIndex* idx = WITH_LOCK(::cs_main, return chainman.m_blockman.LookupBlockIndex(blk->GetHash()));
+        BOOST_REQUIRE(idx != nullptr);
+        return idx;
+    };
+    const auto has_body = [&](const std::shared_ptr<const CBlock>& blk) {
+        const CBlockIndex* idx = index_of(blk);
+        return WITH_LOCK(::cs_main, return (idx->nStatus & BLOCK_HAVE_DATA) != 0);
+    };
+    const auto getdata_bytes = [&peer] {
+        CNodeStats stats;
+        peer.CopyStats(stats);
+        return stats.mapSendBytesPerMsgCmd[NetMsgType::GETDATA];
+    };
+
+    DeliverCmpctBlockFromPeer(peerman, peer, unasked_blk);
+    DeliverBlockTxnFromPeer(peerman, peer, unasked_blk->GetHash(), unasked_blk->vtx[1]);
+    BOOST_CHECK(!has_body(unasked_blk));
+
+    (void)peerman.FetchBlock(peer.GetId(), *index_of(asked_blk));
+    DeliverCmpctBlockFromPeer(peerman, peer, asked_blk);
+    BOOST_CHECK(!has_body(asked_blk));
+    DeliverBlockTxnFromPeer(peerman, peer, asked_blk->GetHash(), asked_blk->vtx[1]);
+    BOOST_CHECK(has_body(asked_blk));
+
+    // Transactions of another block do not fit, so the full block is asked for.
+    DeliverCmpctBlockFromPeer(peerman, peer, fallback_blk);
+    const uint64_t getdata_before = getdata_bytes();
+    DeliverBlockTxnFromPeer(peerman, peer, fallback_blk->GetHash(), asked_blk->vtx[1]);
+    BOOST_CHECK_GT(getdata_bytes(), getdata_before);
+    BOOST_CHECK(!has_body(fallback_blk));
+    DeliverBlockFromPeer(peerman, peer, fallback_blk, /*request_first=*/false);
+    BOOST_CHECK(has_body(fallback_blk));
+
+    SyncWithValidationInterfaceQueue();
+    UnregisterValidationInterface(&peerman);
     peerman.FinalizeNode(peer);
 }
 

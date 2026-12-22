@@ -1592,6 +1592,23 @@ public:
     bool ProcessNewBlock(const CChainParams& chainparams, const std::shared_ptr<const CBlock>& block, bool force_processing, bool* new_block) LOCKS_EXCLUDED(cs_main);
 
     /**
+     * SEQUENTIA: whether a block body a peer delivers, or a compact block it
+     * could be rebuilt from, may be worked on at all: from the finality height
+     * the certificate in its header meets the check a header announcement
+     * meets, before the body itself is looked at.
+     *
+     * Reads only. It adds no block-index entry, writes nothing and marks
+     * nothing invalid. A header with no known parent, one marked failed or on
+     * a failed parent, and one whose body is already held are let through to
+     * the checks that have the verdict on them.
+     *
+     * @param[in]  header    The header the peer delivered, with its certificate.
+     * @param[in]  requested Whether this node asked that peer for the body.
+     * @param[out] state     The reason, when the answer is no.
+     */
+    bool PosPrecheckPeerBlock(const CBlockHeader& header, bool requested, BlockValidationState& state) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /**
      * Process incoming block headers.
      *
      * May not be called in a
