@@ -9,6 +9,7 @@
 #include <key.h>
 #include <net_processing.h>
 #include <netmessagemaker.h>
+#include <netbase.h>
 #include <node/blockstorage.h>
 #include <pos_finality_consensus.h>
 #include <pos_finality_net.h>
@@ -946,6 +947,148 @@ struct FinalityNetworkSetup : RegTestingSetup {
     }
     auto State() { return Access::Inspect(manager,peer.GetId()); }
 };
+}
+
+BOOST_FIXTURE_TEST_CASE(missing_scope_keeps_network_healthy, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto* a = Add(Header(base));
+    auto* b = Add(Header(base));
+    PosArchives archives;
+    archives.escape = true;
+    PosSetArchiveMetadata(*a,archives);
+    PosSetArchiveMetadata(*b,archives);
+    auto first = Cert(*Add(Header(a))), second = Cert(*Add(Header(b)));
+    uint32_t round = 1;
+    PosBytes vrf;
+    for (; round < 1000; ++round) {
+        const auto alpha = PosRoundVrfAlpha(ComputePosSeed(base->m_anchor_hash,2),round);
+        vrf = VrfProve(keys[0],alpha).value();
+        uint256 beta;
+        if (VrfVerify(keys[0].GetPubKey(),alpha,vrf,beta) &&
+            PosRoundProposerEligible(PosRoundProposerScore(beta,100,400))) break;
+    }
+    BOOST_REQUIRE(round < 1000);
+    auto stub = [&](PosRoundCertMsg& m) {
+        m.cert.round = round;
+        const auto digest = PosQuorumCertHdrDigest(genesis,2,m.parent,round,m.block,m.cert.bitfield,m.cert.agg_sig);
+        BOOST_REQUIRE(keys[0].Sign(digest,m.cert.leader_sig));
+        return PosEncode(PosHeaderStub{digest,m.cert.leader_sig});
+    };
+    PosEvidenceRecord evidence{5,2,keys[0].GetPubKey(),stub(first),stub(second)};
+    if (Hash(evidence.second) < Hash(evidence.first)) {
+        std::swap(evidence.first,evidence.second);
+        std::swap(first,second);
+        std::swap(a,b);
+    }
+    Committee(a);
+    auto tail = [](const PosRoundCertMsg& m) {
+        return PosHeaderTail{m.parent,m.block,{},m.cert.bitfield,m.cert.agg_sig};
+    };
+    PosHeaderPair pair{evidence.Id(),0,round,vrf,tail(first),tail(second)};
+    Receive(lock,NetMsgType::POSHDRPAIR,PosEncode(pair));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSEVIDENCE,PosEncode(evidence)) == PosNetworkResult::DROP);
+    BOOST_CHECK(State().healthy);
+    BOOST_CHECK(!peer.fDisconnect);
+    Committee(b);
+    Receive(lock,NetMsgType::POSHDRPAIR,PosEncode(pair));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSEVIDENCE,PosEncode(evidence)) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(State().healthy);
+    evidence.height = UINT32_MAX;
+    pair.ev_id = evidence.Id();
+    Receive(lock,NetMsgType::POSHDRPAIR,PosEncode(pair));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSEVIDENCE,PosEncode(evidence)) == PosNetworkResult::DROP);
+    BOOST_CHECK(State().healthy);
+}
+
+BOOST_FIXTURE_TEST_CASE(conflict_replay_preserves_signature_verdicts, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    const auto first = Cert(*Add(Header(base))), second = Cert(*Add(Header(base)));
+    PosConflictProof proof;
+    proof.type = PosColdConflict::DUAL;
+    proof.height = 1;
+    proof.scope = first.parent;
+    proof.citations = {{first.parent,first.block,first.cert,{}},{second.parent,second.block,second.cert,{}}};
+    if (proof.citations[1].Key() < proof.citations[0].Key()) std::swap(proof.citations[0],proof.citations[1]);
+    const auto bytes = PosEncode(proof,genesis);
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSCONFPRF,bytes) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,bytes) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK_EQUAL(Stores().evidence.ProofCount(),1U);
+    auto invalid = proof;
+    invalid.citations[0].cert.agg_sig.back() ^= 1;
+    BOOST_CHECK(invalid.Key(genesis) == proof.Key(genesis));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(invalid,genesis)) == PosNetworkResult::BAD_SIGNATURE);
+    // Authenticate the changed certificate header so aggregate verification is reached.
+    auto& citation = invalid.citations[0];
+    BOOST_REQUIRE(keys[0].Sign(PosQuorumCertHdrDigest(genesis,1,citation.parent,0,citation.block,
+        citation.cert.bitfield,citation.cert.agg_sig),citation.cert.leader_sig));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(invalid,genesis)) == PosNetworkResult::BAD_SIGNATURE);
+    Stage(GetPosConfMsg{1,proof.scope});
+    PosConfSync page;
+    page.rows = {invalid};
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFSYNC,PosEncode(page,genesis)) == PosNetworkResult::BAD_SIGNATURE);
+    BOOST_CHECK(peer.fDisconnect);
+    BOOST_CHECK(State().healthy);
+}
+
+BOOST_FIXTURE_TEST_CASE(proxy_peer_budgets_are_independent, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    CNetAddr loopback;
+    BOOST_REQUIRE(LookupHost("127.0.0.1",loopback,false));
+    const CAddress address{CService{loopback,18444},NODE_NETWORK};
+    CNode bad{43,NODE_NETWORK,nullptr,address,0,0,CAddress{},"",ConnectionType::INBOUND,false};
+    CNode good{44,NODE_NETWORK,nullptr,address,0,0,CAddress{},"",ConnectionType::INBOUND,false};
+    const auto header = Header(base);
+    const auto bytes = PosEncode(Cert(*Add(header)));
+    auto receive = [&](CNode& node) {
+        REVERSE_LOCK(lock);
+        return PosReceiveFinality(manager,*m_node.connman,node,NetMsgType::POSRNDCERT,bytes,false);
+    };
+    for (int i = 0; i < 10; ++i) BOOST_REQUIRE(receive(bad) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(receive(bad) == PosNetworkResult::DROP);
+    BOOST_CHECK(receive(good) == PosNetworkResult::VERIFIED);
+    const auto valid = Final(header);
+    auto invalid = valid;
+    invalid.sig.back() ^= 1;
+    auto signature = [&](CNode& node,const PosFinalSig& f) {
+        const auto data = PosEncode(f);
+        REVERSE_LOCK(lock);
+        return PosReceiveFinality(manager,*m_node.connman,node,NetMsgType::POSFINALSIG,data,false);
+    };
+    for (int i = 0; i < 10; ++i) BOOST_REQUIRE(signature(bad,invalid) == PosNetworkResult::BAD_SIGNATURE);
+    BOOST_CHECK(signature(bad,valid) == PosNetworkResult::DROP);
+    BOOST_CHECK(signature(good,valid) == PosNetworkResult::VERIFIED);
+}
+
+BOOST_AUTO_TEST_CASE(proxy_failure_budgets_are_independent)
+{
+    for (const auto* host : {"127.0.0.1","::1","192.168.1.1"}) {
+        CNetAddr address;
+        BOOST_REQUIRE(LookupHost(host,address,false));
+        const auto bad = PosFailureKeys(address,1), good = PosFailureKeys(address,2);
+        BOOST_CHECK(bad != good);
+        PosHeaderFailures failures;
+        for (int i = 0; i < 10; ++i) failures.Failed(bad.first,bad.second,i);
+        BOOST_CHECK(!failures.Allow(bad.first,bad.second,10));
+        BOOST_CHECK(failures.Allow(good.first,good.second,10));
+        BOOST_CHECK(failures.Allow(bad.first,bad.second,10000));
+    }
+    for (const auto* host : {"8.8.8.8",
+         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion",
+         "udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p"}) {
+        CNetAddr address;
+        BOOST_REQUIRE(LookupHost(host,address,false));
+        BOOST_REQUIRE(address.IsRoutable());
+        const auto a = PosFailureKeys(address,1), b = PosFailureKeys(address,2);
+        BOOST_CHECK(a == b);
+        BOOST_CHECK_EQUAL(a.first,address.ToStringIP());
+        PosHeaderFailures failures;
+        for (int i = 0; i < 10; ++i) failures.Failed(a.first,a.second,i);
+        BOOST_CHECK(!failures.Allow(b.first,b.second,10));
+        BOOST_CHECK(!failures.Allow("another identity",b.second,10));
+    }
 }
 
 BOOST_FIXTURE_TEST_CASE(replaced_admission_preserves_conflict, FinalityNetworkSetup)

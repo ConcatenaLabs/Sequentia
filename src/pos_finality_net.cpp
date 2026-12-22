@@ -189,6 +189,15 @@ bool PosSyncQuorum(size_t target,const std::vector<CNetAddr>& completed)
     return std::set<CNetAddr>(completed.begin(),completed.end()).size() >= target;
 }
 
+std::pair<std::string,std::string> PosFailureKeys(const CNetAddr& address, NodeId peer)
+{
+    if (!address.IsRoutable()) {
+        const auto connection = "peer/" + std::to_string(peer);
+        return {connection,connection};
+    }
+    return {address.ToStringIP(),HexStr(address.GetGroup({}))};
+}
+
 bool PosFinalityCommand(const std::string& cmd)
 {
     static const std::set<std::string> commands{POSFINALSIG,POSFINPROOF,POSREVNOM,POSREVPREV,POSREVPREC,
@@ -247,11 +256,9 @@ struct PosFinalityNetwork {
 
     PosLiveScope Scope(uint32_t height, const uint256& actual = {}, bool retained = false) const
     {
-        if (!PosFinalityActiveAt(height) || height > INT_MAX) throw std::runtime_error("inactive height");
+        if (!PosFinalityActiveAt(height) || height > INT_MAX) throw PosFinalityUnavailable("inactive height");
         auto* p = actual.IsNull() ? chain[int(height)-1] : (retained ? Retained(actual) : Block(actual));
-        if (!p || p->nHeight+1 != int(height)) throw std::runtime_error("unknown parent");
-        if (!PosRoundCommitteeOf(p->GetBlockHash()))
-            throw std::runtime_error("parent committee unavailable");
+        if (!p || int64_t{p->nHeight}+1 != height) throw PosFinalityUnavailable("unknown parent");
         return engine.Scope(*p);
     }
 
@@ -468,13 +475,11 @@ struct PosFinalityNetwork {
         }
         auto s = Scope(p.height,p.citations.front().parent,true);
         auto before = stores.certs.Conflict(s.key);
-        if (!engine.Conflict(s,p)) {
-            const bool stored = stores.db.Exists(Key('D',p.Key(genesis).second));
-            const bool verified = (stored || valid) && engine.VerifyConflict(s,p);
-            if (valid) *valid = verified;
-            return stored && verified;
-        }
+        // Evidence admission can change exclusions, but not citation signatures.
+        if (!engine.VerifyConflictEvidence(s,p)) return false;
         if (valid) *valid = true;
+        if (!engine.AdmitConflict(s,p))
+            return stores.db.Exists(Key('D',p.Key(genesis).second));
         if (before >= p.gen) out.flood.emplace_back(POSCONFPRF,PosEncode(p));
         Changed(s,before,now,out);
         return true;
@@ -1071,7 +1076,8 @@ struct PosFinalityNetwork {
         peer.ip = node.addr;
         peer.reserved = known || !node.IsInboundConn();
         auto& budget = peer.reserved ? reserved_failures : failures;
-        const auto ip = node.addr.ToStringIP(), subnet = HexStr(node.addr.GetGroup({}));
+        const auto [address,subnet] = PosFailureKeys(node.addr,node.GetId());
+        const auto ip = node.addr.ToStringIP();
         peer.ev.Expire(now);
         peer.conf.Expire(now);
         peer.target.Expire(now);
@@ -1081,7 +1087,7 @@ struct PosFinalityNetwork {
             if (!Retained(it->first)) { ++it; continue; }
             auto batch = peer.headers.extract(it++);
             for (const auto& [cmd,bytes] : batch.mapped().items) {
-                if (!budget.Allow(ip,subnet,now)) break;
+                if (!budget.Allow(address,subnet,now)) break;
                 try {
                     if (cmd == POSRNDCERT)
                         Certificate(peer,PosDecode<PosRoundCertMsg>(bytes),node.addr.ToStringIP(),now,out);
@@ -1133,7 +1139,7 @@ struct PosFinalityNetwork {
             return;
         }
         if (w.deadline || now < w.retry) return;
-        if (!budget.Allow(ip,subnet,now)) return;
+        if (!budget.Allow(address,subnet,now)) return;
         if (!w.started || w.tip != chain.Tip()->GetBlockHash() || now-w.started >= 300000) {
             if (!Start(w,now)) return;
         } else {
@@ -1179,12 +1185,13 @@ struct PosFinalityNetwork {
         auto& peer = peers[node.GetId()];
         peer.reserved = known || !node.IsInboundConn();
         const auto now = PosSigningSteadyMs();
-        const auto ip = node.addr.ToStringIP(), subnet = HexStr(node.addr.GetGroup({}));
+        const auto [address,subnet] = PosFailureKeys(node.addr,node.GetId());
+        const auto ip = node.addr.ToStringIP();
         auto& budget = known || !node.IsInboundConn() ? reserved_failures : failures;
-        if (!budget.Allow(ip,subnet,now)) return Result::DROP;
+        if (!budget.Allow(address,subnet,now)) return Result::DROP;
         Prepare();
         if (cmd == GETPOSEV || cmd == GETPOSCONF || cmd == GETPOSFSIGS) {
-            Serve(peer,cmd,data,ip,subnet,!node.addr.IsRoutable(),now,out);
+            Serve(peer,cmd,data,node.addr.ToStringIP(),HexStr(node.addr.GetGroup({})),!node.addr.IsRoutable(),now,out);
             return Result::DROP;
         }
         if (cmd == POSCONFSYNC || cmd == POSEVSYNC || cmd == POSFSIGSYNC) {
@@ -1228,8 +1235,8 @@ struct PosFinalityNetwork {
             return Conflict(peer,PosDecode<PosConflictProof>(data),ip,now,out) ? Result::VERIFIED : Result::DROP;
         if (cmd == POSRNDCERT) {
             if (!known && node.IsInboundConn()) {
-                if (!variants.Allow(ip,subnet,now)) return Result::DROP;
-                variants.Failed(ip,subnet,now);
+                if (!variants.Allow(address,subnet,now)) return Result::DROP;
+                variants.Failed(address,subnet,now);
             }
             auto m = PosDecode<PosRoundCertMsg>(data);
             if (!PosFinalityActiveAt(m.height)) return Result::DROP;
@@ -1267,7 +1274,7 @@ PosFinalityNetworkTestAccess::State PosFinalityNetworkTestAccess::Inspect(Chains
     auto& net = Network(manager);
     const auto& w = net.peers[id].walk;
     return {net.deferred.size(),net.rounds.size(),w.evidence.size(),w.shares.size(),
-            net.restore_pending,bool(net.signed_blocks),net.pruned};
+            net.restore_pending,bool(net.signed_blocks),net.healthy,net.pruned};
 }
 
 void PosFinalityNetworkTestAccess::PrimeSignatureIndex(ChainstateManager& manager)
@@ -1336,7 +1343,8 @@ PosNetworkResult PosReceiveFinality(ChainstateManager& manager,CConnman& conn,CN
             }
             if (result == Result::BAD_SIGNATURE) {
                 auto& budget = known || !node.IsInboundConn() ? net.reserved_failures : net.failures;
-                budget.Failed(node.addr.ToStringIP(),HexStr(node.addr.GetGroup({})),PosSigningSteadyMs());
+                const auto [address,subnet] = PosFailureKeys(node.addr,node.GetId());
+                budget.Failed(address,subnet,PosSigningSteadyMs());
             }
         } catch (const dbwrapper_error& e) {
             if (manager.m_pos_stores) {
@@ -1384,7 +1392,8 @@ PosNetworkResult PosSyncFinality(ChainstateManager& manager,CConnman& conn,CNode
             net.Tick(node,PosSigningSteadyMs(),out,known);
         } catch (const PosBadSignature&) {
             auto& budget = known || !node.IsInboundConn() ? net.reserved_failures : net.failures;
-            budget.Failed(node.addr.ToStringIP(),HexStr(node.addr.GetGroup({})),PosSigningSteadyMs());
+            const auto [address,subnet] = PosFailureKeys(node.addr,node.GetId());
+            budget.Failed(address,subnet,PosSigningSteadyMs());
             result = Result::BAD_SIGNATURE;
         } catch (const dbwrapper_error& e) {
             net.healthy = net.stores.startup_synced = false;
@@ -1527,6 +1536,8 @@ bool PosCanPropose(ChainstateManager& manager,const CBlockIndex& tip) try
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
+} catch (const PosFinalityUnavailable&) {
+    return {};
 }
 
 bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
@@ -1542,6 +1553,8 @@ bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
     });
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
+    return {};
+} catch (const PosFinalityUnavailable&) {
     return {};
 }
 
@@ -1597,6 +1610,8 @@ std::optional<PosBytes> PosOrdinarySign(ChainstateManager& manager,const CBlock&
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
+} catch (const PosFinalityUnavailable&) {
+    return {};
 }
 
 std::optional<PosRoundCertMsg> PosOrdinaryAssemble(ChainstateManager& manager,const CBlock& b,uint32_t round,
@@ -1642,6 +1657,8 @@ std::optional<PosRoundCertMsg> PosOrdinaryAssemble(ChainstateManager& manager,co
     return {};
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
+    return {};
+} catch (const PosFinalityUnavailable&) {
     return {};
 }
 
@@ -1906,5 +1923,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
     return true;
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
+    return {};
+} catch (const PosFinalityUnavailable&) {
     return {};
 }

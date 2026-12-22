@@ -1094,6 +1094,13 @@ static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, con
             result.pushKV("finalized_height",-1);
         }
         PosFinalityFields(result,*block,active,unknown,false,true,false,false);
+    } catch (const PosFinalityUnavailable&) {
+        PosForkView unknown([](const auto&){return PosAnchorPath{};});
+        if (summary) {
+            result.pushKV("poscertified",false);
+            result.pushKV("finalized_height",-1);
+        }
+        PosFinalityFields(result,*block,active,unknown,false,true,false,false);
     }
     return result;
 }
