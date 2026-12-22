@@ -554,6 +554,7 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         self.numbers_and_absent_records()
         self.deep_64_byte()
         self.refund_with_a_proof()
+        self.floor_package_bounded()
         self.descendants_follow()
         self.chained_claims_reorg()
         self.only_tightens()
@@ -4219,18 +4220,173 @@ class BtcPaymentProofTest(BitcoinTestFramework):
         assert c.hash in pool and r.hash not in pool
         assert self.mined_in(c.hash, self.mine(1)[0])
 
+    # ------------------------------ what a claim evicts without paying for it
+    def floor_package_bounded(self):
+        self.step("N64 what a proof-reading spend evicts without paying for it is bounded where it joins the "
+                  "pool: a refund carries a limited package, and the claim replaces it whatever is on it")
+        node = self.nodes[0]
+        b = self.btc_rpc()
+        limit = 1500
+        extra = 10000   # one more child with no other unconfirmed parent, as the descendant limits allow
+        self.mine(1)
+        self.restart_seq0(["-btcpayfloorpackage=%d" % limit])
+        # The spends hung on a refund spend an anyone-can-spend leaf: unsigned,
+        # each is exactly as large as the next, whatever it pays.
+        tap = self.anyone_leaf_coin_spk()
+        free_spk = bytes(tap.scriptPubKey)
+        # (a) After R the seller's refund is pooled first, paying ten times the
+        # claim's fee and not signalling replacement, and the seller hangs a
+        # chain of its own spends on it.
+        lock = self.fresh_lock(deadline_in=2, margin=6)
+        ptx, pr, vout = self.paid(lock)
+        self.btc_mine(lock["refund_at"] - b.getblockcount())
+        self.floor_reached(lock["refund_at"])
+        r = self.refund(lock, fee=50000, nseq=0xfffffffe, out_spk=free_spk)
+        node.sendrawtransaction(r.serialize().hex())
+        hung, spent, parent, value, refused = [], [], r.hash, lock["asset_amount"] - 50000, None
+        for k in range(20):
+            child = self.spend_anyone(tap, parent, 0, value, free_spk, fee=5000)
+            vsize = node.decoderawtransaction(child.serialize().hex())["vsize"]
+            before = node.getmempoolentry(r.hash)["descendantsize"]
+            try:
+                node.sendrawtransaction(child.serialize().hex())
+            except JSONRPCException as e:
+                assert "btcpay-floor-package-too-large" in e.error["message"], e.error
+                refused = (k, before, vsize)
+                break
+            hung.append(child.hash)
+            spent.append((parent, value))
+            parent, value = child.hash, value - 5000
+            # The first child has the refund as its only unconfirmed parent.
+            assert before + vsize <= limit + (extra if k == 0 else 0), (k, before, vsize)
+        assert refused is not None, "nothing was refused on the refund: %d spends pooled on it" % len(hung)
+        k, before, vsize = refused
+        assert k >= 2 and len(hung) == k, refused
+        assert before <= limit < before + vsize, refused
+        assert_equal(node.getmempoolentry(r.hash)["descendantsize"], before)
+        pool = node.getrawmempool()
+        assert r.hash in pool and all(h in pool for h in hung)
+        self.log.info("    (a) the refund and %d spends on it are pooled, %d virtual bytes; the next, of %d, is refused "
+                      "at the limit of %d", k, before, vsize, limit)
+        self.results.append((self.current + " (a)", "a refund carried %d spends, %d virtual bytes in all; the next (%d) "
+                             "was refused at the limit of %d: btcpay-floor-package-too-large" % (k, before, vsize, limit)))
+        # (a2) A fee bump of the last spend on the refund is counted in place of
+        # the spend it replaces, never beside it: the refund carries what it
+        # carried before, so the bump is accepted, though what the refund
+        # carries and the bump together exceed the limit. The bumped spend has
+        # more than one unconfirmed ancestor, so no further child is allowed.
+        bump_parent, bump_value = spent[-1]
+        bump = self.spend_anyone(tap, bump_parent, 0, bump_value, free_spk, fee=15000)
+        assert_equal(node.decoderawtransaction(bump.serialize().hex())["vsize"], vsize)
+        assert before + vsize > limit
+        node.sendrawtransaction(bump.serialize().hex())
+        pool = node.getrawmempool()
+        assert bump.hash in pool and hung[-1] not in pool, (bump.hash, hung[-1])
+        assert_equal(node.getmempoolentry(r.hash)["descendantsize"], before)
+        hung[-1] = bump.hash
+        self.log.info("    (a2) a fee bump of the last spend on the refund was accepted: the refund carries %d virtual "
+                      "bytes, as before, not %d", before, before + vsize)
+        self.results.append((self.current + " (a2)", "a fee bump (5000 to 15000) of the last of the %d spends on the refund "
+                             "accepted: counted in place of what it replaced, %d virtual bytes on the refund, limit %d"
+                             % (k, before, limit)))
+        # (b) The buyer's claim, paying a tenth of the refund's fee, replaces
+        # the refund and all that hangs on it: nothing on the refund kept it out.
+        c = self.claim(lock, pr["record"], vout, fee=5000)
+        node.sendrawtransaction(c.serialize().hex())
+        pool = node.getrawmempool()
+        assert c.hash in pool and r.hash not in pool and not any(h in pool for h in hung)
+        blk = self.mine(1)[0]
+        assert self.mined_in(c.hash, blk)
+        self.results.append((self.current + " (b)", "the claim at fee 5000 replaced the refund at 50000 and the %d spends "
+                             "on it, and was mined" % k))
+        self.log.info("    (b) the claim replaced the refund and the %d spends on it, and was mined", k)
+        # (c) A refund heavier than the limit by itself is not pooled; the same
+        # lock's ordinary refund is, and is mined.
+        lock = self.fresh_lock(deadline_in=2, margin=6)
+        self.btc_mine(lock["refund_at"] - b.getblockcount())
+        self.floor_reached(lock["refund_at"])
+        lockcoin = dict(tap=lock["tap"], txid=lock["txid"], vout=lock["vout"], txout=lock["txout"])
+        n, fee = 40, 50000
+        each = (lock["asset_amount"] - fee) // n
+        spk = self.own_spk()
+        heavy = self.tap_spend([(lockcoin, "refund", [floor_record(lock["refund_at"])], [], lock["sk_s"])],
+                               [(each, spk)] * (n - 1) + [(lock["asset_amount"] - fee - each * (n - 1), spk), (fee, b"")])
+        heavy_vsize = node.decoderawtransaction(heavy.serialize().hex())["vsize"]
+        assert heavy_vsize > limit, heavy_vsize
+        assert_raises_rpc_error(-26, "btcpay-floor-package-too-large", node.sendrawtransaction, heavy.serialize().hex())
+        light = self.refund(lock)
+        node.sendrawtransaction(light.serialize().hex())
+        blk = self.mine(1)[0]
+        assert self.mined_in(light.hash, blk)
+        self.results.append((self.current + " (c)", "a refund of %d virtual bytes refused at the limit of %d "
+                             "(btcpay-floor-package-too-large); the lock's ordinary refund pooled and mined"
+                             % (heavy_vsize, limit)))
+        self.log.info("    (c) a refund of %d virtual bytes was refused; the ordinary refund was mined", heavy_vsize)
+        # (d) A package is counted as its transactions would be one at a time,
+        # in its order: a refund and what spends it, offered together, are
+        # held to the limit together, though neither is pooled yet.
+        lock = self.fresh_lock(deadline_in=2, margin=6)
+        self.btc_mine(lock["refund_at"] - b.getblockcount())
+        self.floor_reached(lock["refund_at"])
+        r = self.refund(lock, fee=50000, nseq=0xfffffffe, out_spk=free_spk)
+        r_vsize = node.decoderawtransaction(r.serialize().hex())["vsize"]
+        value = lock["asset_amount"] - 50000
+        # A parent and one child over 10,000 virtual bytes: no further child is
+        # allowed for it, and the two exceed the limit.
+        big = self.spend_anyone(tap, r.hash, 0, value, free_spk, fee=50000, outs=150)
+        big_vsize = node.decoderawtransaction(big.serialize().hex())["vsize"]
+        assert big_vsize > extra, big_vsize
+        res = node.testmempoolaccept([r.serialize().hex(), big.serialize().hex()])
+        assert "allowed" not in res[0] and "package-error" not in res[0], res
+        assert_equal((res[1]["allowed"], res[1]["reject-reason"]), (False, "btcpay-floor-package-too-large"))
+        # A chain on the refund: the package is refused at the spend that one
+        # at a time would be refused at, and the package one shorter passes.
+        chain, parent = [], r.hash
+        for _ in range(24):
+            t = self.spend_anyone(tap, parent, 0, value, free_spk, fee=5000)
+            chain.append(t)
+            parent, value = t.hash, value - 5000
+        c_vsize = node.decoderawtransaction(chain[0].serialize().hex())["vsize"]
+        # The first spend has the refund as its only unconfirmed parent; from the
+        # second on, the refund and all on it are held to the limit alone.
+        j = next(n for n in range(2, len(chain) + 1) if r_vsize + n * c_vsize > limit)
+        hexes = [r.serialize().hex()] + [t.serialize().hex() for t in chain[:j]]
+        res = node.testmempoolaccept(hexes[:j])
+        assert all(x["allowed"] for x in res), res
+        res = node.testmempoolaccept(hexes)
+        assert_equal((res[j]["allowed"], res[j]["reject-reason"]), (False, "btcpay-floor-package-too-large"))
+        assert all("allowed" not in x for x in res[:j]), res
+        node.sendrawtransaction(hexes[0])
+        for h in hexes[1:j]:
+            node.sendrawtransaction(h)
+        assert_raises_rpc_error(-26, "btcpay-floor-package-too-large", node.sendrawtransaction, hexes[j])
+        assert_equal(node.getmempoolentry(r.hash)["descendantsize"], r_vsize + (j - 1) * c_vsize)
+        blk = self.mine(1)[0]
+        assert self.mined_in(r.hash, blk)
+        self.log.info("    (d) packages: a refund and a %d-byte child refused together; a refund and %d spends on it "
+                      "refused at the %dth, as one at a time; %d spends accepted", big_vsize, j, j, j - 1)
+        self.results.append((self.current + " (d)", "package checks: refund (%d) + child (%d) refused "
+                             "(btcpay-floor-package-too-large); refund + %d chained spends of %d refused at the last, "
+                             "which one at a time also refuses; refund + %d accepted" % (r_vsize, big_vsize, j, c_vsize, j - 1)))
+        self.restart_seq0()
+
     # ---------------------------------------------- a claim's descendants follow
     def anyone_leaf_coin_spk(self):
         leaf = CScript([OP_1])
         tap = taproot_construct(NUMS, [("t", leaf)])
         return tap
 
-    def spend_anyone(self, tap, txid, n, value, spk, fee=3000):
+    def spend_anyone(self, tap, txid, n, value, spk, fee=3000, outs=1):
+        """A spend of the anyone-can-spend leaf of `tap` at txid:n, worth `value`, paying `value - fee` to `spk`
+        in `outs` outputs (the last takes what does not divide)."""
         asset = CTxOutAsset(b"\x01" + bytes.fromhex(self.asset)[::-1])
         t = CTransaction()
         t.nVersion = 2
         t.vin.append(CTxIn(COutPoint(int(txid, 16), n), nSequence=SEQ_NONFINAL_RBF))
-        t.vout.append(CTxOut(CTxOutValue(value - fee), spk, asset))
+        each = (value - fee) // outs
+        for _ in range(outs - 1):
+            t.vout.append(CTxOut(CTxOutValue(each), spk, asset))
+        t.vout.append(CTxOut(CTxOutValue(value - fee - each * (outs - 1)), spk, asset))
         t.vout.append(CTxOut(CTxOutValue(fee), b"", asset))
         t.wit.vtxinwit.append(CTxInWitness())
         t.wit.vtxoutwit = [CTxOutWitness() for _ in t.vout]

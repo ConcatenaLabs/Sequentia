@@ -4828,9 +4828,10 @@ std::optional<PosBoundBlock> PosSigningRoundArmBound(int parent_height, const ui
     return PosSigningBoundAt(parent_height, parent, probe, steady_ms, /*escape_frees=*/false);
 }
 
-std::vector<PosFinalityEntry> PosFinalityJournal::Finals(const CPubKey& id) const
+template <typename Fn>
+void PosFinalityJournal::EachFinal(const CPubKey& id, Fn fn) const
 {
-    std::vector<PosFinalityEntry> out;
+    ++work.scans;
     const auto prefix = std::make_pair(uint8_t{'L'}, id);
     std::unique_ptr<CDBIterator> it(db.NewIterator());
     for (it->Seek(prefix); it->Valid(); it->Next()) {
@@ -4839,67 +4840,210 @@ std::vector<PosFinalityEntry> PosFinalityJournal::Finals(const CPubKey& id) cons
         PosFinalityEntry e;
         if (!it->GetValue(e) || e.kind != PosSignKind::FINAL_SIG || e.staker != id ||
             e.bytes.size() != 170) throw dbwrapper_error("damaged finality obligation");
+        ++work.rows;
+        if (!fn(e)) break;
+    }
+}
+
+template <typename Fn>
+void PosFinalityJournal::EachVote(const CPubKey& id, Fn fn) const
+{
+    ++work.scans;
+    const auto prefix = std::make_pair(uint8_t{'Z'}, id);
+    std::unique_ptr<CDBIterator> it(db.NewIterator());
+    for (it->Seek(prefix); it->Valid(); it->Next()) {
+        std::pair<uint8_t, CPubKey> key;
+        if (!it->GetKey(key) || key != prefix) break;
+        std::pair<std::pair<uint8_t, CPubKey>, uint256> row;
+        PosFinalityEntry e;
+        if (!it->GetKey(row) || !it->GetValue(e)) throw dbwrapper_error("damaged finality vote");
+        ++work.rows;
+        fn(row.second, e);
+    }
+}
+
+std::vector<PosFinalityEntry> PosFinalityJournal::Finals(const CPubKey& id) const
+{
+    std::vector<PosFinalityEntry> out;
+    EachFinal(id, [&](PosFinalityEntry& e) {
+        out.push_back(std::move(e));
+        return true;
+    });
+    return out;
+}
+
+PosFinalityJournal::Index* PosFinalityJournal::Sync(const CPubKey& id)
+{
+    // A row written through another journal on this database advanced the
+    // revision: what this one holds in memory is then no longer the record.
+    const auto revision_key = std::make_pair(uint8_t{'V'}, id);
+    uint64_t revision{0};
+    if (!db.Read(revision_key, revision) && db.Exists(revision_key)) return nullptr;
+    auto it = indexes.find(id);
+    if (it == indexes.end() || it->second.revision != revision) {
+        Index fresh;
+        fresh.revision = revision;
+        it = indexes.insert_or_assign(id, std::move(fresh)).first;
+    }
+    return &it->second;
+}
+
+void PosFinalityJournal::Extend(Index& index, const PosFinalityHeld& row, bool replace)
+{
+    if (replace) index.active.insert_or_assign(row.height, row);
+    else index.active.emplace(row.height, row);
+    // The lowest leaves memory only: it stays on disk, below a prefix that
+    // still proves it by ancestry.
+    if (index.active.size() > MAX_PREFIX) {
+        index.active.erase(index.active.begin());
+        index.deeper = true;
+    }
+}
+
+void PosFinalityJournal::NoteVote(Index& index, uint32_t height, const uint256& slot)
+{
+    if (!index.votes_loaded || height < index.votes_floor) return;
+    index.votes[height].insert(slot);
+    while (index.votes.size() > MAX_VOTE_HEIGHTS) {
+        index.votes_floor = index.votes.begin()->first + 1;
+        index.votes.erase(index.votes.begin());
+    }
+}
+
+std::vector<PosFinalityEntry> PosFinalityJournal::Votes(const CPubKey& id, uint32_t height)
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    std::vector<PosFinalityEntry> out;
+    auto* index = Sync(id);
+    if (index && !index->votes_loaded) {
+        index->votes.clear();
+        index->votes_floor = 0;
+        index->votes_loaded = true;
+        try {
+            EachVote(id, [&](const uint256& slot, const PosFinalityEntry& e) { NoteVote(*index, e.height, slot); });
+        } catch (...) {
+            index->votes_loaded = false;
+            index->votes.clear();
+            throw;
+        }
+    }
+    if (!index || height < index->votes_floor) {
+        // Below the indexed heights, or with no revision to trust an index
+        // by: the record itself, in full.
+        EachVote(id, [&](const uint256&, const PosFinalityEntry& e) {
+            if (e.height == height) out.push_back(e);
+        });
+        return out;
+    }
+    const auto found = index->votes.find(height);
+    if (found == index->votes.end()) return out;
+    const auto prefix = std::make_pair(uint8_t{'Z'}, id);
+    for (const auto& slot : found->second) {
+        PosFinalityEntry e;
+        if (!db.Read(std::make_pair(prefix, slot), e)) throw dbwrapper_error("missing finality vote");
         out.push_back(std::move(e));
     }
     return out;
 }
 
-PosFinalityJournal::Obligations* PosFinalityJournal::Authorize(const CPubKey& id, const CBlockIndex* candidate,
-    const CChain& active, const History& history, const Incomparable& incomparable)
+PosFinalityJournal::Index* PosFinalityJournal::Settle(const CPubKey& id, const CBlockIndex* candidate,
+    const CChain& active, const History& history, const Refuses& refuses)
 {
-    // All active obligations through the last signed ancestor are comparable
-    // by transitivity. Rebuild after a reorg or a write by another journal.
-    const auto revision_key = std::make_pair(uint8_t{'V'}, id);
-    uint64_t revision{0};
-    if (!db.Read(revision_key, revision) && db.Exists(revision_key)) return {};
-    auto it = obligations.find(id);
-    auto covers = [&](const Obligations& index) {
-        if (index.active.empty()) return true;
-        const auto& [height, hash] = *index.active.rbegin();
-        const auto* last = active[height];
-        return last && last->GetBlockHash() == hash && candidate->GetAncestor(height) == last;
+    auto* synced = Sync(id);
+    if (!synced) return nullptr;
+    auto& index = *synced;
+    auto precedes = [&](const CBlockIndex* held) {
+        return active.Contains(held) && candidate->GetAncestor(held->nHeight) == held;
     };
-    if (it == obligations.end() || it->second.revision != revision || !covers(it->second)) {
-        Obligations index;
-        index.revision = revision;
-        for (const auto& prior : Finals(id)) {
-            const auto* held = history(prior.block);
-            if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return {};
-            if (active.Contains(held) && candidate->GetAncestor(held->nHeight) == held) {
-                index.active.emplace(prior.height, prior.block);
-            } else {
-                index.rivals.push_back(prior);
-            }
+    if (index.finals_loaded) {
+        // The prefix is one line of ancestry, so its highest block proves the
+        // rest: all active obligations through the last signed ancestor are
+        // comparable by transitivity. After a reorganization, or for a
+        // candidate on another branch, the final votes above the fork leave
+        // the prefix and are judged below like every rival.
+        while (!index.active.empty()) {
+            const auto& [height, top] = *index.active.rbegin();
+            const auto* last = active[height];
+            if (last && last->GetBlockHash() == top.block && candidate->GetAncestor(height) == last) break;
+            index.rivals.push_back(top);
+            index.active.erase(std::prev(index.active.end()));
         }
-        it = obligations.insert_or_assign(id, std::move(index)).first;
+        // Nothing left in memory proves the older part of the prefix.
+        if (index.active.empty() && index.deeper) index.finals_loaded = false;
     }
-    auto& index = it->second;
+    if (!index.finals_loaded) {
+        index.active.clear();
+        index.rivals.clear();
+        index.deeper = false;
+        bool sound = true;
+        EachFinal(id, [&](const PosFinalityEntry& prior) {
+            const auto* held = history(prior.block);
+            if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return sound = false;
+            const PosFinalityHeld row{prior.height, prior.epoch, prior.block};
+            if (precedes(held)) Extend(index, row, false);
+            else index.rivals.push_back(row);
+            return true;
+        });
+        if (!sound) {
+            index.active.clear();
+            index.rivals.clear();
+            index.deeper = false;
+            return nullptr;
+        }
+        index.finals_loaded = true;
+    }
     // A signature can precede activation of its block. Fold it into the
     // active prefix on the next call once it has become an ancestor.
     for (auto prior_it = index.rivals.begin(); prior_it != index.rivals.end();) {
-        const auto& prior = *prior_it;
+        const PosFinalityHeld prior = *prior_it;
         const auto* held = history(prior.block);
-        if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return {};
-        if (active.Contains(held) && candidate->GetAncestor(held->nHeight) == held) {
-            index.active.emplace(prior.height,prior.block);
+        if (!held || held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return nullptr;
+        if (precedes(held)) {
+            Extend(index, prior, false);
             prior_it = index.rivals.erase(prior_it);
             continue;
         }
         ++prior_it;
-        if (candidate->GetAncestor(held->nHeight) == held || held->GetAncestor(candidate->nHeight) == candidate) continue;
-        if (incomparable && held->m_anchor_hash != candidate->m_anchor_hash &&
-            incomparable(*held, *candidate) == AnchorVerdict{Standing::REPLACED, PosAnchorRelation::INCOMPARABLE}) continue;
-        bool released = false;
-        for (auto p = candidate->pprev; p && p->finality_epoch > prior.epoch; p = p->pprev) {
-            if (IsEscapeBlock(p) && active.Contains(p) && held->nHeight >= p->nHeight &&
-                held->GetAncestor(p->nHeight) != p && held->GetAncestor(p->nHeight - 1) == p->pprev) {
-                released = true;
-                break;
-            }
-        }
-        if (!released) return {};
+        if (refuses && refuses(prior, *held)) return nullptr;
     }
     return &index;
+}
+
+PosFinalityJournal::Index* PosFinalityJournal::Authorize(const CPubKey& id, const CBlockIndex* candidate,
+    const CChain& active, const History& history, const Incomparable& incomparable)
+{
+    return Settle(id, candidate, active, history, [&](const PosFinalityHeld& prior, const CBlockIndex& block) {
+        const auto* held = &block;
+        if (candidate->GetAncestor(held->nHeight) == held || held->GetAncestor(candidate->nHeight) == candidate) return false;
+        if (incomparable && held->m_anchor_hash != candidate->m_anchor_hash &&
+            incomparable(*held, *candidate) == AnchorVerdict{Standing::REPLACED, PosAnchorRelation::INCOMPARABLE}) return false;
+        for (auto p = candidate->pprev; p && p->finality_epoch > prior.epoch; p = p->pprev) {
+            if (IsEscapeBlock(p) && active.Contains(p) && held->nHeight >= p->nHeight &&
+                held->GetAncestor(p->nHeight) != p && held->GetAncestor(p->nHeight - 1) == p->pprev) return false;
+        }
+        return true;
+    });
+}
+
+std::optional<PosFinalityOutstanding> PosFinalityJournal::Outstanding(const CPubKey& id, const CBlockIndex& candidate,
+    const CChain& active, const History& history)
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    const auto* index = Settle(id, &candidate, active, history, {});
+    if (!index) return {};
+    PosFinalityOutstanding out;
+    const auto hash = candidate.GetBlockHash();
+    out.own = !index->active.empty() && index->active.rbegin()->second.block == hash;
+    for (const auto& rival : index->rivals) out.own |= rival.block == hash;
+    out.rivals = index->rivals;
+    return out;
+}
+
+bool PosFinalityJournal::Allows(const CPubKey& id, const CBlockIndex& candidate, const CChain& active,
+    const History& history, const Incomparable& incomparable)
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    return Authorize(id, &candidate, active, history, incomparable) != nullptr;
 }
 
 std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CChain& active,
@@ -4915,7 +5059,6 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     auto* authorized = Authorize(e.staker,candidate,active,history,incomparable);
     if (!authorized) return {};
     auto& index = *authorized;
-    const auto revision = index.revision;
     const auto revision_key = std::make_pair(uint8_t{'V'}, e.staker);
     const bool final = e.kind == PosSignKind::FINAL_SIG;
     const bool header = e.kind == PosSignKind::CERT_HDR_SIGN;
@@ -4929,6 +5072,23 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     if (final) hw << e.epoch << e.block;
     else hw << (e.kind == PosSignKind::GEN0_NOMINATE ? e.parent : e.scope) << e.gen << e.round;
     const auto k = std::make_pair(std::make_pair(uint8_t(final ? 'L' : 'Z'), e.staker), hw.GetHash());
+    // Every row advances the identity's revision in the batch that writes it,
+    // so an index kept by another journal on this database is never trusted
+    // past a row it has not seen. This one notes the row itself.
+    auto put = [&](const uint256& slot, const PosFinalityEntry& row) {
+        if (index.revision == UINT64_MAX) return false;
+        CDBBatch batch(db);
+        batch.Write(std::make_pair(k.first, slot), row);
+        batch.Write(revision_key, index.revision + 1);
+        if (final) {
+            auto competition = std::make_pair(row.height, row.scope);
+            batch.Write(std::make_pair(uint8_t{'S'}, std::make_pair(competition, std::make_pair(row.block, row.staker))), row.bytes);
+        }
+        if (!db.WriteBatch(batch, true)) return false;
+        ++index.revision;
+        if (!final) NoteVote(index, row.height, slot);
+        return true;
+    };
     // A nomination previously recorded by scope still binds its actual
     // parent. A different escape parent has an independent nomination slot.
     if (e.kind == PosSignKind::GEN0_NOMINATE && e.parent != e.scope && !db.Exists(k)) {
@@ -4938,7 +5098,7 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
         if (db.Exists(prior_key)) {
             PosFinalityEntry prior;
             if (!db.Read(prior_key, prior)) return {};
-            if (prior.parent == e.parent && !db.Write(k, prior, true)) return {};
+            if (prior.parent == e.parent && !put(k.second, prior)) return {};
         }
     }
     if (db.Exists(k)) {
@@ -4947,7 +5107,7 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
             saved.vr != e.vr || saved.digest != e.digest || saved.parent != e.parent) return {};
         return saved.bytes;
     }
-    if (header && !db.Write(k, e, true)) return {};
+    if (header && !put(k.second, e)) return {};
     e.bytes = sign();
     if (e.bytes.empty()) return {};
     try {
@@ -4975,19 +5135,11 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     } catch (const std::ios_base::failure&) {
         return {};
     }
-    CDBBatch batch(db);
-    batch.Write(k, e);
+    if (!put(k.second, e)) return {};
     if (final) {
-        if (revision == UINT64_MAX) return {};
-        batch.Write(revision_key, revision + 1);
-        auto competition = std::make_pair(e.height, e.scope);
-        batch.Write(std::make_pair(uint8_t{'S'}, std::make_pair(competition, std::make_pair(e.block, e.staker))), e.bytes);
-    }
-    if (!db.WriteBatch(batch, true)) return {};
-    if (final) {
-        if (active.Contains(candidate)) index.active[e.height] = e.block;
-        else index.rivals.push_back(e);
-        ++index.revision;
+        const PosFinalityHeld row{e.height, e.epoch, e.block};
+        if (active.Contains(candidate)) Extend(index, row, true);
+        else index.rivals.push_back(row);
     }
     return e.bytes;
 }

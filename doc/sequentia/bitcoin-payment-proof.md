@@ -610,6 +610,39 @@ one spend per coin, so it follows the same order; a producer that is itself the
 seller can still mine its own refund once it is valid, which consensus allows
 (section 9.7).
 
+**What a claim evicts was bounded when it joined the pool.** A spend that read
+a proof pays nothing for the floor-only spend it replaces, nor for what hangs
+on it, so the relay of those transactions is paid for by nobody. The mempool
+therefore pools at most 10,000 virtual bytes on one spend that read only a
+floor, the spend itself and everything pooled that descends from it together;
+a transaction that would exceed this is refused (`btcpay-floor-package-too-large`).
+One further child of at most 10,000 virtual bytes, with no other unconfirmed
+parent, is accepted, as the descendant limits accept one: what one party to a
+shared spend adds does not keep the other party's child out. A transaction is
+counted in place of what it replaces, so a fee bump that leaves the total
+within the bound is accepted, and a package is counted as its transactions
+would be one at a time, in its order. A floor-only spend heavier than the bound
+by itself is sent in parts, or waits for a producer to take it directly;
+consensus has no such bound.
+
+The bound is on what joins the pool and never on the spend that reads a proof.
+A fee asked of the claim for the weight it evicts would be a fee the refund's
+owner sets: the claim is signed before the race, and a seller who hung enough
+transactions on its refund would keep the paid buyer's claim out until the
+refund was mined. A claim therefore replaces a refund whatever is on it, and
+the most one replacement evicts unpaid is 20,000 virtual bytes for each
+floor-only spend it conflicts with, besides what blocks carried and a
+reorganization returned.
+
+A reorganization returns a floor-only spend to the pool without these limits,
+beneath what was pooled on its outputs while it was mined. Where that comes to
+more than admission lets one such spend carry (20,000 virtual bytes, or more
+descendants than the descendant limit and one), what was pooled on it leaves
+the pool and is submitted again through admission as blocks connect: it
+rejoins as far as the bound allows, and in full once the spend is mined again.
+What the disconnected blocks themselves carried on it stays, since a producer
+took it.
+
 **One variant, the one the claim is pooled or was mined with.** A newcomer that
 is valid but does not replace the pooled one (it is not lighter) is refused as
 the same transaction at once, without its scripts being run, and nothing of it is
@@ -1821,7 +1854,9 @@ are why a wallet counts a swap as done only once its block is final.
 
 **9.7 Once the refund is valid, both leaves are.** Honest mempools prefer the
 claim: a refund never replaces a pending claim, whatever it pays, and a claim
-replaces a refund pooled before it (`btcpay-floor-replaces-proof`, section 6.2).
+replaces a refund pooled before it (`btcpay-floor-replaces-proof`, section 6.2),
+whatever the refund's owner has pooled on it: that weight is bounded when it
+joins the pool, and the claim is never charged for it.
 Until the refund is valid the mempool refuses it outright
 (`anchorlock-not-reached`, judged for the next block by the anchor of the block
 60 below it, never by Bitcoin's tip). Completion by anyone puts the claim in

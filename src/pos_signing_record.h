@@ -810,14 +810,80 @@ struct PosFinalityEntry {
     }
 };
 
+/** A final vote as the journal's index keeps it: where its block is. */
+struct PosFinalityHeld {
+    uint32_t height{0}, epoch{0};
+    uint256 block;
+};
+
+/** What a signature for a candidate block has to be judged against. */
+struct PosFinalityOutstanding {
+    //! A final vote for the candidate itself is on record.
+    bool own{false};
+    //! Every recorded final vote for a block the candidate does not extend on
+    //! the active chain. A caller still tests each for shared ancestry.
+    std::vector<PosFinalityHeld> rivals;
+};
+
+/** The finality journal: what one staking identity has signed, on disk.
+ *
+ * Retention. No row is ever erased, and none may be. A final vote binds
+ * every later signature for a block that does not extend it, until Bitcoin
+ * replaces its anchor or an escape releases it, and Bitcoin can return to an
+ * anchor it replaced: an obligation released today can bind again. A vote
+ * row holds its slot (kind, height, scope or parent, generation, round), and
+ * a Bitcoin reorganization of any depth reopens that height with the same
+ * scope. A stored proposal or escape holds its parent and anchor the same
+ * way. So the record grows by a few rows per signed height and keeps them.
+ *
+ * Cost. What the record grows by must not be paid again at each signature,
+ * so the journal answers from an index in memory:
+ *  - final votes on the active chain below the candidate form a prefix that
+ *    needs no judgement, since the candidate extends every one. The highest
+ *    of them proves the rest by ancestry, so one comparison covers it. The
+ *    index keeps the newest MAX_PREFIX of them;
+ *  - every other final vote is a rival, kept whole and judged at each call;
+ *  - vote rows are found by height, for the newest MAX_VOTE_HEIGHTS heights.
+ * The index only says where to look. Whatever it does not hold is read from
+ * the record itself, in full: a reorganization that reaches below the
+ * prefix, a height below the indexed votes, a first use after a start, and
+ * a row written through another journal on the same database (every row
+ * advances the identity's revision, and an index at another revision is
+ * dropped). The answers are those of a scan of the whole record. */
 class PosFinalityJournal {
-    CDBWrapper& db;
-    struct Obligations {
-        uint64_t revision{0};
-        std::map<uint32_t, uint256> active;
-        std::vector<PosFinalityEntry> rivals;
+public:
+    //! Final votes of the active prefix kept in memory, per identity.
+    static constexpr size_t MAX_PREFIX{4096};
+    //! Heights whose vote rows are indexed in memory, per identity.
+    static constexpr size_t MAX_VOTE_HEIGHTS{4096};
+    //! How much of the record was read, for a test to bound the cost.
+    struct Work {
+        uint64_t scans{0}; //!< passes over an identity's rows
+        uint64_t rows{0};  //!< rows read from the database
     };
-    std::map<CPubKey, Obligations> obligations;
+private:
+    CDBWrapper& db;
+    struct Index {
+        uint64_t revision{0};
+        //! Final votes: the active prefix (the newest MAX_PREFIX; `deeper`
+        //! when older ones are on disk only) and every other one.
+        bool finals_loaded{false};
+        std::map<uint32_t, PosFinalityHeld> active;
+        bool deeper{false};
+        std::vector<PosFinalityHeld> rivals;
+        //! Vote rows by height, complete from `votes_floor` up.
+        bool votes_loaded{false};
+        uint32_t votes_floor{0};
+        std::map<uint32_t, std::set<uint256>> votes;
+    };
+    std::map<CPubKey, Index> indexes;
+    mutable Work work;
+    using Refuses = std::function<bool(const PosFinalityHeld&, const CBlockIndex&)>;
+    template <typename Fn> void EachFinal(const CPubKey& id, Fn fn) const;
+    template <typename Fn> void EachVote(const CPubKey& id, Fn fn) const;
+    Index* Sync(const CPubKey& id);
+    void Extend(Index& index, const PosFinalityHeld& row, bool replace);
+    void NoteVote(Index& index, uint32_t height, const uint256& slot);
 public:
     explicit PosFinalityJournal(CDBWrapper& d) : db(d) {}
     using History = std::function<const CBlockIndex*(const uint256&)>;
@@ -827,9 +893,22 @@ public:
     using AnchorVerdict = std::pair<Standing, PosAnchorRelation>;
     using Incomparable = std::function<AnchorVerdict(const CBlockIndex&, const CBlockIndex&)>;
     using Sign = std::function<std::vector<unsigned char>()>;
+    /** Every final vote of `id`, read from the record in full. */
     std::vector<PosFinalityEntry> Finals(const CPubKey& id) const;
-    private:
-    Obligations* Authorize(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Incomparable&);
+    /** Every vote row of `id` at `height`, in the record's order. */
+    std::vector<PosFinalityEntry> Votes(const CPubKey& id, uint32_t height);
+    /** The final votes a signature by `id` for `candidate` must be judged
+     *  against. Nothing when the record cannot be read or names a block that
+     *  `history` does not hold as recorded: the caller then signs nothing. */
+    std::optional<PosFinalityOutstanding> Outstanding(const CPubKey& id, const CBlockIndex& candidate,
+        const CChain& active, const History& history);
+    /** Whether no final vote of `id` forbids a signature for `candidate`. */
+    bool Allows(const CPubKey& id, const CBlockIndex& candidate, const CChain& active,
+        const History& history, const Incomparable& incomparable);
+    const Work& Cost() const { return work; }
+private:
+    Index* Settle(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Refuses&);
+    Index* Authorize(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Incomparable&);
 public:
     bool Proposal(const CPubKey& id, CBlock& block, const CChain&, const History&, const Incomparable&, const Sign& sign);
     bool SaveEscape(const CPubKey& id, CBlock& block);

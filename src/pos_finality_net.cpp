@@ -1560,7 +1560,7 @@ bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
     LOCK(cs_main);
     auto& net = Network(manager);
     if (!EligibleProposal(net,b) || !PosCanPropose(manager,*net.chain.Tip())) return false;
-    return PosFinalityJournal(net.stores.db).Proposal(key.GetPubKey(),b,net.chain,
+    return net.engine.Journal().Proposal(key.GetPubKey(),b,net.chain,
         [&](const auto& h){ return net.Retained(h); },net.relate,[&] {
         PosBytes sig;
         if (!key.Sign(b.GetHash(),sig)) sig.clear();
@@ -1581,13 +1581,8 @@ PosLockState PosOrdinaryLocks(ChainstateManager& manager,const CPubKey& id,const
     PosLockState state;
     prevoted = precommitted = false;
     auto& net = Network(manager);
-    const auto prefix = Key('Z',id);
-    std::unique_ptr<CDBIterator> it(net.stores.db.NewIterator());
-    for (it->Seek(prefix); it->Valid(); it->Next()) {
-        std::pair<uint8_t,CPubKey> k;
-        if (!it->GetKey(k) || k != prefix) break;
-        PosFinalityEntry e;
-        if (!it->GetValue(e)) throw dbwrapper_error("invalid ordinary vote");
+    // Only the votes at this height are read, whatever the record holds.
+    for (const auto& e : net.engine.Journal().Votes(id,uint32_t(tip.nHeight+1))) {
         if (int(e.height) != tip.nHeight+1 || e.scope != PosScopeParent(&tip)->GetBlockHash() || e.gen) continue;
         if (e.round == round) {
             prevoted |= e.kind == PosSignKind::PREVOTE;
@@ -1620,7 +1615,7 @@ std::optional<PosBytes> PosOrdinarySign(ChainstateManager& manager,const CBlock&
     auto s = net.engine.Scope(*proposal.index.pprev);
     if (!net.engine.MayVote(s,e.staker,0,e.round,PosSigningSteadyMs())) return {};
     if (e.kind == PosSignKind::PRECOMMIT && !net.stores.db.Write(Key('u',e.block),b.GetBlockHeader(),true)) return {};
-    return PosFinalityJournal(net.stores.db).Record(e,net.chain,[&](const auto& h){
+    return net.engine.Journal().Record(e,net.chain,[&](const auto& h){
         return h == e.block ? &proposal.index : net.Retained(h);
     },net.relate,sign);
 } catch (const dbwrapper_error& error) {
@@ -1921,7 +1916,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
             cert.agg_sig = *sig;
             body->proof.solution = EncodePosRoundCertSolution(cert);
             if (!PosVerifyFinalCertificate(*body,p,cert,s.committee,net.genesis,true) ||
-                !PosFinalityJournal(net.stores.db).SaveEscape(id,*body)) continue;
+                !net.engine.Journal().SaveEscape(id,*body)) continue;
             auto saved = ParsePosRoundCertSolution(body->proof.solution,true);
             if (!saved || !PosVerifyFinalCertificate(*body,p,*saved,s.committee,net.genesis,true)) continue;
             escape = std::move(body);

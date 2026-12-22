@@ -144,6 +144,9 @@ public:
           replaced(std::move(stale)), lookup(std::move(committees)),
           active(current), journal(data.db) {}
     PosLiveScope Scope(const CBlockIndex& parent) const;
+    /** The one journal of this database: every signing path shares it, so
+     *  its index in memory is built once and kept. */
+    PosFinalityJournal& Journal() { return journal; }
     PosDecision Decision(const PosLiveScope&) const;
     PosEvidenceResult Evidence(const PosLiveScope&, const PosEvidenceRecord&, const PosFinalityJournal::Incomparable&,
                   const std::optional<PosHeaderPair>& = {}, const std::string& peer = {}, int64_t now = 0, bool verify_only = false, PosSignatureCheck = {});

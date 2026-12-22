@@ -1016,6 +1016,28 @@ old final-vote, header and endorsement rows as the standing active finality heig
 advances.
 Losing the required peers suspends signing.
 
+A member's own journal is never pruned. A final vote binds every later
+signature for a block that does not extend it until Bitcoin replaces its anchor
+or an escape releases it, and Bitcoin can return to an anchor it replaced, so an
+obligation released today can bind again. A vote holds its slot (kind, height,
+scope or parent, generation, round), and a Bitcoin reorganization of any depth
+reopens that height on the same parent. A stored proposal and a stored escape
+hold their parent and anchor the same way. The journal grows by a few rows per
+signed height (three for a member that casts both votes and a final vote) and
+keeps them.
+
+The cost of a signature does not grow with it. One journal serves every signing
+path of a node and answers from an index in memory. Final votes on the active
+chain below the block being signed need no judgement, since that block extends
+each of them: the highest proves the rest by ancestry, so one comparison covers
+them all, and the index keeps the newest 4,096. Every other final vote is a
+rival, kept whole and judged at each signature. Vote rows are found by height
+for the newest 4,096 heights. The index only says where to look. A
+reorganization that reaches below what it holds, a height below the indexed
+votes, the first signature after a start, and a row written through another
+journal on the same database are each answered by reading the record itself in
+full, so every answer is the one a pass over the whole record gives.
+
 ## 4b. Minimum block spacing
 
 The chain's cadence is a **consensus rule**, not a convention of the producer

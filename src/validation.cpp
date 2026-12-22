@@ -444,6 +444,27 @@ static constexpr int BTCPAY_PENDING_WINDOW = 144;
 //! it is lighter by at least this fraction of the pooled weight (6.2).
 static constexpr int64_t BTCPAY_LIGHTER_NUM = 1;
 static constexpr int64_t BTCPAY_LIGHTER_DEN = 4;
+//! What the pool carries on one spend that read only an anchor floor: the
+//! spend and everything pooled that descends from it, in virtual bytes. A
+//! spend that reads a payment proof takes that coin whatever either pays
+//! (6.2), so this is the weight one such replacement can evict that nothing
+//! pays the relay of.
+static constexpr int64_t BTCPAY_FLOOR_PACKAGE_VSIZE = 10000;
+static int64_t BtcPayFloorPackageLimit()
+{
+    static const int64_t limit = std::max<int64_t>(1, gArgs.GetIntArg("-btcpayfloorpackage", BTCPAY_FLOOR_PACKAGE_VSIZE));
+    return limit;
+}
+//! What one floor-only spend may carry once a transaction of `vsize` virtual
+//! bytes with `ancestors` unconfirmed ancestors joins it: the bound, and one
+//! further child with no other unconfirmed parent, as the descendant limits let
+//! one through, so that what one party to a shared spend adds cannot keep the
+//! other party's child out.
+static int64_t BtcPayFloorPackageBound(size_t ancestors, int64_t vsize)
+{
+    const int64_t extra{EXTRA_DESCENDANT_TX_SIZE_LIMIT};
+    return BtcPayFloorPackageLimit() + (ancestors == 1 && vsize <= extra ? extra : 0);
+}
 static Mutex g_btcpay_pending_mutex;
 //! The waiting set's memory: each entry's own cost and its transaction's bytes.
 static int64_t g_btcpay_pending_bytes GUARDED_BY(g_btcpay_pending_mutex) = 0;
@@ -841,6 +862,24 @@ static BtcPayClass BtcPayClassOfSpend(const CTransaction& tx, const COutPoint& p
         return floor ? BtcPayClass::FLOOR_ONLY : BtcPayClass::NONE;
     }
     return BtcPayClass::NONE;
+}
+
+//! Whether an input of `tx` read only an anchor floor: such a spend gives its
+//! coin up to one that reads a payment proof, whatever either pays (6.2).
+//! Judged input by input, as BtcPayClassOfSpend judges the contested one.
+static bool BtcPayHasFloorOnlyInput(const CTransaction& tx)
+{
+    for (size_t i = 0; i < tx.vin.size() && i < tx.witness.vtxinwit.size(); ++i) {
+        if (tx.vin[i].m_is_pegin) continue;
+        bool floor = false, proof = false;
+        for (const auto& item : tx.witness.vtxinwit[i].m_pegin_witness.stack) {
+            if (item.empty()) continue;
+            if (item[0] == BtcPayment::RECORD_PAYMENT) proof = true;
+            if (item[0] == BtcPayment::RECORD_FLOOR) floor = true;
+        }
+        if (floor && !proof) return true;
+    }
+    return false;
 }
 
 //! Relay policy: the one encoding of the records, known types only, in order.
@@ -1469,7 +1508,10 @@ static void ReorgRetrySubmit(CChainState& chainstate, CTxMemPool& pool)
             if (r.m_result_type == MempoolAcceptResult::ResultType::VALID) {
                 pooled = true;
                 back.push_back(t.tx);
-            } else if (r.m_state.GetRejectReason() == "too-long-mempool-chain") {
+            } else if (r.m_state.GetRejectReason() == "too-long-mempool-chain" ||
+                       r.m_state.GetRejectReason() == "btcpay-floor-package-too-large") {
+                // The bound on what a floor-only spend carries is a limit as
+                // these are: it lifts once a block mines that spend.
                 waits = true;
             } else {
                 drop = r.m_state.ToString();
@@ -1649,6 +1691,50 @@ void CChainState::MaybeUpdateMempoolForReorg(
     const uint64_t ancestor_size_limit = gArgs.GetIntArg("-limitancestorsize", DEFAULT_ANCESTOR_SIZE_LIMIT) * 1000;
     m_mempool->UpdateTransactionsFromBlock(vHashUpdate, ancestor_size_limit, ancestor_count_limit,
                                            retry_on ? &retry : nullptr);
+    // SEQUENTIA: what the pool carries on a spend that read only a floor is
+    // bounded where it joins (BTCPAY_FLOOR_PACKAGE_VSIZE), as is the number of
+    // its descendants, so that a spend that reads a payment proof can always
+    // replace it (6.2). A reorganization returns such a spend without either
+    // limit, beneath what was pooled on its outputs while it was mined. Where
+    // that is more than admission lets one such spend carry (the bound and one
+    // further child, the descendant count and one further child), what was
+    // pooled on it leaves the pool, kept to be submitted again through
+    // admission as blocks connect (ReorgRetrySubmit): it rejoins as far as the
+    // bound allows, and whole once the spend is mined again. What the
+    // disconnected blocks carried on it stays: a producer took it.
+    if (fAddToMempool && !vHashUpdate.empty() && m_chain.Tip() &&
+        m_params.GetConsensus().BtcPaymentActiveAt(m_chain.Height() + 1)) {
+        const int64_t most_vsize = BtcPayFloorPackageLimit() + int64_t{EXTRA_DESCENDANT_TX_SIZE_LIMIT};
+        const uint64_t most_count = uint64_t(std::max<int64_t>(1, gArgs.GetIntArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT))) + 1;
+        const std::set<uint256> returned(vHashUpdate.begin(), vHashUpdate.end());
+        CTxMemPool::setEntries over;
+        for (const uint256& hash : vHashUpdate) {
+            const std::optional<CTxMemPool::txiter> spend = m_mempool->GetIter(hash);
+            if (!spend) continue;
+            if (int64_t((*spend)->GetSizeWithDescendants()) <= most_vsize &&
+                (*spend)->GetCountWithDescendants() <= most_count) continue;
+            if (!BtcPayHasFloorOnlyInput((*spend)->GetTx())) continue;
+            CTxMemPool::setEntries descendants;
+            m_mempool->CalculateDescendants(*spend, descendants);
+            // No transaction a block carried spends one only the pool held, so
+            // `over` holds every descendant of each one it holds (RemoveStaged).
+            for (CTxMemPool::txiter d : descendants) {
+                if (!returned.count(d->GetTx().GetHash())) over.insert(d);
+            }
+        }
+        if (!over.empty()) {
+            if (retry_on) {
+                std::vector<CTxMemPool::txiter> ordered(over.begin(), over.end());
+                std::sort(ordered.begin(), ordered.end(), [](CTxMemPool::txiter x, CTxMemPool::txiter y) {
+                    return x->GetCountWithAncestors() < y->GetCountWithAncestors();
+                });
+                for (CTxMemPool::txiter d : ordered) retry.push_back(ReorgRetryFromEntry(*d));
+            }
+            LogPrint(BCLog::MEMPOOL, "BtcPayment: %u pooled transaction(s) on floor-only spends a reorganization returned over the bound leave the mempool%s\n",
+                     over.size(), retry_on ? ", to be submitted again as blocks connect" : "");
+            m_mempool->RemoveStaged(over, false, MemPoolRemovalReason::SIZELIMIT);
+        }
+    }
     if (!retry.empty()) {
         const size_t found = retry.size();
         m_mempool->KeepForReorgRetry(std::move(retry), ReorgRetryMaxCount(), REORG_RETRY_MAX_USAGE);
@@ -1933,6 +2019,9 @@ private:
         //! SEQUENTIA: a spend that read a payment proof, whose every direct
         //! conflict read only a floor: it replaces them whatever their fees.
         bool m_btcpay_proof_over_floor{false};
+        //! SEQUENTIA: whether the bound on what the pool carries on a spend
+        //! that read only a floor applies to it (PreChecks).
+        bool m_btcpay_floor_bound{false};
         /** Iterators to mempool entries that this transaction directly conflicts with. */
         CTxMemPool::setEntries m_iters_conflicting;
         /** Iterators to all mempool entries that would be replaced by this transaction, including
@@ -1982,6 +2071,17 @@ private:
     // ancestor/descendant limits done in PreChecks).
     bool PackageMempoolChecks(const std::vector<CTransactionRef>& txns,
                               PackageValidationState& package_state) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
+
+    // SEQUENTIA: the bound on what the pool carries on a spend that read only a
+    // floor (BTCPAY_FLOOR_PACKAGE_VSIZE), on each such pooled ancestor, once what
+    // the transaction replaces is known (ReplacementChecks).
+    bool BtcPayFloorChecks(Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
+
+    // SEQUENTIA: the same bound over a package, each transaction counted with
+    // what the package's earlier transactions add, as if they were pooled.
+    bool PackageBtcPayFloorChecks(std::vector<Workspace>& workspaces,
+                                  std::map<const uint256, const MempoolAcceptResult>& results,
+                                  PackageValidationState& package_state) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // Run the script checks using our policy flags. As this can be slow, we should
     // only invoke this on transactions that have otherwise passed policy checks.
@@ -2567,6 +2667,26 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         }
     }
 
+    // SEQUENTIA: a spend that read only an anchor floor gives way to one that
+    // reads a payment proof whatever either pays (above), so nothing pays for
+    // the relay of what leaves the pool with it. The pool therefore carries a
+    // bounded weight on such a spend: itself and all that descends from it.
+    // The bound is applied to what joins the pool, never to what a
+    // proof-reading spend evicts: were a claim charged for that, the refund's
+    // owner could keep it out by hanging transactions on the refund. The spend
+    // itself is bounded here; what a transaction adds to the floor-only spends
+    // it descends from is bounded once what it replaces is known
+    // (BtcPayFloorChecks), and in a package with what the package's earlier
+    // transactions add (PackageBtcPayFloorChecks).
+    if (btcpay_rules && !bypass_limits) {
+        ws.m_btcpay_floor_bound = true;
+        const int64_t limit = BtcPayFloorPackageLimit();
+        if (ws.m_vsize > limit && BtcPayHasFloorOnlyInput(tx)) {
+            return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "btcpay-floor-package-too-large",
+                                 strprintf("%d virtual bytes on a spend that read only a floor, limit %d", ws.m_vsize, limit));
+        }
+    }
+
     // A transaction that spends outputs that would be replaced by it is invalid. Now
     // that we have the set of all ancestors we can detect this
     // pathological case by making sure ws.m_conflicts and ws.m_ancestors don't
@@ -2614,7 +2734,9 @@ bool MemPoolAccept::ReplacementChecks(Workspace& ws)
 
     if (ws.m_btcpay_proof_over_floor) {
         // SEQUENTIA: a proof-reading spend over floor-only ones (PreChecks):
-        // the fee rules do not apply; the limits on what it evicts do.
+        // the fee rules do not apply; the limits on what it evicts do. What a
+        // floor-only spend carries was bounded when it joined the pool
+        // (BTCPAY_FLOOR_PACKAGE_VSIZE), so no fee is asked for it here.
         if (const auto err_string{GetEntriesForConflicts(tx, m_pool, ws.m_iters_conflicting, ws.m_all_conflicting)}) {
             return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "too many potential replacements", *err_string);
         }
@@ -2682,6 +2804,97 @@ bool MemPoolAccept::PackageMempoolChecks(const std::vector<CTransactionRef>& txn
         return package_state.Invalid(PackageValidationResult::PCKG_POLICY, "package-mempool-limits", err_string);
     }
    return true;
+}
+
+bool MemPoolAccept::BtcPayFloorChecks(Workspace& ws)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_pool.cs);
+    if (!ws.m_btcpay_floor_bound) return true;
+    const int64_t bound = BtcPayFloorPackageBound(ws.m_ancestors.size(), ws.m_vsize);
+    for (CTxMemPool::txiter ancestor : ws.m_ancestors) {
+        int64_t package = int64_t(ancestor->GetSizeWithDescendants()) + ws.m_vsize;
+        if (package <= bound || !BtcPayHasFloorOnlyInput(ancestor->GetTx())) continue;
+        // What the transaction replaces leaves the pool as it joins: a fee bump
+        // is counted in place of what it bumps, never beside it, and a claim is
+        // not charged for the refund it evicts.
+        if (!ws.m_all_conflicting.empty()) {
+            CTxMemPool::setEntries descendants;
+            m_pool.CalculateDescendants(ancestor, descendants);
+            for (CTxMemPool::txiter gone : ws.m_all_conflicting) {
+                if (descendants.count(gone)) package -= int64_t(gone->GetTxSize());
+            }
+        }
+        if (package > bound) {
+            return ws.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "btcpay-floor-package-too-large",
+                                      strprintf("%d virtual bytes on %s, which read only a floor, limit %d",
+                                                package, ancestor->GetTx().GetHash().ToString(), bound));
+        }
+    }
+    return true;
+}
+
+bool MemPoolAccept::PackageBtcPayFloorChecks(std::vector<Workspace>& workspaces,
+                                             std::map<const uint256, const MempoolAcceptResult>& results,
+                                             PackageValidationState& package_state)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_pool.cs);
+    if (workspaces.empty() || !workspaces.front().m_btcpay_floor_bound) return true;
+    // PreChecks saw only the pooled ancestors: a package's own transactions are
+    // not pooled yet, nor is anything found through them. Each transaction is
+    // held to the bound as if the package's earlier ones were pooled, in the
+    // package's order (parents first, CheckPackage): a package leaves in the
+    // pool only what its transactions could have joined one at a time.
+    const size_t n = workspaces.size();
+    std::map<uint256, size_t> position;
+    // Each transaction's ancestors in the package (by position) and in the pool.
+    std::vector<std::set<size_t>> local(n);
+    std::vector<CTxMemPool::setEntries> pooled(n);
+    // What the package adds to each pooled ancestor, and what each of its own
+    // floor-only transactions carries, itself included.
+    std::map<CTxMemPool::txiter, int64_t, CompareIteratorByHash> added;
+    std::vector<int64_t> carried(n, 0);
+    std::vector<bool> floor_only(n, false);
+    for (size_t i = 0; i < n; ++i) {
+        Workspace& ws = workspaces[i];
+        pooled[i] = ws.m_ancestors;
+        for (const CTxIn& in : ws.m_ptx->vin) {
+            if (in.m_is_pegin) continue;
+            const auto parent = position.find(in.prevout.hash);
+            if (parent == position.end()) continue;
+            const size_t p = parent->second;
+            local[i].insert(p);
+            local[i].insert(local[p].begin(), local[p].end());
+            pooled[i].insert(pooled[p].begin(), pooled[p].end());
+        }
+        position.emplace(ws.m_hash, i);
+        const int64_t vsize = ws.m_vsize;
+        const int64_t bound = BtcPayFloorPackageBound(pooled[i].size() + local[i].size(), vsize);
+        const auto refuse = [&](int64_t package, const uint256& on) {
+            ws.m_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "btcpay-floor-package-too-large",
+                               strprintf("%d virtual bytes on %s, which read only a floor, limit %d",
+                                         package, on.ToString(), bound));
+            package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
+            results.emplace(ws.m_ptx->GetWitnessHash(), MempoolAcceptResult::Failure(ws.m_state));
+            return false;
+        };
+        for (CTxMemPool::txiter ancestor : pooled[i]) {
+            int64_t& on_it = added[ancestor];
+            const int64_t package = int64_t(ancestor->GetSizeWithDescendants()) + on_it + vsize;
+            if (package > bound && BtcPayHasFloorOnlyInput(ancestor->GetTx())) {
+                return refuse(package, ancestor->GetTx().GetHash());
+            }
+            on_it += vsize;
+        }
+        for (const size_t j : local[i]) {
+            if (floor_only[j] && carried[j] + vsize > bound) return refuse(carried[j] + vsize, workspaces[j].m_hash);
+        }
+        for (const size_t j : local[i]) carried[j] += vsize;
+        floor_only[i] = BtcPayHasFloorOnlyInput(*ws.m_ptx);
+        carried[i] = vsize;
+    }
+    return true;
 }
 
 bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
@@ -2902,6 +3115,8 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef
 
     if (m_rbf && !ReplacementChecks(ws)) return MempoolAcceptResult::Failure(ws.m_state);
 
+    if (!BtcPayFloorChecks(ws)) return MempoolAcceptResult::Failure(ws.m_state);
+
     // Perform the inexpensive checks first and avoid hashing and signature verification unless
     // those checks pass, to mitigate CPU exhaustion denial-of-service attacks.
     if (!PolicyScriptChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
@@ -2969,6 +3184,12 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
         // updated if package replace-by-fee is allowed in the future.
         assert(!args.m_allow_bip125_replacement);
         m_viewmempool.PackageAddTransaction(ws.m_ptx);
+    }
+
+    // SEQUENTIA: the bound on what a floor-only spend carries, over the whole
+    // package, a single transaction included (it replaces nothing here).
+    if (!PackageBtcPayFloorChecks(workspaces, results, package_state)) {
+        return PackageMempoolAcceptResult(package_state, std::move(results));
     }
 
     // Apply package mempool ancestor/descendant limits. Skip if there is only one transaction,
