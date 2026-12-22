@@ -26,6 +26,11 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <chrono>
+#include <deque>
+#include <map>
+#include <set>
+
 namespace {
 struct FinalitySetup : BasicTestingSetup {
     int activation{g_pos_finality_height}, size{g_pos_committee_size}, hardening{g_pos_hardening_height};
@@ -2793,6 +2798,332 @@ BOOST_FIXTURE_TEST_CASE(compact_block_bad_certificate_punished, PeerBlockSetup)
         BOOST_CHECK(peer.Dropped());
     }
     BOOST_CHECK_EQUAL(WITH_LOCK(cs_main, return held->nStatus) & (BLOCK_FAILED_MASK | BLOCK_HAVE_DATA),0U);
+}
+
+// The journal answers from an index in memory. Over a record of 10,000 signed
+// heights every answer must be the one a pass over the whole record gives, and
+// a signature on the tip must not read the record at all.
+BOOST_AUTO_TEST_CASE(journal_index_answers_as_a_full_scan_at_scale)
+{
+    using Journal = PosFinalityJournal;
+    using Standing = Journal::Standing;
+    constexpr int HEIGHTS = 10000;
+    const int prefix = int(Journal::MAX_PREFIX);
+    // Deep enough that a reorganization can reach below what memory holds.
+    BOOST_REQUIRE(HEIGHTS > 2 * prefix && size_t(HEIGHTS) > 2 * Journal::MAX_VOTE_HEIGHTS);
+    CDBWrapper db(gArgs.GetDataDirNet() / "scale", 8 << 20, /*fMemory=*/true);
+    const CPubKey id = signer.GetPubKey();
+
+    std::deque<uint256> names;
+    std::deque<CBlockIndex> blocks;
+    std::map<uint256, const CBlockIndex*> known;
+    auto make = [&](CBlockIndex* parent, uint32_t branch, const uint256& anchor, bool escape = false) {
+        const int height = parent ? parent->nHeight + 1 : 0;
+        names.push_back((CHashWriter(SER_GETHASH, 0) << branch << height).GetHash());
+        auto& b = blocks.emplace_back();
+        b.phashBlock = &names.back();
+        b.pprev = parent;
+        b.nHeight = height;
+        b.finality_epoch = parent ? parent->finality_epoch + (escape ? 1 : 0) : 0;
+        if (escape) b.nStatus |= BLOCK_POS_ESCAPE;
+        b.m_anchor_hash = anchor;
+        b.BuildSkip();
+        known.emplace(b.GetBlockHash(), &b);
+        return &b;
+    };
+    auto anchor = [](uint32_t n) { return (CHashWriter(SER_GETHASH, 0) << uint8_t{'a'} << n).GetHash(); };
+
+    uint64_t lookups = 0;
+    const Journal::History history = [&](const uint256& hash) -> const CBlockIndex* {
+        ++lookups;
+        const auto it = known.find(hash);
+        return it == known.end() ? nullptr : it->second;
+    };
+    // What Bitcoin says of an anchor: replaced or standing, or nothing yet.
+    std::set<uint256> gone;
+    bool undecided = false;
+    const Journal::Incomparable relate = [&](const CBlockIndex& held, const CBlockIndex& candidate) {
+        if (undecided) return Journal::AnchorVerdict{Standing::UNDECIDED, PosAnchorRelation::UNKNOWN};
+        const bool replaced = gone.count(held.m_anchor_hash) > 0;
+        return Journal::AnchorVerdict{replaced ? Standing::REPLACED : Standing::STANDING,
+            replaced && !gone.count(candidate.m_anchor_hash) ? PosAnchorRelation::INCOMPARABLE : PosAnchorRelation::COMPARABLE};
+    };
+
+    // The rule itself, as a pass over every final vote on disk.
+    auto precedes = [](const CBlockIndex* held, const CBlockIndex& c, const CChain& chain) {
+        return chain.Contains(held) && c.GetAncestor(held->nHeight) == held;
+    };
+    auto scan_allows = [&](const Journal& journal, const CBlockIndex& c, const CChain& chain) {
+        for (const auto& prior : journal.Finals(id)) {
+            const auto found = known.find(prior.block);
+            if (found == known.end()) return false;
+            const auto* held = found->second;
+            if (held->nHeight != int(prior.height) || held->finality_epoch != prior.epoch) return false;
+            if (precedes(held, c, chain)) continue;
+            if (c.GetAncestor(held->nHeight) == held || held->GetAncestor(c.nHeight) == &c) continue;
+            if (held->m_anchor_hash != c.m_anchor_hash &&
+                relate(*held, c) == Journal::AnchorVerdict{Standing::REPLACED, PosAnchorRelation::INCOMPARABLE}) continue;
+            bool released = false;
+            for (auto p = c.pprev; p && p->finality_epoch > prior.epoch; p = p->pprev) {
+                if (IsEscapeBlock(p) && chain.Contains(p) && held->nHeight >= p->nHeight &&
+                    held->GetAncestor(p->nHeight) != p && held->GetAncestor(p->nHeight - 1) == p->pprev) {
+                    released = true;
+                    break;
+                }
+            }
+            if (!released) return false;
+        }
+        return true;
+    };
+    auto scan_outstanding = [&](const Journal& journal, const CBlockIndex& c, const CChain& chain) {
+        std::pair<bool, std::set<uint256>> out{false, {}};
+        for (const auto& prior : journal.Finals(id)) {
+            if (prior.block == c.GetBlockHash()) out.first = true;
+            if (!precedes(known.at(prior.block), c, chain)) out.second.insert(prior.block);
+        }
+        return out;
+    };
+    // One candidate: the journal against the pass, for the verdict and for
+    // what it hands the engine to judge.
+    auto same = [&](Journal& journal, const CBlockIndex& c, const CChain& chain) {
+        const bool expected = scan_allows(journal, c, chain);
+        BOOST_CHECK_EQUAL(journal.Allows(id, c, chain, history, relate), expected);
+        const auto outstanding = journal.Outstanding(id, c, chain, history);
+        BOOST_REQUIRE(outstanding);
+        const auto reference = scan_outstanding(journal, c, chain);
+        std::set<uint256> held;
+        for (const auto& rival : outstanding->rivals) BOOST_CHECK(held.insert(rival.block).second);
+        BOOST_CHECK(held == reference.second);
+        BOOST_CHECK_EQUAL(outstanding->own, reference.first);
+        return expected;
+    };
+
+    const PosBytes share = Share(BlsDomain::FINAL, uint256{7});
+    auto entry = [&](const CBlockIndex& b, PosSignKind kind = PosSignKind::FINAL_SIG, uint32_t round = 0) {
+        PosFinalityEntry e;
+        e.kind = kind;
+        e.round = round;
+        e.staker = id;
+        e.height = b.nHeight;
+        e.epoch = b.finality_epoch;
+        e.parent = b.pprev->GetBlockHash();
+        e.scope = PosScopeParent(b.pprev)->GetBlockHash();
+        e.block = b.GetBlockHash();
+        return e;
+    };
+    auto record = [&](Journal& journal, PosFinalityEntry e, const CChain& chain) {
+        return bool(journal.Record(e, chain, history, relate, [&]() -> PosBytes {
+            if (e.kind == PosSignKind::FINAL_SIG) {
+                PosFinalSig f;
+                f.height = e.height;
+                f.epoch = e.epoch;
+                f.block = e.block;
+                f.parent = e.parent;
+                f.sig = share;
+                return PosEncode(f);
+            }
+            PosVote v;
+            v.height = e.height;
+            v.parent = e.parent;
+            v.round = e.round;
+            v.block = e.block;
+            v.sig = share;
+            return PosEncode(v);
+        }));
+    };
+    auto encode = [](const PosFinalityEntry& e) {
+        CDataStream stream(SER_DISK, 0);
+        stream << e;
+        return stream.str();
+    };
+    auto scan_votes = [&](uint32_t height) {
+        std::vector<std::string> rows;
+        const auto key = std::make_pair(uint8_t{'Z'}, id);
+        std::unique_ptr<CDBIterator> it(db.NewIterator());
+        for (it->Seek(key); it->Valid(); it->Next()) {
+            std::pair<uint8_t, CPubKey> at;
+            if (!it->GetKey(at) || at != key) break;
+            PosFinalityEntry e;
+            BOOST_REQUIRE(it->GetValue(e));
+            if (e.height == height) rows.push_back(encode(e));
+        }
+        return rows;
+    };
+    auto votes = [&](Journal& journal, uint32_t height) {
+        std::vector<std::string> rows;
+        for (const auto& e : journal.Votes(id, height)) rows.push_back(encode(e));
+        return rows;
+    };
+
+    // Sign 10,000 heights in order, as a member on every committee would: a
+    // prevote, a certify vote and a final vote for each block.
+    std::vector<CBlockIndex*> main{make(nullptr, 0, anchor(0))};
+    for (int h = 1; h <= HEIGHTS; ++h) main.push_back(make(main.back(), 0, anchor(h / 10)));
+    CChain active;
+    Journal journal(db);
+    BOOST_CHECK(journal.Votes(id, 1).empty());
+    for (int h = 1; h <= HEIGHTS; ++h) {
+        active.SetTip(main[h]);
+        for (auto kind : {PosSignKind::PREVOTE, PosSignKind::PRECOMMIT, PosSignKind::FINAL_SIG}) {
+            BOOST_REQUIRE(record(journal, entry(*main[h], kind), active));
+        }
+        BOOST_REQUIRE_EQUAL(journal.Votes(id, h).size(), 2U);
+    }
+    BOOST_REQUIRE_EQUAL(journal.Finals(id).size(), size_t(HEIGHTS));
+    // One pass built each index, over a record still empty. No signature read
+    // the record after that, and each looked up its own block only.
+    BOOST_CHECK_EQUAL(journal.Cost().scans, 3U); // the two indexes, and Finals() just above
+    BOOST_CHECK_EQUAL(journal.Cost().rows, uint64_t(HEIGHTS));
+    BOOST_CHECK_EQUAL(lookups, uint64_t{3} * HEIGHTS);
+
+    // A proposal on the tip of that record: no row read, no block looked up,
+    // and far less time than one pass over the record takes.
+    uint256 next_hash{(CHashWriter(SER_GETHASH, 0) << std::string{"next"}).GetHash()};
+    CBlockIndex next;
+    next.phashBlock = &next_hash;
+    next.pprev = main[HEIGHTS];
+    next.nHeight = HEIGHTS + 1;
+    next.m_anchor_hash = anchor(HEIGHTS / 10 + 1);
+    known.emplace(next_hash, &next);
+    {
+        using Clock = std::chrono::steady_clock;
+        constexpr int INDEXED = 2000, SCANNED = 20;
+        const auto cost = journal.Cost();
+        lookups = 0;
+        const auto begin = Clock::now();
+        for (int i = 0; i < INDEXED; ++i) BOOST_REQUIRE(journal.Allows(id, next, active, history, relate));
+        const auto indexed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
+        BOOST_CHECK_EQUAL(journal.Cost().scans, cost.scans);
+        BOOST_CHECK_EQUAL(journal.Cost().rows, cost.rows);
+        BOOST_CHECK_EQUAL(lookups, 0U);
+        const auto middle = Clock::now();
+        for (int i = 0; i < SCANNED; ++i) BOOST_REQUIRE(scan_allows(journal, next, active));
+        const auto scanned = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - middle).count();
+        BOOST_TEST_MESSAGE("authorization on the tip of " << HEIGHTS << " signed heights: " << indexed / INDEXED
+            << " ns from the index, " << scanned / SCANNED << " ns by a pass over the record");
+        BOOST_CHECK(indexed / INDEXED < scanned / SCANNED);
+    }
+
+    // Vote rows by height: from the index near the tip, from the record below.
+    const uint32_t floor = HEIGHTS - Journal::MAX_VOTE_HEIGHTS + 1;
+    for (uint32_t h : {uint32_t{1}, uint32_t{2}, uint32_t{5000}, floor - 1, floor, floor + 1, uint32_t(HEIGHTS - 1),
+                       uint32_t(HEIGHTS), uint32_t(HEIGHTS + 1)}) {
+        BOOST_CHECK(votes(journal, h) == scan_votes(h));
+        BOOST_CHECK_EQUAL(scan_votes(h).size(), h <= uint32_t(HEIGHTS) ? 2U : 0U);
+    }
+    {
+        const auto cost = journal.Cost();
+        for (int i = 0; i < 100; ++i) BOOST_REQUIRE_EQUAL(journal.Votes(id, HEIGHTS - i).size(), 2U);
+        BOOST_CHECK_EQUAL(journal.Cost().scans, cost.scans);
+        BOOST_REQUIRE_EQUAL(journal.Votes(id, floor - 1).size(), 2U);
+        BOOST_CHECK_EQUAL(journal.Cost().scans, cost.scans + 1);
+    }
+
+    // Candidates that make the index move: blocks of the active chain at and
+    // below what memory holds, and branches forking at every depth, plain and
+    // by an escape.
+    std::vector<const CBlockIndex*> candidates{&next};
+    for (int h : {1, 2, 5000, HEIGHTS - prefix - 1, HEIGHTS - prefix, HEIGHTS - prefix + 1, HEIGHTS - 1, HEIGHTS}) {
+        candidates.push_back(main[h]);
+    }
+    uint32_t branch = 1;
+    std::map<int, CBlockIndex*> plain, escaped;
+    for (int fork : {0, 100, 5000, HEIGHTS - 10, HEIGHTS - 1}) {
+        plain[fork] = make(main[fork], branch++, anchor(1000000 + fork));
+        candidates.push_back(plain[fork]);
+        candidates.push_back(make(plain[fork], branch++, plain[fork]->m_anchor_hash));
+        auto* escape = make(main[fork], branch++, anchor(2000000 + fork), true);
+        candidates.push_back(escape);
+        escaped[fork] = make(escape, branch++, escape->m_anchor_hash);
+        candidates.push_back(escaped[fork]);
+    }
+    auto sweep = [&](Journal& j, const CChain& chain) {
+        std::pair<unsigned, unsigned> verdicts{0, 0};
+        for (const bool unknown : {false, true}) {
+            undecided = unknown;
+            for (const auto* c : candidates) ++(same(j, *c, chain) ? verdicts.first : verdicts.second);
+        }
+        undecided = false;
+        return verdicts;
+    };
+    // Every anchor stands: a branch is refused, the active chain is not.
+    auto verdicts = sweep(journal, active);
+    BOOST_CHECK(verdicts.first > 0 && verdicts.second > 0);
+    BOOST_CHECK(!journal.Allows(id, *plain[HEIGHTS - 10], active, history, relate));
+    // Bitcoin replaced the anchors of the upper half.
+    for (int h = 5010; h <= HEIGHTS; h += 10) gone.insert(anchor(h / 10));
+    verdicts = sweep(journal, active);
+    BOOST_CHECK(verdicts.first > 0 && verdicts.second > 0);
+    BOOST_CHECK(journal.Allows(id, *plain[HEIGHTS - 10], active, history, relate));
+    BOOST_CHECK(!journal.Allows(id, *plain[100], active, history, relate));
+    gone.clear();
+    // An escape on the active chain releases the suffix it replaced.
+    for (int fork : {HEIGHTS - 10, 100}) {
+        CChain other;
+        other.SetTip(escaped[fork]->pprev);
+        BOOST_CHECK(journal.Allows(id, *escaped[fork], other, history, relate));
+        verdicts = sweep(journal, other);
+        BOOST_CHECK(verdicts.first > 0 && verdicts.second > 0);
+    }
+
+    // Bitcoin replaces the last anchors and the chain follows: the member
+    // signs the new branch, with final votes of the old one left behind.
+    const int fork = HEIGHTS - 10;
+    gone = {anchor((fork + 1) / 10), anchor(HEIGHTS / 10)};
+    CChain reorged;
+    auto* tip = plain[fork];
+    for (int i = 0; i < 5; ++i) {
+        reorged.SetTip(tip);
+        BOOST_CHECK(scan_allows(journal, *tip, reorged));
+        // The height reopened on the same parent: its round 0 holds the votes
+        // for the block Bitcoin dropped, so the new block is voted on later.
+        if (i == 0) BOOST_CHECK(!record(journal, entry(*tip, PosSignKind::PREVOTE), reorged));
+        BOOST_CHECK(record(journal, entry(*tip, PosSignKind::PREVOTE, 1), reorged));
+        BOOST_CHECK(record(journal, entry(*tip, PosSignKind::PRECOMMIT, 1), reorged));
+        BOOST_CHECK(record(journal, entry(*tip), reorged));
+        tip = make(tip, branch++, tip->m_anchor_hash);
+    }
+    candidates.push_back(tip);
+    sweep(journal, reorged);
+    sweep(journal, active);
+    // Bitcoin returns to the anchors it replaced: both branches bind again,
+    // because no final vote was ever forgotten.
+    gone.clear();
+    BOOST_CHECK(!journal.Allows(id, *tip, reorged, history, relate));
+    BOOST_CHECK(!journal.Allows(id, next, active, history, relate));
+    sweep(journal, reorged);
+    sweep(journal, active);
+    for (uint32_t h : {uint32_t(fork), uint32_t(fork + 1), uint32_t(fork + 5), uint32_t(fork + 6)}) {
+        BOOST_CHECK(votes(journal, h) == scan_votes(h));
+    }
+
+    // A journal opened on the same record builds the same index from disk.
+    Journal second(db);
+    sweep(second, active);
+    sweep(second, reorged);
+    for (uint32_t h : {uint32_t{1}, floor, uint32_t(fork + 1), uint32_t(HEIGHTS)}) {
+        BOOST_CHECK(votes(second, h) == scan_votes(h));
+    }
+    // A row written through one journal is seen by the other before its next answer.
+    gone = {anchor((fork + 1) / 10), anchor(HEIGHTS / 10)};
+    reorged.SetTip(tip);
+    for (auto kind : {PosSignKind::PREVOTE, PosSignKind::FINAL_SIG}) {
+        BOOST_CHECK(record(second, entry(*tip, kind), reorged));
+    }
+    BOOST_CHECK(votes(journal, tip->nHeight) == scan_votes(tip->nHeight));
+    // Two for the block of the first chain at this height, one for this one.
+    BOOST_CHECK_EQUAL(votes(journal, tip->nHeight).size(), 3U);
+    BOOST_CHECK_EQUAL(journal.Finals(id).size(), size_t(HEIGHTS) + 6);
+    gone.clear();
+    sweep(journal, active);
+    sweep(journal, reorged);
+
+    // Back on the tip, the record is not read again.
+    BOOST_CHECK(!journal.Allows(id, next, active, history, relate));
+    const auto settled = journal.Cost();
+    for (int i = 0; i < 500; ++i) BOOST_CHECK(!journal.Allows(id, next, active, history, relate));
+    BOOST_CHECK_EQUAL(journal.Cost().scans, settled.scans);
+    BOOST_CHECK_EQUAL(journal.Cost().rows, settled.rows);
 }
 
 BOOST_AUTO_TEST_CASE(malformed_signing_output)

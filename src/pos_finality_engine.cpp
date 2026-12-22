@@ -908,7 +908,11 @@ std::optional<PosBytes> PosFinalityEngine::FinalSign(const CBlockIndex& b, uint1
     if (i >= s.committee.seats.size() || s.excluded.count(s.committee.identities[i]) ||
         !Waited(b,Decision(s),view)) return {};
     const auto& id = s.committee.identities[i];
-    for (const auto& prior : journal.Finals(id)) {
+    // A final vote this block extends on the active chain needs no judgement,
+    // so only the others are read: the cost does not grow with the record.
+    const auto outstanding = journal.Outstanding(id,b,active,retained);
+    if (!outstanding) return {};
+    for (const auto& prior : outstanding->rivals) {
         auto held = retained(prior.block);
         if (!held) return {};
         if (held->GetAncestor(b.nHeight) == &b || b.GetAncestor(held->nHeight) == held) continue;
@@ -1188,7 +1192,9 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
         if (!nomination || !Nomination(s,*nomination) || Choice(*nomination) != Choice(v)) return {};
         row.nomination = nomination->block;
     }
-    for (const auto& f : journal.Finals(e.staker)) {
+    const auto outstanding = journal.Outstanding(e.staker,*b,active,retained);
+    if (!outstanding) return {};
+    for (const auto& f : outstanding->rivals) {
         auto held = retained(f.block);
         if (!held) return {};
         if (held->GetAncestor(b->nHeight) != b && b->GetAncestor(held->nHeight) != held) {
@@ -1197,17 +1203,19 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
             if (verdict.first == PosFinalityJournal::Standing::UNDECIDED) return {};
             if (!PosEscapeReleases(*held,*b,&active) && verdict != PosFinalityJournal::AnchorVerdict{
                 PosFinalityJournal::Standing::REPLACED,PosAnchorRelation::INCOMPARABLE}) return {};
-        } else if (f.block == e.block) row.binding = f.block;
+        }
     }
+    if (outstanding->own) row.binding = e.block;
     // A durable precommit also recovers the lock after a restart. A higher
     // generation takes precedence even if the numeric round is smaller.
-    Each<uint256,PosFinalityEntry>(stores.db,Key('Z',e.staker),[&](const auto&,const auto& prior) {
+    const auto votes = journal.Votes(e.staker,e.height);
+    for (const auto& prior : votes) {
         if ((prior.kind == PosSignKind::REVOTE_PRECOMMIT || prior.kind == PosSignKind::PRECOMMIT) &&
             prior.height == e.height && prior.scope == e.scope) {
             const PosCoordinate slot{prior.gen,prior.round};
             if (!row.lock || row.lock->slot < slot) row.lock = PosLock{prior.block,slot};
         }
-    });
+    }
     if (row.lock) {
         const auto* held = retained(row.lock->block);
         if (!held) return {};
@@ -1227,10 +1235,10 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
     const bool precommit = e.kind == PosSignKind::REVOTE_PRECOMMIT;
     if (precommit) {
         bool own = false, polka = false;
-        Each<uint256,PosFinalityEntry>(stores.db,Key('Z',e.staker),[&](const auto&,const auto& prev) {
+        for (const auto& prev : votes) {
             if (prev.kind == PosSignKind::REVOTE_PREVOTE && prev.height == e.height && prev.scope == e.scope &&
                 prev.gen == e.gen && prev.round == e.round && prev.block == e.block && prev.root == e.root) own = true;
-        });
+        }
         Each<uint256,PosBytes>(stores.db,Key('p',s.key),[&](const auto&,const auto& raw) {
             auto p = PosDecode<PosRevotePolka>(raw);
             if (Choice(p) == Choice(v) && s.Live(p.signers.bits) >= c.quorum) polka = true;
