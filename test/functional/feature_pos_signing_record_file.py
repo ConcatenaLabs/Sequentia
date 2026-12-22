@@ -8,12 +8,23 @@
 The MuSig2 committee chain of feature_pos_signing_record_rpc.py; node1 (M)
 makes blocks by RPC. Each case edits M's possigned.dat while M is stopped:
 
-unreadable: the last entry is whole in length but fails its checksum (a synced
-  entry that rotted, or an append whose size reached the disk before its
-  contents). M starts, says so, keeps a copy of the file beside the record, and
-  signs nothing at the next height it is asked to sign at until one window and
-  two rounds have passed there with a peer and no certificate; then it signs,
-  and a later start holds nothing.
+unreadable: M signs a block above its tip (a partial signature, the block never
+  submitted), which writes the record's height mark (possigned.mark) to cover
+  that height before the entry is written, and is killed. The entry, the
+  record's last, is then damaged, in two ways:
+  - checksum: whole in length but failing its checksum (a synced entry that
+    rotted, or an append whose size reached the disk before its contents);
+  - length: its length field, which no checksum covers in a legacy frame, made
+    to run past the end of the file (a synced entry whose length a torn sector
+    damaged looks just like a write that never completed; it is held, never
+    dropped).
+  M starts, says so, keeps a copy of the file beside the record, and signs
+  nothing at any height the mark says the lost entry may be at. Each of those
+  heights is decided on its own: the heights its peer certified leave the hold
+  as their certificates reach M, and the height above its tip, which no peer
+  can certify, is held until one window and two rounds have passed there with
+  a peer and no certificate; then M signs there, the hold ends, and a later
+  start holds nothing.
 newer: the last entry carries a later format's mark: the start is refused and
   says what to do.
 chain: the record names another chain's genesis: the start is refused and says
@@ -30,7 +41,7 @@ import time
 from feature_pos_signing_record_rpc import PosSigningRecordRpcTest
 from test_framework.authproxy import JSONRPCException
 from test_framework.test_node import ErrorMatch
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, pos_sign_after_share_lock
 
 BOUND_S = (500 + 25 * 3 + 2 * (700 + 35 * 3)) / 1000.0
 
@@ -58,38 +69,71 @@ class PosSigningRecordFileTest(PosSigningRecordRpcTest):
     def run_test(self):
         self.generate()
         self.generate()
-        self.case_unreadable()
+        self.case_unreadable("checksum", self.flip_last_byte, "is whole but unreadable")
+        self.case_unreadable("length", self.length_past_end, "runs past the end of the file")
         self.case_refused("newer", self.mark_newer, "written by a newer version of this software")
         self.case_refused("chain", self.other_chain, "belongs to another chain")
 
-    def case_unreadable(self):
+    def flip_last_byte(self, data):
+        data[-1] ^= 1  # the last entry's checksum
+
+    def length_past_end(self, data):
+        pos, n = frames(data)[-1]
+        struct.pack_into("<I", data, pos + 4, n + 4096)
+
+    def case_unreadable(self, name, damage, reported):
         m = self.nodes[1]
-        made = self.generate()
-        h = m.getblockheader(made["hash"])["height"]
+        self.generate()
+        self.sync_blocks(self.nodes[1:])
+        tip = m.getblockcount()
+        # M signs at the height above its tip: one partial signature on a block
+        # it knows, never submitted, so no peer can certify that height.
+        tmpl = self.template(m)
+        h = tmpl["height"]
+        assert_equal(h, tip + 1)
+        msg = tmpl["signhash"]
+        wif_for = {pub: wif for wif, pub in self.stakers}
+        nonces = [m.musignonce("unreadable%d" % k, wif_for[pk], tmpl["members"], msg)["pubnonce"]
+                  for k, pk in enumerate(tmpl["members"])]
+        pos_sign_after_share_lock(m.musigpartialsign, "unreadable0", wif_for[tmpl["members"][0]], tmpl["members"],
+                                  nonces, msg, tmpl["block"])
+        assert_equal(m.getsigningrecord()["height_mark"], h)
         self.sigkill(1)
-        with open(self.path(), "r+b") as f:
-            f.seek(-1, os.SEEK_END)
-            last = f.read(1)[0]
-            f.seek(-1, os.SEEK_END)
-            f.write(bytes([last ^ 1]))
+        with open(self.path(), "rb") as f:
+            data = bytearray(f.read())
+        damage(data)
+        with open(self.path(), "wb") as f:
+            f.write(data)
+        log_from = os.path.getsize(m.debug_log_path)
         self.start_node(1, extra_args=self.args(1))
         with open(m.debug_log_path, encoding="utf-8", errors="replace") as f:
+            f.seek(log_from)
             text = f.read()
-        assert "is whole but unreadable" in text, "unreadable: the start did not say what it found"
+        assert reported in text, "%s: the start did not say what it found" % name
         u = m.getsigningrecord()["unreadable"]
         assert os.path.exists(u["copy"]), u
-        self.log.info("unreadable: started; holds from height %d for at most %d ms with a peer; copy kept as %s" %
-                      (u["floor"], u["bound_ms"], os.path.basename(u["copy"])))
-        assert u["floor"] <= h
+        self.log.info("%s: started; holds heights %d to %d, each for at most %d ms with a peer; copy kept as %s" %
+                      (name, u["floor"], u["top"], u["bound_ms"], os.path.basename(u["copy"])))
+        assert u["floor"] <= tip, u
+        assert_equal(u["top"], h)
+        # Catch up with the peer (the block index may have lost blocks to the
+        # kill): every height the peer certified leaves the hold as its
+        # certificate reaches M, and the next block M is asked for is at the
+        # mark, the one height left.
         self.connect_nodes(1, 2)
+        self.sync_blocks(self.nodes[1:])
+        assert_equal(m.getblockcount(), tip)
         t0 = time.time()
         try:
             r = self.generate()
-            raise AssertionError("unreadable: signed %s at once" % r["hash"])
+            raise AssertionError("%s: signed %s at once" % (name, r["hash"]))
         except JSONRPCException as e:
             assert "unreadable entry" in e.error["message"], e.error["message"]
-            self.log.info("unreadable: refused: %s" % e.error["message"])
-        held = m.getsigningrecord()["unreadable"]["height"]
+            self.log.info("%s: refused: %s" % (name, e.error["message"]))
+        u = m.getsigningrecord()["unreadable"]
+        held = u["height"]
+        assert_equal(held, h)
+        assert_equal(u["released"], h - u["floor"])
         r = None
         while r is None and time.time() < t0 + 30:
             try:
@@ -97,15 +141,20 @@ class PosSigningRecordFileTest(PosSigningRecordRpcTest):
             except JSONRPCException as e:
                 assert "unreadable entry" in e.error["message"], e.error["message"]
                 time.sleep(0.2)
-        assert r, "unreadable: the hold did not end"
+        assert r, "%s: the hold did not end" % name
         waited = time.time() - t0
-        assert waited >= BOUND_S - 0.3, "unreadable: held only %.2f s" % waited
+        assert waited >= BOUND_S - 0.3, "%s: held only %.2f s" % (name, waited)
         assert_equal(m.getblockheader(r["hash"])["height"], held)
         assert "unreadable" not in m.getsigningrecord()
-        self.log.info("unreadable: held height %d for %.1f s (bound %.2f s), then made %s there" % (held, waited, BOUND_S, r["hash"][:16]))
+        self.log.info("%s: held height %d for %.1f s (bound %.2f s), then made %s there" %
+                      (name, held, waited, BOUND_S, r["hash"][:16]))
         self.restart_node(1, extra_args=self.args(1))
-        assert "unreadable" not in m.getsigningrecord(), "unreadable: the hold came back at a later start"
+        assert "unreadable" not in m.getsigningrecord(), "%s: the hold came back at a later start" % name
         os.remove(u["copy"])
+        # The restart left M with no peer: connect it again, so that the next
+        # case starts, as this one did, with M and its peer in sync.
+        self.connect_nodes(1, 2)
+        self.sync_blocks(self.nodes[1:])
 
     def mark_newer(self, data):
         pos, _ = frames(data)[-1]

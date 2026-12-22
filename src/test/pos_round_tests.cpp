@@ -1245,7 +1245,7 @@ BOOST_AUTO_TEST_CASE(round_record_torn_tail)
 // A flipped byte in a round entry's body: its header is intact, so the load
 // reports what and where it was; a flipped byte in its header: reported as
 // untrustworthy. Either way today's behaviour follows: as the last entry it
-// holds the next height, before the last it stops the start.
+// holds every height up to the height mark, before the last it stops the start.
 BOOST_AUTO_TEST_CASE(round_record_damage_reports_header_or_not)
 {
     const auto damaged_last = [](size_t offset_in_frame, bool expect_header) {

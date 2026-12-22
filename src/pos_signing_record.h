@@ -71,6 +71,25 @@
 // The file names its chain (its first entry carries the genesis hash), is
 // append-only, one framed entry per signing event, and is rewritten without
 // the dropped entries once they are more than half of it.
+//
+// Beside it, possigned.mark keeps the record's height mark: a height at or
+// above every height the record has written an entry at, and, for the 4 KB
+// sector of the record that the next append writes into (with the sector
+// before it when that append starts a fresh one), a height at or below every
+// entry with a byte there. The appends are not in height order: after Bitcoin
+// replaces an anchor, the member signs again below heights it has signed at,
+// and a torn last sector can take such an entry while a higher one before it
+// survives. The mark has two slots, each alone in an aligned 4 KB block,
+// written in turn. Before an entry is written at a height outside what the
+// mark says of the sector it goes into, or into a sector the mark does not
+// name, the new mark goes into the slot not holding the last one and is
+// synced; only then is the record touched. A write cut by a power loss can
+// damage only the slot being written: the other still covers every entry
+// already written, and nothing is written yet under the new one. So when the
+// end of the record is found unreadable at a start (a torn write of its last
+// sector can take entries already synced and sent with it), the heights their
+// signatures may be at are bounded by the mark, whatever the block index,
+// which lags the record, says.
 
 #ifndef BITCOIN_POS_SIGNING_RECORD_H
 #define BITCOIN_POS_SIGNING_RECORD_H
@@ -102,7 +121,7 @@ enum class PosSignKind : uint8_t {
     LEADER = 4,     //!< a leader's signature on a block whose committee signed elsewhere (submitposblock)
     PARTIAL = 5,    //!< a MuSig2 partial signature (musigpartialsign)
     RECERTIFY = 6,  //!< a new certificate for an existing block (recertifyposblock, test chains only)
-    UNREADABLE = 7, //!< stands for a last entry found whole but unreadable at a start (height: the floor of its hold)
+    UNREADABLE = 7, //!< stands for an unreadable end of the record found at a start: its height and block hash say which heights its hold covers
     CHAIN = 8,      //!< the record's first entry: block_hash is the chain's genesis hash
     // From the round-certificate height (pos.h PosRoundCert): one entry per vote,
     // in their own frame (PosSigningRoundKind), with the round in a header that
@@ -215,19 +234,31 @@ std::vector<PosSigningDamage> PosSigningRecordDamage();
  *  whose genesis is `genesis`, and start the pos-cert-io persistence thread.
  *  Returns false, with `error` set to what to do, when possigned.dat
  *  cannot be read, belongs to another chain or names none, was written by a
- *  newer format, or is damaged before its last entry. A last entry cut short
- *  is a write that never completed, and is dropped. A last entry whole in
- *  length but unreadable cannot be told apart from one that rotted after it
- *  was synced: the node starts, keeps a copy of the file beside it, and holds
- *  the next height it would sign at (see PosSigningDamagedHold). */
+ *  newer format, or is damaged before its last entry; and when its height mark
+ *  (possigned.mark) cannot be read, has neither slot whole, names another
+ *  chain or was written by a newer format. A last entry whose own frame shows
+ *  it cut short (fewer bytes than a frame's magic and length, or a round
+ *  entry, whose checked header carries its length, ending before that length)
+ *  is a write that never completed, and is dropped. A last entry that cannot
+ *  be read otherwise (whole in length but failing its checksum, or a legacy
+ *  frame, whose length no checksum covers, running past the end of the file)
+ *  cannot be told apart from a synced entry that was damaged: the node starts,
+ *  keeps a copy of the file beside it, and holds every height the lost entries
+ *  may be at (see PosSigningDamagedHold). A record with no height mark beside
+ *  it (written before the mark existed) gets one with the next entry written,
+ *  unless such a hold is unbounded. */
 bool PosSigningRecordLoad(const uint256& genesis, std::string& error);
 
 /** Stop and join the dedicated pos-cert-io persistence thread on shutdown. */
 void PosSigningRecordStop();
 
-/** Append `entry` and sync it to the disk. Returns true only once it is
- *  durable; on failure (now or at any earlier write) returns false, and the
- *  node is shutting down (AbortNode, "Failed to write the signing record").
+/** Append `entry` and sync it to the disk. An entry the record's height mark
+ *  does not cover where it is written (above the mark, below the lowest height
+ *  the mark gives for the sector it goes into, or in a sector the mark does not
+ *  name) first has the mark written to cover it, and synced, before the record
+ *  is touched. Returns true only once both are durable; on failure (now
+ *  or at any earlier write) returns false, and the node is shutting down
+ *  (AbortNode, "Failed to write the signing record").
  *  The caller then releases nothing. Signing paths use PosSigningGate, which
  *  calls this. Takes the record's own lock; call it with no producer lock held
  *  (cs_main may be held). */
@@ -633,21 +664,49 @@ int64_t PosRoundWindowMs();
  *  At the testnet's 9,450 ms round it is 4,725 ms. */
 int64_t PosSigningDaemonBudgetMs();
 
-/** A last entry found whole but unreadable at the start: it may name a block
- *  whose signature left before the node stopped, and no query can name it. The
- *  node signs nothing at the first height at or above `floor` it is asked to
- *  sign at, until that height is decided by the others (a certificate for it
- *  seen, or a signature asked at a greater height), or until one window and two
- *  rounds have passed there with a peer connected and no certificate. */
+/** The end of the record found unreadable at the start: the entries it held
+ *  may name blocks whose signatures left before the node stopped, and no query
+ *  can name them. Their heights are unknown, but the record's height mark
+ *  bounds them: no greater than its highest height, and no lower than the
+ *  lowest height it gives for the sector the last append wrote into (appends
+ *  are not in height order: after Bitcoin replaces an anchor, the member signs
+ *  again below heights it has signed at). The node signs nothing at any height
+ *  from `floor` to `top`: from the lower of the highest readable height and
+ *  the mark's lowest, to the higher of the highest readable height and the
+ *  mark's highest.
+ *  Each of those heights is held on its own, and leaves the hold only when it
+ *  is decided there: a certificate at that height reaches the node, or one
+ *  window and two rounds have passed since the node was first asked to sign
+ *  there with a peer connected, and no certificate came. Nothing asked or
+ *  signed at another height frees it: a probe at the floor by a node whose
+ *  block index lags the record leaves the heights above it held, and a
+ *  signature asked above `top` (where nothing was ever signed, and which the
+ *  node gives) leaves every height below it held, so that a reorganization
+ *  back to one of them finds it held still. The hold ends once every height
+ *  from `floor` to `top` has left it, and survives a restart until then; a
+ *  restart holds the whole range again, and the heights already certified
+ *  leave it as the node learns their certificates again. Its UNREADABLE
+ *  entries leave the record only once every certificate that decided one of
+ *  its heights is in poscerts.dat: a stop before then finds them at the next
+ *  start, which holds the range again and reads those certificates there.
+ *  A record with no height mark beside it (written before the mark existed),
+ *  or with one that does not describe it (an entry above its highest height,
+ *  or one written past the sector it names), has nothing to bound the lost
+ *  entries in either direction: `floor` is 0 and `top` is -1, every height is
+ *  held, each until it is decided there, and no mark is written while that
+ *  hold lasts, so that a later start holds as much. */
 struct PosSigningDamagedHold {
     bool active{false};
-    int floor{0};
+    int floor{0};            //!< the lowest height held
     int32_t floor_anchor_height{-1}; //!< Bitcoin anchor height at floor (-1 if unknown)
-    int height{-1};          //!< the height held, -1 until the node is first asked to sign at or above floor
-    int64_t bound_start_ms{0}; //!< when the bound began (a peer connected at that height), 0 if not yet
+    int top{-1};             //!< the highest height held; -1: no bound above (a record with no height mark)
+    int height{-1};          //!< the lowest height still held (derived: the lowest from floor not in `released`)
+    int64_t bound_start_ms{0}; //!< when the bound at `height` began (a peer connected at its first check there), 0 if not yet
     int64_t bound_ms{0};
     uint64_t bytes{0};       //!< the unreadable entry's size
     std::string copy;        //!< the copy of the file kept beside the record
+    std::set<int> released;  //!< the heights from floor (to top) that left the hold, each decided there
+    std::map<int, int64_t> bound_starts; //!< for each height still held whose bound has begun: when it began
 };
 PosSigningDamagedHold PosSigningGetDamagedHold();
 PosSigningDamagedHold PosSigningGetCertsDamagedHold();
@@ -681,6 +740,12 @@ std::vector<PosSigningEntry> PosSigningRecordEntries();
 
 /** For getsigningrecord: the genesis hash the record names. */
 uint256 PosSigningRecordChain();
+
+/** For getsigningrecord and the tests: the height mark on disk
+ *  (possigned.mark, its highest height), or nothing while there is no mark
+ *  file (no entry written since a start that found none, or an unbounded hold
+ *  for an unreadable end of the record). -1: only entries of unknown height. */
+std::optional<int> PosSigningRecordHeightMark();
 
 /** For getsigningrecord: each block the check holds, judged now ("certified"
  *  while it binds for good, "anchor gone", "not judged" on a node that cannot
