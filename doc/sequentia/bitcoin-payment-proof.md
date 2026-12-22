@@ -618,9 +618,12 @@ floor, the spend itself and everything pooled that descends from it together;
 a transaction that would exceed this is refused (`btcpay-floor-package-too-large`).
 One further child of at most 10,000 virtual bytes, with no other unconfirmed
 parent, is accepted, as the descendant limits accept one: what one party to a
-shared spend adds does not keep the other party's child out. A floor-only spend
-heavier than the bound by itself is sent in parts, or waits for a producer to
-take it directly; consensus has no such bound.
+shared spend adds does not keep the other party's child out. A transaction is
+counted in place of what it replaces, so a fee bump that leaves the total
+within the bound is accepted, and a package is counted as its transactions
+would be one at a time, in its order. A floor-only spend heavier than the bound
+by itself is sent in parts, or waits for a producer to take it directly;
+consensus has no such bound.
 
 The bound is on what joins the pool and never on the spend that reads a proof.
 A fee asked of the claim for the weight it evicts would be a fee the refund's
@@ -628,9 +631,17 @@ owner sets: the claim is signed before the race, and a seller who hung enough
 transactions on its refund would keep the paid buyer's claim out until the
 refund was mined. A claim therefore replaces a refund whatever is on it, and
 the most one replacement evicts unpaid is 20,000 virtual bytes for each
-floor-only spend it conflicts with. A reorganization can return a floor-only
-spend to the pool beneath transactions already pooled on its outputs; those are
-not counted until the next transaction joins them.
+floor-only spend it conflicts with, besides what blocks carried and a
+reorganization returned.
+
+A reorganization returns a floor-only spend to the pool without these limits,
+beneath what was pooled on its outputs while it was mined. Where that comes to
+more than admission lets one such spend carry (20,000 virtual bytes, or more
+descendants than the descendant limit and one), what was pooled on it leaves
+the pool and is submitted again through admission as blocks connect: it
+rejoins as far as the bound allows, and in full once the spend is mined again.
+What the disconnected blocks themselves carried on it stays, since a producer
+took it.
 
 **One variant, the one the claim is pooled or was mined with.** A newcomer that
 is valid but does not replace the pooled one (it is not lighter) is refused as
