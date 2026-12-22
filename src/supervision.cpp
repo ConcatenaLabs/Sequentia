@@ -402,10 +402,10 @@ bool CheckSupervisionRecords(const CTransaction& tx, const SupervisionRegistry& 
                 record->kind == SupervisionRecordKind::ROTATE_OPERATIONAL;
             const auto current = operational_role ? registry.OperationalKey(record->asset)
                                                   : registry.RecoveryKey(record->asset);
-            // Naming the key it replaces is what lets the registry replay
-            // rotations out of the UTXO set in any order, and it also rejects a
-            // stale rotation signed against a key some earlier rotation has
-            // already retired.
+            // The registry replays rotations out of the UTXO set in block-height
+            // order. Naming the key it replaces is what verifies each step of
+            // that replay, and it also rejects a stale rotation signed against
+            // a key some earlier rotation has already retired.
             if (!current || !(*current == record->old_key)) {
                 err = "rotation record does not name the key it replaces";
                 return false;

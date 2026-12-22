@@ -2383,7 +2383,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // include spends a confirmed pause forbids, and the file may in any
         // case have been written by a binary that never enforced freezes.
         // Such an entry has no later cure -- the steady-state ConnectTip
-        // eviction runs only when a connecting block carries a supervision
+        // eviction runs only when a connecting block carries a declaration or
         // record, which is deliberate. A sweep on the loadblk thread itself
         // (24.3.0 through 24.5.1) could not close this: losing the race is
         // exactly when it saw an empty registry and did nothing. Sweeping

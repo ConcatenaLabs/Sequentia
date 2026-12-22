@@ -2042,6 +2042,36 @@ private:
     bool m_rbf{false};
 };
 
+//! SEQUENTIA: whether `tx` declares a supervised asset, well formed or not.
+static bool CarriesSupervisionDeclaration(const CTransaction& tx)
+{
+    bool malformed = false;
+    return SupervisionFromTx(tx, malformed).has_value() || malformed;
+}
+
+//! SEQUENTIA: whether `tx` has an output or a reissuance whose asset or amount
+//! cannot be read. A transaction moving or reissuing a supervised asset may have
+//! neither (src/supervision.h).
+static bool HasNonExplicitOutputOrReissuance(const CTransaction& tx)
+{
+    for (const CTxOut& out : tx.vout) {
+        if (!out.nAsset.IsExplicit() || !out.nValue.IsExplicit()) return true;
+    }
+    for (const CTxIn& in : tx.vin) {
+        if (in.assetIssuance.IsNull() || in.assetIssuance.assetBlindingNonce.IsNull()) continue;
+        if (!in.assetIssuance.nAmount.IsExplicit()) return true;
+    }
+    return false;
+}
+
+//! SEQUENTIA: whether any of these mempool entries declares a supervised asset.
+static bool AnySupervisionDeclaration(const CTxMemPool::setEntries& entries)
+{
+    return std::any_of(entries.begin(), entries.end(), [](const CTxMemPool::txiter& entry) {
+        return CarriesSupervisionDeclaration(entry->GetTx());
+    });
+}
+
 bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 {
     AssertLockHeld(cs_main);
@@ -2094,27 +2124,6 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
                 return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-not-active",
                     strprintf("supervised assets activate at height %d", g_supervision_height));
             }
-        }
-    }
-
-    // Declaration outputs become supervised only after confirmation. Keep
-    // descendants out until then, including descendants surviving a reorg.
-    if (SupervisionActive(m_active_chainstate.m_chain.Height() + 1)) {
-        std::vector<const CTxMemPoolEntry*> pending;
-        std::set<uint256> visited;
-        for (const auto& in : tx.vin) {
-            if (in.m_is_pegin) continue;
-            if (const auto parent = m_pool.GetIter(in.prevout.hash)) pending.push_back(&**parent);
-        }
-        while (!pending.empty()) {
-            const auto* parent = pending.back();
-            pending.pop_back();
-            if (!visited.insert(parent->GetTx().GetHash()).second) continue;
-            bool malformed = false;
-            if (SupervisionFromTx(parent->GetTx(), malformed) || malformed) {
-                return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
-            }
-            for (const auto& ancestor : parent->GetMemPoolParentsConst()) pending.push_back(&ancestor.get());
         }
     }
 
@@ -2568,6 +2577,16 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-spends-conflicting-tx", *err_string);
     }
 
+    // SEQUENTIA: an asset becomes supervised when its declaration confirms, and
+    // from then on a transaction moving or reissuing it must be explicit
+    // throughout. A descendant of a pending declaration that is not would turn
+    // invalid at that moment with none of its inputs spent, so it waits for the
+    // confirmation. An explicit descendant stays valid and is accepted.
+    if (SupervisionActive(m_active_chainstate.m_chain.Height() + 1) &&
+        HasNonExplicitOutputOrReissuance(tx) && AnySupervisionDeclaration(ws.m_ancestors)) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
+    }
+
     m_rbf = !ws.m_conflicts.empty();
     return true;
 }
@@ -2918,18 +2937,27 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
     LOCK(m_pool.cs);
 
     // Do all PreChecks first and fail fast to avoid running expensive script checks when unnecessary.
-    std::set<uint256> package_declarations;
+    // SEQUENTIA: PreChecks sees only the ancestors already in the mempool. These
+    // are the package's transactions that are a pending supervision declaration
+    // or descend from one, in the package or in the mempool; what spends them is
+    // held to the same rule as in PreChecks.
+    const bool supervision_active = SupervisionActive(m_active_chainstate.m_chain.Height() + 1);
+    std::set<uint256> declaration_lineage;
     for (Workspace& ws : workspaces) {
-        bool spends_declaration = false;
-        if (SupervisionActive(m_active_chainstate.m_chain.Height() + 1)) {
-            for (const auto& in : ws.m_ptx->vin) {
-                if (!in.m_is_pegin && package_declarations.count(in.prevout.hash)) spends_declaration = true;
+        bool accepted = PreChecks(args, ws);
+        if (accepted && supervision_active) {
+            const CTransaction& tx = *ws.m_ptx;
+            const bool descends = AnySupervisionDeclaration(ws.m_ancestors) ||
+                std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) {
+                    return !in.m_is_pegin && declaration_lineage.count(in.prevout.hash) > 0;
+                });
+            if (descends && HasNonExplicitOutputOrReissuance(tx)) {
+                accepted = ws.m_state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
+            } else if (descends || CarriesSupervisionDeclaration(tx)) {
+                declaration_lineage.insert(ws.m_hash);
             }
         }
-        if (spends_declaration) {
-            ws.m_state.Invalid(TxValidationResult::TX_NOT_STANDARD, "supervision-unconfirmed-declaration");
-        }
-        if (spends_declaration || !PreChecks(args, ws)) {
+        if (!accepted) {
             package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
             // Exit early to avoid doing pointless work. Update the failed tx result; the rest are unfinished.
             results.emplace(ws.m_ptx->GetWitnessHash(), MempoolAcceptResult::Failure(ws.m_state));
@@ -2940,8 +2968,6 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
         // replacements, we don't need to track the coins spent. Note that this logic will need to be
         // updated if package replace-by-fee is allowed in the future.
         assert(!args.m_allow_bip125_replacement);
-        bool malformed = false;
-        if (SupervisionFromTx(*ws.m_ptx, malformed) || malformed) package_declarations.insert(ws.m_ptx->GetHash());
         m_viewmempool.PackageAddTransaction(ws.m_ptx);
     }
 
