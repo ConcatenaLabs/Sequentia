@@ -17,6 +17,9 @@
 #include <vrf.h>
 #include <pos_round_nominate.h>
 
+#include <algorithm>
+#include <chrono>
+
 #include <boost/test/unit_test.hpp>
 
 struct PosFinalityTestAccess {
@@ -536,6 +539,141 @@ BOOST_AUTO_TEST_CASE(assembly_grace_hold_and_restart)
     BOOST_CHECK(!partial.Ready(15000,2,3,3));
 }
 
+BOOST_AUTO_TEST_CASE(finality_ten_thousand_block_scaling)
+{
+    constexpr int count = 10000;
+    std::vector<const CBlockIndex*> proofs;
+    auto* tip = base;
+    for (int h = 1; h <= count; ++h) {
+        tip = Add(tip);
+        tip->m_anchor_height = h;
+        proofs.push_back(tip);
+    }
+    auto* child = Add(tip);
+    chain.SetTip(child);
+    size_t judged = 0;
+    PosForkView fork([&](const auto& b) {
+        ++judged;
+        return PosAnchorPath{AnchorStanding::Standing,count+2-int(b.m_anchor_height)};
+    });
+    const auto start = std::chrono::steady_clock::now();
+    fork.Evaluate(proofs,{},&chain);
+    BOOST_CHECK_EQUAL(fork.rival_checks,0U);
+    BOOST_CHECK_EQUAL(fork.finality_checks,proofs.size());
+    BOOST_CHECK_EQUAL(judged,proofs.size());
+    for (auto* p : proofs) {
+        const auto result = fork.Finality(*p,chain);
+        BOOST_CHECK(result.proof == p);
+        BOOST_CHECK_EQUAL(result.path.depth,count+2-p->nHeight);
+    }
+    // Query count must not multiply the number of historical proof visits.
+    BOOST_CHECK_EQUAL(fork.finality_checks,proofs.size());
+    BOOST_CHECK_EQUAL(judged,proofs.size());
+    PosDecision decision;
+    decision.candidates[child->GetBlockHash()].cert = PosCoordinate{0,1};
+    size_t final_calls = 0;
+    view.final = [&](const auto& b) {
+        ++final_calls;
+        return fork.IsBlockPosFinal(b,chain);
+    };
+    BOOST_CHECK(!engine.Waited(*child,decision,view));
+    view.now += int64_t{1000}*g_pos_finality_wait;
+    for (int tick = 0; tick < count; ++tick) BOOST_CHECK(engine.Waited(*child,decision,view));
+    BOOST_CHECK_EQUAL(final_calls,2U*(count+1));
+    BOOST_CHECK_EQUAL(fork.finality_checks,proofs.size());
+    BOOST_TEST_MESSAGE("10000-block evaluation, finality queries and wait ticks: " <<
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count() << " ms");
+}
+
+BOOST_AUTO_TEST_CASE(finality_index_matches_scan_across_forks)
+{
+    auto* a = Add(x);
+    auto* b = Add(a);
+    auto* rival = Add(Add(base,true));
+    std::map<const CBlockIndex*,PosAnchorPath> anchors;
+    for (auto* p : {x,y,a,b,rival->pprev,rival}) anchors[p] = {AnchorStanding::Standing,10};
+    PosForkView fork([&](const auto& p){return anchors.at(&p);});
+    auto compare = [&](const CBlockIndex& block) {
+        PosProofResult expected{nullptr,fork.Path(block)};
+        expected.path.depth = -1;
+        if (PosFinalityActiveAt(block.nHeight) && chain.Contains(&block)) {
+            for (auto* p : fork.standing) {
+                if (p->nHeight < block.nHeight || !chain.Contains(p)) continue;
+                const auto path = fork.Path(*p);
+                if (!expected.proof || path.depth > expected.path.depth ||
+                    (path.depth == expected.path.depth && p->nHeight < expected.proof->nHeight))
+                    expected = {p,path};
+            }
+        }
+        const auto actual = fork.Finality(block,chain);
+        BOOST_CHECK(actual.proof == expected.proof);
+        BOOST_CHECK(actual.path.status == expected.path.status);
+        BOOST_CHECK_EQUAL(actual.path.depth,expected.path.depth);
+        BOOST_CHECK_EQUAL(fork.HasUnknownPaths(),std::any_of(fork.paths.begin(),fork.paths.end(),[](const auto& entry) {
+            return entry.second.status == AnchorStanding::Unknown;
+        }));
+    };
+    for (auto status : {AnchorStanding::Standing,AnchorStanding::Unknown,AnchorStanding::Stale}) {
+        anchors[a].status = status;
+        for (int depth : {3,10,20}) {
+            anchors[b].depth = depth;
+            chain.SetTip(b);
+            fork.Evaluate({b,a,x,rival},{},&chain);
+            for (auto* p : {base,x,a,b,y,rival}) compare(*p);
+            // Reusing a CChain object must not reuse the old branch's index.
+            chain.SetTip(rival);
+            for (auto* p : {base,x,a,b,y,rival}) compare(*p);
+            fork.Evaluate({b,a,x,rival},{{1,x->GetBlockHash()}});
+            for (auto* p : {base,x,a,b,y,rival}) compare(*p);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(waited_checks_unfinalized_escape_suffix)
+{
+    auto* escape = Add(x,true);
+    auto* child = Add(escape);
+    chain.SetTip(child);
+    PosDecision decision;
+    decision.candidates[child->GetBlockHash()].cert = PosCoordinate{0,1};
+    PosForkView fork(standing);
+    view.final = [&](const auto& b){return fork.IsBlockPosFinal(b,chain);};
+    fork.Evaluate({}, {}, &chain);
+    BOOST_CHECK(!engine.Waited(*child,decision,view));
+    view.now += int64_t{1000}*g_pos_finality_wait;
+    BOOST_CHECK(!engine.Waited(*child,decision,view));
+    fork.Evaluate({x},{},&chain);
+    BOOST_CHECK(!engine.Waited(*child,decision,view));
+    view.now += int64_t{1000}*g_pos_finality_wait;
+    BOOST_CHECK(engine.Waited(*child,decision,view));
+    // Replacing an ancestor anchor removes inherited finality and resets wait.
+    fork.judge = [](const auto&){return PosAnchorPath{AnchorStanding::Stale,-1};};
+    fork.Evaluate({x},{},&chain);
+    BOOST_CHECK(!engine.Waited(*child,decision,view));
+}
+
+BOOST_AUTO_TEST_CASE(historical_proofs_are_not_redundant_across_epochs)
+{
+    auto* old = x;
+    while (old->nHeight < 1441) old = Add(old);
+    auto* newest = Add(Add(old,true));
+    auto* rival = Add(Add(base,true));
+    chain.SetTip(newest);
+    PosForkView fork(standing);
+    fork.Evaluate({old,newest},{},&chain);
+    BOOST_CHECK(fork.Finality(*x,chain).proof == old);
+    fork.Evaluate({newest},{},&chain);
+    BOOST_CHECK(fork.Finality(*x,chain).proof == newest);
+    // The older epoch supplies the Deep witness against a newly arriving
+    // rival. Retaining only the highest proof cannot reconstruct that rule.
+    fork.Evaluate({old,newest,rival},{},&chain);
+    BOOST_CHECK(fork.disqualified.count(rival));
+    BOOST_CHECK(!fork.Unresolved(*newest));
+    fork.Evaluate({newest,rival},{},&chain);
+    BOOST_CHECK(!fork.disqualified.count(rival));
+    BOOST_CHECK(fork.Unresolved(*newest));
+}
+
 BOOST_AUTO_TEST_CASE(nonfinal_precedence)
 {
     PosForkView fork(standing);
@@ -916,6 +1054,135 @@ BOOST_AUTO_TEST_CASE(protect_earliest_unfinalized)
     BOOST_CHECK(engine.Signature(Final(x,1)));
     engine.Prune(18);
     BOOST_CHECK(engine.Signature(Final(p,0)));
+}
+
+BOOST_FIXTURE_TEST_CASE(fork_cache_ten_thousand_proofs, TestChain100Setup)
+{
+    LOCK(cs_main);
+    auto& manager = *m_node.chainman;
+    auto& active = manager.ActiveChain();
+    struct Restore {
+        CChain& chain;
+        CBlockIndex* tip;
+        bool anchors{g_con_bitcoin_anchor}, validate{g_validate_anchor};
+        int activation{g_pos_finality_height};
+        ~Restore() {
+            chain.SetTip(tip);
+            g_con_bitcoin_anchor = anchors;
+            g_validate_anchor = validate;
+            g_pos_finality_height = activation;
+            SetMainchainValidatedTipForTesting({},-1,{});
+            SetAnchorStandingJudgeForTesting({});
+        }
+    } restore{active,active.Tip()};
+    g_con_bitcoin_anchor = g_validate_anchor = true;
+    g_pos_finality_height = active.Height()+1;
+    auto& store = manager.FinalityStores();
+    CDBBatch batch(store.db);
+    auto* tip = active.Tip();
+    constexpr int count = 10000;
+    for (int i = 0; i < count; ++i) {
+        CBlockHeader header;
+        header.hashPrevBlock = tip->GetBlockHash();
+        header.nTime = tip->nTime+1;
+        header.nBits = tip->nBits;
+        tip = manager.m_blockman.AddToBlockIndex(header);
+        tip->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+        tip->m_anchor_height = 1;
+        tip->m_anchor_hash = uint256{1};
+        PosFinalProof proof;
+        proof.height = tip->nHeight;
+        proof.block = tip->GetBlockHash();
+        proof.parent = tip->pprev->GetBlockHash();
+        proof.signers = {1,{1}};
+        proof.sig.resize(96);
+        batch.Write(std::make_pair(uint8_t{'F'},proof.block),PosEncode(proof));
+    }
+    // Cold startup fixture: one durable batch, no per-row fsync in the timer.
+    BOOST_REQUIRE(store.db.WriteBatch(batch,true));
+    active.SetTip(tip);
+    SetMainchainValidatedTipForTesting(uint256{1},1,uint256{1});
+    size_t anchor_queries = 0;
+    SetAnchorStandingJudgeForTesting([&](const auto& refs) {
+        anchor_queries += refs.size();
+        return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Standing);
+    });
+    const auto start = std::chrono::steady_clock::now();
+    auto& fork = PosCurrentFork(manager);
+    BOOST_REQUIRE(fork.best == tip);
+    BOOST_CHECK_EQUAL(fork.standing.size(),count);
+    BOOST_CHECK_EQUAL(fork.rival_checks,0U);
+    BOOST_CHECK_EQUAL(fork.finality_checks,count);
+    for (int tick = 0; tick < count; ++tick) {
+        BOOST_CHECK(&PosCurrentFork(manager,{},nullptr,true) == &fork);
+        BOOST_CHECK(fork.Finality(*tip,active).proof == tip);
+    }
+    BOOST_CHECK_EQUAL(fork.finality_checks,count);
+    BOOST_CHECK_EQUAL(anchor_queries,1U);
+    BOOST_TEST_MESSAGE("10000-proof cold fork and 10000 cached ticks: " <<
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count() << " ms");
+    // A write after the cache is populated must appear on the next evaluation.
+    auto proof = store.final.Get(tip->GetBlockHash());
+    BOOST_REQUIRE(proof);
+    BOOST_REQUIRE(store.final.Put(*proof));
+    BOOST_CHECK(PosCurrentFork(manager).best == tip);
+    BOOST_CHECK_EQUAL(anchor_queries,1U);
+}
+
+BOOST_AUTO_TEST_CASE(proof_cache_write_prune_and_reload)
+{
+    const auto dir = gArgs.GetDataDirNet() / "proof-cache";
+    PosFinalProof old, high;
+    old.height = 1;
+    old.block = x->GetBlockHash();
+    old.signers = {1,{1}};
+    old.sig.resize(96);
+    high = old;
+    high.height = 2000;
+    high.block = y->GetBlockHash();
+    {
+        PosFinalityStores saved(dir,genesis);
+        size_t count = 0;
+        saved.final.ForEach([&](const auto&){++count;});
+        BOOST_CHECK_EQUAL(count,0U);
+        BOOST_REQUIRE(saved.final.Put(old));
+        BOOST_REQUIRE(saved.final.Put(high));
+        old.epoch = 2;
+        BOOST_REQUIRE(saved.final.Put(old));
+        saved.final.ForEach([&](const auto& proof) {
+            ++count;
+            if (proof.block == old.block) BOOST_CHECK_EQUAL(proof.epoch,2U);
+        });
+        BOOST_CHECK_EQUAL(count,2U);
+        auto revision = saved.final.revision;
+        BOOST_REQUIRE(saved.final.Prune(2000,[](const auto&){return true;}));
+        BOOST_CHECK_EQUAL(saved.final.revision,revision);
+        BOOST_REQUIRE(saved.final.Prune(2000,[&](const auto& proof){return proof.block == high.block;}));
+        BOOST_CHECK_EQUAL(saved.final.revision,revision+1);
+        count = 0;
+        saved.final.ForEach([&](const auto& proof) {
+            ++count;
+            BOOST_CHECK(proof.block == high.block);
+        });
+        BOOST_CHECK_EQUAL(count,1U);
+        BOOST_CHECK(!saved.final.Get(old.block));
+        saved.final.ResetCache();
+        count = 0;
+        saved.final.ForEach([&](const auto& proof) {
+            ++count;
+            BOOST_CHECK(proof.block == high.block);
+        });
+        BOOST_CHECK_EQUAL(count,1U);
+    }
+    PosFinalityStores reloaded(dir,genesis);
+    size_t count = 0;
+    reloaded.final.ForEach([&](const auto& proof) {
+        ++count;
+        BOOST_CHECK(proof.block == high.block);
+    });
+    BOOST_CHECK_EQUAL(count,1U);
+    BOOST_CHECK(!reloaded.final.Get(old.block));
+    BOOST_REQUIRE(reloaded.final.Get(high.block));
 }
 
 BOOST_FIXTURE_TEST_CASE(fork_cache_batches, TestChain100Setup)

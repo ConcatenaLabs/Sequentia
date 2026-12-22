@@ -4,6 +4,7 @@
 
 #include <anchor.h>
 #include <pos_finality_engine.h>
+#include <vector>
 
 struct PosAnchorPath {
     AnchorStanding status{AnchorStanding::Unknown};
@@ -18,6 +19,15 @@ struct PosProofResult {
 using PosJudge = std::function<PosAnchorPath(const CBlockIndex&)>;
 using PosDecide = std::function<PosDecision(const CBlockIndex&)>;
 struct PosForkView {
+private:
+    const CBlockIndex* finality_tip{nullptr};
+    bool finality_indexed{false};
+    bool unknown_paths{false};
+    std::vector<PosProofResult> finality_by_height;
+    void IndexFinality(const CChain&);
+public:
+    // Work counters for deterministic scaling tests, reset by Evaluate.
+    size_t finality_checks{0};
     bool incomplete{false};
     size_t rival_checks{0};
     std::vector<const CBlockIndex*> standing;
@@ -28,6 +38,7 @@ struct PosForkView {
     PosJudge judge;
     explicit PosForkView(PosJudge check) : judge(std::move(check)) {}
     PosAnchorPath Path(const CBlockIndex&);
+    bool HasUnknownPaths() const { return unknown_paths; }
     bool ChainAnchorsStand(const CBlockIndex& b) { return Path(b).status == AnchorStanding::Standing; }
     void Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints, const CChain* active = nullptr);
     PosProofResult Finality(const CBlockIndex&, const CChain&);

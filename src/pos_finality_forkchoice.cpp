@@ -56,6 +56,7 @@ PosAnchorPath PosForkView::Path(const CBlockIndex& b)
         if (a.status == AnchorStanding::Stale || path.status == AnchorStanding::Standing) path.status = a.status;
         path.depth = path.status == AnchorStanding::Standing ? std::min(path.depth,a.depth) : -1;
         paths[item] = path;
+        unknown_paths |= path.status == AnchorStanding::Unknown;
     }
     return path;
 }
@@ -63,7 +64,11 @@ PosAnchorPath PosForkView::Path(const CBlockIndex& b)
 void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints, const CChain* active)
 {
     paths.clear();
+    unknown_paths = false;
     standing.clear();
+    finality_indexed = false;
+    finality_by_height.clear();
+    finality_checks = 0;
     rival_checks = 0;
     conflicting.clear();
     disqualified.clear();
@@ -107,6 +112,7 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
         standing.push_back(q);
         if (!disqualified.count(q) && (!best || Stronger(q,best))) best = q;
     }
+    if (active) IndexFinality(*active);
     if (roots.size() < 2) return;
     std::string preimage{"SEQ/CONFLICT_SET/1"};
     for (const auto& [height,hash] : roots) preimage += "|" + ToString(height) + ":" + hash;
@@ -115,20 +121,38 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     conflict_id = HexStr(digest);
 }
 
+void PosForkView::IndexFinality(const CChain& active)
+{
+    // Build a suffix maximum using the exact reporting order: anchor depth,
+    // then lowest proof height. Disqualified standing proofs still count,
+    // just as they did in the original Finality scan.
+    finality_indexed = false;
+    finality_by_height.assign(active.Height()+1,PosProofResult{});
+    for (auto p : standing) {
+        ++finality_checks;
+        if (active.Contains(p)) finality_by_height[p->nHeight] = {p,Path(*p)};
+    }
+    PosProofResult selected;
+    for (int h = active.Height(); h >= 0; --h) {
+        const auto candidate = finality_by_height[h];
+        if (candidate.proof && (!selected.proof || candidate.path.depth >= selected.path.depth))
+            selected = candidate;
+        finality_by_height[h] = selected;
+    }
+    finality_tip = active.Tip();
+    finality_indexed = true;
+}
+
 PosProofResult PosForkView::Finality(const CBlockIndex& b, const CChain& active)
 {
     PosProofResult result{nullptr,Path(b)};
     result.path.depth = -1;
     if (!PosFinalityActiveAt(b.nHeight) || !active.Contains(&b)) return result;
-    for (auto d : standing) {
-        if (d->nHeight < b.nHeight || !active.Contains(d)) continue;
-        const auto path = Path(*d);
-        if (!result.proof || path.depth > result.path.depth ||
-            (path.depth == result.path.depth && (d->nHeight < result.proof->nHeight ||
-             (d->nHeight == result.proof->nHeight && d->GetBlockHash() < result.proof->GetBlockHash()))))
-            result = {d,path};
-    }
-    return result;
+    // Standalone callers may Evaluate without an active chain, or switch
+    // chains between queries. Cache against the tip, never the CChain address.
+    if (!finality_indexed || finality_tip != active.Tip()) IndexFinality(active);
+    const auto indexed = finality_by_height[b.nHeight];
+    return indexed.proof ? indexed : result;
 }
 
 bool PosForkView::Acknowledge(PosFinalityStores& stores, const std::string& id)
@@ -439,10 +463,7 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     }
     // Keep cached-only evaluations until a refreshed verdict invalidates them.
     // A synchronous evaluation can retry missing dependencies immediately.
-    view.incomplete = cached_only && (changed || !missing.empty() ||
-        std::any_of(view.paths.begin(),view.paths.end(),[](const auto& entry) {
-            return entry.second.status == AnchorStanding::Unknown;
-        }));
+    view.incomplete = cached_only && (changed || !missing.empty() || view.HasUnknownPaths());
     if (changed || (!cached_only && resolved != missing.size())) cache.evaluated.reset();
     return view;
 }

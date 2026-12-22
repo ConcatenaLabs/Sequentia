@@ -12928,7 +12928,10 @@ void CChainState::UnloadBlockIndex()
     nBlockSequenceId = 1;
     ResetFinalityBranches();
     m_pruned_floor = nullptr;
-    if (m_chainman.m_pos_stores) m_chainman.m_pos_stores->fork_cache.reset();
+    if (m_chainman.m_pos_stores) {
+        m_chainman.m_pos_stores->fork_cache.reset();
+        m_chainman.m_pos_stores->final.ResetCache();
+    }
     setBlockIndexCandidates.clear();
 }
 

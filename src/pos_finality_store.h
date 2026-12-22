@@ -7,6 +7,8 @@
 #include <util/hasher.h>
 #include <chrono>
 #include <list>
+#include <map>
+#include <optional>
 #include <unordered_map>
 
 using PosIdentity = std::pair<CPubKey, uint32_t>;
@@ -16,9 +18,15 @@ using PosCompetition = std::pair<uint32_t, uint256>;
  * Byte strings use the same exact decoders on receipt and on reload. */
 class PosFinalProofStore {
     CDBWrapper& db;
+    // Owned by the store, so reset/reindex/teardown cannot retain decoded rows.
+    // Populated atomically on first enumeration and maintained after commits.
+    mutable std::optional<std::map<uint256,PosFinalProof>> decoded;
+    void LoadCache() const;
 public:
     uint64_t revision{0};
     explicit PosFinalProofStore(CDBWrapper& d) : db(d) {}
+    // Drop decoded rows when the block index is unloaded for reset/reindex.
+    void ResetCache() { decoded.reset(); ++revision; }
     bool Put(const PosFinalProof& proof);
     void ForEach(const std::function<void(const PosFinalProof&)>& visit) const;
     std::optional<PosFinalProof> Get(const uint256& hash) const;
