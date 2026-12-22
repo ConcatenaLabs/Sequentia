@@ -6,6 +6,7 @@
 #include <pos_finality_consensus.h>
 #include <pos_finality_store.h>
 #include <pos_signing_record.h>
+#include <stdexcept>
 
 using PosExcluded = std::set<CPubKey>;
 using PosCoordinate = std::pair<uint32_t, uint32_t>;
@@ -85,12 +86,21 @@ struct PosSigningView {
     PosFinalityJournal::Incomparable anchors;
 };
 
+/** A requested scope is inactive or its dependencies have not arrived yet. */
+struct PosFinalityUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 enum class PosEvidenceResult { Accepted, Deferred, Rejected };
 
 /** Serialized by cs_main. History supplies validated blocks and their ancestry.
  * Missing links, committees and P3 dependencies must be fetched before retrying. */
 class PosFinalityEngine {
     friend struct PosFinalityTestAccess;
+    friend struct PosFinalityNetwork;
+    // Called only after citation verification, with current evidence exclusions.
+    bool VerifyConflictEvidence(const PosLiveScope&, const PosConflictProof&) const;
+    bool AdmitConflict(const PosLiveScope&, const PosConflictProof&);
     PosFinalityStores& stores;
     uint32_t finalized{0};
     static constexpr size_t MAX_COLLECTIONS{16 * 8};

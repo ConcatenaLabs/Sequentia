@@ -9,6 +9,9 @@
 #include <variant>
 
 class ChainstateManager;
+/** Address and group keys for the failure budgets. Proxy endpoints have no remote
+ * identity and are isolated by connection, Tor, I2P and CJDNS peers by address. */
+std::pair<std::string,std::string> PosFailureKeys(const CNetAddr&, NodeId);
 enum class PosNetworkResult { DROP, VERIFIED, BAD_SIGNATURE };
 size_t PosSyncTarget(bool custom,const std::vector<std::string>& connections,const std::vector<std::string>& added);
 bool PosSyncQuorum(size_t target,const std::vector<CNetAddr>& completed);
@@ -61,7 +64,7 @@ struct PosFinalityNetworkTestAccess {
     using Request = std::variant<GetPosEvMsg,GetPosConfMsg,GetPosFSigsMsg>;
     struct State {
         size_t deferred, rounds, evidence, shares;
-        bool restore_pending, signed_blocks;
+        bool restore_pending, signed_blocks, healthy;
         uint32_t pruned;
     };
     static PosFinalityEngine& Engine(ChainstateManager&);

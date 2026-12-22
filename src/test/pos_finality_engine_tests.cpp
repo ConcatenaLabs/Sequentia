@@ -21,6 +21,7 @@
 #include <chrono>
 
 #include <boost/test/unit_test.hpp>
+#include <limits>
 
 struct PosFinalityTestAccess {
     static CBlockIndex* Select(CChainState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return state.FindMostWorkChain(); }
@@ -183,6 +184,41 @@ struct EngineSetup : BasicTestingSetup {
 }
 
 BOOST_FIXTURE_TEST_SUITE(pos_finality_engine_tests, EngineSetup)
+
+BOOST_AUTO_TEST_CASE(scope_dependencies_and_storage_errors)
+{
+    bool missing = true, storage_error = false;
+    auto committees = [&](const uint256& hash) -> std::optional<PosRoundCommitteeRecord> {
+        if (storage_error) throw dbwrapper_error("committee read failed");
+        if (missing) return {};
+        return lookup(hash);
+    };
+    PosFinalityEngine local{stores,genesis,history,chain,committees};
+    BOOST_CHECK_THROW(local.Scope(*base),PosFinalityUnavailable);
+    missing = false;
+    BOOST_CHECK_NO_THROW(local.Scope(*base));
+    storage_error = true;
+    BOOST_CHECK_THROW(local.Scope(*base),dbwrapper_error);
+    storage_error = false;
+    committee.seats[0] = 0;
+    BOOST_CHECK_THROW(local.Scope(*base),dbwrapper_error);
+    committee.seats[0] = 1;
+    CBlockIndex invalid;
+    invalid.nHeight = std::numeric_limits<int>::max();
+    BOOST_CHECK_THROW(local.Scope(invalid),PosFinalityUnavailable);
+    invalid.nHeight = -1;
+    BOOST_CHECK_THROW(local.Scope(invalid),PosFinalityUnavailable);
+    g_pos_finality_height = 2;
+    BOOST_CHECK_THROW(local.Scope(*base),PosFinalityUnavailable);
+    g_pos_finality_height = 1;
+    BOOST_CHECK_NO_THROW(local.Scope(*base));
+    x->pos_archived_pairs.emplace_back(keys[0].GetPubKey(),1);
+    PosFinalityEngine carry{stores,genesis,history,chain,[&](const uint256& hash) {
+        return hash == base->GetBlockHash() ? std::optional<PosRoundCommitteeRecord>{} : lookup(hash);
+    }};
+    BOOST_CHECK_THROW(carry.Scope(*x),PosFinalityUnavailable);
+    BOOST_CHECK_NO_THROW(local.Scope(*x));
+}
 
 BOOST_AUTO_TEST_CASE(carry_window_and_immutable_filter)
 {

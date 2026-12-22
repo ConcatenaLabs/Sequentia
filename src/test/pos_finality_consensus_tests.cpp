@@ -9,12 +9,14 @@
 #include <key.h>
 #include <net_processing.h>
 #include <netmessagemaker.h>
+#include <netbase.h>
 #include <node/blockstorage.h>
 #include <pos_finality_consensus.h>
 #include <pos_finality_net.h>
 #include <pos_finality_store.h>
 #include <pos_round_nominate.h>
 #include <pos_signing_record.h>
+#include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <util/string.h>
 #include <undo.h>
@@ -946,6 +948,245 @@ struct FinalityNetworkSetup : RegTestingSetup {
     }
     auto State() { return Access::Inspect(manager,peer.GetId()); }
 };
+}
+
+BOOST_FIXTURE_TEST_CASE(missing_scope_keeps_network_healthy, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto* a = Add(Header(base));
+    auto* b = Add(Header(base));
+    PosArchives archives;
+    archives.escape = true;
+    PosSetArchiveMetadata(*a,archives);
+    PosSetArchiveMetadata(*b,archives);
+    auto first = Cert(*Add(Header(a))), second = Cert(*Add(Header(b)));
+    uint32_t round = 1;
+    PosBytes vrf;
+    for (; round < 1000; ++round) {
+        const auto alpha = PosRoundVrfAlpha(ComputePosSeed(base->m_anchor_hash,2),round);
+        vrf = VrfProve(keys[0],alpha).value();
+        uint256 beta;
+        if (VrfVerify(keys[0].GetPubKey(),alpha,vrf,beta) &&
+            PosRoundProposerEligible(PosRoundProposerScore(beta,100,400))) break;
+    }
+    BOOST_REQUIRE(round < 1000);
+    auto stub = [&](PosRoundCertMsg& m) {
+        m.cert.round = round;
+        const auto digest = PosQuorumCertHdrDigest(genesis,2,m.parent,round,m.block,m.cert.bitfield,m.cert.agg_sig);
+        BOOST_REQUIRE(keys[0].Sign(digest,m.cert.leader_sig));
+        return PosEncode(PosHeaderStub{digest,m.cert.leader_sig});
+    };
+    PosEvidenceRecord evidence{5,2,keys[0].GetPubKey(),stub(first),stub(second)};
+    if (Hash(evidence.second) < Hash(evidence.first)) {
+        std::swap(evidence.first,evidence.second);
+        std::swap(first,second);
+        std::swap(a,b);
+    }
+    Committee(a);
+    auto tail = [](const PosRoundCertMsg& m) {
+        return PosHeaderTail{m.parent,m.block,{},m.cert.bitfield,m.cert.agg_sig};
+    };
+    PosHeaderPair pair{evidence.Id(),0,round,vrf,tail(first),tail(second)};
+    Receive(lock,NetMsgType::POSHDRPAIR,PosEncode(pair));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSEVIDENCE,PosEncode(evidence)) == PosNetworkResult::DROP);
+    BOOST_CHECK(State().healthy);
+    BOOST_CHECK(!peer.fDisconnect);
+    Committee(b);
+    Receive(lock,NetMsgType::POSHDRPAIR,PosEncode(pair));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSEVIDENCE,PosEncode(evidence)) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(State().healthy);
+    evidence.height = UINT32_MAX;
+    pair.ev_id = evidence.Id();
+    Receive(lock,NetMsgType::POSHDRPAIR,PosEncode(pair));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSEVIDENCE,PosEncode(evidence)) == PosNetworkResult::DROP);
+    BOOST_CHECK(State().healthy);
+}
+
+BOOST_FIXTURE_TEST_CASE(conflict_replay_preserves_signature_verdicts, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    const auto first = Cert(*Add(Header(base))), second = Cert(*Add(Header(base)));
+    PosConflictProof proof;
+    proof.type = PosColdConflict::DUAL;
+    proof.height = 1;
+    proof.scope = first.parent;
+    proof.citations = {{first.parent,first.block,first.cert,{}},{second.parent,second.block,second.cert,{}}};
+    if (proof.citations[1].Key() < proof.citations[0].Key()) std::swap(proof.citations[0],proof.citations[1]);
+    const auto bytes = PosEncode(proof,genesis);
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSCONFPRF,bytes) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,bytes) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK_EQUAL(Stores().evidence.ProofCount(),1U);
+    auto invalid = proof;
+    invalid.citations[0].cert.agg_sig.back() ^= 1;
+    BOOST_CHECK(invalid.Key(genesis) == proof.Key(genesis));
+    // Without its parent the scope is unavailable. Only the stored bytes
+    // are recognized before the scope and the citations are examined.
+    const auto status = base->nStatus;
+    base->nStatus &= ~BLOCK_VALID_MASK;
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,bytes) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(invalid,genesis)) == PosNetworkResult::DROP);
+    base->nStatus = status;
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(invalid,genesis)) == PosNetworkResult::BAD_SIGNATURE);
+    // Authenticate the changed certificate header so aggregate verification is reached.
+    auto& citation = invalid.citations[0];
+    BOOST_REQUIRE(keys[0].Sign(PosQuorumCertHdrDigest(genesis,1,citation.parent,0,citation.block,
+        citation.cert.bitfield,citation.cert.agg_sig),citation.cert.leader_sig));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(invalid,genesis)) == PosNetworkResult::BAD_SIGNATURE);
+    Stage(GetPosConfMsg{1,proof.scope});
+    PosConfSync page;
+    page.rows = {invalid};
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFSYNC,PosEncode(page,genesis)) == PosNetworkResult::BAD_SIGNATURE);
+    BOOST_CHECK(peer.fDisconnect);
+    BOOST_CHECK(State().healthy);
+}
+
+BOOST_FIXTURE_TEST_CASE(proxy_peer_budgets_are_independent, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    CNetAddr loopback;
+    BOOST_REQUIRE(LookupHost("127.0.0.1",loopback,false));
+    const CAddress address{CService{loopback,18444},NODE_NETWORK};
+    CNode bad{43,NODE_NETWORK,nullptr,address,0,0,CAddress{},"",ConnectionType::INBOUND,false};
+    CNode good{44,NODE_NETWORK,nullptr,address,0,0,CAddress{},"",ConnectionType::INBOUND,false};
+    const auto header = Header(base);
+    const auto bytes = PosEncode(Cert(*Add(header)));
+    auto receive = [&](CNode& node) {
+        REVERSE_LOCK(lock);
+        return PosReceiveFinality(manager,*m_node.connman,node,NetMsgType::POSRNDCERT,bytes,false);
+    };
+    for (int i = 0; i < 10; ++i) BOOST_REQUIRE(receive(bad) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(receive(bad) == PosNetworkResult::DROP);
+    BOOST_CHECK(receive(good) == PosNetworkResult::VERIFIED);
+    const auto valid = Final(header);
+    auto invalid = valid;
+    invalid.sig.back() ^= 1;
+    auto signature = [&](CNode& node,const PosFinalSig& f) {
+        const auto data = PosEncode(f);
+        REVERSE_LOCK(lock);
+        return PosReceiveFinality(manager,*m_node.connman,node,NetMsgType::POSFINALSIG,data,false);
+    };
+    for (int i = 0; i < 10; ++i) BOOST_REQUIRE(signature(bad,invalid) == PosNetworkResult::BAD_SIGNATURE);
+    BOOST_CHECK(signature(bad,valid) == PosNetworkResult::DROP);
+    BOOST_CHECK(signature(good,valid) == PosNetworkResult::VERIFIED);
+}
+
+BOOST_AUTO_TEST_CASE(proxy_failure_budgets_are_independent)
+{
+    for (const auto* host : {"127.0.0.1","::1","192.168.1.1"}) {
+        CNetAddr address;
+        BOOST_REQUIRE(LookupHost(host,address,false));
+        const auto bad = PosFailureKeys(address,1), good = PosFailureKeys(address,2);
+        BOOST_CHECK(bad != good);
+        PosHeaderFailures failures;
+        for (int i = 0; i < 10; ++i) failures.Failed(bad.first,bad.second,i);
+        BOOST_CHECK(!failures.Allow(bad.first,bad.second,10));
+        BOOST_CHECK(failures.Allow(good.first,good.second,10));
+        BOOST_CHECK(failures.Allow(bad.first,bad.second,10000));
+    }
+    {
+        CNetAddr address;
+        BOOST_REQUIRE(LookupHost("8.8.8.8",address,false));
+        BOOST_REQUIRE(address.IsRoutable());
+        const auto a = PosFailureKeys(address,1), b = PosFailureKeys(address,2);
+        BOOST_CHECK(a == b);
+        BOOST_CHECK_EQUAL(a.first,address.ToStringIP());
+        PosHeaderFailures failures;
+        for (int i = 0; i < 10; ++i) failures.Failed(a.first,a.second,i);
+        BOOST_CHECK(!failures.Allow(b.first,b.second,10));
+        BOOST_CHECK(!failures.Allow("another identity",b.second,10));
+    }
+    // BIP155 network identifiers and address lengths of Tor v3, I2P and CJDNS.
+    for (const auto& [network,size] : std::vector<std::pair<uint8_t,size_t>>{{4,32},{5,32},{6,16}}) {
+        auto identity = [network=network,size=size](unsigned char last) {
+            PosBytes raw(size,0xfc);
+            raw.back() = last;
+            CDataStream stream(SER_NETWORK,PROTOCOL_VERSION | ADDRV2_FORMAT);
+            stream << network << raw;
+            CNetAddr address;
+            stream >> address;
+            return address;
+        };
+        const auto address = identity(1), neighbor = identity(2);
+        BOOST_REQUIRE(address.IsTor() || address.IsI2P() || address.IsCJDNS());
+        BOOST_REQUIRE(address.IsRoutable() && neighbor.IsRoutable());
+        BOOST_REQUIRE(address.GetGroup({}) == neighbor.GetGroup({}));
+        const auto a = PosFailureKeys(address,1), b = PosFailureKeys(address,2), other = PosFailureKeys(neighbor,3);
+        BOOST_CHECK(a == b);
+        BOOST_CHECK_EQUAL(a.first,address.ToStringIP());
+        PosHeaderFailures failures;
+        for (int i = 0; i < 10; ++i) failures.Failed(a.first,a.second,i);
+        BOOST_CHECK(!failures.Allow(b.first,b.second,10));
+        BOOST_CHECK(failures.Allow(other.first,other.second,10));
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(corrupt_generation_stops_signing, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    SetMockTime(base->GetBlockTime());
+    GetPosEvMsg range;
+    range.from = range.to = 1;
+    Stage(range);
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSEVSYNC,PosEncode(PosEvSync{})) == PosNetworkResult::VERIFIED);
+    Stores().startup_synced = true;
+    const auto first = Cert(*Add(Header(base))), second = Cert(*Add(Header(base)));
+    PosConflictProof proof;
+    proof.type = PosColdConflict::DUAL;
+    proof.height = 1;
+    proof.scope = first.parent;
+    proof.citations = {{first.parent,first.block,first.cert,{}},{second.parent,second.block,second.cert,{}}};
+    if (proof.citations[1].Key() < proof.citations[0].Key()) std::swap(proof.citations[0],proof.citations[1]);
+    BOOST_REQUIRE(State().healthy);
+    BOOST_REQUIRE(PosCanPropose(manager,*base));
+    // One byte cannot decode as a generation.
+    const auto row = std::make_pair(uint8_t{'G'},PosCompetition{1,proof.scope});
+    BOOST_REQUIRE(Stores().db.Write(row,uint8_t{0}));
+    BOOST_CHECK(Receive(lock,NetMsgType::POSCONFPRF,PosEncode(proof,genesis)) == PosNetworkResult::DROP);
+    BOOST_CHECK(!State().healthy);
+    BOOST_CHECK(!Stores().startup_synced);
+    BOOST_CHECK(!PosCanPropose(manager,*base));
+    // The failure stays latched even when the row can be read again.
+    BOOST_REQUIRE(Stores().db.Erase(row));
+    Stores().startup_synced = true;
+    BOOST_CHECK(!State().healthy);
+    BOOST_CHECK(!PosCanPropose(manager,*base));
+    SetMockTime(0);
+}
+
+BOOST_FIXTURE_TEST_CASE(unavailable_scope_logged_once_per_tip, FinalityNetworkSetup)
+{
+    WAIT_LOCK(cs_main,lock);
+    auto* parent = Add(Header(base));
+    auto* first = Add(Header(parent));
+    auto* second = Add(Header(parent));
+    // The carried exclusion needs the committee after parent, which is missing.
+    for (auto* tip : {first,second}) {
+        Committee(tip);
+        tip->pos_archived_pairs.emplace_back(keys[0].GetPubKey(),2);
+    }
+    manager.ActiveChain().SetTip(first);
+    SetMockTime(first->GetBlockTime());
+    GetPosEvMsg range;
+    range.from = range.to = 1;
+    Stage(range);
+    BOOST_REQUIRE(Receive(lock,NetMsgType::POSEVSYNC,PosEncode(PosEvSync{})) == PosNetworkResult::VERIFIED);
+    Stores().startup_synced = true;
+    int lines = 0;
+    {
+        DebugLogHelper helper("missing carry committee",[&](const std::string* line) {
+            if (line) ++lines;
+            return false;
+        });
+        for (int i = 0; i < 3; ++i) BOOST_CHECK(!PosCanPropose(manager,*first));
+        BOOST_CHECK_EQUAL(lines,1);
+        manager.ActiveChain().SetTip(second);
+        for (int i = 0; i < 3; ++i) BOOST_CHECK(!PosCanPropose(manager,*second));
+        BOOST_CHECK_EQUAL(lines,2);
+    }
+    BOOST_CHECK(State().healthy);
+    BOOST_CHECK(Stores().startup_synced);
+    manager.ActiveChain().SetTip(base);
+    SetMockTime(0);
 }
 
 BOOST_FIXTURE_TEST_CASE(replaced_admission_preserves_conflict, FinalityNetworkSetup)

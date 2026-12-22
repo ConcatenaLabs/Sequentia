@@ -7646,6 +7646,9 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             } catch (const dbwrapper_error& err) {
                 if (scratch_undo) throw;
                 LogPrintf("PoS: live evidence recount deferred: %s\n",err.what());
+            } catch (const PosFinalityUnavailable& err) {
+                if (scratch_undo) return state.Error("finality dependencies unavailable");
+                LogPrint(BCLog::NET,"PoS: live evidence recount unavailable: %s\n",err.what());
             }
         }
         if (!archives.escape) {
@@ -7659,6 +7662,9 @@ bool CChainState::ConnectBlock(const CBlock& block, BlockValidationState& state,
             } catch (const dbwrapper_error& err) {
                 if (scratch_undo) throw;
                 LogPrintf("PoS: live certification deferred: %s\n",err.what());
+            } catch (const PosFinalityUnavailable& err) {
+                if (scratch_undo) return state.Error("finality dependencies unavailable");
+                LogPrint(BCLog::NET,"PoS: live certification unavailable: %s\n",err.what());
             }
         }
         m_blockman.m_dirty_blockindex.insert(pindex);
@@ -10623,6 +10629,10 @@ try {
 } catch (const dbwrapper_error& e) {
     m_finality_walk.reset();
     LogPrintf("PoS: live fork decision unavailable: %s\n",e.what());
+    return m_chain.Tip();
+} catch (const PosFinalityUnavailable& e) {
+    m_finality_walk.reset();
+    PosLogUnavailable(m_chainman,e);
     return m_chain.Tip();
 }
 

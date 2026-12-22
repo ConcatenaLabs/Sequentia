@@ -77,6 +77,8 @@ using PosAnchorRef = std::pair<uint32_t,uint256>;
 AnchorStanding PosCachedAnchor(ChainstateManager&,const PosAnchorRef&) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 PosFinalityJournal::AnchorVerdict PosCachedRelation(ChainstateManager&,const CBlockIndex&,const CBlockIndex&) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 void PosRefreshAnchors(ChainstateManager&);
+/** Log why finality work is paused, once per reason at each active tip. */
+void PosLogUnavailable(ChainstateManager&, const PosFinalityUnavailable&);
 void PosNoteActivation(PosFinalityStores&, const CChain&, int64_t btc, std::chrono::steady_clock::time_point now);
 bool PosEscapeStall(PosFinalityStores&, const CChain&, PosForkView&, int64_t btc, int64_t wall,
                     std::chrono::steady_clock::time_point now);

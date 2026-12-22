@@ -5,6 +5,7 @@
 #include <hash.h>
 #include <pos_round_nominate.h>
 #include <vrf.h>
+#include <limits>
 #include <numeric>
 
 int g_pos_exclusion_heights{100};
@@ -99,8 +100,11 @@ PosExcluded PosCarryExcl(const CBlockIndex& parent, const PosRoundCommitteeRecor
         }
     }
     for (auto it = groups.begin(); it != groups.end();) {
-        const auto prior = lookup(scope->GetAncestor(it->first-1)->GetBlockHash());
-        if (!prior || prior->height != it->first) throw dbwrapper_error("missing carry committee");
+        const auto* ancestor = scope ? scope->GetAncestor(it->first-1) : nullptr;
+        if (!ancestor) throw PosFinalityUnavailable("missing carry ancestor");
+        const auto prior = lookup(ancestor->GetBlockHash());
+        if (!prior) throw PosFinalityUnavailable("missing carry committee");
+        if (prior->height != it->first) throw dbwrapper_error("inconsistent carry committee");
         if (!Fits(*prior,it->second)) it = groups.erase(it);
         else ++it;
     }
@@ -176,10 +180,15 @@ int PosLiveScope::Leader(const uint256& genesis, uint32_t gen, uint32_t round) c
 
 PosLiveScope PosFinalityEngine::Scope(const CBlockIndex& parent) const
 {
+    if (parent.nHeight < 0 || parent.nHeight == std::numeric_limits<int>::max() ||
+        !PosFinalityActiveAt(int64_t{parent.nHeight}+1))
+        throw PosFinalityUnavailable("inactive finality scope");
     const auto* base = PosScopeParent(&parent);
+    if (!base) throw PosFinalityUnavailable("missing scope parent");
     const auto c = lookup(parent.GetBlockHash());
-    if (!c || c->height != parent.nHeight+1 || c->parent != parent.GetBlockHash() || !PosFinalityActiveAt(c->height))
-        throw dbwrapper_error("missing finality committee");
+    if (!c) throw PosFinalityUnavailable("missing finality committee");
+    if (c->height != parent.nHeight+1 || c->parent != parent.GetBlockHash())
+        throw dbwrapper_error("inconsistent finality committee");
     PosLiveScope s;
     s.key = {c->height,base->GetBlockHash()};
     s.anchor = base->m_anchor_hash;
@@ -381,7 +390,11 @@ bool PosFinalityEngine::VerifyCitations(const PosLiveScope& s, const PosConflict
 
 bool PosFinalityEngine::VerifyConflict(const PosLiveScope& s, const PosConflictProof& p) const
 {
-    if (!VerifyCitations(s,p)) return false;
+    return VerifyCitations(s,p) && VerifyConflictEvidence(s,p);
+}
+
+bool PosFinalityEngine::VerifyConflictEvidence(const PosLiveScope& s, const PosConflictProof& p) const
+{
     if (p.type == PosColdConflict::VOID_PROOF &&
         (s.Live(p.citations.front().cert.bitfield) >= s.committee.quorum ||
          !stores.evidence.ValidateVoidRefs(p,s.committee,s.carry))) return false;
@@ -390,7 +403,11 @@ bool PosFinalityEngine::VerifyConflict(const PosLiveScope& s, const PosConflictP
 
 bool PosFinalityEngine::Conflict(const PosLiveScope& s, const PosConflictProof& p)
 {
-    if (!VerifyConflict(s,p)) return false;
+    return VerifyConflict(s,p) && AdmitConflict(s,p);
+}
+
+bool PosFinalityEngine::AdmitConflict(const PosLiveScope& s, const PosConflictProof& p)
+{
     // Each citation's dependencies have already been admitted in increasing generation order.
     return stores.evidence.Admit(p,[&](const auto& k){return k == s.key;},s.committee,s.carry);
 }

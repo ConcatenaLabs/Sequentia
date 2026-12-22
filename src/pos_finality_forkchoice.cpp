@@ -2,6 +2,7 @@
 #include <pos_finality_forkchoice.h>
 
 #include <crypto/sha256.h>
+#include <logging.h>
 #include <node/blockstorage.h>
 #include <util/strencodings.h>
 #include <util/string.h>
@@ -582,6 +583,22 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     if (changed) cache.Invalidate();
     else if (!cached_only && resolved != missing.size()) cache.evaluated.reset();
     return view;
+}
+
+void PosLogUnavailable(ChainstateManager& manager, const PosFinalityUnavailable& error)
+{
+    LOCK(cs_main);
+    const auto* tip = manager.ActiveChain().Tip();
+    const uint256 hash = tip ? tip->GetBlockHash() : uint256{};
+    if (manager.m_pos_stores) {
+        auto& [logged,reasons] = manager.m_pos_stores->unavailable;
+        if (logged != hash) {
+            logged = hash;
+            reasons.clear();
+        }
+        if (!reasons.insert(error.what()).second) return;
+    }
+    LogPrintf("PoS: finality work paused at tip %s: %s\n",hash.ToString(),error.what());
 }
 
 void PosNoteActivation(PosFinalityStores& stores, const CChain& active, int64_t btc,

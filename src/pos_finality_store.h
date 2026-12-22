@@ -156,6 +156,8 @@ struct PosFinalityStores {
     uint64_t ack_revision{0};
     bool activation_seen{false};
     int64_t startup_btc{-1};
+    // Unavailable dependencies already logged at this tip.
+    std::pair<uint256,std::set<std::string>> unavailable;
     std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
     std::map<uint256,std::chrono::steady_clock::time_point> observed;
     bool PutCommittee(const PosRoundCommitteeRecord& record);

@@ -2547,12 +2547,14 @@ int64_t PosCertFailureClock()
 
 bool PeerManagerImpl::PosCertFailuresAllow(const CNode& node)
 {
-    return m_pos_header_failures.Allow(node.addr.ToStringIP(), HexStr(node.addr.GetGroup({})), PosCertFailureClock());
+    const auto [address, subnet] = PosFailureKeys(node.addr, node.GetId());
+    return m_pos_header_failures.Allow(address, subnet, PosCertFailureClock());
 }
 
 void PeerManagerImpl::PosCertFailureNoted(const CNode& node)
 {
-    m_pos_header_failures.Failed(node.addr.ToStringIP(), HexStr(node.addr.GetGroup({})), PosCertFailureClock());
+    const auto [address, subnet] = PosFailureKeys(node.addr, node.GetId());
+    m_pos_header_failures.Failed(address, subnet, PosCertFailureClock());
 }
 
 bool PeerManagerImpl::PosIgnoreUnrequestedBody(const CNode& node, const CBlockHeader& header, bool requested)
