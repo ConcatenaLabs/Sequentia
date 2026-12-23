@@ -8,6 +8,7 @@
 #include <consensus/validation.h>
 #include <hash.h>
 #include <key.h>
+#include <mainchainrpc.h>
 #include <net_processing.h>
 #include <netmessagemaker.h>
 #include <netbase.h>
@@ -1769,6 +1770,89 @@ BOOST_FIXTURE_TEST_CASE(peer_header_prefix_and_body_resume, RegTestingSetup)
     deliver(make.Make(NetMsgType::GETPOSHDRS,CBlockLocator({rival.hashPrevBlock}),rival.GetHash()));
     BOOST_REQUIRE_EQUAL(response.size(),1U);
     BOOST_CHECK(response.front().GetHash() == rival.GetHash());
+}
+
+// From the finality height a header's certificate is checked before the
+// parent chain daemon is asked about the header's anchor (rule R3): a header
+// no committee certified is refused for its certificate and costs no round
+// trip to the daemon, which runs under cs_main. Below the finality height the
+// anchor is checked among the other header checks, before any certificate.
+BOOST_FIXTURE_TEST_CASE(certificate_checked_before_the_anchor_is_asked, RegTestingSetup)
+{
+    auto& manager = *m_node.chainman;
+    struct Restore {
+        bool pos{g_con_pos}, vrf{g_pos_vrf}, public_committee{g_pos_public_committee}, bls{g_pos_bls};
+        bool heights{g_con_blockheightinheader}, signed_blocks{g_signed_blocks};
+        bool anchor{g_con_bitcoin_anchor}, validate{g_validate_anchor};
+        int activation{g_pos_finality_height}, size{g_pos_committee_size}, round_certs{g_pos_round_certs_height};
+        Consensus::Params& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
+        uint32_t sig_size{consensus.max_block_signature_size};
+        ~Restore()
+        {
+            consensus.max_block_signature_size = sig_size;
+            g_pos_round_certs_height = round_certs;
+            g_con_pos = pos;
+            g_pos_vrf = vrf;
+            g_pos_public_committee = public_committee;
+            g_pos_bls = bls;
+            g_con_blockheightinheader = heights;
+            g_signed_blocks = signed_blocks;
+            g_con_bitcoin_anchor = anchor;
+            g_validate_anchor = validate;
+            g_pos_finality_height = activation;
+            g_pos_committee_size = size;
+            gArgs.ForceSetArg("-mainchainrpcport", "1");
+        }
+    } restore;
+    g_con_pos = g_pos_vrf = g_pos_public_committee = g_pos_bls = g_con_blockheightinheader = g_signed_blocks = true;
+    g_con_bitcoin_anchor = g_validate_anchor = true;
+    g_pos_committee_size = 4;
+    g_pos_round_certs_height = 1;
+    // Room for a certificate, as a chain started with BLS committees has.
+    restore.consensus.max_block_signature_size = 300 * MAX_POS_AGG_COMMITTEE_SIZE + 2000;
+    // A daemon nobody answers at: every call fails at once, and is counted.
+    gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
+    gArgs.ForceSetArg("-mainchainrpcport", "1");
+    gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
+    gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
+
+    const CBlockIndex* genesis = WITH_LOCK(cs_main, return manager.ActiveChain().Tip());
+    CKey leader;
+    leader.MakeNewKey(true);
+    CBlock header;
+    header.nVersion = 0x20000000;
+    header.hashPrevBlock = genesis->GetBlockHash();
+    header.nTime = genesis->nTime + 60;
+    header.block_height = 1;
+    header.proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
+    header.m_anchor_height = genesis->m_anchor_height + 1;
+    header.m_anchor_hash = uint256S("ab");
+    // The leader signs the header (the certificate is outside its hash); no
+    // committee has certified it.
+    PosRoundCert cert;
+    cert.bitfield = {1};
+    cert.agg_sig.resize(96);
+    cert.seats = 1;
+    BOOST_REQUIRE(leader.Sign(header.GetHash(), cert.leader_sig));
+    header.proof.solution = EncodePosRoundCertSolution(cert);
+
+    // At the finality height: refused for the certificate, the daemon not asked.
+    g_pos_finality_height = 1;
+    uint64_t calls = GetMainchainRPCCallCount();
+    BlockValidationState state;
+    BOOST_CHECK(!manager.ProcessNewBlockHeaders({header}, state, Params(), nullptr));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "pos-header-needs-body");
+    BOOST_CHECK_EQUAL(GetMainchainRPCCallCount(), calls);
+
+    // Below the finality height: the anchor is asked about, as before.
+    g_pos_finality_height = 100;
+    calls = GetMainchainRPCCallCount();
+    state = BlockValidationState();
+    BOOST_CHECK(!manager.ProcessNewBlockHeaders({header}, state, Params(), nullptr));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "anchor-unverifiable");
+    BOOST_CHECK_GT(GetMainchainRPCCallCount(), calls);
+    // Nothing of it was kept as a verdict on the header.
+    BOOST_CHECK(WITH_LOCK(cs_main, return manager.m_blockman.LookupBlockIndex(header.GetHash())) == nullptr);
 }
 
 BOOST_AUTO_TEST_CASE(saturated_header_windows)

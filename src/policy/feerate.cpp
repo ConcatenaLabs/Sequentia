@@ -11,14 +11,24 @@
 
 #include <tinyformat.h>
 
-#include <cmath>
+#include <algorithm>
+#include <limits>
+
+//! `value`, held within the range of a CAmount.
+static CAmount ClampToAmount(__int128 value)
+{
+    return (CAmount)std::clamp<__int128>(value, std::numeric_limits<CAmount>::min(), std::numeric_limits<CAmount>::max());
+}
 
 CFeeRate::CFeeRate(const CAmount& nFeePaid, uint32_t num_bytes)
 {
     const int64_t nSize{num_bytes};
 
+    // In 128 bits: a fee above INT64_MAX / 1000 (about 9.2e15, below a
+    // MAX_MONEY of 4e16) overflows the product in 64. A rate past the range
+    // of a CAmount is held at its bound.
     if (nSize > 0) {
-        nSatoshisPerK = nFeePaid * 1000 / nSize;
+        nSatoshisPerK = ClampToAmount((__int128)nFeePaid * 1000 / nSize);
     } else {
         nSatoshisPerK = 0;
     }
@@ -28,9 +38,13 @@ CAmount CFeeRate::GetFee(uint32_t num_bytes) const
 {
     const int64_t nSize{num_bytes};
 
-    // Be explicit that we're converting from a double to int64_t (CAmount) here.
-    // We've previously had issues with the silent double->int64_t conversion.
-    CAmount nFee{static_cast<CAmount>(std::ceil(nSatoshisPerK * nSize / 1000.0))};
+    // The fee rounded up to the next whole atom, exactly, in 128 bits: the
+    // product overflows 64 bits for a high enough rate, and a double holds
+    // only 53 bits of it. C++ division truncates toward zero, which is the
+    // ceiling for a negative quotient. A fee past the range of a CAmount is
+    // held at its bound.
+    const __int128 product = (__int128)nSatoshisPerK * nSize;
+    CAmount nFee{ClampToAmount(product >= 0 ? (product + 999) / 1000 : product / 1000)};
 
     if (nFee == 0 && nSize != 0) {
         if (nSatoshisPerK > 0) nFee = CAmount(1);

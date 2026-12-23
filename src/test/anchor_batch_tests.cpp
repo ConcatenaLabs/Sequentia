@@ -13,15 +13,20 @@
 
 #include <anchor.h>
 #include <chainparamsbase.h>
+#include <arith_uint256.h>
 #include <mainchainrpc.h>
+#include <tinyformat.h>
 #include <util/system.h>
 
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <map>
 #include <set>
+#include <string>
+#include <vector>
 
 BOOST_FIXTURE_TEST_SUITE(anchor_batch_tests, BasicTestingSetup)
 
@@ -132,6 +137,27 @@ BOOST_AUTO_TEST_CASE(one_headers_reply_yields_one_verdict)
 
     // On the best chain, but not where the anchor claimed it was.
     BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(799999, 6), 800000) == AnchorCheckResult::HEIGHT_MISMATCH);
+
+    // Off the active chain, or behind the daemon's tip, and not where the
+    // anchor claimed it was: a block's height never changes, so the claim is
+    // refused outright, never left to the reading of where the daemon stands
+    // (STALE), whatever height it names.
+    BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(799999, -1), 800000) == AnchorCheckResult::HEIGHT_MISMATCH);
+    BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(799999, 0), 800000) == AnchorCheckResult::HEIGHT_MISMATCH);
+    BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(800000, -1), std::numeric_limits<uint32_t>::max()) ==
+                AnchorCheckResult::HEIGHT_MISMATCH);
+    // With no height in the reply: off the active chain is no verdict yet
+    // (STALE here, which ClassifyOffActiveAnchor answers with NO_CONNECTION);
+    // on it, the claim cannot be confirmed.
+    for (const int64_t conf : {-1, 6}) {
+        UniValue no_height(UniValue::VOBJ);
+        UniValue hdr(UniValue::VOBJ);
+        hdr.pushKV("confirmations", conf);
+        no_height.pushKV("result", hdr);
+        no_height.pushKV("error", NullUniValue);
+        BOOST_CHECK(InterpretAnchorHeaderReply(no_height, 800000) ==
+                    (conf < 1 ? AnchorCheckResult::STALE : AnchorCheckResult::HEIGHT_MISMATCH));
+    }
 
     // The daemon has never heard of it.
     UniValue err(UniValue::VOBJ);
@@ -444,6 +470,195 @@ BOOST_AUTO_TEST_CASE(a_branch_the_daemon_may_have_stood_on_is_evidence_and_a_mer
     returned[uint256S(H_C)] = {60, 0, "active"};
     c = ClassifyChangedBranches(was_fork, returned, old_work, work_of);
     BOOST_CHECK(!c.recheck_above && !c.moved_below);
+}
+
+namespace {
+//! A parent chain for ClassifyOffActiveAnchor: blocks by hash, each with its
+//! height, its parent and its chainwork (one unit per block), as a daemon
+//! holding all of their headers would describe them.
+struct FakeParentChain {
+    struct Block {
+        int64_t height;
+        uint256 prev;
+    };
+    std::map<uint256, Block> blocks;
+    int parent_reads{0};
+
+    uint256 Add(const std::string& name, int64_t height, const uint256& prev)
+    {
+        const uint256 hash = Hash(name);
+        blocks[hash] = Block{height, prev};
+        return hash;
+    }
+    //! The getblockheader result for `hash`, for a block off the active chain.
+    UniValue Header(const uint256& hash, bool with_work = true) const
+    {
+        const Block& b = blocks.at(hash);
+        UniValue h(UniValue::VOBJ);
+        h.pushKV("height", b.height);
+        h.pushKV("confirmations", -1);
+        if (!b.prev.IsNull()) h.pushKV("previousblockhash", b.prev.GetHex());
+        if (with_work) h.pushKV("chainwork", ArithToUint256(Work(hash)).GetHex());
+        return h;
+    }
+    arith_uint256 Work(const uint256& hash) const { return arith_uint256((uint64_t)blocks.at(hash).height + 1); }
+    std::function<std::optional<uint256>(const uint256&)> ParentOf()
+    {
+        return [this](const uint256& hash) -> std::optional<uint256> {
+            ++parent_reads;
+            auto it = blocks.find(hash);
+            if (it == blocks.end()) return std::nullopt;
+            return it->second.prev;
+        };
+    }
+    static uint256 Hash(const std::string& name)
+    {
+        uint256 h;
+        std::copy(name.begin(), name.end(), h.begin());
+        return h;
+    }
+};
+} // namespace
+
+// A daemon whose headers run ahead of its blocks (its initial download,
+// -reindex-chainstate, a block it is still fetching) puts every block above its
+// active tip at confirmations -1. On the active tip's own branch that is no
+// verdict: never STALE, and never cached. A branch the active chain left is
+// STALE however low the daemon stands.
+BOOST_AUTO_TEST_CASE(an_anchor_above_a_daemon_that_is_behind_is_not_stale)
+{
+    FakeParentChain chain;
+    // The active chain a0..a7, with the daemon's blocks up to a7, and headers
+    // a8..a10 on the same branch it has not connected yet.
+    std::vector<uint256> a{chain.Add("a0", 0, uint256())};
+    for (int h = 1; h <= 10; ++h) a.push_back(chain.Add(strprintf("a%d", h), h, a.back()));
+    const int64_t active_height = 7;
+    const uint256 active_tip = a[7];
+    const arith_uint256 active_work = chain.Work(active_tip);
+    // A branch leaving the active chain above a5: b6..b10.
+    std::vector<uint256> b{a[5]};
+    for (int h = 6; h <= 10; ++h) b.push_back(chain.Add(strprintf("b%d", h), h, b.back()));
+    // b10 = b[5], b8 = b[3].
+
+    const auto classify = [&](const uint256& anchor, bool with_work = true) {
+        return ClassifyOffActiveAnchor(chain.Header(anchor, with_work), active_height, active_tip, active_work,
+                                       chain.ParentOf());
+    };
+
+    // Behind on the same branch: no verdict, however many blocks behind
+    // (within the walk), with or without chainwork in the reply.
+    BOOST_CHECK(classify(a[8]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK(classify(a[10]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK(classify(a[10], /*with_work=*/false) == AnchorCheckResult::NO_CONNECTION);
+    // One block ahead needs no read beyond the reply itself.
+    chain.parent_reads = 0;
+    BOOST_CHECK(classify(a[8]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK_EQUAL(chain.parent_reads, 0);
+    // A walk reads each ancestor down to the active height once.
+    chain.parent_reads = 0;
+    BOOST_CHECK(classify(a[10]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK_EQUAL(chain.parent_reads, 2);
+
+    // A branch the active chain left below its tip, above the daemon's
+    // height and with more work than its tip: STALE, by the walk.
+    BOOST_CHECK(chain.Work(b[5]) > active_work);
+    BOOST_CHECK(classify(b[5]) == AnchorCheckResult::STALE);
+    BOOST_CHECK(classify(b[5], /*with_work=*/false) == AnchorCheckResult::STALE);
+    BOOST_CHECK(classify(b[3]) == AnchorCheckResult::STALE);
+
+    // The daemon on a shorter chain with more work than the anchor's branch
+    // (here a tip whose work outweighs b10): STALE straight from the
+    // chainwork, with no walk.
+    chain.parent_reads = 0;
+    BOOST_CHECK(ClassifyOffActiveAnchor(chain.Header(b[5]), active_height, active_tip, arith_uint256{chain.Work(b[5]) + 1},
+                                        chain.ParentOf()) == AnchorCheckResult::STALE);
+    BOOST_CHECK_EQUAL(chain.parent_reads, 0);
+
+    // At or below the daemon's active height, off its active chain: STALE.
+    BOOST_CHECK(classify(b[1]) == AnchorCheckResult::STALE);                       // b6, above a5
+    BOOST_CHECK(ClassifyOffActiveAnchor(chain.Header(b[2]), active_height, active_tip, active_work,
+                                        chain.ParentOf()) == AnchorCheckResult::STALE); // b7, at the tip's height
+
+    // No answer is no verdict: the daemon's active chain unknown, an ancestor
+    // that cannot be read, or an anchor too far above the daemon to walk.
+    BOOST_CHECK(ClassifyOffActiveAnchor(chain.Header(a[10]), -1, uint256(), std::nullopt, chain.ParentOf()) ==
+                AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK(ClassifyOffActiveAnchor(chain.Header(b[5]), -1, uint256(), std::nullopt, chain.ParentOf()) ==
+                AnchorCheckResult::NO_CONNECTION);
+    const auto unknown = [](const uint256&) -> std::optional<uint256> { return std::nullopt; };
+    BOOST_CHECK(ClassifyOffActiveAnchor(chain.Header(b[5]), active_height, active_tip, active_work, unknown) ==
+                AnchorCheckResult::NO_CONNECTION);
+    UniValue far_header = chain.Header(a[10]);
+    far_header.pushKV("height", (int64_t)active_height + ANCHOR_BEHIND_WALK_MAX + 1);
+    chain.parent_reads = 0;
+    BOOST_CHECK(ClassifyOffActiveAnchor(far_header, active_height, active_tip, active_work, chain.ParentOf()) ==
+                AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK_EQUAL(chain.parent_reads, 0);
+
+    // Whatever the classifier says no verdict to is never cached as one; what
+    // it calls STALE is.
+    DropAnchorCachesForTesting(-1);
+    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(10, a[10], classify(a[10])), 0U);
+    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(10, b[5], classify(b[5])), 1U);
+    DropAnchorCachesForTesting(-1);
+}
+
+// Peers choose the anchors a node records verdicts on, so the record of
+// anchors off the parent chain's best chain has a ceiling: one entry more than
+// it holds drops the oldest. Dropping the anchors above a height keeps the
+// rest, in the order they came.
+BOOST_AUTO_TEST_CASE(the_stale_anchor_cache_is_bounded)
+{
+    {
+        BoundedAnchorSet set(3);
+        const auto anchor = [](uint32_t h) { return std::make_pair(h, uint256S(strprintf("%x", h + 1))); };
+        set.insert(anchor(50));
+        set.insert(anchor(10));
+        set.insert(anchor(30));
+        BOOST_CHECK_EQUAL(set.size(), 3U);
+        set.insert(anchor(10)); // already there: nothing changes, not even its age
+        BOOST_CHECK_EQUAL(set.size(), 3U);
+        set.insert(anchor(20)); // the oldest (50) goes
+        BOOST_CHECK_EQUAL(set.size(), 3U);
+        BOOST_CHECK(!set.count(anchor(50)));
+        BOOST_CHECK(set.count(anchor(10)) && set.count(anchor(30)) && set.count(anchor(20)));
+        // The anchors at or above height 25 go, whatever their age.
+        set.EraseFrom({25, uint256()});
+        BOOST_CHECK_EQUAL(set.size(), 2U);
+        BOOST_CHECK(!set.count(anchor(30)));
+        // What is left keeps its order: 10 then 20, so 10 goes next.
+        set.insert(anchor(40));
+        set.insert(anchor(60));
+        BOOST_CHECK(!set.count(anchor(10)));
+        BOOST_CHECK(set.count(anchor(20)) && set.count(anchor(40)) && set.count(anchor(60)));
+        BOOST_CHECK(set.Anchors() == (std::set<BoundedAnchorSet::Anchor>{anchor(20), anchor(40), anchor(60)}));
+        set.clear();
+        BOOST_CHECK(set.empty());
+        set.assign({anchor(1), anchor(2), anchor(3), anchor(4)});
+        BOOST_CHECK_EQUAL(set.size(), 3U);
+    }
+
+    // The node's own cache, filled past its ceiling.
+    DropAnchorCachesForTesting(-1);
+    size_t size = 0;
+    for (uint32_t i = 0; i < ANCHOR_STALE_CACHE_MAX + 100; ++i) {
+        size = CacheAnchorVerdictForTesting(900000 + i, uint256S(strprintf("%x", i + 1)), AnchorCheckResult::STALE);
+        BOOST_REQUIRE(size <= ANCHOR_STALE_CACHE_MAX);
+    }
+    BOOST_CHECK_EQUAL(size, ANCHOR_STALE_CACHE_MAX);
+    // HEIGHT_MISMATCH is kept apart, under a ceiling of its own; NO_CONNECTION
+    // and NOT_FOUND never.
+    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff01"), AnchorCheckResult::HEIGHT_MISMATCH), ANCHOR_STALE_CACHE_MAX + 1);
+    for (uint32_t i = 0; i < ANCHOR_STALE_CACHE_MAX + 100; ++i) {
+        size = CacheAnchorVerdictForTesting(800000 + i, uint256S(strprintf("%x", i + 1)), AnchorCheckResult::HEIGHT_MISMATCH);
+        BOOST_REQUIRE(size <= 2 * ANCHOR_STALE_CACHE_MAX);
+    }
+    BOOST_CHECK_EQUAL(size, 2 * ANCHOR_STALE_CACHE_MAX);
+    DropAnchorCachesForTesting(-1);
+    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff02"), AnchorCheckResult::NO_CONNECTION), 0U);
+    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff03"), AnchorCheckResult::NOT_FOUND), 0U);
+    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff04"), AnchorCheckResult::HEIGHT_MISMATCH), 1U);
+    DropAnchorCachesForTesting(-1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

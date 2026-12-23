@@ -6,6 +6,7 @@
 #include <coins.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/tx_check.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <node/miner.h>
@@ -621,6 +622,79 @@ BOOST_FIXTURE_TEST_CASE(CreateNewBlock_counts_the_coinbase_outputs_of_fee_assets
     BOOST_CHECK_EQUAL(claimed.size(), included);
     BOOST_CHECK(GetTransactionWeight(*block.vtx[0]) > (int64_t)(2 * node::COINBASE_RESERVED_WEIGHT));
 
+    BlockValidationState state;
+    BOOST_CHECK_MESSAGE(TestBlockValidity(state, Params(), chainstate, block, chainstate.m_chain.Tip(),
+                                          /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false),
+                        state.ToString());
+}
+
+// SEQUENTIA: the coinbase claims each fee asset in an output of its own, and
+// CheckTransaction holds the sum of a transaction's explicit outputs, whatever
+// their assets, to MAX_MONEY. A template's fees must keep that sum in range
+// too, not only each asset's: two fees in two assets, each in range, can sum
+// past it, and a block built with both fails bad-txns-txouttotal-toolarge.
+BOOST_FIXTURE_TEST_CASE(template_fees_in_range_holds_the_sum_across_assets, BasicTestingSetup)
+{
+    const CAsset a(uint256S("0a")), b(uint256S("0b")), c(uint256S("0c"));
+    const auto coinbase_valid = [](const CAmountMap& fees) {
+        CMutableTransaction cb;
+        cb.vin.emplace_back(COutPoint());
+        cb.vin[0].scriptSig = CScript() << 1 << OP_0;
+        for (const auto& [asset, amount] : fees) cb.vout.emplace_back(asset, amount, CScript() << OP_TRUE);
+        TxValidationState state;
+        return CheckTransaction(CTransaction(cb), state);
+    };
+
+    CAmountMap fees{{a, MAX_MONEY / 2}, {b, MAX_MONEY - MAX_MONEY / 2}};
+    BOOST_CHECK(node::TemplateFeesInRange(fees));
+    BOOST_CHECK(coinbase_valid(fees));
+    // Every asset in range, the sum one atom past it.
+    fees[c] = 1;
+    BOOST_CHECK(MoneyRange(fees));
+    BOOST_CHECK(!node::TemplateFeesInRange(fees));
+    BOOST_CHECK(!coinbase_valid(fees));
+    // Every asset at MAX_MONEY: refused, and the sum does not overflow on the way.
+    CAmountMap full;
+    for (int i = 0; i < 300; ++i) full[CAsset(uint256S(strprintf("%x", 0x100 + i)))] = MAX_MONEY;
+    BOOST_CHECK(!node::TemplateFeesInRange(full));
+    // One asset out of range, or negative: refused, as before.
+    BOOST_CHECK(!node::TemplateFeesInRange(CAmountMap{{a, MAX_MONEY + 1}}));
+    BOOST_CHECK(!node::TemplateFeesInRange(CAmountMap{{a, MAX_MONEY}, {b, -1}}));
+    BOOST_CHECK(node::TemplateFeesInRange(CAmountMap{{a, MAX_MONEY}}));
+    BOOST_CHECK(node::TemplateFeesInRange(CAmountMap{}));
+}
+
+// Two transactions whose fees, in two assets, are each in range but sum past
+// MAX_MONEY: the template takes one of them, and the block it builds is valid,
+// instead of failing validation and falling back to a block without any.
+BOOST_FIXTURE_TEST_CASE(CreateNewBlock_keeps_fees_across_assets_in_range, FeeAssetsMinerSetup)
+{
+    const CAmount fee = MAX_MONEY / 3 * 2;
+    const CAmount value = fee + 10000;
+    const CScript script = CScript() << OP_TRUE;
+
+    LOCK2(cs_main, m_node.mempool->cs);
+    CChainState& chainstate = m_node.chainman->ActiveChainstate();
+    for (int i = 1; i <= 2; ++i) {
+        const CAsset asset(uint256S(strprintf("%x", 0x3000 + i)));
+        const COutPoint prevout(uint256S(strprintf("%x", 0x4000 + i)), 0);
+        chainstate.CoinsTip().AddCoin(prevout, Coin(CTxOut(asset, value, script), 0, false), false);
+        CMutableTransaction tx;
+        tx.vin.emplace_back(prevout);
+        tx.vout.emplace_back(asset, value - fee, script);
+        tx.vout.emplace_back(asset, fee, CScript());
+        m_node.mempool->addUnchecked(CTxMemPoolEntry(MakeTransactionRef(tx), fee, asset, CValue(fee), GetTime(),
+                                                     /*entry_height=*/0, /*spends_coinbase=*/false,
+                                                     /*sigops_cost=*/0, LockPoints(), {}));
+    }
+    const std::unique_ptr<CBlockTemplate> tmpl =
+        BlockAssembler{chainstate, *m_node.mempool, Params()}.CreateNewBlock(script);
+    BOOST_REQUIRE(tmpl);
+    const CBlock& block = tmpl->block;
+    BOOST_CHECK_EQUAL(block.vtx.size(), 2U);
+    CAmount claimed = 0;
+    for (const CTxOut& out : block.vtx[0]->vout) claimed += out.nValue.GetAmount();
+    BOOST_CHECK_EQUAL(claimed, fee);
     BlockValidationState state;
     BOOST_CHECK_MESSAGE(TestBlockValidity(state, Params(), chainstate, block, chainstate.m_chain.Tip(),
                                           /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/false),

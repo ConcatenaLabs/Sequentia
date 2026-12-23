@@ -50,6 +50,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -1112,6 +1113,314 @@ BOOST_AUTO_TEST_CASE(anchor_watch_incomplete_checkpoint_scan_retries_on_quiet_ti
     AnchorWatchTask(chainman);
     BOOST_CHECK_EQUAL(header_calls.load(), hdr_after_complete);
     BOOST_CHECK_EQUAL(block_calls.load(), blk_after_complete);
+}
+
+// A parent chain daemon behind its own headers (its initial download,
+// -reindex-chainstate, a block it is still fetching) answers confirmations -1
+// for every block above its active tip. CheckMainchainAnchor reads where the
+// daemon stands before it calls an anchor replaced: one above the tip on the
+// tip's own branch gets no verdict, and none is cached, so the anchor is
+// accepted as soon as the daemon has caught up; one on a branch the daemon's
+// active chain left is STALE, and cached, however low the daemon stands.
+BOOST_AUTO_TEST_CASE(anchor_check_against_a_daemon_behind_its_headers)
+{
+    struct Header {
+        int height;
+        uint256 prev;
+        bool main; //!< on the branch the daemon's active chain is on
+    };
+    std::map<uint256, Header> headers;
+    const auto add = [&](const std::string& name, int height, const uint256& prev, bool main) {
+        uint256 hash;
+        std::copy(name.begin(), name.end(), hash.begin());
+        headers[hash] = Header{height, prev, main};
+        return hash;
+    };
+    std::vector<uint256> a{add("a0", 0, uint256(), true)};
+    for (int h = 1; h <= 10; ++h) a.push_back(add("a" + ToString(h), h, a.back(), true));
+    std::vector<uint256> b{a[5]};
+    for (int h = 6; h <= 10; ++h) b.push_back(add("b" + ToString(h), h, b.back(), false));
+    const auto work = [](int height) { return ArithToUint256(arith_uint256((uint64_t)height + 1)).GetHex(); };
+
+    std::atomic<int> active{7};
+    std::atomic<int> info_calls{0};
+    LocalMockMainchainRpc mock_rpc([&](const std::string& method, const UniValue& params) -> UniValue {
+        const int tip = active.load();
+        if (method == "getblockchaininfo") {
+            ++info_calls;
+            UniValue info(UniValue::VOBJ);
+            info.pushKV("blocks", tip);
+            info.pushKV("headers", 10);
+            info.pushKV("bestblockhash", a[tip].GetHex());
+            info.pushKV("chainwork", work(tip));
+            info.pushKV("initialblockdownload", tip < 10);
+            return MakeRpcResult(info);
+        }
+        if (method == "getblockheader") {
+            const std::string asked = params.size() >= 1 && params[0].isStr() ? params[0].get_str() : "";
+            const auto it = headers.find(uint256S(asked));
+            if (it == headers.end()) return MakeRpcError(-5, "Block not found");
+            const Header& h = it->second;
+            UniValue hdr(UniValue::VOBJ);
+            hdr.pushKV("hash", it->first.GetHex());
+            hdr.pushKV("height", h.height);
+            hdr.pushKV("confirmations", h.main && h.height <= tip ? tip - h.height + 1 : -1);
+            if (!h.prev.IsNull()) hdr.pushKV("previousblockhash", h.prev.GetHex());
+            hdr.pushKV("chainwork", work(h.height));
+            return MakeRpcResult(hdr);
+        }
+        return MakeRpcError(-32601, "unknown");
+    });
+    gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
+    gArgs.ForceSetArg("-mainchainrpcport", ToString(mock_rpc.Port()));
+    gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
+    gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
+    struct Restore {
+        ~Restore()
+        {
+            gArgs.ForceSetArg("-mainchainrpcport", "1");
+            DropAnchorCachesForTesting(-1);
+        }
+    } restore;
+    DropAnchorCachesForTesting(-1);
+    // How many off-best-chain verdicts are cached (NO_CONNECTION stores none).
+    const auto stale_cached = [] { return CacheAnchorVerdictForTesting(0, uint256::ONE, AnchorCheckResult::NO_CONNECTION); };
+
+    // Above the daemon's active tip on its own branch: no verdict, none cached.
+    BOOST_CHECK(CheckMainchainAnchor(8, a[8]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK(CheckMainchainAnchor(10, a[10]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK_EQUAL(stale_cached(), 0U);
+    // Asked again, the daemon is asked again: nothing was remembered.
+    const int asked_before = info_calls.load();
+    BOOST_CHECK(CheckMainchainAnchor(10, a[10]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK_GT(info_calls.load(), asked_before);
+
+    // Above the tip, on a branch that left the active chain at a5: STALE, cached.
+    BOOST_CHECK(CheckMainchainAnchor(10, b[5]) == AnchorCheckResult::STALE);
+    BOOST_CHECK(CheckMainchainAnchor(8, b[3]) == AnchorCheckResult::STALE);
+    // At or below the tip, off the active chain: STALE, as ever.
+    BOOST_CHECK(CheckMainchainAnchor(6, b[1]) == AnchorCheckResult::STALE);
+    BOOST_CHECK_EQUAL(stale_cached(), 3U);
+
+    // The daemon catches up: the anchor it could not judge is on its best chain.
+    active.store(10);
+    BOOST_CHECK(CheckMainchainAnchor(10, a[10]) == AnchorCheckResult::OK);
+    BOOST_CHECK(CheckMainchainAnchor(8, a[8]) == AnchorCheckResult::OK);
+}
+
+namespace {
+//! Point the parent chain RPC at `port` for one test, and leave it pointing
+//! nowhere with the anchor caches empty afterwards.
+struct MockMainchainArgs {
+    explicit MockMainchainArgs(uint16_t port)
+    {
+        gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
+        gArgs.ForceSetArg("-mainchainrpcport", ToString(port));
+        gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
+        gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
+        DropAnchorCachesForTesting(-1);
+    }
+    ~MockMainchainArgs()
+    {
+        gArgs.ForceSetArg("-mainchainrpcport", "1");
+        DropAnchorCachesForTesting(-1);
+    }
+};
+
+//! How many off-best-chain verdicts are cached (NO_CONNECTION stores none).
+size_t StaleAnchorsCached()
+{
+    return CacheAnchorVerdictForTesting(0, uint256::ONE, AnchorCheckResult::NO_CONNECTION);
+}
+} // namespace
+
+// A daemon catching up (its initial download, -reindex-chainstate) connects
+// blocks between any two of its answers. The check reads where the daemon
+// stands before the header it judges, so an anchor connected after the first
+// answer (off the active chain then) and before the reading of the active
+// chain (which then reaches the anchor's height) is judged by a header no
+// older than that reading: OK, and nothing cached as replaced. An anchor the
+// active chain really replaced is still STALE, from the same three answers.
+BOOST_AUTO_TEST_CASE(anchor_connected_between_the_daemon_answers_is_not_stale)
+{
+    const uint256 below = uint256S("b099");
+    const uint256 anchor = uint256S("a100");
+    const uint256 rival = uint256S("c100");
+    const auto work = [](int height) { return ArithToUint256(arith_uint256((uint64_t)height + 1)).GetHex(); };
+    // Whether the daemon has connected `anchor` (its active tip is then
+    // `anchor` at 100, before it `below` at 99), and whether `rival` is the
+    // block its active chain holds at 100 instead.
+    std::atomic<bool> connected{false};
+    std::atomic<bool> replaced{false};
+    std::mutex calls_mutex;
+    std::vector<std::string> calls;
+    LocalMockMainchainRpc mock_rpc([&](const std::string& method, const UniValue& params) -> UniValue {
+        {
+            std::lock_guard<std::mutex> lock(calls_mutex);
+            calls.push_back(method);
+        }
+        const bool on = connected.load();
+        if (method == "getblockchaininfo") {
+            UniValue info(UniValue::VOBJ);
+            info.pushKV("blocks", on ? 100 : 99);
+            info.pushKV("headers", 100);
+            info.pushKV("bestblockhash", (on ? (replaced.load() ? rival : anchor) : below).GetHex());
+            info.pushKV("chainwork", work(on ? 100 : 99));
+            info.pushKV("initialblockdownload", true);
+            return MakeRpcResult(info);
+        }
+        if (method == "getblockheader") {
+            const std::string asked = params.size() >= 1 && params[0].isStr() ? params[0].get_str() : "";
+            if (asked != anchor.GetHex()) return MakeRpcError(-5, "Block not found");
+            UniValue hdr(UniValue::VOBJ);
+            hdr.pushKV("hash", anchor.GetHex());
+            hdr.pushKV("height", 100);
+            hdr.pushKV("confirmations", on && !replaced.load() ? 1 : -1);
+            hdr.pushKV("previousblockhash", below.GetHex());
+            hdr.pushKV("chainwork", work(100));
+            // The daemon connects its next block as soon as it has answered.
+            connected.store(true);
+            return MakeRpcResult(hdr);
+        }
+        return MakeRpcError(-32601, "unknown");
+    });
+    MockMainchainArgs args(mock_rpc.Port());
+    const auto take_calls = [&] {
+        std::lock_guard<std::mutex> lock(calls_mutex);
+        std::vector<std::string> out;
+        out.swap(calls);
+        return out;
+    };
+    const std::vector<std::string> slow_path{"getblockheader", "getblockchaininfo", "getblockheader"};
+
+    BOOST_CHECK(CheckMainchainAnchor(100, anchor) == AnchorCheckResult::OK);
+    BOOST_CHECK(take_calls() == slow_path);
+    BOOST_CHECK_EQUAL(StaleAnchorsCached(), 0U);
+    // Cached as canonical: asked again, the daemon is not asked.
+    BOOST_CHECK(CheckMainchainAnchor(100, anchor) == AnchorCheckResult::OK);
+    BOOST_CHECK(take_calls().empty());
+
+    // The same daemon with another block at 100 on its active chain: the
+    // anchor is replaced, STALE, and cached as such.
+    DropAnchorCachesForTesting(-1);
+    connected.store(false);
+    replaced.store(true);
+    BOOST_CHECK(CheckMainchainAnchor(100, anchor) == AnchorCheckResult::STALE);
+    BOOST_CHECK(take_calls() == slow_path);
+    BOOST_CHECK_EQUAL(StaleAnchorsCached(), 1U);
+}
+
+// A block's height never changes, so a header naming a Bitcoin block at a
+// height it does not have is refused outright (HEIGHT_MISMATCH, permanent),
+// whether the block is on the daemon's active chain, off it, or above its tip:
+// from the one header the daemon gave, without asking where the daemon stands
+// and without a verdict that depends on it.
+BOOST_AUTO_TEST_CASE(anchor_off_the_active_chain_at_another_height_is_refused_outright)
+{
+    const uint256 orphan = uint256S("d050");  // off the active chain, at 50
+    const uint256 ahead = uint256S("e120");   // above the active tip, at 120
+    std::atomic<int> header_calls{0};
+    std::atomic<int> info_calls{0};
+    LocalMockMainchainRpc mock_rpc([&](const std::string& method, const UniValue& params) -> UniValue {
+        if (method == "getblockchaininfo") {
+            ++info_calls;
+            UniValue info(UniValue::VOBJ);
+            info.pushKV("blocks", 100);
+            info.pushKV("headers", 130);
+            info.pushKV("bestblockhash", uint256S("f100").GetHex());
+            info.pushKV("chainwork", ArithToUint256(arith_uint256(101)).GetHex());
+            info.pushKV("initialblockdownload", false);
+            return MakeRpcResult(info);
+        }
+        if (method == "getblockheader") {
+            ++header_calls;
+            const std::string asked = params.size() >= 1 && params[0].isStr() ? params[0].get_str() : "";
+            const bool is_orphan = asked == orphan.GetHex();
+            if (!is_orphan && asked != ahead.GetHex()) return MakeRpcError(-5, "Block not found");
+            UniValue hdr(UniValue::VOBJ);
+            hdr.pushKV("hash", asked);
+            hdr.pushKV("height", is_orphan ? 50 : 120);
+            hdr.pushKV("confirmations", -1);
+            hdr.pushKV("previousblockhash", uint256S("f049").GetHex());
+            hdr.pushKV("chainwork", ArithToUint256(arith_uint256(is_orphan ? 51 : 121)).GetHex());
+            return MakeRpcResult(hdr);
+        }
+        return MakeRpcError(-32601, "unknown");
+    });
+    MockMainchainArgs args(mock_rpc.Port());
+
+    for (const uint32_t claimed : {51U, 49U, std::numeric_limits<uint32_t>::max()}) {
+        header_calls = 0;
+        info_calls = 0;
+        BOOST_CHECK(CheckMainchainAnchor(claimed, orphan) == AnchorCheckResult::HEIGHT_MISMATCH);
+        BOOST_CHECK_EQUAL(header_calls.load(), 1);
+        BOOST_CHECK_EQUAL(info_calls.load(), 0);
+    }
+    header_calls = 0;
+    info_calls = 0;
+    BOOST_CHECK(CheckMainchainAnchor(std::numeric_limits<uint32_t>::max(), ahead) == AnchorCheckResult::HEIGHT_MISMATCH);
+    BOOST_CHECK_EQUAL(header_calls.load(), 1);
+    BOOST_CHECK_EQUAL(info_calls.load(), 0);
+    // Permanent, so cached: asked again, the daemon is not asked.
+    BOOST_CHECK(CheckMainchainAnchor(std::numeric_limits<uint32_t>::max(), ahead) == AnchorCheckResult::HEIGHT_MISMATCH);
+    BOOST_CHECK_EQUAL(header_calls.load(), 1);
+
+    // At the heights the daemon gives, the two are what their standing makes
+    // them: the orphan replaced, the block above the tip no verdict yet.
+    BOOST_CHECK(CheckMainchainAnchor(50, orphan) == AnchorCheckResult::STALE);
+    BOOST_CHECK(CheckMainchainAnchor(120, ahead) == AnchorCheckResult::NO_CONNECTION);
+}
+
+// A block left aside on an anchor the daemon could not vouch for is asked for
+// again once the daemon reaches the LOWEST anchor height left aside. A header
+// names any anchor height it likes: one no daemon will ever reach must not hold
+// back the request every other block left aside is waiting for.
+BOOST_AUTO_TEST_CASE(an_anchor_height_no_daemon_reaches_does_not_hold_back_the_others)
+{
+    std::atomic<int> daemon_blocks{100};
+    LocalMockMainchainRpc mock_rpc([&](const std::string& method, const UniValue&) -> UniValue {
+        if (method != "getblockchaininfo") return MakeRpcError(-32601, "unknown");
+        UniValue info(UniValue::VOBJ);
+        info.pushKV("blocks", daemon_blocks.load());
+        info.pushKV("headers", daemon_blocks.load());
+        info.pushKV("bestblockhash", uint256S("f100").GetHex());
+        info.pushKV("initialblockdownload", false);
+        return MakeRpcResult(info);
+    });
+    MockMainchainArgs args(mock_rpc.Port());
+    int moves = 0;
+    // A daemon tip no other test uses, new at every call: the daemon moved.
+    const auto moved = [&] { return uint256S(strprintf("d0d0%04x", ++moves)); };
+
+    // Whatever an earlier test left aside: one at height 0 takes the request
+    // now, and clears it.
+    NoteAnchorDeferredBlock(0);
+    BOOST_CHECK(RefetchDeferredBlocksForTesting(moved()));
+    // Nothing left aside: nobody is asked.
+    BOOST_CHECK(!RefetchDeferredBlocksForTesting(moved()));
+
+    // Alone, a height the daemon has not reached asks nothing...
+    NoteAnchorDeferredBlock(std::numeric_limits<uint32_t>::max());
+    BOOST_CHECK(!RefetchDeferredBlocksForTesting(moved()));
+    // ...and does not hold back a block whose anchor the daemon has reached.
+    NoteAnchorDeferredBlock(100);
+    const uint64_t epoch = g_anchor_refetch_epoch.load();
+    const uint256 tip = moved();
+    BOOST_CHECK(RefetchDeferredBlocksForTesting(tip));
+    BOOST_CHECK_EQUAL(g_anchor_refetch_epoch.load(), epoch + 1);
+
+    // Asked at most once per daemon state: left aside again on the same tip,
+    // nobody is asked until the daemon moves.
+    NoteAnchorDeferredBlock(100);
+    BOOST_CHECK(!RefetchDeferredBlocksForTesting(tip));
+    BOOST_CHECK(RefetchDeferredBlocksForTesting(moved()));
+
+    // A block anchored above the daemon waits for the daemon to reach it.
+    NoteAnchorDeferredBlock(101);
+    BOOST_CHECK(!RefetchDeferredBlocksForTesting(moved()));
+    daemon_blocks = 101;
+    BOOST_CHECK(RefetchDeferredBlocksForTesting(moved()));
+    BOOST_CHECK(!RefetchDeferredBlocksForTesting(moved()));
 }
 #endif // WIN32
 

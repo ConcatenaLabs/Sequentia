@@ -52,14 +52,15 @@ struct CTxMemPoolModifiedEntry {
         iter = entry;
         nSizeWithAncestors = entry->GetSizeWithAncestors();
         discountSizeWithAncestors = entry->GetDiscountSizeWithAncestors();
-        nModFeesWithAncestors = entry->GetModFeesWithAncestors();
+        nModFeesWithAncestors = entry->GetModFeesWithAncestorsWide();
         nSigOpCostWithAncestors = entry->GetSigOpCostWithAncestors();
     }
 
     CAmount GetModifiedFee() const { return iter->GetModifiedFee(); }
     uint64_t GetSizeWithAncestors() const { return nSizeWithAncestors; }
     uint64_t GetDiscountSizeWithAncestors() const { return discountSizeWithAncestors; }
-    CValue GetModFeesWithAncestors() const { return nModFeesWithAncestors; }
+    //! Held at the bounds of a CAmount, as the mempool entry's own getter.
+    CValue GetModFeesWithAncestors() const { return CValue(ClampFeeTotal(nModFeesWithAncestors)); }
     size_t GetTxSize() const { return iter->GetTxSize(); }
     size_t GetDiscountTxSize() const { return iter->GetDiscountTxSize(); }
     const CTransaction& GetTx() const { return iter->GetTx(); }
@@ -67,7 +68,9 @@ struct CTxMemPoolModifiedEntry {
     CTxMemPool::txiter iter;
     uint64_t nSizeWithAncestors;
     uint64_t discountSizeWithAncestors;
-    CValue nModFeesWithAncestors;
+    //! Exact, as the mempool entry keeps it: what an ancestor taken into the
+    //! block takes off is what it put in.
+    __int128 nModFeesWithAncestors;
     int64_t nSigOpCostWithAncestors;
 };
 
@@ -137,7 +140,9 @@ struct update_for_parent_inclusion
 
     void operator() (CTxMemPoolModifiedEntry &e)
     {
-        e.nModFeesWithAncestors -= iter->GetFeeValue();
+        // The ancestor's modified fee, as it entered the total: its fee value
+        // alone left any prioritisation it carries in the package.
+        e.nModFeesWithAncestors -= iter->GetModifiedFeeWide();
         e.nSizeWithAncestors -= iter->GetTxSize();
         e.discountSizeWithAncestors -= iter->GetDiscountTxSize();
         e.nSigOpCostWithAncestors -= iter->GetSigOpCost();
@@ -312,6 +317,14 @@ int64_t PosEarliestBlockTime(const Consensus::Params& consensusParams, const CBl
 
 /** Update an old GenerateCoinbaseCommitment from CreateNewBlock after the block txs have changed */
 void RegenerateCommitments(CBlock& block, ChainstateManager& chainman);
+
+/** SEQUENTIA: whether a template's fees (or its coinbase's claim) stay in the
+ *  range a valid block needs: every asset's total in MoneyRange
+ *  (bad-block-total-fee-outofrange), and their sum across assets too, since
+ *  the coinbase carries one output per asset and CheckTransaction holds the
+ *  sum of a transaction's explicit outputs, whatever their assets, to
+ *  MAX_MONEY (bad-txns-txouttotal-toolarge). */
+bool TemplateFeesInRange(const CAmountMap& fees);
 } // namespace node
 
 #endif // BITCOIN_NODE_MINER_H

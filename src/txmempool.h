@@ -6,7 +6,9 @@
 #ifndef BITCOIN_TXMEMPOOL_H
 #define BITCOIN_TXMEMPOOL_H
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -72,6 +74,14 @@ struct CompareIteratorByHash {
     }
 };
 
+/** SEQUENTIA: an exact fee total (CTxMemPoolEntry's modified fee and package
+ *  fees) held at the bounds of a CAmount, for readers that take one. */
+inline CAmount ClampFeeTotal(__int128 total)
+{
+    return (CAmount)std::clamp<__int128>(total, std::numeric_limits<CAmount>::min(),
+                                         std::numeric_limits<CAmount>::max());
+}
+
 /** \class CTxMemPoolEntry
  *
  * CTxMemPoolEntry stores data about the corresponding transaction, as well
@@ -105,7 +115,14 @@ private:
     const unsigned int entryHeight; //!< Chain height when entering the mempool
     const bool spendsCoinbase;      //!< keep track of transactions that spend a coinbase
     const int64_t sigOpCost;        //!< Total sigop cost
-    CAmount m_modified_fee;         //!< Used for determining the priority of the transaction for mining in a block
+    //! Used for determining the priority of the transaction for mining in a
+    //! block: nFeeValue plus the transaction's PrioritiseTransaction delta,
+    //! exactly. It and the package totals below are kept in 128 bits: a fee
+    //! value is at most MAX_MONEY and a delta anything a CAmount holds, so a
+    //! sum of them can pass what 64 bits hold, and a total held at a bound
+    //! could not be taken back exactly as a rate is restored, a delta
+    //! withdrawn or a relative leaves.
+    __int128 m_modified_fee;
     LockPoints lockPoints;     //!< Track the height and time at which tx was final
 
     // Information about descendants of this transaction that are in the
@@ -113,12 +130,12 @@ private:
     // descendants as well.
     uint64_t nCountWithDescendants{1}; //!< number of descendant transactions
     uint64_t nSizeWithDescendants;   //!< ... and size
-    CValue nModFeesWithDescendants; //!< ... and total fees (all including us)
+    __int128 nModFeesWithDescendants; //!< ... and total modified fees (all including us)
 
     // Analogous statistics for ancestor transactions
     uint64_t nCountWithAncestors{1};
     uint64_t nSizeWithAncestors;
-    CValue nModFeesWithAncestors;
+    __int128 nModFeesWithAncestors;
     int64_t nSigOpCostWithAncestors;
     uint64_t discountSizeWithAncestors; // ELEMENTS
 
@@ -142,17 +159,19 @@ public:
     int64_t GetSigOpCost() const { return sigOpCost; }
     //! SEQUENTIA: the modified fee is denominated in reference fee atoms
     //! (nFeeValue plus any PrioritiseTransaction deltas), so transactions
-    //! paying fees in different assets stay comparable.
-    CAmount GetModifiedFee() const { return m_modified_fee; }
+    //! paying fees in different assets stay comparable. Held at the bounds of
+    //! a CAmount; the mempool's own totals read it exactly (the Wide getter).
+    CAmount GetModifiedFee() const { return ClampFeeTotal(m_modified_fee); }
+    __int128 GetModifiedFeeWide() const { return m_modified_fee; }
     size_t DynamicMemoryUsage() const { return nUsageSize; }
     const LockPoints& GetLockPoints() const { return lockPoints; }
 
     // Adjusts the descendant state.
-    void UpdateDescendantState(int64_t modifySize, CValue modifyFee, int64_t modifyCount);
+    void UpdateDescendantState(int64_t modifySize, __int128 modifyFee, int64_t modifyCount);
     // Adjusts the ancestor state
-    void UpdateAncestorState(int64_t modifySize, CValue modifyFee, int64_t modifyCount, int64_t modifySigOps, int64_t discountSize);
+    void UpdateAncestorState(int64_t modifySize, __int128 modifyFee, int64_t modifyCount, int64_t modifySigOps, int64_t discountSize);
     // Updates the modified fees (in reference fee atoms) with descendants/ancestors.
-    void UpdateModifiedFee(CAmount fee_diff);
+    void UpdateModifiedFee(__int128 fee_diff);
     // Updates the fee value and the modified fees with ancestors and descendants.
     void UpdateFeeValue(CValue fee);
     // Update the LockPoints after a reorg
@@ -160,14 +179,18 @@ public:
 
     uint64_t GetCountWithDescendants() const { return nCountWithDescendants; }
     uint64_t GetSizeWithDescendants() const { return nSizeWithDescendants; }
-    CValue GetModFeesWithDescendants() const { return nModFeesWithDescendants; }
+    //! Held at the bounds of a CAmount, as GetModifiedFee; exact in the Wide getter.
+    CValue GetModFeesWithDescendants() const { return CValue(ClampFeeTotal(nModFeesWithDescendants)); }
+    __int128 GetModFeesWithDescendantsWide() const { return nModFeesWithDescendants; }
 
     bool GetSpendsCoinbase() const { return spendsCoinbase; }
 
     uint64_t GetCountWithAncestors() const { return nCountWithAncestors; }
     uint64_t GetSizeWithAncestors() const { return nSizeWithAncestors; }
     uint64_t GetDiscountSizeWithAncestors() const { return discountSizeWithAncestors; }
-    CValue GetModFeesWithAncestors() const { return nModFeesWithAncestors; }
+    //! Held at the bounds of a CAmount, as GetModifiedFee; exact in the Wide getter.
+    CValue GetModFeesWithAncestors() const { return CValue(ClampFeeTotal(nModFeesWithAncestors)); }
+    __int128 GetModFeesWithAncestorsWide() const { return nModFeesWithAncestors; }
     int64_t GetSigOpCostWithAncestors() const { return nSigOpCostWithAncestors; }
 
     const Parents& GetMemPoolParentsConst() const { return m_parents; }
@@ -537,7 +560,11 @@ protected:
     CBlockPolicyEstimator* const minerPolicyEstimator;
 
     uint64_t totalTxSize GUARDED_BY(cs);      //!< sum of all mempool tx's virtual sizes. Differs from serialized tx size since witness data is discounted. Defined in BIP 141.
-    CValue m_total_fee GUARDED_BY(cs);        //!< sum of all mempool tx's fees (NOT modified fee)
+    //! Sum of all mempool tx's fee values (NOT modified fee), exact. Each value
+    //! is at most MAX_MONEY reference atoms (admission, RecomputeFees), and
+    //! enough of them sum past what 64 bits hold; a saturating sum could not
+    //! be taken back exactly as transactions leave.
+    __int128 m_total_fee GUARDED_BY(cs){0};
     uint64_t cachedInnerUsage GUARDED_BY(cs); //!< sum of dynamic memory usage of all the map elements (NOT the maps themselves)
 
     mutable int64_t lastRollingFeeUpdate GUARDED_BY(cs);
@@ -909,10 +936,11 @@ public:
         return totalTxSize;
     }
 
+    //! The sum of all mempool fee values, at most the largest a CValue holds.
     CValue GetTotalFee() const EXCLUSIVE_LOCKS_REQUIRED(cs)
     {
         AssertLockHeld(cs);
-        return m_total_fee;
+        return CValue((int64_t)std::min<__int128>(m_total_fee, std::numeric_limits<int64_t>::max()));
     }
 
     bool exists(const GenTxid& gtxid) const

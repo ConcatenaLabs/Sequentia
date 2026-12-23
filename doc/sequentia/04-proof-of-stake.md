@@ -402,12 +402,24 @@ Two rules keep the map well-defined:
   *same* transaction: as two loose transactions they could be mined in the order
   that produces the second record first, invalidating that block.
 
-The apply/revert path has one ordering hazard worth naming. `PosApplyBlockStake`
-adds created outputs *before* subtracting spent ones, so a rotation inside one
-transaction would have its new record erased by the removal of the old.
-`SubUtxoDelegation` therefore erases only if the record being removed is still
-the one in force, and `PosRevertBlockStake` is the exact inverse: restore spent
-records first, then remove created ones.
+The apply/revert path keys every delegation and payout record by its
+**outpoint**, never by what it says. The block-wide rules above compare spent
+and created records by controller and by script bytes, and the parsers accept
+more than one encoding of a record (a marker pushed with `OP_PUSHDATA1`, for
+one), so a valid block can create a record naming `(controller, signer)` in one
+transaction before a later transaction spends the older record naming the same
+pair. Matched by content, that spend would erase the record just created from a
+running node while the UTXO set, and so every restarted node's rebuild, holds it.
+`AddUtxoDelegation`/`SubUtxoDelegation` and `AddUtxoPayout`/`SubUtxoPayout`
+therefore take the record's outpoint, and only that coin enters or leaves.
+`PosApplyBlockStake` walks the block one transaction at a time, removing what
+each spends before adding what it creates; `PosRevertBlockStake` is the exact
+inverse, last transaction first; `RebuildUtxoStake` builds the same
+outpoint-keyed records from the UTXO set. Where two records of one controller
+(or one signer and activation height) are unspent at once, which consensus
+allows only between the transactions of a block that replaces one, the record
+in force is the one at the greatest outpoint, so all three agree whatever
+order they met the records in.
 
 ### Payout policies, and why the notice period exists
 

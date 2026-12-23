@@ -116,4 +116,42 @@ BOOST_AUTO_TEST_CASE(ToStringTest)
     BOOST_CHECK_EQUAL(feeRate.ToString(FeeEstimateMode::SAT_VB), "0.001 " + CURRENCY_ATOM + "/vB");
 }
 
+// A fee above INT64_MAX / 1000, which a MAX_MONEY of 4e16 allows: the rate
+// from it and the fee back are exact, a fee is rounded up to the atom however
+// large it is, and a rate or fee past the range of a CAmount is held at its
+// bound rather than overflowing.
+BOOST_AUTO_TEST_CASE(FeeRateWideFees)
+{
+    constexpr CAmount int64_max = std::numeric_limits<CAmount>::max();
+    constexpr CAmount int64_min = std::numeric_limits<CAmount>::min();
+    const CAmount max_money = 400000000 * COIN;
+    BOOST_REQUIRE(max_money > int64_max / 1000);
+
+    BOOST_CHECK(CFeeRate(max_money, 250) == CFeeRate(CAmount{160000000000000000}));
+    BOOST_CHECK_EQUAL(CFeeRate(max_money, 250).GetFee(250), max_money);
+    BOOST_CHECK_EQUAL(CFeeRate(max_money, 1000).GetFeePerK(), max_money);
+    const CAmount just_above = int64_max / 1000 + 1;
+    BOOST_CHECK(CFeeRate(just_above, 1000) == CFeeRate(just_above));
+    BOOST_CHECK_EQUAL(CFeeRate(just_above).GetFee(1000), just_above);
+    BOOST_CHECK_EQUAL(CFeeRate(just_above).GetFee(2000), 2 * just_above);
+    BOOST_CHECK(CFeeRate(int64_max, 1000) == CFeeRate(int64_max));
+    BOOST_CHECK_EQUAL(CFeeRate(int64_max).GetFeePerK(), int64_max);
+
+    // Negative fees (a prioritisation can make one): the same, mirrored.
+    BOOST_CHECK(CFeeRate(-max_money, 250) == CFeeRate(CAmount{-160000000000000000}));
+    BOOST_CHECK_EQUAL(CFeeRate(-max_money, 250).GetFee(250), -max_money);
+
+    // Rounded up to the atom past 2^53, where a double cannot hold the
+    // product: 9007199254740993 * 999 / 1000 = 8998192055486252.007.
+    const CAmount rate = (CAmount{1} << 53) + 1;
+    BOOST_CHECK_EQUAL(CFeeRate(rate).GetFee(999), CAmount{8998192055486253});
+
+    // Past the range of a CAmount: held at its bounds.
+    BOOST_CHECK(CFeeRate(max_money, 1) == CFeeRate(int64_max));
+    BOOST_CHECK(CFeeRate(int64_min, 1) == CFeeRate(int64_min));
+    BOOST_CHECK_EQUAL(CFeeRate(int64_max).GetFee(std::numeric_limits<uint32_t>::max()), int64_max);
+    BOOST_CHECK_EQUAL(CFeeRate(max_money, 250).GetFee(std::numeric_limits<uint32_t>::max()), int64_max);
+    BOOST_CHECK_EQUAL(CFeeRate(int64_min).GetFee(1000000), int64_min);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

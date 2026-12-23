@@ -224,6 +224,22 @@ struct PosPayoutPolicy {
     }
 };
 
+/** One unspent delegation record: the signer it names and the height of the
+ *  block that created it. */
+struct PosDelegationRecord {
+    CPubKey signer;
+    int height{0};
+
+    friend bool operator==(const PosDelegationRecord& a, const PosDelegationRecord& b)
+    {
+        return a.signer == b.signer && a.height == b.height;
+    }
+};
+/** Unspent delegation records: controller -> the outpoint of each record -> the record. */
+using PosDelegationRecords = std::map<CPubKey, std::map<COutPoint, PosDelegationRecord>>;
+/** Unspent payout records: signer -> activation height -> the outpoint of each record -> its policy. */
+using PosPayoutRecords = std::map<CPubKey, std::map<int64_t, std::map<COutPoint, PosPayoutPolicy>>>;
+
 /** Notice period, in blocks, before a newly announced payout policy may bind.
  *  A delegator can leave a pool unilaterally and instantly, so a mandatory delay
  *  between announcing a payout change and its taking effect is what makes
@@ -309,14 +325,40 @@ private:
     //! Resolution is ONE HOP, never chained: if A delegates to B and B delegates
     //! to C, A's weight goes to B and B's own weight goes to C. Chasing chains
     //! would admit cycles.
+    //!
+    //! Derived from m_deleg_records (RefreshDelegationLocked), never written
+    //! on its own.
     std::map<CPubKey, CPubKey> m_deleg_utxo GUARDED_BY(m_mutex);
+    //! The unspent delegation records themselves, each under its OUTPOINT. A
+    //! record enters and leaves the registry as the coin it is, never by its
+    //! content: a block may create one record and spend another that names
+    //! the same (controller, signer) in a different encoding (a push the parser
+    //! accepts in more than one form), in either order. Matched by content,
+    //! the spend would erase whichever record is in force, even the one just
+    //! created, while the UTXO set (and so every restart's rebuild) holds it.
+    //!
+    //! Consensus keeps at most one record per controller at the end of every
+    //! block (ConnectBlock: bad-delegation-conflict, bad-delegation-exists);
+    //! two coexist only between the transactions of a block that replaces
+    //! one. Whenever more than one is held, the record in force is the one at
+    //! the greatest outpoint: a pure function of the set of records, so the
+    //! running registry, a reverted one and a rebuild from the UTXO set agree
+    //! whatever order they saw the records in.
+    PosDelegationRecords m_deleg_records GUARDED_BY(m_mutex);
     //! SEQUENTIA payout policies: signer -> (activation height -> policy), from
     //! unspent payout records. A pure function of the UTXO set, like the layers
     //! above. Several records may coexist for one signer -- a pending one during
     //! its notice period, and the one it will replace -- so they are keyed by
     //! activation height and resolved by height at lookup, never by "latest
     //! seen". Consensus forbids two records sharing a (signer, activation).
+    //!
+    //! Derived from m_payout_records (RefreshPayoutLocked), never written on
+    //! its own.
     std::map<CPubKey, std::map<int64_t, PosPayoutPolicy>> m_payout_utxo GUARDED_BY(m_mutex);
+    //! The unspent payout records, each under its outpoint, for the reason
+    //! given at m_deleg_records. Where two share a (signer, activation), the
+    //! one in force is the one at the greatest outpoint.
+    PosPayoutRecords m_payout_records GUARDED_BY(m_mutex);
     //! SEQUENTIA split payouts: UTXO stake bucketed by CREATION HEIGHT, kept
     //! alongside m_utxo (which stays the flat sum every election reads). A
     //! claim pays each delegator from a pot output only for weight that
@@ -324,11 +366,11 @@ private:
     //! is the proof of when it existed: a UTXO alive now with height g was
     //! alive continuously since g. Height 0 is the config/genesis era.
     std::map<CPubKey, std::map<int, uint64_t>> m_utxo_tranches GUARDED_BY(m_mutex);
-    //! Creation height of each controller's delegation record, maintained
-    //! under exactly the conditions of m_deleg_utxo (including the
-    //! conditional erase). A record is one immutable UTXO, so "record height
-    //! < pot height and record still names this signer" proves the delegation
-    //! stood, unchanged, for the whole interval.
+    //! Creation height of each controller's delegation record in force,
+    //! derived with m_deleg_utxo from m_deleg_records. A record is one
+    //! immutable UTXO, so "record height < pot height and record still names
+    //! this signer" proves the delegation stood, unchanged, for the whole
+    //! interval.
     std::map<CPubKey, int> m_deleg_height GUARDED_BY(m_mutex);
     //! Unspent pot outputs per signer, for the claim BUILDER only (validation
     //! reads the claim's own inputs).
@@ -380,6 +422,64 @@ private:
     {
         if (!m_weights_cache) m_weights_cache = WeightsLocked();
         return *m_weights_cache;
+    }
+
+    //! Re-derive a controller's entries in m_deleg_utxo and m_deleg_height from
+    //! its unspent records: the record at the greatest outpoint, or none.
+    void RefreshDelegationLocked(const CPubKey& controller) EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
+    {
+        auto it = m_deleg_records.find(controller);
+        if (it != m_deleg_records.end() && it->second.empty()) {
+            m_deleg_records.erase(it);
+            it = m_deleg_records.end();
+        }
+        if (it == m_deleg_records.end()) {
+            m_deleg_utxo.erase(controller);
+            m_deleg_height.erase(controller);
+            return;
+        }
+        const PosDelegationRecord& in_force = it->second.rbegin()->second;
+        m_deleg_utxo[controller] = in_force.signer;
+        m_deleg_height[controller] = in_force.height;
+    }
+    //! Re-derive a signer's policy at `activation` in m_payout_utxo from its
+    //! unspent records: the record at the greatest outpoint, or none.
+    void RefreshPayoutLocked(const CPubKey& signer, int64_t activation) EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
+    {
+        const PosPayoutPolicy* in_force = nullptr;
+        auto it = m_payout_records.find(signer);
+        if (it != m_payout_records.end()) {
+            auto jt = it->second.find(activation);
+            if (jt != it->second.end() && jt->second.empty()) {
+                it->second.erase(jt);
+                jt = it->second.end();
+            }
+            if (jt != it->second.end()) in_force = &jt->second.rbegin()->second;
+            if (it->second.empty()) m_payout_records.erase(it);
+        }
+        if (in_force) {
+            m_payout_utxo[signer][activation] = *in_force;
+            return;
+        }
+        auto pit = m_payout_utxo.find(signer);
+        if (pit == m_payout_utxo.end()) return;
+        pit->second.erase(activation);
+        if (pit->second.empty()) m_payout_utxo.erase(pit);
+    }
+    //! Re-derive every view from the records (a wholesale replacement).
+    void RefreshAllRecordsLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex)
+    {
+        m_deleg_utxo.clear();
+        m_deleg_height.clear();
+        m_payout_utxo.clear();
+        std::vector<CPubKey> controllers;
+        for (const auto& e : m_deleg_records) controllers.push_back(e.first);
+        for (const CPubKey& c : controllers) RefreshDelegationLocked(c);
+        std::vector<std::pair<CPubKey, int64_t>> payouts;
+        for (const auto& [signer, by_activation] : m_payout_records) {
+            for (const auto& e : by_activation) payouts.emplace_back(signer, e.first);
+        }
+        for (const auto& [signer, activation] : payouts) RefreshPayoutLocked(signer, activation);
     }
 
     //! The signer for a controller (itself when it has delegated nothing).
@@ -434,7 +534,9 @@ public:
         m_bls = other.m_bls;
         m_bls_utxo = other.m_bls_utxo;
         m_deleg_utxo = other.m_deleg_utxo;
+        m_deleg_records = other.m_deleg_records;
         m_payout_utxo = other.m_payout_utxo;
+        m_payout_records = other.m_payout_records;
         m_utxo_tranches = other.m_utxo_tranches;
         m_deleg_height = other.m_deleg_height;
         m_pot_utxo = other.m_pot_utxo;
@@ -450,7 +552,9 @@ public:
         m_bls.clear();
         m_bls_utxo.clear();
         m_deleg_utxo.clear();
+        m_deleg_records.clear();
         m_payout_utxo.clear();
+        m_payout_records.clear();
         m_utxo_tranches.clear();
         m_deleg_height.clear();
         m_pot_utxo.clear();
@@ -526,14 +630,14 @@ public:
         }
         return CPubKey();
     }
-    //! Replace the UTXO-derived layers wholesale (startup rebuild): weights and
-    //! the UTXO BLS registrations, both pure functions of the UTXO set.
+    //! Replace the UTXO-derived layers wholesale (startup rebuild): weights,
+    //! the UTXO BLS registrations and the stake records, all pure functions of
+    //! the UTXO set.
     void SetUtxoStake(std::map<CPubKey, uint64_t>&& utxo,
                       std::map<CPubKey, std::vector<unsigned char>>&& bls_utxo = {},
-                      std::map<CPubKey, CPubKey>&& deleg_utxo = {},
-                      std::map<CPubKey, std::map<int64_t, PosPayoutPolicy>>&& payout_utxo = {},
+                      PosDelegationRecords&& deleg_records = {},
+                      PosPayoutRecords&& payout_records = {},
                       std::map<CPubKey, std::map<int, uint64_t>>&& utxo_tranches = {},
-                      std::map<CPubKey, int>&& deleg_height = {},
                       std::map<CPubKey, std::map<COutPoint, PosPotRef>>&& pot_utxo = {},
                       std::map<CPubKey, PosBlsByHeight>&& bls_by_height = {})
     {
@@ -546,10 +650,10 @@ public:
         if (m_bls_utxo.empty()) {
             for (const auto& e : bls_utxo) m_bls_utxo[e.first][0] = {e.second, 1};
         }
-        m_deleg_utxo = std::move(deleg_utxo);
-        m_payout_utxo = std::move(payout_utxo);
+        m_deleg_records = std::move(deleg_records);
+        m_payout_records = std::move(payout_records);
+        RefreshAllRecordsLocked();
         m_utxo_tranches = std::move(utxo_tranches);
-        m_deleg_height = std::move(deleg_height);
         m_pot_utxo = std::move(pot_utxo);
         // A caller that supplies weights without tranches (tests, mostly) gets
         // the whole weight in the genesis-era bucket, which makes it eligible
@@ -681,46 +785,57 @@ public:
         LOCK(m_mutex);
         return m_deleg_utxo;
     }
-    //! A delegation record entered the UTXO set.
-    void AddUtxoDelegation(const CPubKey& controller, const CPubKey& signer, int height = 0)
+    //! Every unspent delegation record, by controller and outpoint.
+    PosDelegationRecords DelegationRecords() const
     {
         LOCK(m_mutex);
-        TouchElectionLocked();
-        m_deleg_utxo[controller] = signer;
-        m_deleg_height[controller] = height;
+        return m_deleg_records;
     }
-    //! A delegation record left the UTXO set. Erase only if it is still the
-    //! record in force: a rotation spends the old record and creates a new one in
-    //! the same transaction, and PosApplyBlockStake adds created outputs before
-    //! subtracting spent ones. Without this guard the freshly-installed record
-    //! would be erased by the removal of the one it replaced.
-    void SubUtxoDelegation(const CPubKey& controller, const CPubKey& signer)
+    //! A delegation record entered the UTXO set at `out`.
+    void AddUtxoDelegation(const COutPoint& out, const CPubKey& controller, const CPubKey& signer, int height = 0)
     {
         LOCK(m_mutex);
         TouchElectionLocked();
-        auto it = m_deleg_utxo.find(controller);
-        if (it != m_deleg_utxo.end() && it->second == signer) {
-            m_deleg_utxo.erase(it);
-            m_deleg_height.erase(controller);
-        }
+        m_deleg_records[controller][out] = PosDelegationRecord{signer, height};
+        RefreshDelegationLocked(controller);
+    }
+    //! The delegation record at `out` left the UTXO set (spent, or its creation
+    //! reverted). Only that coin goes: another record of the same controller,
+    //! whatever it names and however it is encoded, stays, so a rotation that
+    //! creates the new record before the old one is spent keeps the new one.
+    void SubUtxoDelegation(const COutPoint& out, const CPubKey& controller)
+    {
+        LOCK(m_mutex);
+        TouchElectionLocked();
+        auto it = m_deleg_records.find(controller);
+        if (it != m_deleg_records.end()) it->second.erase(out);
+        RefreshDelegationLocked(controller);
     }
 
-    //! A payout record entered the UTXO set.
-    void AddUtxoPayout(const CPubKey& signer, const PosPayoutPolicy& policy)
+    //! Every unspent payout record, by signer, activation height and outpoint.
+    PosPayoutRecords PayoutRecords() const
     {
         LOCK(m_mutex);
-        m_payout_utxo[signer][policy.activation] = policy;
+        return m_payout_records;
     }
-    //! A payout record left the UTXO set. Erase only the exact policy, so that a
-    //! record replaced within one block is not clobbered (see SubUtxoDelegation).
-    void SubUtxoPayout(const CPubKey& signer, const PosPayoutPolicy& policy)
+    //! A payout record entered the UTXO set at `out`.
+    void AddUtxoPayout(const COutPoint& out, const CPubKey& signer, const PosPayoutPolicy& policy)
     {
         LOCK(m_mutex);
-        auto it = m_payout_utxo.find(signer);
-        if (it == m_payout_utxo.end()) return;
-        auto jt = it->second.find(policy.activation);
-        if (jt != it->second.end() && jt->second == policy) it->second.erase(jt);
-        if (it->second.empty()) m_payout_utxo.erase(it);
+        m_payout_records[signer][policy.activation][out] = policy;
+        RefreshPayoutLocked(signer, policy.activation);
+    }
+    //! The payout record at `out`, announcing `policy`, left the UTXO set. Only
+    //! that coin goes, as for SubUtxoDelegation.
+    void SubUtxoPayout(const COutPoint& out, const CPubKey& signer, const PosPayoutPolicy& policy)
+    {
+        LOCK(m_mutex);
+        auto it = m_payout_records.find(signer);
+        if (it != m_payout_records.end()) {
+            auto jt = it->second.find(policy.activation);
+            if (jt != it->second.end()) jt->second.erase(out);
+        }
+        RefreshPayoutLocked(signer, policy.activation);
     }
     //! Whether a record already exists for this exact (signer, activation).
     bool HasPayoutAt(const CPubKey& signer, int64_t activation) const
@@ -1778,6 +1893,28 @@ uint256 PosRoundSalt(const std::vector<COutPoint>& sorted_pots);
  *  as it stands: floor(99% of the round's value at creation x weight / the
  *  round's weight), for shares of at least POS_SPLIT_MIN_PAYOUT. */
 std::map<CPubKey, int64_t> PosRoundBucketOwed(const CPubKey& signer, const PosRound& round, int bucket);
+
+/** The bucket a claim pays of `round` and what it owes (PosRoundBucketOwed). */
+struct PosRoundPick {
+    int bucket{-1};
+    std::map<CPubKey, int64_t> owed;
+    int64_t paid{0}; //!< the sum of `owed`
+};
+/** Which bucket of `round`, a round output holding `held`, a claim pays: the
+ *  bucket of `target` when one is given, else the unpaid bucket owed the most,
+ *  preferring one for which `relays(bucket, paid)` holds. Nullopt when there
+ *  is none to pay.
+ *
+ *  A bucket that pays more than its round holds is never chosen, and
+ *  `unpayable`, when given, says one was passed over: consensus refuses the
+ *  claim that pays it (CheckPosPotClaimV2), and anyone can make a round
+ *  output for a pool, stating any value, for a few atoms. Chosen, one such
+ *  output would fail the whole claim, and every claim after it, of the
+ *  pool's real rounds. */
+std::optional<PosRoundPick> PosPickRoundBucket(const CPubKey& signer, const PosRound& round, int64_t held,
+                                               const std::optional<CPubKey>& target,
+                                               const std::function<bool(int, int64_t)>& relays,
+                                               bool* unpayable = nullptr);
 
 /** The smallest per-delegator payment a claim may make, in atoms. A consensus
  *  constant rather than the (node-configurable) relay dust: every validator

@@ -165,7 +165,9 @@ std::optional<std::string> PaysForRBF(CAmount original_fees,
     // BIP125 Rule #4: The new transaction must pay for its own bandwidth. Otherwise, we have a DoS
     // vector where attackers can cause a transaction to be replaced (and relayed) repeatedly by
     // increasing the fee by tiny amounts.
-    CAmount additional_fees = replacement_fees - original_fees;
+    // Not less than zero (above), and held at the bound of a CAmount: fees
+    // carrying a prioritisation may be anything a CAmount holds.
+    const CAmount additional_fees = ClampFeeTotal((__int128)replacement_fees - original_fees);
     if (additional_fees < relay_fee.GetFee(replacement_vsize)) {
         return strprintf("rejecting replacement %s, not enough additional fees to relay; %s < %s",
                          txid.ToString(),

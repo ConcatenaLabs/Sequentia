@@ -29,13 +29,14 @@
 #include <util/time.h>
 #include <validationinterface.h>
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 
 // Helpers for modifying CTxMemPool::mapTx, which is a boost multi_index.
 struct update_descendant_state
 {
-    update_descendant_state(int64_t _modifySize, CValue _modifyFee, int64_t _modifyCount) :
+    update_descendant_state(int64_t _modifySize, __int128 _modifyFee, int64_t _modifyCount) :
         modifySize(_modifySize), modifyFee(_modifyFee), modifyCount(_modifyCount)
     {}
 
@@ -44,13 +45,13 @@ struct update_descendant_state
 
     private:
         int64_t modifySize;
-        CValue modifyFee;
+        __int128 modifyFee;
         int64_t modifyCount;
 };
 
 struct update_ancestor_state
 {
-    update_ancestor_state(int64_t _modifySize, CValue _modifyFee, int64_t _modifyCount, int64_t _modifySigOpsCost, int64_t _discountSize) :
+    update_ancestor_state(int64_t _modifySize, __int128 _modifyFee, int64_t _modifyCount, int64_t _modifySigOpsCost, int64_t _discountSize) :
         modifySize(_modifySize), modifyFee(_modifyFee), modifyCount(_modifyCount), modifySigOpsCost(_modifySigOpsCost),
         discountSize(_discountSize)
     {}
@@ -60,7 +61,7 @@ struct update_ancestor_state
 
     private:
         int64_t modifySize;
-        CValue modifyFee;
+        __int128 modifyFee;
         int64_t modifyCount;
         int64_t modifySigOpsCost;
         int64_t discountSize;
@@ -110,25 +111,23 @@ CTxMemPoolEntry::CTxMemPoolEntry(const CTransactionRef& tx, CAmount fee, CAsset 
       m_modified_fee{feeValue.GetValue()},
       lockPoints{lp},
       nSizeWithDescendants{GetTxSize()},
-      nModFeesWithDescendants{nFeeValue},
+      nModFeesWithDescendants{feeValue.GetValue()},
       nSizeWithAncestors{GetTxSize()},
-      nModFeesWithAncestors{nFeeValue},
+      nModFeesWithAncestors{feeValue.GetValue()},
       nSigOpCostWithAncestors{sigOpCost},
       discountSizeWithAncestors{GetDiscountTxSize()},
       setPeginsSpent(_setPeginsSpent) {}
 
-void CTxMemPoolEntry::UpdateModifiedFee(CAmount fee_diff)
+void CTxMemPoolEntry::UpdateModifiedFee(__int128 fee_diff)
 {
-    nModFeesWithDescendants += CValue(fee_diff);
-    nModFeesWithAncestors += CValue(fee_diff);
-    m_modified_fee = SaturatingAdd(m_modified_fee, fee_diff);
+    nModFeesWithDescendants += fee_diff;
+    nModFeesWithAncestors += fee_diff;
+    m_modified_fee += fee_diff;
 }
 
 void CTxMemPoolEntry::UpdateFeeValue(CValue newFeeValue)
 {
-    nModFeesWithDescendants += newFeeValue - nFeeValue;
-    nModFeesWithAncestors += newFeeValue - nFeeValue;
-    m_modified_fee = SaturatingAdd(m_modified_fee, newFeeValue.GetValue() - nFeeValue.GetValue());
+    UpdateModifiedFee((__int128)newFeeValue.GetValue() - nFeeValue.GetValue());
     nFeeValue = newFeeValue;
 }
 
@@ -181,16 +180,16 @@ void CTxMemPool::UpdateForDescendants(txiter updateIt, cacheMap& cachedDescendan
     // descendants now contains all in-mempool descendants of updateIt.
     // Update and add to cached descendant map
     int64_t modifySize = 0;
-    CAmount modifyFee = 0;
+    __int128 modifyFee = 0;
     int64_t modifyCount = 0;
     for (const CTxMemPoolEntry& descendant : descendants) {
         if (!setExclude.count(descendant.GetTx().GetHash())) {
             modifySize += descendant.GetTxSize();
-            modifyFee += descendant.GetModifiedFee();
+            modifyFee += descendant.GetModifiedFeeWide();
             modifyCount++;
             cachedDescendants[updateIt].insert(mapTx.iterator_to(descendant));
             // Update ancestor state for each descendant
-            mapTx.modify(mapTx.iterator_to(descendant), update_ancestor_state(updateIt->GetTxSize(), updateIt->GetModifiedFee(), 1, updateIt->GetSigOpCost(), updateIt->GetDiscountTxSize()));
+            mapTx.modify(mapTx.iterator_to(descendant), update_ancestor_state(updateIt->GetTxSize(), updateIt->GetModifiedFeeWide(), 1, updateIt->GetSigOpCost(), updateIt->GetDiscountTxSize()));
             // Don't directly remove the transaction here -- doing so would
             // invalidate iterators in cachedDescendants. Mark it for removal
             // by inserting into descendants_to_remove.
@@ -499,7 +498,7 @@ void CTxMemPool::UpdateAncestorsOf(bool add, txiter it, setEntries &setAncestors
     }
     const int64_t updateCount = (add ? 1 : -1);
     const int64_t updateSize = updateCount * it->GetTxSize();
-    const CAmount updateFee = updateCount * it->GetModifiedFee();
+    const __int128 updateFee = updateCount * it->GetModifiedFeeWide();
     for (txiter ancestorIt : setAncestors) {
         mapTx.modify(ancestorIt, update_descendant_state(updateSize, updateFee, updateCount));
     }
@@ -509,12 +508,12 @@ void CTxMemPool::UpdateEntryForAncestors(txiter it, const setEntries &setAncesto
 {
     int64_t updateCount = setAncestors.size();
     int64_t updateSize = 0;
-    CAmount updateFee = 0;
+    __int128 updateFee = 0;
     int64_t updateSigOpsCost = 0;
     int64_t discountSize = 0;
     for (txiter ancestorIt : setAncestors) {
         updateSize += ancestorIt->GetTxSize();
-        updateFee += ancestorIt->GetModifiedFee();
+        updateFee += ancestorIt->GetModifiedFeeWide();
         updateSigOpsCost += ancestorIt->GetSigOpCost();
         discountSize += ancestorIt->GetDiscountTxSize();
     }
@@ -546,7 +545,7 @@ void CTxMemPool::UpdateForRemoveFromMempool(const setEntries &entriesToRemove, b
             CalculateDescendants(removeIt, setDescendants);
             setDescendants.erase(removeIt); // don't update state for self
             int64_t modifySize = -((int64_t)removeIt->GetTxSize());
-            CAmount modifyFee = -removeIt->GetModifiedFee();
+            const __int128 modifyFee = -removeIt->GetModifiedFeeWide();
             int modifySigOps = -removeIt->GetSigOpCost();
             int64_t discountSize = -((int64_t)removeIt->GetDiscountTxSize());
             for (txiter dit : setDescendants) {
@@ -590,7 +589,7 @@ void CTxMemPool::UpdateForRemoveFromMempool(const setEntries &entriesToRemove, b
     }
 }
 
-void CTxMemPoolEntry::UpdateDescendantState(int64_t modifySize, CValue modifyFee, int64_t modifyCount)
+void CTxMemPoolEntry::UpdateDescendantState(int64_t modifySize, __int128 modifyFee, int64_t modifyCount)
 {
     nSizeWithDescendants += modifySize;
     assert(int64_t(nSizeWithDescendants) > 0);
@@ -599,7 +598,7 @@ void CTxMemPoolEntry::UpdateDescendantState(int64_t modifySize, CValue modifyFee
     assert(int64_t(nCountWithDescendants) > 0);
 }
 
-void CTxMemPoolEntry::UpdateAncestorState(int64_t modifySize, CValue modifyFee, int64_t modifyCount, int64_t modifySigOps, int64_t discountSize)
+void CTxMemPoolEntry::UpdateAncestorState(int64_t modifySize, __int128 modifyFee, int64_t modifyCount, int64_t modifySigOps, int64_t discountSize)
 {
     nSizeWithAncestors += modifySize;
     assert(int64_t(nSizeWithAncestors) > 0);
@@ -647,7 +646,7 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
     CAmount delta{0};
     ApplyDelta(entry.GetTx().GetHash(), delta);
     // The following call to UpdateModifiedFee assumes no previous fee modifications
-    Assume(entry.GetFeeValue().GetValue() == entry.GetModifiedFee());
+    Assume(entry.GetFeeValue().GetValue() == entry.GetModifiedFeeWide());
     if (delta) {
         mapTx.modify(newit, [&delta](CTxMemPoolEntry& e) { e.UpdateModifiedFee(delta); });
     }
@@ -679,7 +678,7 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
 
     nTransactionsUpdated++;
     totalTxSize += entry.GetTxSize();
-    m_total_fee += entry.GetFeeValue();
+    m_total_fee += entry.GetFeeValue().GetValue();
     if (minerPolicyEstimator) {
         minerPolicyEstimator->processTransaction(entry, validFeeEstimate);
     }
@@ -718,7 +717,7 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
         vTxHashes.clear();
 
     totalTxSize -= it->GetTxSize();
-    m_total_fee -= it->GetFeeValue();
+    m_total_fee -= it->GetFeeValue().GetValue();
     cachedInnerUsage -= it->DynamicMemoryUsage();
     cachedInnerUsage -= memusage::DynamicUsage(it->GetMemPoolParentsConst()) + memusage::DynamicUsage(it->GetMemPoolChildrenConst());
     mapTx.erase(it);
@@ -1045,7 +1044,7 @@ void CTxMemPool::check(const CBlockIndex* active_chain_tip, const CCoinsViewCach
     LogPrint(BCLog::MEMPOOL, "Checking mempool with %u transactions and %u inputs\n", (unsigned int)mapTx.size(), (unsigned int)mapNextTx.size());
 
     uint64_t checkTotal = 0;
-    CValue check_total_fee{0};
+    __int128 check_total_fee{0};
     uint64_t innerUsage = 0;
     uint64_t prev_ancestor_count{0};
 
@@ -1056,7 +1055,7 @@ void CTxMemPool::check(const CBlockIndex* active_chain_tip, const CCoinsViewCach
 
     for (const auto& it : GetSortedDepthAndScore()) {
         checkTotal += it->GetTxSize();
-        check_total_fee += it->GetFeeValue();
+        check_total_fee += it->GetFeeValue().GetValue();
         innerUsage += it->DynamicMemoryUsage();
         const CTransaction& tx = it->GetTx();
         innerUsage += memusage::DynamicUsage(it->GetMemPoolParentsConst()) + memusage::DynamicUsage(it->GetMemPoolChildrenConst());
@@ -1092,19 +1091,25 @@ void CTxMemPool::check(const CBlockIndex* active_chain_tip, const CCoinsViewCach
         CalculateMemPoolAncestors(*it, setAncestors, nNoLimit, nNoLimit, nNoLimit, nNoLimit, dummy);
         uint64_t nCountCheck = setAncestors.size() + 1;
         uint64_t nSizeCheck = it->GetTxSize();
-        CAmount nFeesCheck = it->GetModifiedFee();
+        __int128 nFeesCheck = it->GetModifiedFeeWide();
         int64_t nSigOpCheck = it->GetSigOpCost();
 
         for (txiter ancestorIt : setAncestors) {
             nSizeCheck += ancestorIt->GetTxSize();
-            nFeesCheck += ancestorIt->GetModifiedFee();
+            nFeesCheck += ancestorIt->GetModifiedFeeWide();
             nSigOpCheck += ancestorIt->GetSigOpCost();
         }
 
         assert(it->GetCountWithAncestors() == nCountCheck);
         assert(it->GetSizeWithAncestors() == nSizeCheck);
         assert(it->GetSigOpCostWithAncestors() == nSigOpCheck);
-        assert(it->GetModFeesWithAncestors().GetValue() == nFeesCheck);
+        assert(it->GetModFeesWithAncestorsWide() == nFeesCheck);
+        // The modified fee is the fee value and the prioritisation, exactly.
+        {
+            CAmount delta{0};
+            ApplyDelta(it->GetTx().GetHash(), delta);
+            assert(it->GetModifiedFeeWide() == (__int128)it->GetFeeValue().GetValue() + delta);
+        }
         // Sanity check: we are walking in ascending ancestor count order.
         assert(prev_ancestor_count <= it->GetCountWithAncestors());
         prev_ancestor_count = it->GetCountWithAncestors();
@@ -1170,7 +1175,7 @@ void CTxMemPool::check(const CBlockIndex* active_chain_tip, const CCoinsViewCach
     //
 
     assert(totalTxSize == checkTotal);
-    assert(m_total_fee.GetValue() == check_total_fee.GetValue());
+    assert(m_total_fee == check_total_fee);
     assert(innerUsage == cachedInnerUsage);
 }
 
@@ -1238,7 +1243,13 @@ void CTxMemPool::queryHashes(std::vector<uint256>& vtxid) const
 }
 
 static TxMempoolInfo GetInfo(CTxMemPool::indexed_transaction_set::const_iterator it) {
-    return TxMempoolInfo{it->GetSharedTx(), it->GetTime(), it->GetFee(), it->GetTxSize(), it->GetModifiedFee() - it->GetFee(), it->GetDiscountTxSize(), it->GetFeeValue().GetValue()};
+    // The fee delta is the modified fee less the fee VALUE it was taken from
+    // (both in reference fee atoms), exactly the transaction's prioritisation:
+    // never less the fee in its own asset's atoms, which mempool.dat would
+    // carry over a restart as a prioritisation nobody made.
+    return TxMempoolInfo{it->GetSharedTx(), it->GetTime(), it->GetFee(), it->GetTxSize(),
+                         ClampFeeTotal(it->GetModifiedFeeWide() - it->GetFeeValue().GetValue()),
+                         it->GetDiscountTxSize(), it->GetFeeValue().GetValue()};
 }
 
 std::vector<TxMempoolInfo> CTxMemPool::infoAll() const
@@ -1278,24 +1289,29 @@ void CTxMemPool::PrioritiseTransaction(const uint256& hash, const CAmount& nFeeD
     {
         LOCK(cs);
         CAmount &delta = mapDeltas[hash];
+        const CAmount prev = delta;
         delta = SaturatingAdd(delta, nFeeDelta);
+        // What the delta moved by, which is nFeeDelta unless the sum was held
+        // at a bound: the entry and its relatives move by exactly that, so a
+        // modified fee stays its fee value plus mapDeltas[hash] (check()).
+        const __int128 applied = (__int128)delta - prev;
         txiter it = mapTx.find(hash);
         if (it != mapTx.end()) {
-            mapTx.modify(it, [&nFeeDelta](CTxMemPoolEntry& e) { e.UpdateModifiedFee(nFeeDelta); });
+            mapTx.modify(it, [applied](CTxMemPoolEntry& e) { e.UpdateModifiedFee(applied); });
             // Now update all ancestors' modified fees with descendants
             setEntries setAncestors;
             uint64_t nNoLimit = std::numeric_limits<uint64_t>::max();
             std::string dummy;
             CalculateMemPoolAncestors(*it, setAncestors, nNoLimit, nNoLimit, nNoLimit, nNoLimit, dummy, false);
             for (txiter ancestorIt : setAncestors) {
-                mapTx.modify(ancestorIt, update_descendant_state(0, nFeeDelta, 0));
+                mapTx.modify(ancestorIt, update_descendant_state(0, applied, 0));
             }
             // Now update all descendants' modified fees with ancestors
             setEntries setDescendants;
             CalculateDescendants(it, setDescendants);
             setDescendants.erase(it);
             for (txiter descendantIt : setDescendants) {
-                mapTx.modify(descendantIt, update_ancestor_state(0, nFeeDelta, 0, 0, 0));
+                mapTx.modify(descendantIt, update_ancestor_state(0, applied, 0, 0, 0));
             }
             ++nTransactionsUpdated;
         }
@@ -1310,7 +1326,7 @@ void CTxMemPool::ApplyDelta(const uint256& hash, CAmount &nFeeDelta) const
     if (pos == mapDeltas.end())
         return;
     const CAmount &delta = pos->second;
-    nFeeDelta += delta;
+    nFeeDelta = SaturatingAdd(nFeeDelta, delta);
 }
 
 void CTxMemPool::ClearPrioritisation(const uint256& hash)
@@ -1352,7 +1368,14 @@ void CTxMemPool::RecomputeFees()
         for (const uint256& hash : hashes) {
             txiter it = mapTx.find(hash);
             if (it == mapTx.end()) continue; // already evicted as someone's descendant
-            CValue newFeeValue = exchangeRateMap.ConvertAmountToValue(it->GetFee(), it->GetFeeAsset());
+            // The conversion saturates at the int64 ceiling. Admission refuses
+            // a fee worth more than MAX_MONEY reference atoms
+            // (fee-value-out-of-range); a rate raised since can put an admitted
+            // fee past that, and every fee total kept here is a sum of these
+            // values. Each is held at the bound admission keeps, so no total
+            // of them can overflow.
+            const CValue newFeeValue{std::clamp<int64_t>(
+                exchangeRateMap.ConvertAmountToValue(it->GetFee(), it->GetFeeAsset()).GetValue(), 0, MAX_MONEY)};
             // SEQUENTIA (no privileged coin): evict any tx whose fee asset was de-priced to a
             // non-positive reference value, INCLUDING the policy asset. Exempting ::policyAsset here
             // gave tSEQ a retention privilege — a producer that legitimately refuses SEQ (sets its
@@ -1365,7 +1388,8 @@ void CTxMemPool::RecomputeFees()
                 to_evict.push_back(it->GetSharedTx());
                 continue;
             }
-            CValue feeValueDelta = newFeeValue - it->GetFeeValue();
+            // Both values lie in [0, MAX_MONEY], so their difference fits.
+            const CAmount feeValueDelta{newFeeValue.GetValue() - it->GetFeeValue().GetValue()};
             if (feeValueDelta != 0) {
                 mapTx.modify(it, update_fee_value(newFeeValue));
                 // SEQUENTIA: keep the mempool-wide fee total in sync with this entry's

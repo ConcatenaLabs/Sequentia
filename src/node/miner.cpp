@@ -576,16 +576,17 @@ uint64_t BlockAssembler::AdditionalFeeWeight(const CAmountMap& fees) const
     return (after - before) * (m_fee_output_weight + 8 * WITNESS_SCALE_FACTOR);
 }
 
-// The scalar fee metadata must remain representable even across assets.
-static bool TemplateFeesInRange(const CAmountMap& fees)
+bool TemplateFeesInRange(const CAmountMap& fees)
 {
+    // Each amount in range first, so the sum below can neither go negative
+    // nor overflow before it is compared.
+    if (!MoneyRange(fees)) return false;
     CAmount total = 0;
     for (const auto& fee : fees) {
-        const CAmount amount = fee.second;
-        if (amount < 0 || amount > std::numeric_limits<CAmount>::max() - total) return false;
-        total += amount;
+        total += fee.second;
+        if (!MoneyRange(total)) return false;
     }
-    return MoneyRange(fees);
+    return true;
 }
 
 bool BlockAssembler::TestPackage(uint64_t packageSize, int64_t packageSigOpsCost) const
@@ -684,7 +685,7 @@ bool BlockAssembler::TestPackageBlockRules(const std::vector<CTxMemPool::txiter>
     for (CTxMemPool::txiter it : sorted) fees[it->GetFeeAsset()] += it->GetFee();
     CAmountMap reward = fees;
     reward[chainparams.GetConsensus().subsidy_asset] += GetBlockSubsidy(nHeight, chainparams.GetConsensus());
-    if (!TemplateFeesInRange(fees) || !MoneyRange(reward)) {
+    if (!TemplateFeesInRange(fees) || !TemplateFeesInRange(reward)) {
         LogPrint(BCLog::MEMPOOL, "CreateNewBlock: skipping a package that would put the block's fees out of range\n");
         return false;
     }
@@ -756,7 +757,7 @@ int BlockAssembler::UpdatePackagesForAdded(const CTxMemPool::setEntries& already
                 CTxMemPoolModifiedEntry modEntry(desc);
                 modEntry.nSizeWithAncestors -= it->GetTxSize();
                 modEntry.discountSizeWithAncestors -= it->GetDiscountTxSize();
-                modEntry.nModFeesWithAncestors -= it->GetModifiedFee();
+                modEntry.nModFeesWithAncestors -= it->GetModifiedFeeWide();
                 modEntry.nSigOpCostWithAncestors -= it->GetSigOpCost();
                 mapModifiedTx.insert(modEntry);
             } else {
@@ -845,7 +846,7 @@ void BlockAssembler::addSupervisionSubmissions()
         if (fee_map.size() != 1 || !TemplateFeesInRange(feeMap + fee_map)) continue;
         CAmountMap reward = feeMap + fee_map;
         reward[chainparams.GetConsensus().subsidy_asset] += GetBlockSubsidy(nHeight, chainparams.GetConsensus());
-        if (!MoneyRange(reward)) continue;
+        if (!TemplateFeesInRange(reward)) continue;
         const CAmount fee_value = g_con_any_asset_fees ?
             ExchangeRateMap::GetInstance().ConvertAmountToValue(fee_map.begin()->second, fee_map.begin()->first).GetValue() :
             fee_map.begin()->second;
@@ -960,7 +961,7 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
         uint64_t discountSize = iter->GetDiscountSizeWithAncestors();
         if (fUsingModified) {
             packageSize = modit->nSizeWithAncestors;
-            packageFees = modit->nModFeesWithAncestors;
+            packageFees = modit->GetModFeesWithAncestors();
             packageSigOpsCost = modit->nSigOpCostWithAncestors;
             discountSize = modit->discountSizeWithAncestors;
         }
@@ -1176,7 +1177,7 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
     const CAmountMap fees_after = feeMap + package_fees;
     CAmountMap reward = fees_after;
     reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
-    if (!TemplateFeesInRange(fees_after) || !MoneyRange(reward)) return skip("the block's fees would leave the valid range");
+    if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return skip("the block's fees would leave the valid range");
     uint64_t package_weight = 0;
     for (const auto& tx : txs) package_weight += GetTransactionWeight(*tx);
     const uint64_t fee_weight = AdditionalFeeWeight(fees_after);
