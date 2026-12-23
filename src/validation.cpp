@@ -12025,6 +12025,84 @@ static bool ContextualCheckDynaFedHeader(const CBlockHeader& block, BlockValidat
 }
 
 
+//! SEQUENTIA rule R3: a header's anchor must be on the parent chain's best
+//! chain, as the parent chain daemon (-validateanchor) answers it. The one part
+//! of the header checks that asks the daemon, so the one a caller may run last
+//! (AcceptBlockHeader runs it after the block's PoS certificate from the
+//! finality height): a header nobody has certified never costs a round trip to
+//! the daemon under cs_main.
+static bool CheckHeaderAnchorOnParentChain(const CBlockHeader& block, BlockValidationState& state,
+                                           const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    AssertLockHeld(::cs_main);
+    if (!g_con_bitcoin_anchor) return true;
+    const int nHeight = pindexPrev->nHeight + 1;
+    // R3: the anchor must be on the parent chain's best chain (requires a
+    // parent chain daemon connection; skipped with -validateanchor=0).
+    // The check is skipped when the anchor is unchanged from the parent
+    // block's already-validated anchor.
+    //
+    // NOT_FOUND, STALE and NO_CONNECTION depend on our local parent chain
+    // daemon's view, which can transiently differ between honest nodes
+    // (daemon lagging the network, or mid-reorganization). They are
+    // therefore rejected with BLOCK_RECENT_CONSENSUS_CHANGE: the header is
+    // neither cached as invalid nor does the relaying peer get punished,
+    // and the block can be accepted on a later re-announcement once the
+    // local view catches up. Only HEIGHT_MISMATCH is a permanent
+    // structural violation (a block hash's height never changes).
+    //
+    // From pos_hardening_height the skip needs the HEIGHT unchanged too.
+    // Keyed on the hash alone it let a block repeat its parent's anchor hash
+    // under any larger height: R2 only asks heights not to decrease, R3
+    // never looked, and the claimed height drives the unbonding clock, the
+    // escaping-stall gap and checkpoint burial (an unbonding claimable a
+    // block after it started). A repeated hash at a new height now reaches
+    // the parent chain, which answers HEIGHT_MISMATCH.
+    const bool anchor_unchanged = block.m_anchor_hash == pindexPrev->m_anchor_hash &&
+        (!consensusParams.PosHardeningActiveAt(nHeight) || block.m_anchor_height == pindexPrev->m_anchor_height);
+    if (g_validate_anchor && !anchor_unchanged) {
+        switch (CheckMainchainAnchor(block.m_anchor_height, block.m_anchor_hash)) {
+        case AnchorCheckResult::OK:
+            break;
+        case AnchorCheckResult::NOT_FOUND:
+            LogPrintf("WARNING: %s: anchor %s not (yet) known to the parent chain daemon; rejecting block for now\n",
+                      __func__, block.m_anchor_hash.ToString());
+            NoteAnchorDeferredBlock(block.m_anchor_height);
+            return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "anchor-unknown");
+        case AnchorCheckResult::STALE:
+            LogPrintf("WARNING: %s: anchor %s is not on the parent chain's best chain; rejecting block for now\n",
+                      __func__, block.m_anchor_hash.ToString());
+            NoteAnchorDeferredBlock(block.m_anchor_height);
+            return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "anchor-stale");
+        case AnchorCheckResult::HEIGHT_MISMATCH:
+            LogPrintf("ERROR: %s: anchor %s is not at claimed parent chain height %d\n", __func__,
+                      block.m_anchor_hash.ToString(), block.m_anchor_height);
+            return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-anchor-height-mismatch");
+        case AnchorCheckResult::NO_CONNECTION: {
+            // The same verdict for a daemon that answered but has not
+            // reached the anchor yet, one still in its initial download,
+            // and one that did not answer: say which, since only the last
+            // is something for the operator to fix.
+            const MainchainSyncSnapshot sync = GetMainchainSyncSnapshot();
+            if (sync.reachable && sync.initial_download) {
+                LogPrintf("WARNING: %s: cannot validate anchor %s yet: the parent chain daemon is still in its initial block download (anchor at height %u); the block is asked for again once it has synced\n",
+                          __func__, block.m_anchor_hash.ToString(), block.m_anchor_height);
+            } else if (sync.reachable && sync.blocks >= 0 && sync.blocks < (int64_t)block.m_anchor_height) {
+                LogPrintf("WARNING: %s: cannot validate anchor %s yet: the parent chain daemon is behind (at height %d, anchor at %u); the block is asked for again once it catches up\n",
+                          __func__, block.m_anchor_hash.ToString(), sync.blocks, block.m_anchor_height);
+            } else {
+                LogPrintf("WARNING: %s: cannot validate anchor %s: parent chain daemon unreachable; the block is asked for again once it answers\n", __func__,
+                          block.m_anchor_hash.ToString());
+            }
+            NoteAnchorDeferredBlock(block.m_anchor_height);
+            return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "anchor-unverifiable");
+        }
+        }
+    }
+    return true;
+}
+
  /*  By "context", we mean only the previous block headers, but not the UTXO
  *  set; UTXO-related validity checks are done in ConnectBlock().
  *  NOTE: This function is not currently invoked by ConnectBlock(), so we
@@ -12033,7 +12111,7 @@ static bool ContextualCheckDynaFedHeader(const CBlockHeader& block, BlockValidat
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, BlockManager& blockman, const CChainParams& params, const CBlockIndex* pindexPrev, int64_t nAdjustedTime) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, BlockManager& blockman, const CChainParams& params, const CBlockIndex* pindexPrev, int64_t nAdjustedTime, bool ask_parent_daemon = true) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     AssertLockHeld(::cs_main);
     assert(pindexPrev != nullptr);
@@ -12243,67 +12321,10 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
             LogPrintf("ERROR: %s: anchor height changed at unchanged anchor hash %s\n", __func__, block.m_anchor_hash.ToString());
             return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-anchor-height-conflict");
         }
-        // R3: the anchor must be on the parent chain's best chain (requires a
-        // parent chain daemon connection; skipped with -validateanchor=0).
-        // The check is skipped when the anchor is unchanged from the parent
-        // block's already-validated anchor.
-        //
-        // NOT_FOUND, STALE and NO_CONNECTION depend on our local parent chain
-        // daemon's view, which can transiently differ between honest nodes
-        // (daemon lagging the network, or mid-reorganization). They are
-        // therefore rejected with BLOCK_RECENT_CONSENSUS_CHANGE: the header is
-        // neither cached as invalid nor does the relaying peer get punished,
-        // and the block can be accepted on a later re-announcement once the
-        // local view catches up. Only HEIGHT_MISMATCH is a permanent
-        // structural violation (a block hash's height never changes).
-        //
-        // From pos_hardening_height the skip needs the HEIGHT unchanged too.
-        // Keyed on the hash alone it let a block repeat its parent's anchor hash
-        // under any larger height: R2 only asks heights not to decrease, R3
-        // never looked, and the claimed height drives the unbonding clock, the
-        // escaping-stall gap and checkpoint burial (an unbonding claimable a
-        // block after it started). A repeated hash at a new height now reaches
-        // the parent chain, which answers HEIGHT_MISMATCH.
-        const bool anchor_unchanged = block.m_anchor_hash == pindexPrev->m_anchor_hash &&
-            (!consensusParams.PosHardeningActiveAt(nHeight) || block.m_anchor_height == pindexPrev->m_anchor_height);
-        if (g_validate_anchor && !anchor_unchanged) {
-            switch (CheckMainchainAnchor(block.m_anchor_height, block.m_anchor_hash)) {
-            case AnchorCheckResult::OK:
-                break;
-            case AnchorCheckResult::NOT_FOUND:
-                LogPrintf("WARNING: %s: anchor %s not (yet) known to the parent chain daemon; rejecting block for now\n",
-                          __func__, block.m_anchor_hash.ToString());
-                NoteAnchorDeferredBlock(block.m_anchor_height);
-                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "anchor-unknown");
-            case AnchorCheckResult::STALE:
-                LogPrintf("WARNING: %s: anchor %s is not on the parent chain's best chain; rejecting block for now\n",
-                          __func__, block.m_anchor_hash.ToString());
-                NoteAnchorDeferredBlock(block.m_anchor_height);
-                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "anchor-stale");
-            case AnchorCheckResult::HEIGHT_MISMATCH:
-                LogPrintf("ERROR: %s: anchor %s is not at claimed parent chain height %d\n", __func__,
-                          block.m_anchor_hash.ToString(), block.m_anchor_height);
-                return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-anchor-height-mismatch");
-            case AnchorCheckResult::NO_CONNECTION: {
-                // The same verdict for a daemon that answered but has not
-                // reached the anchor yet, one still in its initial download,
-                // and one that did not answer: say which, since only the last
-                // is something for the operator to fix.
-                const MainchainSyncSnapshot sync = GetMainchainSyncSnapshot();
-                if (sync.reachable && sync.initial_download) {
-                    LogPrintf("WARNING: %s: cannot validate anchor %s yet: the parent chain daemon is still in its initial block download (anchor at height %u); the block is asked for again once it has synced\n",
-                              __func__, block.m_anchor_hash.ToString(), block.m_anchor_height);
-                } else if (sync.reachable && sync.blocks >= 0 && sync.blocks < (int64_t)block.m_anchor_height) {
-                    LogPrintf("WARNING: %s: cannot validate anchor %s yet: the parent chain daemon is behind (at height %d, anchor at %u); the block is asked for again once it catches up\n",
-                              __func__, block.m_anchor_hash.ToString(), sync.blocks, block.m_anchor_height);
-                } else {
-                    LogPrintf("WARNING: %s: cannot validate anchor %s: parent chain daemon unreachable; the block is asked for again once it answers\n", __func__,
-                              block.m_anchor_hash.ToString());
-                }
-                NoteAnchorDeferredBlock(block.m_anchor_height);
-                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "anchor-unverifiable");
-            }
-            }
+        // R3 (CheckHeaderAnchorOnParentChain), unless the caller asks the
+        // parent chain daemon itself once its own checks have passed.
+        if (ask_parent_daemon && !CheckHeaderAnchorOnParentChain(block, state, pindexPrev, consensusParams)) {
+            return false;
         }
     }
 
@@ -12580,12 +12601,20 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
             LogPrint(BCLog::VALIDATION, "%s: %s prev block invalid\n", __func__, hash.ToString());
             return invalid_prev(pindexPrev);
         }
-        if (!ContextualCheckBlockHeader(block, state, m_blockman, chainparams, pindexPrev, GetAdjustedTime())) {
+        // From the finality height a header carries its committee's
+        // certificate, and the certificate is checked BEFORE the parent chain
+        // daemon is asked about the anchor (rule R3): that round trip runs
+        // under cs_main, and a header nobody certified must not be able to
+        // cause it. Every other header check keeps its place. Below the
+        // finality height nothing changes.
+        const bool certified_height = g_con_pos && PosFinalityActiveAt(pindexPrev->nHeight + 1);
+        if (!ContextualCheckBlockHeader(block, state, m_blockman, chainparams, pindexPrev, GetAdjustedTime(),
+                                        /*ask_parent_daemon=*/!certified_height)) {
             LogPrint(BCLog::VALIDATION, "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
             return false;
         }
 
-        if (g_con_pos && PosFinalityActiveAt(pindexPrev->nHeight + 1)) {
+        if (certified_height) {
             if (!have_body) {
                 if (!PosCheckFinalHeader(block, *pindexPrev, PosRoundCommitteeOf(block.hashPrevBlock),
                                          chainparams.GetConsensus().hashGenesisBlock, state)) return false;
@@ -12598,6 +12627,10 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
                     LogPrint(BCLog::VALIDATION, "%s: block %s from a peer not admitted: %s\n", __func__, hash.ToString(), state.ToString());
                     return false;
                 }
+            }
+            if (!CheckHeaderAnchorOnParentChain(block, state, pindexPrev, chainparams.GetConsensus())) {
+                LogPrint(BCLog::VALIDATION, "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
+                return false;
             }
         }
 

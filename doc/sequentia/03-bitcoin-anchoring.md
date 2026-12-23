@@ -171,6 +171,26 @@ A block's anchor is checked against its parent and against the Bitcoin daemon:
   (the hash is known but no longer on the best chain), `HEIGHT_MISMATCH`, and
   `NO_CONNECTION`.
 
+  A daemon whose headers run ahead of its blocks (its initial block download,
+  `-reindex-chainstate`, a block it has the header of and is still fetching)
+  reports every block above its active tip as off its active chain
+  (`confirmations: -1`). That alone is not `STALE`. The block is `STALE` when
+  the daemon shows it off the best chain: its active chain reaches the block's
+  height, the block has no more work than the active tip, or the block's
+  ancestor at the active tip's height is another block (a branch the active
+  chain left, found by walking down from the block, at most 144 blocks). A
+  block above the tip on the tip's own branch, or one too far above it to walk
+  to, is `NO_CONNECTION`: no verdict, never cached as one, and the node does
+  not invalidate its own chain on it (`ClassifyOffActiveAnchor` in
+  `anchor.cpp`).
+
+  From the finality height a header's PoS certificate is checked before this
+  rule asks the daemon, so a header no committee certified never costs this
+  node a round trip to its Bitcoin daemon. The verdicts the daemon gives that
+  an anchor is off its best chain are cached, and the cache holds at most
+  4,096 of them, the oldest dropped first: peers choose the anchors a node
+  asks about.
+
 Only `HEIGHT_MISMATCH` is permanent: a Bitcoin block's height never changes.
 The other refusals depend on this node's own Bitcoin daemon, which may be behind
 the network, still in its initial block download, unreachable, or in the middle

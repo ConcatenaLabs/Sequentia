@@ -141,7 +141,19 @@ std::set<std::pair<uint32_t, uint256>> g_anchor_ok_cache GUARDED_BY(g_anchor_mut
 //! could have touched, never the whole set (see
 //! MainchainUnchangedHeight and AnchorWatchTask for why that is sound, and for
 //! what it costs when it is not).
-std::set<std::pair<uint32_t, uint256>> g_anchor_stale_cache GUARDED_BY(g_anchor_mutex);
+//!
+//! Bounded (ANCHOR_STALE_CACHE_MAX, oldest out first): a verdict on an anchor
+//! any header names is stored here before that header is otherwise accepted,
+//! and anchors are cheap to invent (any real parent block under a false
+//! height is HEIGHT_MISMATCH), so an unbounded set would grow for as long as
+//! peers name more. A verdict that drops out is only asked again.
+BoundedAnchorSet g_anchor_stale_cache GUARDED_BY(g_anchor_mutex){ANCHOR_STALE_CACHE_MAX};
+//! Parent links of parent-chain blocks (block hash -> its parent's hash), read
+//! while walking an anchor down to the daemon's active tip
+//! (ClassifyOffActiveAnchor). A pure function of the hash, never invalidated,
+//! only size-capped like g_anchor_mtp_cache.
+std::map<uint256, uint256> g_anchor_parent_cache GUARDED_BY(g_anchor_mutex);
+constexpr size_t ANCHOR_PARENT_CACHE_MAX = 4096;
 //! Anchors a fully synced daemon said it does not know, with when it said so.
 //! Kept briefly, and dropped on any parent tip move, so a peer replaying one
 //! unknown anchor costs one RPC per minute rather than one per header, while
@@ -481,7 +493,7 @@ void DropAnchorCachesAbove(int unchanged_height, bool continuous = false) EXCLUS
     // first, so the affected suffix is one contiguous range at the end.
     const std::pair<uint32_t, uint256> first_affected{(uint32_t)unchanged_height + 1, uint256()};
     g_anchor_ok_cache.erase(g_anchor_ok_cache.lower_bound(first_affected), g_anchor_ok_cache.end());
-    g_anchor_stale_cache.erase(g_anchor_stale_cache.lower_bound(first_affected), g_anchor_stale_cache.end());
+    g_anchor_stale_cache.EraseFrom(first_affected);
 }
 
 //! Query (cache-first) the parent chain daemon for a block's median-time-past.
@@ -793,8 +805,54 @@ static void CacheAnchorVerdict(uint32_t height, const uint256& hash, AnchorCheck
         // A definitive off-best-chain verdict. NO_CONNECTION is not a verdict
         // and must never be memoized as one; NOT_FOUND is only ever kept
         // briefly (g_anchor_unknown), by the caller that checked it.
-        g_anchor_stale_cache.emplace(height, hash);
+        g_anchor_stale_cache.insert({height, hash});
     }
+}
+
+void BoundedAnchorSet::insert(const Anchor& anchor)
+{
+    if (m_max == 0 || m_entries.count(anchor)) return;
+    while (m_entries.size() >= m_max && !m_order.empty()) {
+        m_entries.erase(m_order.begin()->second);
+        m_order.erase(m_order.begin());
+    }
+    const uint64_t when = m_next++;
+    m_entries.emplace(anchor, when);
+    m_order.emplace(when, anchor);
+}
+
+void BoundedAnchorSet::EraseFrom(const Anchor& first)
+{
+    for (auto it = m_entries.lower_bound(first); it != m_entries.end();) {
+        m_order.erase(it->second);
+        it = m_entries.erase(it);
+    }
+}
+
+void BoundedAnchorSet::clear()
+{
+    m_entries.clear();
+    m_order.clear();
+}
+
+void BoundedAnchorSet::assign(const std::set<Anchor>& anchors)
+{
+    clear();
+    for (const Anchor& anchor : anchors) insert(anchor);
+}
+
+std::set<BoundedAnchorSet::Anchor> BoundedAnchorSet::Anchors() const
+{
+    std::set<Anchor> out;
+    for (const auto& e : m_entries) out.insert(e.first);
+    return out;
+}
+
+size_t CacheAnchorVerdictForTesting(uint32_t height, const uint256& hash, AnchorCheckResult res)
+{
+    CacheAnchorVerdict(height, hash, res, AnchorCacheGeneration());
+    LOCK(g_anchor_mutex);
+    return g_anchor_stale_cache.size();
 }
 
 //! What one `getblockheader` reply says about one anchor.
@@ -820,13 +878,51 @@ AnchorCheckResult InterpretAnchorHeaderReply(const UniValue& reply, uint32_t hei
     if (!result.isObject()) return AnchorCheckResult::NO_CONNECTION;
     const UniValue confirmations = find_value(result.get_obj(), "confirmations");
     if (!confirmations.isNum()) return AnchorCheckResult::NO_CONNECTION;
-    // confirmations == -1 means the block is not on the best chain
+    // confirmations == -1 means the block is not on the daemon's active chain:
+    // off its best chain, or above its active tip (ClassifyOffActiveAnchor).
     if (confirmations.get_int64() < 1) return AnchorCheckResult::STALE;
     const UniValue blockheight = find_value(result.get_obj(), "height");
     if (!blockheight.isNum() || blockheight.get_int64() != (int64_t)height) {
         return AnchorCheckResult::HEIGHT_MISMATCH;
     }
     return AnchorCheckResult::OK;
+}
+
+AnchorCheckResult ClassifyOffActiveAnchor(const UniValue& header, int64_t active_height, const uint256& active_tip,
+                                          const std::optional<arith_uint256>& active_work,
+                                          const std::function<std::optional<uint256>(const uint256&)>& parent_of)
+{
+    if (active_height < 0 || active_tip.IsNull() || !header.isObject()) return AnchorCheckResult::NO_CONNECTION;
+    // The block's own height, from the daemon: the walk below counts real
+    // heights. A claimed height that differs is HEIGHT_MISMATCH once the
+    // daemon's active chain holds the block.
+    const UniValue& height = find_value(header.get_obj(), "height");
+    if (!height.isNum()) return AnchorCheckResult::NO_CONNECTION;
+    const int64_t anchor_height = height.get_int64();
+    // The active chain holds another block at the anchor's height.
+    if (anchor_height <= active_height) return AnchorCheckResult::STALE;
+    // Every descendant of the active tip has more work than the tip, so an
+    // anchor with no more cannot be one: its branch left the active chain
+    // below the tip (a shorter chain with more work, for one), and the daemon
+    // stands on the other side.
+    const UniValue& work = find_value(header.get_obj(), "chainwork");
+    if (active_work && work.isStr() && IsHex(work.get_str()) &&
+        UintToArith256(uint256S(work.get_str())) <= *active_work) {
+        return AnchorCheckResult::STALE;
+    }
+    // Above the active tip, with more work: the daemon is either still
+    // fetching the anchor's own branch or has a more-work branch it has not
+    // made active. The anchor's ancestor at the active height tells them apart.
+    if (anchor_height - active_height > ANCHOR_BEHIND_WALK_MAX) return AnchorCheckResult::NO_CONNECTION;
+    const UniValue& prev = find_value(header.get_obj(), "previousblockhash");
+    if (!prev.isStr() || prev.get_str().size() != 64 || !IsHex(prev.get_str())) return AnchorCheckResult::NO_CONNECTION;
+    uint256 cursor = uint256S(prev.get_str());
+    for (int64_t h = anchor_height - 1; h > active_height; --h) {
+        const std::optional<uint256> parent = parent_of(cursor);
+        if (!parent || parent->IsNull()) return AnchorCheckResult::NO_CONNECTION;
+        cursor = *parent;
+    }
+    return cursor == active_tip ? AnchorCheckResult::NO_CONNECTION : AnchorCheckResult::STALE;
 }
 
 bool ParseMainchainChainTips(const UniValue& result, MainchainChainTips& out)
@@ -945,6 +1041,45 @@ ChainTipsRead GetMainchainChainTips(MainchainChainTips& out)
 }
 } // namespace
 
+//! A parent-chain block's parent: from g_anchor_parent_cache, or with
+//! `ask_daemon` from the daemon (and then cached). Nullopt when neither has it.
+static std::optional<uint256> MainchainParentOf(const uint256& hash, bool ask_daemon) EXCLUSIVE_LOCKS_REQUIRED(!g_anchor_mutex)
+{
+    {
+        LOCK(g_anchor_mutex);
+        auto it = g_anchor_parent_cache.find(hash);
+        if (it != g_anchor_parent_cache.end()) return it->second;
+    }
+    if (!ask_daemon) return std::nullopt;
+    MainchainHeaderInfo info;
+    if (!GetMainchainHeaderInfo(hash, info) || info.prev.IsNull()) return std::nullopt;
+    LOCK(g_anchor_mutex);
+    if (g_anchor_parent_cache.size() >= ANCHOR_PARENT_CACHE_MAX) g_anchor_parent_cache.clear();
+    g_anchor_parent_cache.emplace(hash, info.prev);
+    return info.prev;
+}
+
+//! The daemon's active chain from a getblockchaininfo reply: its height, tip
+//! and (when given) chainwork. False when the reply does not give them.
+static bool ParseMainchainActiveTip(const UniValue& reply, int64_t& height, uint256& tip,
+                                    std::optional<arith_uint256>& work)
+{
+    height = -1;
+    tip.SetNull();
+    work.reset();
+    if (!find_value(reply, "error").isNull()) return false;
+    const UniValue& result = find_value(reply, "result");
+    if (!result.isObject()) return false;
+    const UniValue& blocks = find_value(result.get_obj(), "blocks");
+    const UniValue& best = find_value(result.get_obj(), "bestblockhash");
+    if (!blocks.isNum() || !best.isStr() || best.get_str().size() != 64 || !IsHex(best.get_str())) return false;
+    const UniValue& chainwork = find_value(result.get_obj(), "chainwork");
+    if (chainwork.isStr() && IsHex(chainwork.get_str())) work = UintToArith256(uint256S(chainwork.get_str()));
+    height = blocks.get_int64();
+    tip = uint256S(best.get_str());
+    return true;
+}
+
 void PrefetchAnchorVerdicts(const std::vector<std::pair<uint32_t, uint256>>& refs)
 {
     // Ask the parent daemon about many anchors per round trip instead of one.
@@ -985,8 +1120,12 @@ void PrefetchAnchorVerdicts(const std::vector<std::pair<uint32_t, uint256>>& ref
         try {
             const std::vector<UniValue> replies = CallMainChainRPCBatch("getblockheader", params_list);
             for (size_t k = 0; k < n; ++k) {
-                CacheAnchorVerdict(want[i + k].first, want[i + k].second,
-                                   InterpretAnchorHeaderReply(replies[k], want[i + k].first), generation);
+                const AnchorCheckResult res = InterpretAnchorHeaderReply(replies[k], want[i + k].first);
+                // Off the daemon's active chain is no verdict until it is known
+                // how far the daemon has got (ClassifyOffActiveAnchor), which
+                // this batch does not ask: the per-anchor check does.
+                if (res == AnchorCheckResult::STALE) continue;
+                CacheAnchorVerdict(want[i + k].first, want[i + k].second, res, generation);
             }
             done += n;
         } catch (const std::exception& e) {
@@ -1030,6 +1169,26 @@ AnchorCheckResult CheckMainchainAnchor(uint32_t height, const uint256& hash)
         params.push_back(hash.GetHex());
         const UniValue reply = CallMainChainRPC("getblockheader", params);
         AnchorCheckResult res = InterpretAnchorHeaderReply(reply, height);
+        if (res == AnchorCheckResult::STALE) {
+            // Off the daemon's active chain, which is also what a daemon says
+            // of every block above its active tip while it fetches the blocks
+            // its headers run ahead of. That is no verdict: read where the
+            // daemon stands before calling the anchor replaced.
+            int64_t active_height;
+            uint256 active_tip;
+            std::optional<arith_uint256> active_work;
+            if (!ParseMainchainActiveTip(CallMainChainRPC("getblockchaininfo", UniValue(UniValue::VARR)),
+                                         active_height, active_tip, active_work)) {
+                return AnchorCheckResult::NO_CONNECTION;
+            }
+            res = ClassifyOffActiveAnchor(find_value(reply, "result"), active_height, active_tip, active_work,
+                                          [](const uint256& h) { return MainchainParentOf(h, /*ask_daemon=*/true); });
+            if (res == AnchorCheckResult::NO_CONNECTION) {
+                LogPrint(BCLog::NET, "Anchor %s (height %u) is above the parent chain daemon's active tip (height %d) and not shown off its branch; no verdict yet\n",
+                         hash.ToString(), height, active_height);
+                return res;
+            }
+        }
         if (res == AnchorCheckResult::NOT_FOUND) {
             // A daemon that has not synced to this height yet does not know
             // the block because it has not got there: indeterminate, not a
@@ -1104,6 +1263,15 @@ std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std:
                   (unsigned)ask.size(), (int)deadline_ms, e.what());
         return out;
     }
+    // Where the daemon's active chain stands, read in the same reply: whether
+    // "off the active chain" says anything (ClassifyOffActiveAnchor). The
+    // walk it may need reads only parent links already cached: this call
+    // asks the daemon nothing more, and an anchor it cannot place is
+    // undecided, never released.
+    int64_t active_height;
+    uint256 active_tip;
+    std::optional<arith_uint256> active_work;
+    ParseMainchainActiveTip(replies[0], active_height, active_tip, active_work);
     // The daemon's sync, read in the same reply: whether "not found" says
     // anything (MainchainSyncedTo, from this answer rather than a snapshot).
     int synced_blocks = -1;
@@ -1118,6 +1286,10 @@ std::vector<AnchorCheckResult> CheckMainchainAnchorsFresh(const std::vector<std:
     std::map<std::pair<uint32_t, uint256>, AnchorCheckResult> answer;
     for (const auto& [anchor, slot] : ask) {
         AnchorCheckResult res = InterpretAnchorHeaderReply(replies[1 + slot], anchor.first);
+        if (res == AnchorCheckResult::STALE) {
+            res = ClassifyOffActiveAnchor(find_value(replies[1 + slot], "result"), active_height, active_tip, active_work,
+                                          [](const uint256& h) { return MainchainParentOf(h, /*ask_daemon=*/false); });
+        }
         if (res == AnchorCheckResult::NOT_FOUND && (synced_blocks < 0 || (int64_t)anchor.first > synced_blocks)) {
             // Unknown to a daemon still syncing, or one whose best chain has
             // not reached that height: it may be a Bitcoin block the daemon
@@ -1216,8 +1388,22 @@ std::vector<AnchorStanding> CheckMainchainAnchorsStandingFresh(const std::vector
                 if (ibd.isBool() && !ibd.get_bool() && count.isNum()) synced_blocks = count.get_int();
             }
         }
+        // Where the daemon's active chain stands, from the same reply: a block
+        // off its active chain is replaced only if it is not merely above the
+        // active tip on the tip's own branch (ClassifyOffActiveAnchor, on the
+        // parent links already cached: this asks the daemon nothing more).
+        int64_t active_height;
+        uint256 active_tip;
+        std::optional<arith_uint256> active_work;
+        ParseMainchainActiveTip(replies[0], active_height, active_tip, active_work);
         for (size_t i = 0; i < anchors.size(); ++i) {
             out[i] = InterpretAnchorStandingReply(replies[1 + i], anchors[i].first, anchors[i].second, synced_blocks);
+            if (out[i] == AnchorStanding::Stale && find_value(replies[1 + i], "error").isNull() &&
+                ClassifyOffActiveAnchor(find_value(replies[1 + i], "result"), active_height, active_tip, active_work,
+                                        [](const uint256& h) { return MainchainParentOf(h, /*ask_daemon=*/false); }) !=
+                    AnchorCheckResult::STALE) {
+                out[i] = AnchorStanding::Unknown;
+            }
             if (out[i] == AnchorStanding::Stale) any_stale = true;
         }
     } catch (const std::exception&) {
@@ -1603,7 +1789,7 @@ void SetAnchorRecoveryStateForTesting(const std::set<uint256>& invalidated,
 {
     LOCK(g_anchor_mutex);
     g_anchor_invalidated = invalidated;
-    g_anchor_stale_cache = stale;
+    g_anchor_stale_cache.assign(stale);
 }
 
 bool CacheAnchorOkForTesting(uint32_t height, const uint256& hash, const std::function<void()>& meanwhile)
@@ -1636,7 +1822,7 @@ std::optional<uint256> AnchorCertifiedSiblingPending(ChainstateManager& chainman
         LOCK(g_anchor_mutex);
         if (g_anchor_invalidated.empty()) return std::nullopt;
         invalidated = g_anchor_invalidated;
-        stale = g_anchor_stale_cache;
+        stale = g_anchor_stale_cache.Anchors();
     }
     LOCK(cs_main);
     // Roots: recovery-set entries that could still be restored at/below our

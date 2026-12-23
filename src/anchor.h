@@ -179,19 +179,23 @@ std::optional<uint256> GetMainchainAncestorHash(uint32_t height, const uint256& 
 /** Standing of an anchor on the parent chain's best chain from a direct RPC. */
 enum class AnchorStanding {
     Standing, //!< Confirmed on the parent chain's best chain at the claimed height
-    Stale,    //!< Confirmed off the best chain (confirmations < 1, or unknown to a daemon synced to height)
+    Stale,    //!< Confirmed off the best chain (confirmations < 1 and not merely above the daemon's active tip on its own branch, or unknown to a daemon synced to height)
     Unknown,  //!< Daemon unreachable, timed out, warming up, behind height, or malformed/mismatched reply
 };
 
 /** Pure interpretation of one `getblockheader` reply for `CheckMainchainAnchorsStandingFresh`,
- *  given `synced_blocks` from the accompanying `getblockchaininfo` reply (-1 if syncing/unknown). */
+ *  given `synced_blocks` from the accompanying `getblockchaininfo` reply (-1 if syncing/unknown).
+ *  Stale for a block off the daemon's active chain, which the caller then
+ *  holds to ClassifyOffActiveAnchor. */
 AnchorStanding InterpretAnchorStandingReply(const UniValue& reply, uint32_t height, const uint256& hash, int synced_blocks);
 
 /** Ask the parent-chain daemon directly, within `deadline_ms` and without
  *  reading `g_anchor_ok_cache`, for the current standing of each `(height, hash)`
  *  in `anchors`. Wakes the anchor watcher if any anchor is confirmed `Stale`.
  *  Returns `AnchorStanding::Unknown` on timeout, connection failure, warmup,
- *  non-numeric confirmations, or malformed replies. */
+ *  non-numeric confirmations, malformed replies, or an anchor off the daemon's
+ *  active chain that ClassifyOffActiveAnchor does not call STALE (one above the
+ *  active tip on the tip's own branch, for one). */
 std::vector<AnchorStanding> CheckMainchainAnchorsStandingFresh(const std::vector<std::pair<uint32_t, uint256>>& anchors,
                                                                int64_t deadline_ms);
 
@@ -260,8 +264,80 @@ void NoteAnchorDeferredBlock(uint32_t anchor_height);
 /** What one `getblockheader` reply says about one anchor.
  *
  *  Shared by the single-call and batched paths, so the two cannot reach
- *  different conclusions about the same reply. Pure: no network, no caches. */
+ *  different conclusions about the same reply. Pure: no network, no caches.
+ *
+ *  STALE here means only that the block is off the daemon's ACTIVE chain
+ *  (confirmations < 1). A daemon whose headers run ahead of its blocks (its
+ *  initial download, -reindex-chainstate, a block it has the header of and is
+ *  still fetching) says that of every block above its active tip, so no
+ *  caller may take it as a verdict before ClassifyOffActiveAnchor. */
 AnchorCheckResult InterpretAnchorHeaderReply(const UniValue& reply, uint32_t height);
+
+/** The furthest an anchor may lie above the daemon's active tip for
+ *  ClassifyOffActiveAnchor to walk down to it: one parent-chain day. */
+static constexpr int ANCHOR_BEHIND_WALK_MAX = 144;
+
+/** What an anchor off the daemon's active chain (InterpretAnchorHeaderReply:
+ *  STALE) is, given `header`, the daemon's getblockheader result for it, and
+ *  the daemon's active chain: `active_height`, `active_tip` and
+ *  `active_work` (getblockchaininfo's blocks, bestblockhash and chainwork;
+ *  -1, null and nullopt when unknown). `parent_of` gives a parent-chain
+ *  block's parent hash, or nullopt when it cannot.
+ *
+ *  - The active chain reaches the anchor's height: STALE, since it holds
+ *    another block there.
+ *  - The anchor has no more work than the active tip: STALE, since a
+ *    descendant of the tip has more.
+ *  - Otherwise the anchor's ancestor at the active height decides, walked
+ *    down from the anchor: the active tip itself means the daemon is only
+ *    behind on the anchor's own branch, NO_CONNECTION (no verdict, cached by
+ *    nobody); another block means a branch the active chain left, STALE.
+ *  - With no answer (unknown active chain, an ancestor that cannot be read,
+ *    or an anchor more than ANCHOR_BEHIND_WALK_MAX above the active tip):
+ *    NO_CONNECTION.
+ *
+ *  Pure apart from what `parent_of` does. */
+AnchorCheckResult ClassifyOffActiveAnchor(const UniValue& header, int64_t active_height, const uint256& active_tip,
+                                          const std::optional<arith_uint256>& active_work,
+                                          const std::function<std::optional<uint256>(const uint256&)>& parent_of);
+
+/** A set of anchors {parent height, parent hash} with a ceiling on its size:
+ *  storing one more than `max` entries drops the one stored longest ago
+ *  (first in, first out), so a peer that makes the node record verdicts on
+ *  anchors it invents can cost it at most `max` entries. Ordered by height
+ *  first, like the set it replaces, so the anchors above a height are one
+ *  range. Not thread-safe: the caller locks. */
+class BoundedAnchorSet
+{
+public:
+    using Anchor = std::pair<uint32_t, uint256>;
+    explicit BoundedAnchorSet(size_t max) : m_max(max) {}
+    bool count(const Anchor& anchor) const { return m_entries.count(anchor) > 0; }
+    size_t size() const { return m_entries.size(); }
+    bool empty() const { return m_entries.empty(); }
+    //! Store `anchor` (already stored: nothing changes, not even its age).
+    void insert(const Anchor& anchor);
+    //! Drop every anchor at `first` or above it (in the set's order).
+    void EraseFrom(const Anchor& first);
+    void clear();
+    //! Replace the contents; the order of `anchors` is the order of storing.
+    void assign(const std::set<Anchor>& anchors);
+    std::set<Anchor> Anchors() const;
+
+private:
+    size_t m_max;
+    uint64_t m_next{0};
+    std::map<Anchor, uint64_t> m_entries; //!< anchor -> when it was stored
+    std::map<uint64_t, Anchor> m_order;   //!< when it was stored -> anchor
+};
+
+/** The ceiling on the cache of anchors found off the parent chain's best chain. */
+static constexpr size_t ANCHOR_STALE_CACHE_MAX = 4096;
+
+/** Unit tests only: hand the anchor caches `res` for the anchor, as a check
+ *  that asked the daemon does, and return how many off-best-chain verdicts
+ *  are then cached. */
+size_t CacheAnchorVerdictForTesting(uint32_t height, const uint256& hash, AnchorCheckResult res);
 
 /** One branch tip of the parent chain, as the daemon's `getchaintips` lists it. */
 struct MainchainChainTip {

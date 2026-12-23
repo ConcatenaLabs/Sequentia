@@ -1113,6 +1113,99 @@ BOOST_AUTO_TEST_CASE(anchor_watch_incomplete_checkpoint_scan_retries_on_quiet_ti
     BOOST_CHECK_EQUAL(header_calls.load(), hdr_after_complete);
     BOOST_CHECK_EQUAL(block_calls.load(), blk_after_complete);
 }
+
+// A parent chain daemon behind its own headers (its initial download,
+// -reindex-chainstate, a block it is still fetching) answers confirmations -1
+// for every block above its active tip. CheckMainchainAnchor reads where the
+// daemon stands before it calls an anchor replaced: one above the tip on the
+// tip's own branch gets no verdict, and none is cached, so the anchor is
+// accepted as soon as the daemon has caught up; one on a branch the daemon's
+// active chain left is STALE, and cached, however low the daemon stands.
+BOOST_AUTO_TEST_CASE(anchor_check_against_a_daemon_behind_its_headers)
+{
+    struct Header {
+        int height;
+        uint256 prev;
+        bool main; //!< on the branch the daemon's active chain is on
+    };
+    std::map<uint256, Header> headers;
+    const auto add = [&](const std::string& name, int height, const uint256& prev, bool main) {
+        uint256 hash;
+        std::copy(name.begin(), name.end(), hash.begin());
+        headers[hash] = Header{height, prev, main};
+        return hash;
+    };
+    std::vector<uint256> a{add("a0", 0, uint256(), true)};
+    for (int h = 1; h <= 10; ++h) a.push_back(add("a" + ToString(h), h, a.back(), true));
+    std::vector<uint256> b{a[5]};
+    for (int h = 6; h <= 10; ++h) b.push_back(add("b" + ToString(h), h, b.back(), false));
+    const auto work = [](int height) { return ArithToUint256(arith_uint256((uint64_t)height + 1)).GetHex(); };
+
+    std::atomic<int> active{7};
+    std::atomic<int> info_calls{0};
+    LocalMockMainchainRpc mock_rpc([&](const std::string& method, const UniValue& params) -> UniValue {
+        const int tip = active.load();
+        if (method == "getblockchaininfo") {
+            ++info_calls;
+            UniValue info(UniValue::VOBJ);
+            info.pushKV("blocks", tip);
+            info.pushKV("headers", 10);
+            info.pushKV("bestblockhash", a[tip].GetHex());
+            info.pushKV("chainwork", work(tip));
+            info.pushKV("initialblockdownload", tip < 10);
+            return MakeRpcResult(info);
+        }
+        if (method == "getblockheader") {
+            const std::string asked = params.size() >= 1 && params[0].isStr() ? params[0].get_str() : "";
+            const auto it = headers.find(uint256S(asked));
+            if (it == headers.end()) return MakeRpcError(-5, "Block not found");
+            const Header& h = it->second;
+            UniValue hdr(UniValue::VOBJ);
+            hdr.pushKV("hash", it->first.GetHex());
+            hdr.pushKV("height", h.height);
+            hdr.pushKV("confirmations", h.main && h.height <= tip ? tip - h.height + 1 : -1);
+            if (!h.prev.IsNull()) hdr.pushKV("previousblockhash", h.prev.GetHex());
+            hdr.pushKV("chainwork", work(h.height));
+            return MakeRpcResult(hdr);
+        }
+        return MakeRpcError(-32601, "unknown");
+    });
+    gArgs.ForceSetArg("-mainchainrpchost", "127.0.0.1");
+    gArgs.ForceSetArg("-mainchainrpcport", ToString(mock_rpc.Port()));
+    gArgs.ForceSetArg("-mainchainrpcuser", "testuser");
+    gArgs.ForceSetArg("-mainchainrpcpassword", "testpass");
+    struct Restore {
+        ~Restore()
+        {
+            gArgs.ForceSetArg("-mainchainrpcport", "1");
+            DropAnchorCachesForTesting(-1);
+        }
+    } restore;
+    DropAnchorCachesForTesting(-1);
+    // How many off-best-chain verdicts are cached (NO_CONNECTION stores none).
+    const auto stale_cached = [] { return CacheAnchorVerdictForTesting(0, uint256::ONE, AnchorCheckResult::NO_CONNECTION); };
+
+    // Above the daemon's active tip on its own branch: no verdict, none cached.
+    BOOST_CHECK(CheckMainchainAnchor(8, a[8]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK(CheckMainchainAnchor(10, a[10]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK_EQUAL(stale_cached(), 0U);
+    // Asked again, the daemon is asked again: nothing was remembered.
+    const int asked_before = info_calls.load();
+    BOOST_CHECK(CheckMainchainAnchor(10, a[10]) == AnchorCheckResult::NO_CONNECTION);
+    BOOST_CHECK_GT(info_calls.load(), asked_before);
+
+    // Above the tip, on a branch that left the active chain at a5: STALE, cached.
+    BOOST_CHECK(CheckMainchainAnchor(10, b[5]) == AnchorCheckResult::STALE);
+    BOOST_CHECK(CheckMainchainAnchor(8, b[3]) == AnchorCheckResult::STALE);
+    // At or below the tip, off the active chain: STALE, as ever.
+    BOOST_CHECK(CheckMainchainAnchor(6, b[1]) == AnchorCheckResult::STALE);
+    BOOST_CHECK_EQUAL(stale_cached(), 3U);
+
+    // The daemon catches up: the anchor it could not judge is on its best chain.
+    active.store(10);
+    BOOST_CHECK(CheckMainchainAnchor(10, a[10]) == AnchorCheckResult::OK);
+    BOOST_CHECK(CheckMainchainAnchor(8, a[8]) == AnchorCheckResult::OK);
+}
 #endif // WIN32
 
 BOOST_AUTO_TEST_CASE(btcpay_early_classified_tip_move_with_held_claim_invalidates_snapshot)
