@@ -22,6 +22,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -136,6 +137,27 @@ BOOST_AUTO_TEST_CASE(one_headers_reply_yields_one_verdict)
 
     // On the best chain, but not where the anchor claimed it was.
     BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(799999, 6), 800000) == AnchorCheckResult::HEIGHT_MISMATCH);
+
+    // Off the active chain, or behind the daemon's tip, and not where the
+    // anchor claimed it was: a block's height never changes, so the claim is
+    // refused outright, never left to the reading of where the daemon stands
+    // (STALE), whatever height it names.
+    BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(799999, -1), 800000) == AnchorCheckResult::HEIGHT_MISMATCH);
+    BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(799999, 0), 800000) == AnchorCheckResult::HEIGHT_MISMATCH);
+    BOOST_CHECK(InterpretAnchorHeaderReply(HeaderReply(800000, -1), std::numeric_limits<uint32_t>::max()) ==
+                AnchorCheckResult::HEIGHT_MISMATCH);
+    // With no height in the reply: off the active chain is no verdict yet
+    // (STALE here, which ClassifyOffActiveAnchor answers with NO_CONNECTION);
+    // on it, the claim cannot be confirmed.
+    for (const int64_t conf : {-1, 6}) {
+        UniValue no_height(UniValue::VOBJ);
+        UniValue hdr(UniValue::VOBJ);
+        hdr.pushKV("confirmations", conf);
+        no_height.pushKV("result", hdr);
+        no_height.pushKV("error", NullUniValue);
+        BOOST_CHECK(InterpretAnchorHeaderReply(no_height, 800000) ==
+                    (conf < 1 ? AnchorCheckResult::STALE : AnchorCheckResult::HEIGHT_MISMATCH));
+    }
 
     // The daemon has never heard of it.
     UniValue err(UniValue::VOBJ);
@@ -624,9 +646,14 @@ BOOST_AUTO_TEST_CASE(the_stale_anchor_cache_is_bounded)
         BOOST_REQUIRE(size <= ANCHOR_STALE_CACHE_MAX);
     }
     BOOST_CHECK_EQUAL(size, ANCHOR_STALE_CACHE_MAX);
-    // HEIGHT_MISMATCH is kept there too, under the same ceiling; NO_CONNECTION
+    // HEIGHT_MISMATCH is kept apart, under a ceiling of its own; NO_CONNECTION
     // and NOT_FOUND never.
-    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff01"), AnchorCheckResult::HEIGHT_MISMATCH), ANCHOR_STALE_CACHE_MAX);
+    BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff01"), AnchorCheckResult::HEIGHT_MISMATCH), ANCHOR_STALE_CACHE_MAX + 1);
+    for (uint32_t i = 0; i < ANCHOR_STALE_CACHE_MAX + 100; ++i) {
+        size = CacheAnchorVerdictForTesting(800000 + i, uint256S(strprintf("%x", i + 1)), AnchorCheckResult::HEIGHT_MISMATCH);
+        BOOST_REQUIRE(size <= 2 * ANCHOR_STALE_CACHE_MAX);
+    }
+    BOOST_CHECK_EQUAL(size, 2 * ANCHOR_STALE_CACHE_MAX);
     DropAnchorCachesForTesting(-1);
     BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff02"), AnchorCheckResult::NO_CONNECTION), 0U);
     BOOST_CHECK_EQUAL(CacheAnchorVerdictForTesting(1, uint256S("ff03"), AnchorCheckResult::NOT_FOUND), 0U);

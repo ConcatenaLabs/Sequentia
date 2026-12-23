@@ -257,9 +257,15 @@ MainchainAnswer MainchainLastAnswer();
  *  NO_CONNECTION) is rejected without being remembered, so that it can be taken
  *  once the daemon's view catches up. Record that one was left aside: the
  *  anchor watcher then asks every peer for headers again as soon as the daemon
- *  moves or answers again, instead of the block waiting for its next
- *  announcement. */
+ *  moves or answers again and has reached the lowest anchor height left aside,
+ *  instead of the block waiting for its next announcement. */
 void NoteAnchorDeferredBlock(uint32_t anchor_height);
+
+/** Unit tests only: the watcher's request to peers for the blocks left aside,
+ *  at a tick that saw the daemon move to `daemon_tip` (the sync snapshot is
+ *  renewed first, as the watcher renews it on a move). Returns whether every
+ *  peer was asked again. */
+bool RefetchDeferredBlocksForTesting(const uint256& daemon_tip);
 
 /** What one `getblockheader` reply says about one anchor.
  *
@@ -331,12 +337,13 @@ private:
     std::map<uint64_t, Anchor> m_order;   //!< when it was stored -> anchor
 };
 
-/** The ceiling on the cache of anchors found off the parent chain's best chain. */
+/** The ceiling on the cache of anchors found off the parent chain's best chain,
+ *  and on the one of anchors found at another height than they claim. */
 static constexpr size_t ANCHOR_STALE_CACHE_MAX = 4096;
 
 /** Unit tests only: hand the anchor caches `res` for the anchor, as a check
- *  that asked the daemon does, and return how many off-best-chain verdicts
- *  are then cached. */
+ *  that asked the daemon does, and return how many definitive refusals
+ *  (STALE, and HEIGHT_MISMATCH under a ceiling of its own) are then cached. */
 size_t CacheAnchorVerdictForTesting(uint32_t height, const uint256& hash, AnchorCheckResult res);
 
 /** One branch tip of the parent chain, as the daemon's `getchaintips` lists it. */

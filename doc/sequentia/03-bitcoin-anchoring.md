@@ -169,7 +169,9 @@ A block's anchor is checked against its parent and against the Bitcoin daemon:
   must exist, its height must equal `m_anchor_height`, and it must be on the
   daemon's active chain. The check distinguishes `OK`, `NOT_FOUND`, `STALE`
   (the hash is known but no longer on the best chain), `HEIGHT_MISMATCH`, and
-  `NO_CONNECTION`.
+  `NO_CONNECTION`. The height is compared first, whatever the block's standing:
+  a header that names a known Bitcoin block at a height it does not have is
+  `HEIGHT_MISMATCH`, on the daemon's active chain or off it.
 
   A daemon whose headers run ahead of its blocks (its initial block download,
   `-reindex-chainstate`, a block it has the header of and is still fetching)
@@ -182,14 +184,19 @@ A block's anchor is checked against its parent and against the Bitcoin daemon:
   block above the tip on the tip's own branch, or one too far above it to walk
   to, is `NO_CONNECTION`: no verdict, never cached as one, and the node does
   not invalidate its own chain on it (`ClassifyOffActiveAnchor` in
-  `anchor.cpp`).
+  `anchor.cpp`). Where the daemon stands is read before the header it judges
+  (asked again when the first answer was off the active chain), so a block the
+  daemon connects between the two answers is never judged against an active
+  chain that has already passed it.
 
   From the finality height a header's PoS certificate is checked before this
   rule asks the daemon, so a header no committee certified never costs this
   node a round trip to its Bitcoin daemon. The verdicts the daemon gives that
   an anchor is off its best chain are cached, and the cache holds at most
   4,096 of them, the oldest dropped first: peers choose the anchors a node
-  asks about.
+  asks about. Height mismatches are cached apart, under the same bound, so a
+  later header naming the same anchor at the same false height is refused as
+  permanently as the first.
 
 Only `HEIGHT_MISMATCH` is permanent: a Bitcoin block's height never changes.
 The other refusals depend on this node's own Bitcoin daemon, which may be behind
@@ -200,12 +207,14 @@ invalid and the peer is not penalized. The log says which state the daemon is
 in: for `anchor-unverifiable`, whether it is behind (with its height and the
 anchor's), still syncing, or unreachable. Such a block is not remembered, so the
 node asks for it again: when the watcher sees the daemon's tip move, or the
-daemon answer again after failing to, and the daemon has reached the highest
+daemon answer again after failing to, and the daemon has reached the lowest
 anchor left aside, it sends every peer a `getheaders`. The block is then taken
 within about one `anchorpollinterval` of the daemon catching up, rather than at
 the next block's announcement. One whose anchor is still not verifiable (the
-daemon reached the height on another branch) is left aside again until the next
-move.
+daemon reached the height on another branch, or has not reached a higher anchor
+yet) is left aside again until the next move. The lowest, because a header names
+any anchor height it likes: a height no daemon will reach must not hold back
+every other block left aside.
 
 A proposal in the gossip committee whose anchor is not verifiable is left aside
 in the same way: no member signs it until this node's view of Bitcoin moves.
