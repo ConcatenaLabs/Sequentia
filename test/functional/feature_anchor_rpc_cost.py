@@ -86,10 +86,11 @@ REORG_DEPTH = 3   # parent blocks orphaned by the reorg at the end of the test
 # a re-check of the anchors above the fork. Both are bounded by the reorg, not by
 # the chain: that is the property being asserted.
 REORG_COST_SLACK = 6
-# Header reads to find an anchor above the fork replaced: the first says it is
-# off the daemon's active chain, and it is read again after where the daemon
-# stands, so it is never judged against an active chain newer than itself.
-READS_PER_REPLACED_ANCHOR = 2
+# Header reads to find an anchor above the fork replaced: one uncached batch
+# prefetch read, then two per-anchor reads (the first sees it off the active
+# chain; the second runs after getblockchaininfo so it is never judged against
+# an active chain newer than itself).
+READS_PER_REPLACED_ANCHOR = 3
 
 
 def make_staker():
