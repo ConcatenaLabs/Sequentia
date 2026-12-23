@@ -65,6 +65,14 @@ std::string Snapshot(const StakeRegistry& reg, const std::vector<CPubKey>& keys)
     for (const auto& [k, m] : reg.Payouts()) {
         for (const auto& [h, p] : m) s += strprintf("P %s %d %d %d %s\n", HexStr(k), h, (int)p.mode, p.commission_bp, HexStr(p.script));
     }
+    for (const auto& [c, records] : reg.DelegationRecords()) {
+        for (const auto& [out, r] : records) s += strprintf("DR %s %s %s %d\n", HexStr(c), out.ToString(), HexStr(r.signer), r.height);
+    }
+    for (const auto& [k, by_activation] : reg.PayoutRecords()) {
+        for (const auto& [h, records] : by_activation) {
+            for (const auto& [out, p] : records) s += strprintf("PR %s %d %s %d\n", HexStr(k), h, out.ToString(), (int)p.mode);
+        }
+    }
     for (const CPubKey& k : keys) {
         s += strprintf("K %s bls=%s cfg=%s has=%d utxo=%d signer=%s deleg=%d\n", HexStr(k), HexStr(reg.GetBls(k)),
                        HexStr(reg.GetConfigBls(k)), reg.HasBls(k), reg.GetUtxoWeight(k), HexStr(reg.SignerFor(k)),
@@ -117,13 +125,13 @@ BOOST_AUTO_TEST_CASE(scratch_copy_answers_as_its_source_and_stays_apart)
     src.AddUtxoStake(once, 500, Bls(0x04), 8);
     // A controller delegating to `once`, and stake with no key.
     src.AddUtxoStake(deleg, 300, {}, 12);
-    src.AddUtxoDelegation(deleg, once, 15);
+    src.AddUtxoDelegation(COutPoint(uint256S("0x78"), 0), deleg, once, 15);
     src.AddUtxoStake(plain, 200, {}, 3);
     PosPayoutPolicy policy;
     policy.mode = PosPayoutMode::LOTTERY;
     policy.activation = 60;
     policy.commission_bp = 250;
-    src.AddUtxoPayout(once, policy);
+    src.AddUtxoPayout(COutPoint(uint256S("0x79"), 0), once, policy);
     src.AddUtxoPot(once, COutPoint(uint256S("0x77"), 3), CAsset(), 9000, 44, false);
 
     // The registry really holds a replaced key: the scratch copy must too.

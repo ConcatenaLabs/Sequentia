@@ -247,14 +247,14 @@ BOOST_AUTO_TEST_CASE(capture_raw_election_inputs_and_snapshot_committee_parity)
 
     std::map<CPubKey, uint64_t> utxo_weights;
     std::map<CPubKey, std::vector<unsigned char>> utxo_bls;
-    std::map<CPubKey, CPubKey> deleg;
+    PosDelegationRecords deleg;
     for (int i = 0; i < 5; ++i) {
         utxo_weights[stakers[i].pub] = (uint64_t)(50 + 25 * i) * COIN;
         utxo_bls[stakers[i].pub] = stakers[i].bls_pk;
     }
     // Controller stakers[5] delegates weight to stakers[0].
     utxo_weights[stakers[5].pub] = 40 * COIN;
-    deleg[stakers[5].pub] = stakers[0].pub;
+    deleg[stakers[5].pub][COutPoint(uint256S("0xd1"), 0)] = PosDelegationRecord{stakers[0].pub, 0};
     reg.SetUtxoStake(std::move(utxo_weights), std::move(utxo_bls), std::move(deleg));
 
     RawElectionInputs raw;

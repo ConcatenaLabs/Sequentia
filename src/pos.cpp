@@ -1817,6 +1817,58 @@ std::map<CPubKey, int64_t> PosRoundBucketOwed(const CPubKey& signer, const PosRo
     return owed;
 }
 
+std::optional<PosRoundPick> PosPickRoundBucket(const CPubKey& signer, const PosRound& round, int64_t held,
+                                               const std::optional<CPubKey>& target,
+                                               const std::function<bool(int, int64_t)>& relays,
+                                               bool* unpayable)
+{
+    if (unpayable) *unpayable = false;
+    // What a bucket pays, or nullopt when that is more than the round holds.
+    // Summed wide: the shares of a round output stating terms of its own
+    // choosing need not fit in 64 bits together.
+    const auto payable = [&](const std::map<CPubKey, int64_t>& owed) -> std::optional<int64_t> {
+        __int128 paid = 0;
+        for (const auto& e : owed) paid += e.second;
+        if (paid > held) {
+            if (unpayable) *unpayable = true;
+            return std::nullopt;
+        }
+        return (int64_t)paid;
+    };
+    PosRoundPick pick;
+    if (target) {
+        const int bucket = PosRoundBucket(round.salt, *target, round.buckets);
+        if (round.IsPaid(bucket)) return std::nullopt;
+        std::map<CPubKey, int64_t> owed = PosRoundBucketOwed(signer, round, bucket);
+        if (!owed.count(*target)) return std::nullopt; // nothing for the target here
+        const std::optional<int64_t> paid = payable(owed);
+        if (!paid || *paid == 0) return std::nullopt;
+        pick.bucket = bucket;
+        pick.owed = std::move(owed);
+        pick.paid = *paid;
+        return pick;
+    }
+    // The bucket owed the most, preferring one whose payment relays. Shares do
+    // not depend on the order buckets are paid in.
+    bool best_relays = false;
+    for (int b = 0; b < round.buckets; ++b) {
+        if (round.IsPaid(b)) continue;
+        std::map<CPubKey, int64_t> owed = PosRoundBucketOwed(signer, round, b);
+        if (owed.empty()) continue;
+        const std::optional<int64_t> paid = payable(owed);
+        if (!paid || *paid == 0) continue;
+        const bool r = relays(b, *paid);
+        if (pick.bucket < 0 || (r && !best_relays) || (r == best_relays && *paid > pick.paid)) {
+            pick.bucket = b;
+            pick.owed = std::move(owed);
+            pick.paid = *paid;
+            best_relays = r;
+        }
+    }
+    if (pick.bucket < 0) return std::nullopt;
+    return pick;
+}
+
 PosPotShares PosComputePotShares(const CPubKey& signer,
                                  const std::vector<std::tuple<CAsset, int64_t, int>>& pot_inputs)
 {
@@ -3210,11 +3262,12 @@ void PosApplyBlockStake(const CBlock& block, const CBlockUndo& undo, int height)
     }
     // Delegation and payout records: one transaction at a time, in block order,
     // each removing what it spends before adding what it creates -- exactly how
-    // the UTXO set changes, so the running registry always equals a rebuild
-    // from it. Applied block-wide (every creation, then every spend), a record
-    // spent and re-created with the same content in one block was erased again
-    // right after being re-added, whatever its encoding: a running node lost a
-    // record a restarted one kept, and the two computed different committees.
+    // the UTXO set changes. Each record enters and leaves under its own
+    // outpoint, never by its content: a block may create a record (in any
+    // encoding the parser accepts) before another transaction spends an older
+    // one naming the same keys, and a spend matched by content would erase the
+    // record just created from a running node while the UTXO set, and so a
+    // restarted node's rebuild, holds it: two nodes, two committees.
     for (size_t t = 0; t < block.vtx.size(); ++t) {
         const CTransactionRef& tx = block.vtx[t];
         if (t >= 1 && t - 1 < undo.vtxundo.size()) {
@@ -3222,18 +3275,19 @@ void PosApplyBlockStake(const CBlock& block, const CBlockUndo& undo, int height)
             for (size_t j = 0; j < txundo.vprevout.size() && j < tx->vin.size(); ++j) {
                 const Coin& coin = txundo.vprevout[j];
                 if (auto deleg = DelegationFromTxOut(coin.out)) {
-                    registry.SubUtxoDelegation(deleg->first, deleg->second);
+                    registry.SubUtxoDelegation(tx->vin[j].prevout, deleg->first);
                 }
                 if (auto payout = PayoutFromTxOut(coin.out)) {
                     if (PayoutRecordRecognized(payout->second, (int)coin.nHeight)) {
-                        registry.SubUtxoPayout(payout->first, payout->second);
+                        registry.SubUtxoPayout(tx->vin[j].prevout, payout->first, payout->second);
                     }
                 }
             }
         }
-        for (const CTxOut& out : tx->vout) {
+        for (size_t n = 0; n < tx->vout.size(); ++n) {
+            const CTxOut& out = tx->vout[n];
             if (auto deleg = DelegationFromTxOut(out)) {
-                registry.AddUtxoDelegation(deleg->first, deleg->second, height);
+                registry.AddUtxoDelegation(COutPoint(tx->GetHash(), n), deleg->first, deleg->second, height);
                 if (!StakeRegistry::t_scratch) LogPrintf("PoS: %s delegates its stake weight to %s\n", HexStr(deleg->first), HexStr(deleg->second));
             }
             if (auto payout = PayoutFromTxOut(out)) {
@@ -3241,7 +3295,7 @@ void PosApplyBlockStake(const CBlock& block, const CBlockUndo& undo, int height)
                 // it is to a node that has never heard of the mode; recognising
                 // it would diverge from that node before the flag day.
                 if (PayoutRecordRecognized(payout->second, height)) {
-                    registry.AddUtxoPayout(payout->first, payout->second);
+                    registry.AddUtxoPayout(COutPoint(tx->GetHash(), n), payout->first, payout->second);
                     if (!StakeRegistry::t_scratch) LogPrintf("PoS: %s announces a payout policy effective at height %d\n",
                               HexStr(payout->first), (int)payout->second.activation);
                 }
@@ -3258,13 +3312,14 @@ void PosRevertBlockStake(const CBlock& block, const CBlockUndo& undo, int height
     // first, each removing what it created and restoring what it spent.
     for (size_t k = block.vtx.size(); k-- > 0;) {
         const CTransactionRef& tx = block.vtx[k];
-        for (const CTxOut& out : tx->vout) {
+        for (size_t n = 0; n < tx->vout.size(); ++n) {
+            const CTxOut& out = tx->vout[n];
             if (auto deleg = DelegationFromTxOut(out)) {
-                registry.SubUtxoDelegation(deleg->first, deleg->second);
+                registry.SubUtxoDelegation(COutPoint(tx->GetHash(), n), deleg->first);
             }
             if (auto payout = PayoutFromTxOut(out)) {
                 if (PayoutRecordRecognized(payout->second, height)) {
-                    registry.SubUtxoPayout(payout->first, payout->second);
+                    registry.SubUtxoPayout(COutPoint(tx->GetHash(), n), payout->first, payout->second);
                 }
             }
         }
@@ -3273,11 +3328,11 @@ void PosRevertBlockStake(const CBlock& block, const CBlockUndo& undo, int height
             for (size_t j = 0; j < txundo.vprevout.size() && j < tx->vin.size(); ++j) {
                 const Coin& coin = txundo.vprevout[j];
                 if (auto deleg = DelegationFromTxOut(coin.out)) {
-                    registry.AddUtxoDelegation(deleg->first, deleg->second, (int)coin.nHeight);
+                    registry.AddUtxoDelegation(tx->vin[j].prevout, deleg->first, deleg->second, (int)coin.nHeight);
                 }
                 if (auto payout = PayoutFromTxOut(coin.out)) {
                     if (PayoutRecordRecognized(payout->second, (int)coin.nHeight)) {
-                        registry.AddUtxoPayout(payout->first, payout->second);
+                        registry.AddUtxoPayout(tx->vin[j].prevout, payout->first, payout->second);
                     }
                 }
             }
@@ -3331,10 +3386,9 @@ bool RebuildUtxoStake(CCoinsView& view)
 {
     std::map<CPubKey, uint64_t> utxo_stake;
     std::map<CPubKey, PosBlsByHeight> utxo_bls;
-    std::map<CPubKey, CPubKey> utxo_deleg;
-    std::map<CPubKey, std::map<int64_t, PosPayoutPolicy>> utxo_payout;
+    PosDelegationRecords utxo_deleg;
+    PosPayoutRecords utxo_payout;
     std::map<CPubKey, std::map<int, uint64_t>> utxo_tranches;
-    std::map<CPubKey, int> deleg_height;
     std::map<CPubKey, std::map<COutPoint, PosPotRef>> pot_utxo;
     std::unique_ptr<CCoinsViewCursor> pcursor(view.Cursor());
     if (!pcursor) return false;
@@ -3364,22 +3418,24 @@ bool RebuildUtxoStake(CCoinsView& view)
                 ++entry.second;
             }
         }
-        // Unspent delegation records re-point weight onto signers. A consensus
-        // rule (CheckPosDelegationRules) keeps at most one unspent record per
-        // controller, so this scan is unambiguous however the UTXOs are ordered.
+        // Unspent delegation records re-point weight onto signers, each kept
+        // under its outpoint exactly as PosApplyBlockStake keeps it, so the
+        // record in force (StakeRegistry::m_deleg_records) is the same however
+        // the UTXOs are ordered. Consensus keeps at most one unspent record
+        // per controller (ConnectBlock: bad-delegation-conflict,
+        // bad-delegation-exists).
         if (auto deleg = DelegationFromTxOut(coin.out)) {
-            utxo_deleg[deleg->first] = deleg->second;
-            deleg_height[deleg->first] = (int)coin.nHeight;
+            utxo_deleg[deleg->first][key] = PosDelegationRecord{deleg->second, (int)coin.nHeight};
         }
         // Unspent payout records. Keyed by activation height, so a pending policy
         // and the one it will replace coexist unambiguously (a consensus rule
-        // forbids two records sharing a (signer, activation)).
+        // forbids two records sharing a (signer, activation)), and by outpoint.
         if (auto payout = PayoutFromTxOut(coin.out)) {
             // Split records created below the flag day stay inert here for the
             // same reason PosApplyBlockStake leaves them inert: a node without
             // the mode never sees them at all, and this scan must agree with it.
             if (PayoutRecordRecognized(payout->second, (int)coin.nHeight)) {
-                utxo_payout[payout->first][payout->second.activation] = payout->second;
+                utxo_payout[payout->first][payout->second.activation][key] = payout->second;
             }
         }
         if (auto pot = PotFromTxOut(coin.out)) {
@@ -3392,7 +3448,7 @@ bool RebuildUtxoStake(CCoinsView& view)
     }
     StakeRegistry::GetInstance().SetUtxoStake(std::move(utxo_stake), {},
                                               std::move(utxo_deleg), std::move(utxo_payout),
-                                              std::move(utxo_tranches), std::move(deleg_height),
+                                              std::move(utxo_tranches),
                                               std::move(pot_utxo),
                                               std::move(utxo_bls));
     return true;

@@ -20,8 +20,10 @@
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <script/standard.h>
+#include <txdb.h>
 #include <txmempool.h>
 #include <undo.h>
+#include <util/strencodings.h>
 #include <util/system.h>
 #include <validation.h>
 #include <vrf.h>
@@ -59,6 +61,12 @@ static CPubKey MakeKey()
     CKey key;
     key.MakeNewKey(true);
     return key.GetPubKey();
+}
+
+//! The outpoint of the n-th stake record a test puts in a registry.
+static COutPoint RecordOut(uint32_t n)
+{
+    return COutPoint(uint256S("0x5ec0"), n);
 }
 
 // The election seed is a deterministic function of its inputs.
@@ -1291,7 +1299,7 @@ BOOST_AUTO_TEST_CASE(pos_stake_bls_authorization)
     std::map<CPubKey, PosBlsByHeight> rebuilt{{staker, by_height}};
     std::map<CPubKey, uint64_t> weights{{staker, 2038}};
     reg.Clear();
-    reg.SetUtxoStake(std::move(weights), {}, {}, {}, {}, {}, {}, std::move(rebuilt));
+    reg.SetUtxoStake(std::move(weights), {}, {}, {}, {}, {}, std::move(rebuilt));
     BOOST_CHECK(reg.GetBls(staker) == bls2);
 
     // A configured key is the operator's and outranks every output.
@@ -1663,7 +1671,7 @@ BOOST_AUTO_TEST_CASE(pos_delegation_registry_weights)
 
     // Delegating moves the WEIGHT to the pool. The coins have not moved: the
     // raw, controller-keyed weight is untouched.
-    reg.AddUtxoDelegation(alice, pool1);
+    reg.AddUtxoDelegation(RecordOut(1), alice, pool1);
     BOOST_CHECK_EQUAL(reg.GetWeight(pool1), 1000U);
     BOOST_CHECK_EQUAL(reg.GetWeight(alice), 0U);
     BOOST_CHECK_EQUAL(reg.ControllerWeights().at(alice), 1000U);
@@ -1674,25 +1682,25 @@ BOOST_AUTO_TEST_CASE(pos_delegation_registry_weights)
     reg.AddUtxoStake(pool1, 500);
     BOOST_CHECK_EQUAL(reg.GetWeight(pool1), 1500U);
 
-    // Rotation within one block: PosApplyBlockStake adds created outputs before
-    // subtracting spent ones, so the removal of the old record must NOT erase
-    // the new one. This is the ordering hazard SubUtxoDelegation guards against.
-    reg.AddUtxoDelegation(alice, pool2);   // new record created
-    reg.SubUtxoDelegation(alice, pool1);   // old record spent
+    // Rotation within one block: the new record may enter before the old one
+    // leaves, and the old one's removal must NOT erase the new one. Each record
+    // is its own outpoint, so it cannot.
+    reg.AddUtxoDelegation(RecordOut(2), alice, pool2);   // new record created
+    reg.SubUtxoDelegation(RecordOut(1), alice);   // old record spent
     BOOST_CHECK(reg.SignerFor(alice) == pool2);
     BOOST_CHECK_EQUAL(reg.GetWeight(pool2), 1000U);
     BOOST_CHECK_EQUAL(reg.GetWeight(pool1), 500U); // only its own stake now
 
     // Reclaiming: spending the record with nothing to replace it.
-    reg.SubUtxoDelegation(alice, pool2);
+    reg.SubUtxoDelegation(RecordOut(2), alice);
     BOOST_CHECK(reg.SignerFor(alice) == alice);
     BOOST_CHECK_EQUAL(reg.GetWeight(alice), 1000U);
     BOOST_CHECK_EQUAL(reg.GetWeight(pool2), 0U);
 
     // One hop, never chained: alice->pool1, pool1->pool2 sends alice's weight to
     // pool1 (not pool2). Chasing chains would admit cycles.
-    reg.AddUtxoDelegation(alice, pool1);
-    reg.AddUtxoDelegation(pool1, pool2);
+    reg.AddUtxoDelegation(RecordOut(3), alice, pool1);
+    reg.AddUtxoDelegation(RecordOut(4), pool1, pool2);
     BOOST_CHECK_EQUAL(reg.GetWeight(pool1), 1000U); // alice's, lent one hop
     BOOST_CHECK_EQUAL(reg.GetWeight(pool2), 500U);  // pool1's own, lent onward
     BOOST_CHECK_EQUAL(reg.GetWeight(alice), 0U);
@@ -1700,7 +1708,7 @@ BOOST_AUTO_TEST_CASE(pos_delegation_registry_weights)
     // A cycle must terminate rather than hang. Give pool2 stake of its own, then
     // close the loop: alice->pool1->pool2->alice. Each hop resolves exactly once.
     reg.AddUtxoStake(pool2, 700);
-    reg.AddUtxoDelegation(pool2, alice);
+    reg.AddUtxoDelegation(RecordOut(5), pool2, alice);
     BOOST_CHECK_EQUAL(reg.GetWeight(alice), 700U);  // pool2's own weight, one hop
     BOOST_CHECK_EQUAL(reg.GetWeight(pool1), 1000U); // alice's
     BOOST_CHECK_EQUAL(reg.GetWeight(pool2), 500U);  // pool1's
@@ -1785,7 +1793,7 @@ BOOST_AUTO_TEST_CASE(pos_payout_notice_period_lookup)
     first.mode = PosPayoutMode::LOTTERY;
     first.activation = 100;
     first.commission_bp = 500;
-    reg.AddUtxoPayout(signer, first);
+    reg.AddUtxoPayout(RecordOut(1), signer, first);
 
     BOOST_CHECK(!reg.PayoutFor(signer, 99).has_value());  // still pending
     BOOST_REQUIRE(reg.PayoutFor(signer, 100).has_value()); // binds exactly at activation
@@ -1798,7 +1806,7 @@ BOOST_AUTO_TEST_CASE(pos_payout_notice_period_lookup)
     hostile.mode = PosPayoutMode::DIRECT;
     hostile.activation = 200;
     hostile.script = CScript() << OP_TRUE;
-    reg.AddUtxoPayout(signer, hostile);
+    reg.AddUtxoPayout(RecordOut(2), signer, hostile);
     BOOST_CHECK(*reg.PayoutFor(signer, 150) == first);
     BOOST_CHECK(*reg.PayoutFor(signer, 199) == first);
     BOOST_CHECK(*reg.PayoutFor(signer, 200) == hostile);
@@ -1807,9 +1815,9 @@ BOOST_AUTO_TEST_CASE(pos_payout_notice_period_lookup)
     BOOST_CHECK(!reg.HasPayoutAt(signer, 201));
 
     // Spending the pending record (before it binds) reverts to the old policy.
-    reg.SubUtxoPayout(signer, hostile);
+    reg.SubUtxoPayout(RecordOut(2), signer, hostile);
     BOOST_CHECK(*reg.PayoutFor(signer, 250) == first);
-    reg.SubUtxoPayout(signer, first);
+    reg.SubUtxoPayout(RecordOut(1), signer, first);
     BOOST_CHECK(!reg.PayoutFor(signer, 250).has_value());
     reg.Clear();
 }
@@ -1832,21 +1840,21 @@ BOOST_AUTO_TEST_CASE(pos_payout_required_coinbase_script)
     direct.mode = PosPayoutMode::DIRECT;
     direct.activation = 100;
     direct.script = CScript() << OP_TRUE;
-    reg.AddUtxoPayout(pool, direct);
+    reg.AddUtxoPayout(RecordOut(1), pool, direct);
     BOOST_CHECK(PosRequiredCoinbaseScript(pool, 99, seed) == PosLeaderFeeScript(pool)); // pending
     BOOST_CHECK(PosRequiredCoinbaseScript(pool, 100, seed) == direct.script);           // bound
-    reg.SubUtxoPayout(pool, direct);
+    reg.SubUtxoPayout(RecordOut(1), pool, direct);
 
     // LOTTERY with no commission and two delegators, 3:1 by stake.
     PosPayoutPolicy lot;
     lot.mode = PosPayoutMode::LOTTERY;
     lot.activation = 1;
     lot.commission_bp = 0;
-    reg.AddUtxoPayout(pool, lot);
+    reg.AddUtxoPayout(RecordOut(2), pool, lot);
     reg.AddUtxoStake(alice, 3000);
     reg.AddUtxoStake(bob, 1000);
-    reg.AddUtxoDelegation(alice, pool);
-    reg.AddUtxoDelegation(bob, pool);
+    reg.AddUtxoDelegation(RecordOut(3), alice, pool);
+    reg.AddUtxoDelegation(RecordOut(4), bob, pool);
 
     // Deterministic: the same seed always yields the same winner.
     const CScript w1 = PosRequiredCoinbaseScript(pool, 10, seed);
@@ -1868,9 +1876,9 @@ BOOST_AUTO_TEST_CASE(pos_payout_required_coinbase_script)
     BOOST_CHECK(alice_wins < trials * 0.80);
 
     // Commission: the operator keeps ~20% of blocks outright.
-    reg.SubUtxoPayout(pool, lot);
+    reg.SubUtxoPayout(RecordOut(2), pool, lot);
     lot.commission_bp = 2000;
-    reg.AddUtxoPayout(pool, lot);
+    reg.AddUtxoPayout(RecordOut(5), pool, lot);
     int pool_wins = 0;
     for (int i = 0; i < trials; ++i) {
         if (PosRequiredCoinbaseScript(pool, 10, ComputePosSeed(uint256(), i)) == PosLeaderFeeScript(pool)) pool_wins++;
@@ -1882,7 +1890,7 @@ BOOST_AUTO_TEST_CASE(pos_payout_required_coinbase_script)
     CPubKey lonely = MakeKey();
     PosPayoutPolicy lot2 = lot;
     lot2.commission_bp = 0;
-    reg.AddUtxoPayout(lonely, lot2);
+    reg.AddUtxoPayout(RecordOut(6), lonely, lot2);
     BOOST_CHECK(PosRequiredCoinbaseScript(lonely, 10, seed) == PosLeaderFeeScript(lonely));
 
     reg.Clear();
@@ -1997,9 +2005,9 @@ BOOST_AUTO_TEST_CASE(pos_split_shares)
 
     registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
     registry.AddUtxoStake(early, 300, {}, /*height=*/10);
-    registry.AddUtxoDelegation(early, pool, /*height=*/12);
+    registry.AddUtxoDelegation(RecordOut(1), early, pool, /*height=*/12);
     registry.AddUtxoStake(late, 600, {}, /*height=*/50);
-    registry.AddUtxoDelegation(late, pool, /*height=*/52);
+    registry.AddUtxoDelegation(RecordOut(2), late, pool, /*height=*/52);
 
     // A pot created at height 40: only pool (own stake, no record needed) and
     // early (record at 12 < 40, stake at 10 < 40) are eligible; late is not.
@@ -2226,7 +2234,7 @@ BOOST_AUTO_TEST_CASE(pos_split_participant_cap)
     for (int i = 0; i < 150; ++i) {
         const CPubKey d = MakeKey();
         registry.AddUtxoStake(d, 1000 + i, {}, /*height=*/1);
-        registry.AddUtxoDelegation(d, pool, /*height=*/2);
+        registry.AddUtxoDelegation(RecordOut(i), d, pool, /*height=*/2);
         delegators.push_back(d);
     }
     const CAsset asset(uint256S("23"));
@@ -2606,7 +2614,7 @@ BOOST_AUTO_TEST_CASE(pos_split_round_claims)
         k.MakeNewKey(true);
         delegators.push_back(k.GetPubKey());
         registry.AddUtxoStake(k.GetPubKey(), 1000, {}, /*height=*/10);
-        registry.AddUtxoDelegation(k.GetPubKey(), pool, /*height=*/12);
+        registry.AddUtxoDelegation(RecordOut(i), k.GetPubKey(), pool, /*height=*/12);
     }
     const CAsset asset(uint256S("22"));
     const CScript pot_script = BuildPotScript(pool);
@@ -2774,9 +2782,9 @@ BOOST_AUTO_TEST_CASE(pos_split_round_claims)
         dk.MakeNewKey(true);
         const CPubKey pool2 = p2k.GetPubKey(), other = xk.GetPubKey(), d = dk.GetPubKey();
         registry.AddUtxoStake(pool2, 1000, {}, 10);
-        registry.AddUtxoDelegation(pool2, other, 12);
+        registry.AddUtxoDelegation(RecordOut(1), pool2, other, 12);
         registry.AddUtxoStake(d, 1000, {}, 10);
-        registry.AddUtxoDelegation(d, pool2, 12);
+        registry.AddUtxoDelegation(RecordOut(2), d, pool2, 12);
         PosRound r2;
         r2.epoch = 10;
         const auto members = registry.ParticipantsBefore(pool2, 200);
@@ -2786,7 +2794,7 @@ BOOST_AUTO_TEST_CASE(pos_split_round_claims)
         r2.distributable = 100000;
         r2.buckets = 1;
         r2.paid.assign(1, 0);
-        registry.SubUtxoDelegation(pool2, other); // takes its stake back
+        registry.SubUtxoDelegation(RecordOut(1), pool2); // takes its stake back
         BOOST_CHECK_EQUAL(registry.ParticipantsBefore(pool2, 200).size(), 2U);
         const auto owed = PosRoundBucketOwed(pool2, r2, 0);
         BOOST_CHECK(!owed.count(pool2));
@@ -2892,7 +2900,7 @@ BOOST_AUTO_TEST_CASE(pos_split_round_closing_take)
     const CPubKey pool = pool_key.GetPubKey(), member = member_key.GetPubKey();
     registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
     registry.AddUtxoStake(member, 50, {}, /*height=*/10);
-    registry.AddUtxoDelegation(member, pool, /*height=*/12);
+    registry.AddUtxoDelegation(RecordOut(1), member, pool, /*height=*/12);
     BOOST_REQUIRE_EQUAL(registry.ParticipantsBefore(pool, 200).size(), 2U);
     BOOST_REQUIRE_EQUAL(PosRoundBucketCount(2), 1);
 
@@ -3619,7 +3627,7 @@ BOOST_AUTO_TEST_CASE(pos_claim_weight_cap)
     registry.Clear();
     registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
     registry.AddUtxoStake(member, 50, {}, /*height=*/10);
-    registry.AddUtxoDelegation(member, pool, /*height=*/12);
+    registry.AddUtxoDelegation(RecordOut(1), member, pool, /*height=*/12);
     const int64_t fee = 3000, margin_dust = 14, pot_dust = 24;
     struct Built {
         CMutableTransaction tx;
@@ -3877,7 +3885,7 @@ BOOST_AUTO_TEST_CASE(pos_claim_progress)
             CKey key;
             key.MakeNewKey(true);
             registry.AddUtxoStake(key.GetPubKey(), 100, {}, /*height=*/10);
-            registry.AddUtxoDelegation(key.GetPubKey(), pool, /*height=*/i < 400 ? 12 : 5000);
+            registry.AddUtxoDelegation(RecordOut(i), key.GetPubKey(), pool, /*height=*/i < 400 ? 12 : 5000);
         }
         std::vector<Pot> pots;
         for (int i = 0; i < 650; ++i) pots.push_back(make_pot(0x10000 + i, 100000000, 20 + i, false));
@@ -3918,7 +3926,7 @@ BOOST_AUTO_TEST_CASE(pos_claim_progress)
     registry.Clear();
     registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
     registry.AddUtxoStake(member, 50, {}, /*height=*/10);
-    registry.AddUtxoDelegation(member, pool, /*height=*/12);
+    registry.AddUtxoDelegation(RecordOut(1), member, pool, /*height=*/12);
 
     // The order a claim takes pots in: oldest first, or worth the most first
     // (then oldest first), and a claim always spends them oldest first.
@@ -4214,7 +4222,7 @@ BOOST_AUTO_TEST_CASE(pos_record_registry_per_transaction)
     reg.AddUtxoStake(alice, 1000, {}, 10);
     reg.AddUtxoStake(bob, 500, {}, 10);
     const CScript record = BuildDelegationScript(alice, pool);
-    reg.AddUtxoDelegation(alice, pool, 40);
+    reg.AddUtxoDelegation(COutPoint(uint256S("01"), 0), alice, pool, 40);
     BOOST_REQUIRE(reg.SignerFor(alice) == pool);
 
     // The same record, re-encoded: the marker pushed with OP_PUSHDATA1.
@@ -4269,6 +4277,245 @@ BOOST_AUTO_TEST_CASE(pos_record_registry_per_transaction)
     BOOST_CHECK(reg.SignerFor(bob) == bob);
     BOOST_CHECK(reg.ParticipantsBefore(pool, 50).count(alice) == 1);
     reg.Clear();
+}
+
+namespace {
+//! Installs a registry as StakeRegistry::GetInstance() for one test.
+struct ScratchRegistryGuard {
+    StakeRegistry* previous{StakeRegistry::t_scratch};
+    explicit ScratchRegistryGuard(StakeRegistry& reg) { StakeRegistry::t_scratch = &reg; }
+    ~ScratchRegistryGuard() { StakeRegistry::t_scratch = previous; }
+};
+
+//! The same record with its marker pushed with OP_PUSHDATA1, which the record
+//! parsers accept as well as the minimal push.
+CScript ReencodeMarker(const CScript& script)
+{
+    CScript::const_iterator pc = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> marker;
+    BOOST_REQUIRE(script.GetOp(pc, opcode, marker));
+    CScript out;
+    out.push_back(OP_PUSHDATA1);
+    out.push_back((unsigned char)marker.size());
+    out.insert(out.end(), marker.begin(), marker.end());
+    out.insert(out.end(), pc, script.end());
+    return out;
+}
+
+//! Everything the registry answers about its stake records and weights.
+std::string RecordSnapshot(const StakeRegistry& reg, const std::vector<CPubKey>& keys)
+{
+    std::string s;
+    for (const auto& [k, w] : reg.Weights()) s += strprintf("W %s %d\n", HexStr(k), w);
+    for (const auto& [c, sg] : reg.Delegations()) s += strprintf("D %s %s\n", HexStr(c), HexStr(sg));
+    for (const auto& [c, records] : reg.DelegationRecords()) {
+        for (const auto& [out, r] : records) s += strprintf("DR %s %s %s %d\n", HexStr(c), out.ToString(), HexStr(r.signer), r.height);
+    }
+    for (const auto& [k, m] : reg.Payouts()) {
+        for (const auto& [h, p] : m) s += strprintf("P %s %d %d %d\n", HexStr(k), h, (int)p.mode, p.commission_bp);
+    }
+    for (const auto& [k, by_activation] : reg.PayoutRecords()) {
+        for (const auto& [h, records] : by_activation) {
+            for (const auto& [out, p] : records) s += strprintf("PR %s %d %s %d\n", HexStr(k), h, out.ToString(), p.commission_bp);
+        }
+    }
+    for (const CPubKey& k : keys) {
+        s += strprintf("K %s signer=%s deleg=%d", HexStr(k), HexStr(reg.SignerFor(k)), reg.HasDelegation(k));
+        for (int h : {41, 101, 5000}) {
+            s += strprintf(" before%d:", h);
+            for (const auto& [c, w] : reg.ParticipantsBefore(k, h)) s += strprintf("%s=%d,", HexStr(c), w);
+            const auto policy = reg.PayoutFor(k, h);
+            s += strprintf(" payout%d=%d", h, policy ? (int)policy->commission_bp : -1);
+        }
+        s += "\n";
+    }
+    return s;
+}
+} // namespace
+
+// A block whose earlier transaction creates a delegation record and a payout
+// record, each with its marker pushed with OP_PUSHDATA1, and whose later
+// transaction spends the older records naming the same keys (the consensus
+// rules check spends block-wide, and the bytes differ, so the block is valid).
+// Records are keyed by outpoint: the running registry equals a rebuild from
+// the UTXO set the block leaves, in either transaction order, and reverting
+// the block gives back exactly the registry it started from.
+BOOST_AUTO_TEST_CASE(pos_record_registry_by_outpoint)
+{
+    const CPubKey controller = MakeKey(), signer = MakeKey();
+    const std::vector<CPubKey> keys{controller, signer};
+    PosPayoutPolicy policy;
+    policy.mode = PosPayoutMode::LOTTERY;
+    policy.activation = 5000;
+    policy.commission_bp = 300;
+
+    const CScript deleg_record = BuildDelegationScript(controller, signer);
+    const CScript payout_record = BuildPayoutScript(signer, policy);
+    const CScript deleg_reencoded = ReencodeMarker(deleg_record);
+    const CScript payout_reencoded = ReencodeMarker(payout_record);
+    BOOST_REQUIRE(deleg_reencoded != deleg_record);
+    BOOST_REQUIRE(payout_reencoded != payout_record);
+    const auto deleg_parsed = DelegationFromTxOut(CTxOut(CAsset(), 1000, deleg_reencoded));
+    BOOST_REQUIRE(deleg_parsed && deleg_parsed->first == controller && deleg_parsed->second == signer);
+    const auto payout_parsed = PayoutFromTxOut(CTxOut(CAsset(), 1000, payout_reencoded));
+    BOOST_REQUIRE(payout_parsed && payout_parsed->first == signer && payout_parsed->second == policy);
+
+    const CTxOut stake_c(CConfidentialAsset(::policyAsset), CConfidentialValue(3000), BuildStakeScript(controller, 65535));
+    const CTxOut stake_s(CConfidentialAsset(::policyAsset), CConfidentialValue(1000), BuildStakeScript(signer, 65535));
+    BOOST_REQUIRE(StakeFromTxOut(stake_c) && StakeFromTxOut(stake_s));
+    const CTxOut old_deleg(CAsset(), 1000, deleg_record), old_payout(CAsset(), 1000, payout_record);
+    const CTxOut funding(CAsset(), 50000, CScript() << OP_TRUE);
+    const COutPoint stake_c_at(uint256S("0xb1"), 0), stake_s_at(uint256S("0xb2"), 0);
+    const COutPoint old_deleg_at(uint256S("0xb3"), 0), old_payout_at(uint256S("0xb4"), 0);
+    const COutPoint funding_at(uint256S("0xb5"), 0);
+
+    // tx A creates the re-encoded records; tx B spends the old ones.
+    CMutableTransaction cb;
+    cb.vin.emplace_back(COutPoint());
+    cb.vout.emplace_back(CAsset(), 0, CScript() << OP_TRUE);
+    CMutableTransaction tx_a;
+    tx_a.vin.emplace_back(funding_at);
+    tx_a.vout.emplace_back(CAsset(), 1000, deleg_reencoded);
+    tx_a.vout.emplace_back(CAsset(), 1000, payout_reencoded);
+    tx_a.vout.emplace_back(CAsset(), 48000, CScript() << OP_TRUE);
+    CMutableTransaction tx_b;
+    tx_b.vin.emplace_back(old_deleg_at);
+    tx_b.vin.emplace_back(old_payout_at);
+    tx_b.vout.emplace_back(CAsset(), 2000, CScript() << OP_TRUE);
+    const CTransactionRef a = MakeTransactionRef(tx_a), b = MakeTransactionRef(tx_b);
+    std::map<COutPoint, Coin> spent{{funding_at, Coin(funding, 30, false)},
+                                    {old_deleg_at, Coin(old_deleg, 40, false)},
+                                    {old_payout_at, Coin(old_payout, 40, false)}};
+
+    for (const bool create_first : {true, false}) {
+        BOOST_TEST_MESSAGE(strprintf("records created %s the old ones are spent", create_first ? "before" : "after"));
+        CCoinsViewDB db{"pos-record-outpoints", 1 << 20, /*fMemory=*/true, /*fWipe=*/true};
+        {
+            CCoinsViewCache view(&db);
+            view.AddCoin(stake_c_at, Coin(stake_c, 10, false), false);
+            view.AddCoin(stake_s_at, Coin(stake_s, 10, false), false);
+            for (const auto& [out, coin] : spent) view.AddCoin(out, Coin(coin), false);
+            view.SetBestBlock(uint256S("0xc1"));
+            BOOST_REQUIRE(view.Flush());
+        }
+        StakeRegistry running;
+        {
+            ScratchRegistryGuard guard(running);
+            BOOST_REQUIRE(RebuildUtxoStake(db));
+        }
+        BOOST_REQUIRE(running.SignerFor(controller) == signer);
+        BOOST_REQUIRE(running.HasPayoutAt(signer, policy.activation));
+        const std::string before = RecordSnapshot(running, keys);
+
+        CBlock block;
+        block.vtx.push_back(MakeTransactionRef(cb));
+        CBlockUndo undo;
+        for (const CTransactionRef& tx : create_first ? std::vector<CTransactionRef>{a, b} : std::vector<CTransactionRef>{b, a}) {
+            block.vtx.push_back(tx);
+            undo.vtxundo.emplace_back();
+            for (const CTxIn& in : tx->vin) undo.vtxundo.back().vprevout.push_back(spent.at(in.prevout));
+        }
+        {
+            ScratchRegistryGuard guard(running);
+            PosApplyBlockStake(block, undo, 100);
+        }
+        {
+            CCoinsViewCache view(&db);
+            for (size_t t = 1; t < block.vtx.size(); ++t) {
+                for (const CTxIn& in : block.vtx[t]->vin) BOOST_REQUIRE(view.SpendCoin(in.prevout));
+                AddCoins(view, *block.vtx[t], 100);
+            }
+            view.SetBestBlock(uint256S("0xc2"));
+            BOOST_REQUIRE(view.Flush());
+        }
+        StakeRegistry rebuilt;
+        {
+            ScratchRegistryGuard guard(rebuilt);
+            BOOST_REQUIRE(RebuildUtxoStake(db));
+        }
+        // The re-created records stand, under their new outpoints and height.
+        BOOST_CHECK(running.SignerFor(controller) == signer);
+        BOOST_CHECK(running.HasPayoutAt(signer, policy.activation));
+        const auto deleg_records = running.DelegationRecords();
+        BOOST_REQUIRE(deleg_records.count(controller));
+        BOOST_CHECK(deleg_records.at(controller).size() == 1);
+        BOOST_CHECK(deleg_records.at(controller).count(COutPoint(a->GetHash(), 0)));
+        BOOST_CHECK(deleg_records.at(controller).begin()->second == (PosDelegationRecord{signer, 100}));
+        const auto payout_records = running.PayoutRecords();
+        BOOST_REQUIRE(payout_records.count(signer) && payout_records.at(signer).count(policy.activation));
+        BOOST_CHECK(payout_records.at(signer).at(policy.activation).size() == 1);
+        BOOST_CHECK(payout_records.at(signer).at(policy.activation).count(COutPoint(a->GetHash(), 1)));
+        // The controller's weight counts for the signer only from the new
+        // record's height on.
+        BOOST_CHECK(!running.ParticipantsBefore(signer, 41).count(controller));
+        BOOST_CHECK(running.ParticipantsBefore(signer, 101).count(controller));
+        BOOST_CHECK_EQUAL(RecordSnapshot(running, keys), RecordSnapshot(rebuilt, keys));
+
+        {
+            ScratchRegistryGuard guard(running);
+            PosRevertBlockStake(block, undo, 100);
+        }
+        BOOST_CHECK_EQUAL(RecordSnapshot(running, keys), before);
+        const auto restored = running.DelegationRecords();
+        BOOST_REQUIRE(restored.count(controller));
+        BOOST_CHECK(restored.at(controller).size() == 1);
+        BOOST_CHECK(restored.at(controller).count(old_deleg_at));
+        BOOST_CHECK(running.PayoutRecords().at(signer).at(policy.activation).count(old_payout_at));
+    }
+}
+
+// Two records under one key at once (only ever between the transactions of a
+// block that replaces one): the record at the greatest outpoint is in force,
+// whatever order they came in, and removing either leaves the other.
+BOOST_AUTO_TEST_CASE(pos_record_registry_greatest_outpoint_in_force)
+{
+    const CPubKey controller = MakeKey(), first = MakeKey(), second = MakeKey();
+    const COutPoint low(uint256S("0x01"), 7), high(uint256S("0x02"), 0);
+    PosPayoutPolicy p1, p2;
+    p1.mode = p2.mode = PosPayoutMode::LOTTERY;
+    p1.activation = p2.activation = 900;
+    p1.commission_bp = 100;
+    p2.commission_bp = 200;
+    for (const bool low_first : {true, false}) {
+        StakeRegistry reg;
+        reg.AddUtxoStake(controller, 1000, {}, 10);
+        if (low_first) {
+            reg.AddUtxoDelegation(low, controller, first, 20);
+            reg.AddUtxoDelegation(high, controller, second, 30);
+            reg.AddUtxoPayout(low, first, p1);
+            reg.AddUtxoPayout(high, first, p2);
+        } else {
+            reg.AddUtxoDelegation(high, controller, second, 30);
+            reg.AddUtxoDelegation(low, controller, first, 20);
+            reg.AddUtxoPayout(high, first, p2);
+            reg.AddUtxoPayout(low, first, p1);
+        }
+        BOOST_CHECK(reg.SignerFor(controller) == second);
+        BOOST_CHECK(reg.ParticipantsBefore(second, 31).count(controller));
+        BOOST_CHECK(!reg.ParticipantsBefore(second, 30).count(controller));
+        BOOST_REQUIRE(reg.PayoutFor(first, 900));
+        BOOST_CHECK_EQUAL(reg.PayoutFor(first, 900)->commission_bp, 200U);
+
+        StakeRegistry other;
+        other.CopyStateFrom(reg);
+        BOOST_CHECK_EQUAL(RecordSnapshot(other, {controller, first, second}),
+                          RecordSnapshot(reg, {controller, first, second}));
+
+        reg.SubUtxoDelegation(high, controller);
+        reg.SubUtxoPayout(high, first, p2);
+        BOOST_CHECK(reg.SignerFor(controller) == first);
+        BOOST_CHECK(reg.ParticipantsBefore(first, 21).count(controller));
+        BOOST_CHECK_EQUAL(reg.PayoutFor(first, 900)->commission_bp, 100U);
+        reg.SubUtxoDelegation(low, controller);
+        reg.SubUtxoPayout(low, first, p1);
+        BOOST_CHECK(reg.SignerFor(controller) == controller);
+        BOOST_CHECK(!reg.HasDelegation(controller));
+        BOOST_CHECK(!reg.HasPayoutAt(first, 900));
+        BOOST_CHECK(reg.DelegationRecords().empty());
+        BOOST_CHECK(reg.PayoutRecords().empty());
+        BOOST_CHECK(reg.Payouts().empty());
+    }
 }
 
 
@@ -4343,8 +4590,8 @@ BOOST_AUTO_TEST_CASE(stake_registry_weight_cache_matches_recompute)
                 reg.SubUtxoStake(a, 1); // nothing to take: must leave weights as they are
             }
             break;
-        case 2: reg.AddUtxoDelegation(a, b, step); break;
-        case 3: reg.SubUtxoDelegation(a, b); break;
+        case 2: reg.AddUtxoDelegation(RecordOut(rng.randrange(8)), a, b, step); break;
+        case 3: reg.SubUtxoDelegation(RecordOut(rng.randrange(8)), a); break;
         case 4: reg.SetStake(a, rng.randrange(500)); break;
         case 5: reg.SetBls(a, FakeBls(a[2])); break;
         case 6: (void)reg.Weights(); break; // a read between changes
@@ -4426,11 +4673,11 @@ BOOST_AUTO_TEST_CASE(stake_registry_reads_scale_to_max_stakers)
     }
     std::map<CPubKey, uint64_t> utxo;
     std::map<CPubKey, std::vector<unsigned char>> bls;
-    std::map<CPubKey, CPubKey> deleg;
+    PosDelegationRecords deleg;
     for (int i = 0; i < n; ++i) {
         utxo[keys[i]] = 100000000ULL + (uint64_t)i * 1000;
         bls[keys[i]] = FakeBls(i);
-        if (i % 10 == 1) deleg[keys[i]] = keys[i - 1];
+        if (i % 10 == 1) deleg[keys[i]][RecordOut(i)] = PosDelegationRecord{keys[i - 1], 0};
     }
     StakeRegistry reg;
     reg.SetUtxoStake(std::move(utxo), std::move(bls), std::move(deleg));
@@ -4497,7 +4744,7 @@ BOOST_AUTO_TEST_CASE(stake_registry_bls_uniqueness)
         b_hist[11] = {bls3, 1};
         std::map<CPubKey, PosBlsByHeight> by_h{{b, b_hist}};
         std::map<CPubKey, uint64_t> w{{b, 2000}};
-        rebuilt_reg.SetUtxoStake(std::move(w), {}, {}, {}, {}, {}, {}, std::move(by_h));
+        rebuilt_reg.SetUtxoStake(std::move(w), {}, {}, {}, {}, {}, std::move(by_h));
         BOOST_CHECK(rebuilt_reg.GetBls(b) == bls3);
         BOOST_CHECK(rebuilt_reg.FindBlsKeyOwner(bls2, c) == b);
         BOOST_CHECK(rebuilt_reg.FindBlsKeyOwner(bls3, c) == b);
@@ -4864,6 +5111,125 @@ BOOST_FIXTURE_TEST_CASE(find_bls_key_owner_config_overlay_and_mixed_invalid_reje
 
     check_two_output_parity(/*pop_first=*/true, "bad-stake-bls-pop");
     check_two_output_parity(/*pop_first=*/false, "bad-stake-uncompressed-key");
+}
+
+// Anyone can make a round output for a pool, stating terms of its own choosing
+// for a few atoms. claimpoolrewards picks the bucket each round pays with
+// PosPickRoundBucket, which never picks one that pays more than its round
+// holds: such a round is left out, and the pool's real rounds are still taken
+// and claimed. A claim that paid the forged round would be refused whole.
+BOOST_AUTO_TEST_CASE(pos_claim_skips_a_round_that_cannot_pay)
+{
+    const int saved_v2 = g_pos_records_v2_height;
+    const int saved_epoch = g_pos_split_epoch;
+    g_pos_records_v2_height = 100;
+    g_pos_split_epoch = 20;
+    StakeRegistry& registry = StakeRegistry::GetInstance();
+    registry.Clear();
+    CKey pool_key, member_key;
+    pool_key.MakeNewKey(true);
+    member_key.MakeNewKey(true);
+    const CPubKey pool = pool_key.GetPubKey(), member = member_key.GetPubKey();
+    registry.AddUtxoStake(pool, 100, {}, /*height=*/10);
+    registry.AddUtxoStake(member, 50, {}, /*height=*/10);
+    registry.AddUtxoDelegation(RecordOut(1), member, pool, /*height=*/12);
+
+    const CAsset asset(uint256S("24"));
+    const auto make_round = [](int64_t distributable, const COutPoint& made_from) {
+        PosRound r;
+        r.epoch = 10;
+        r.weight = 150;
+        r.signer_weight = 100;
+        r.distributable = distributable;
+        r.buckets = 1;
+        r.salt = PosRoundSalt({made_from});
+        r.paid.assign(1, 0);
+        return r;
+    };
+    const int64_t held = 10000000, forged_held = 1000;
+    const PosRound real = make_round(held, COutPoint(uint256S("d1"), 0));
+    const PosRound forged = make_round(MAX_MONEY, COutPoint(uint256S("d2"), 0));
+    const COutPoint real_at(uint256S("c1"), 0), forged_at(uint256S("c2"), 0);
+    const auto relays = [](int, int64_t) { return true; };
+
+    // The real round: its one bucket pays both delegators, within what it holds.
+    bool unpayable = true;
+    const std::optional<PosRoundPick> real_pick = PosPickRoundBucket(pool, real, held, std::nullopt, relays, &unpayable);
+    BOOST_REQUIRE(real_pick);
+    BOOST_CHECK(!unpayable);
+    BOOST_CHECK_EQUAL(real_pick->bucket, 0);
+    BOOST_CHECK(real_pick->owed.count(pool) && real_pick->owed.count(member));
+    BOOST_CHECK(real_pick->paid > 0 && real_pick->paid <= held);
+    BOOST_CHECK(PosPickRoundBucket(pool, real, held, member, relays, &unpayable));
+    BOOST_CHECK(!unpayable);
+
+    // The forged round states MAX_MONEY and holds dust: left out, with or
+    // without a target, and said to be.
+    BOOST_CHECK(!PosPickRoundBucket(pool, forged, forged_held, std::nullopt, relays, &unpayable));
+    BOOST_CHECK(unpayable);
+    BOOST_CHECK(!PosPickRoundBucket(pool, forged, forged_held, member, relays, &unpayable));
+    BOOST_CHECK(unpayable);
+    // What it holds decides, not what it states: held in full, it pays.
+    BOOST_CHECK(PosPickRoundBucket(pool, forged, MAX_MONEY, std::nullopt, relays, &unpayable));
+    BOOST_CHECK(!unpayable);
+    // A round whose stated weight is far below its delegators' (each share a
+    // large multiple of what it states it distributes): left out too.
+    PosRound wild = make_round(MAX_MONEY, COutPoint(uint256S("d3"), 0));
+    wild.weight = 1;
+    wild.signer_weight = 1;
+    BOOST_CHECK(!PosPickRoundBucket(pool, wild, forged_held, std::nullopt, relays, &unpayable));
+    BOOST_CHECK(unpayable);
+
+    // What the claim is chosen from once the forged round is left out: the
+    // real round, taken, with its asset paying the fee.
+    std::vector<PosClaimRound> shapes;
+    for (const auto& [round, in] : std::vector<std::pair<PosRound, int64_t>>{{forged, forged_held}, {real, held}}) {
+        const auto pick = PosPickRoundBucket(pool, round, in, std::nullopt, relays);
+        if (!pick) continue;
+        PosClaimRound r;
+        r.asset = asset;
+        r.paid = pick->paid;
+        r.inputs = 1;
+        for (const auto& e : pick->owed) r.shared.emplace_back(asset, GetScriptForDestination(WitnessV0KeyHash(e.first.GetID())));
+        r.shared.emplace_back(asset, BuildPotScript(pool)); // its only bucket paid: it closes
+        shapes.push_back(std::move(r));
+    }
+    BOOST_REQUIRE_EQUAL(shapes.size(), 1U);
+    const PosClaimSelection sel = PosSelectClaimRounds(shapes, {asset}, MAX_STANDARD_TX_WEIGHT, 50);
+    BOOST_CHECK(sel.taken == std::vector<size_t>{0});
+    BOOST_CHECK(sel.fee_asset && *sel.fee_asset == asset);
+
+    // The claim of the real round is valid; the same claim also paying the
+    // forged round is refused.
+    const auto claim = [&](bool with_forged, std::string& reason) {
+        CMutableTransaction tx;
+        tx.nVersion = 2;
+        std::vector<Coin> coins;
+        tx.vin.emplace_back(real_at);
+        coins.emplace_back(CTxOut(asset, held, BuildRoundScript(pool, real)), 150, false);
+        std::map<CPubKey, int64_t> pay = real_pick->owed;
+        if (with_forged) {
+            tx.vin.emplace_back(forged_at);
+            coins.emplace_back(CTxOut(asset, forged_held, BuildRoundScript(pool, forged)), 150, false);
+            for (const auto& [controller, cut] : PosRoundBucketOwed(pool, forged, 0)) pay[controller] += cut;
+        }
+        for (const auto& [controller, cut] : pay) {
+            tx.vout.emplace_back(asset, cut, GetScriptForDestination(WitnessV0KeyHash(controller.GetID())));
+        }
+        const int64_t fee = real_pick->paid / POS_SPLIT_WITHHOLD_RATIO;
+        tx.vout.emplace_back(asset, held - real_pick->paid - fee, BuildPotScript(pool));
+        tx.vout.emplace_back(asset, fee, CScript());
+        return CheckPosPotClaim(CTransaction(tx), coins, /*spend_height=*/400, reason);
+    };
+    std::string reason;
+    BOOST_CHECK_MESSAGE(claim(/*with_forged=*/false, reason), reason);
+    reason.clear();
+    BOOST_CHECK(!claim(/*with_forged=*/true, reason));
+    BOOST_CHECK_MESSAGE(reason.find("more than its round holds") != std::string::npos, reason);
+
+    registry.Clear();
+    g_pos_records_v2_height = saved_v2;
+    g_pos_split_epoch = saved_epoch;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

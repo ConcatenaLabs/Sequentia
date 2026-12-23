@@ -189,6 +189,13 @@ Relay holds only outputs in the claim's fee asset to the dust threshold.
 output above it, and leaves out of the claim a round that would still continue
 in the fee asset below it; the claim that closes that round can pay the bucket.
 
+A round output's terms are whatever its script states, and anyone can create
+one for any pool for a few atoms. Consensus refuses a claim whose bucket pays
+more than its round holds, so `claimpoolrewards` never picks such a bucket
+(`PosPickRoundBucket`): a round with no other bucket to pay is left out of the
+claim, with a line in the wallet's log, and the pool's real rounds are claimed
+as before.
+
 **Size.** Consensus shares out exactly the pots and rounds a claim spends, so a
 claim may take any of them: a round is made of the pots of its epoch that its
 claim sweeps, and the epoch's other pots make another round in a later claim.

@@ -3980,38 +3980,29 @@ static UniValue ClaimPoolRoundsV2(CWallet& wallet, const CPubKey& signer, const 
         next.SetPaid(bucket);
         return next.Unpaid() == 0 || p.in_value - paid >= RoundOutputFloor(p.asset, BuildRoundScript(signer, next));
     };
-    // The bucket each round pays.
+    // The bucket each round pays (PosPickRoundBucket): the target's, or the
+    // one owed the most, preferring one whose payment leaves a round output
+    // that relays (leaves_relayable). A round whose bucket would pay more than
+    // the round holds is left out: anyone can make a round output for this
+    // pool stating any value, and paying it would fail the whole claim.
     std::vector<Plan> payable;
     for (Plan& p : plans) {
-        if (target) {
-            p.bucket = PosRoundBucket(p.round.salt, *target, p.round.buckets);
-            if (p.round.IsPaid(p.bucket)) continue;
-            p.owed = PosRoundBucketOwed(signer, p.round, p.bucket);
-            if (!p.owed.count(*target)) continue; // nothing for the target here
-        } else {
-            // The bucket owed the most, preferring one whose payment leaves a
-            // round output that relays (leaves_relayable). Shares do not depend
-            // on the order buckets are paid in.
-            bool best_relays = false;
-            for (int b = 0; b < p.round.buckets; ++b) {
-                if (p.round.IsPaid(b)) continue;
-                auto owed = PosRoundBucketOwed(signer, p.round, b);
-                int64_t sum = 0;
-                for (const auto& e : owed) sum += e.second;
-                if (sum == 0) continue;
-                int64_t best = 0;
-                for (const auto& e : p.owed) best += e.second;
-                const bool relays = leaves_relayable(p, b, sum);
-                if (p.bucket < 0 || (relays && !best_relays) || (relays == best_relays && sum > best)) {
-                    p.bucket = b;
-                    p.owed = std::move(owed);
-                    best_relays = relays;
-                }
+        bool unpayable = false;
+        const std::optional<PosRoundPick> pick = PosPickRoundBucket(
+            signer, p.round, p.in_value, target,
+            [&](int bucket, int64_t paid) { return leaves_relayable(p, bucket, paid); }, &unpayable);
+        if (!pick) {
+            if (unpayable) {
+                wallet.WalletLogPrintf("claimpoolrewards: round %s of pool %s left out of the claim: %s more than the %d it holds\n",
+                                       p.inputs.empty() ? std::string("(new)") : p.inputs.front().first.ToString(), HexStr(signer),
+                                       target ? "the bucket of that controller would pay" : "every bucket it owes would pay",
+                                       p.in_value);
             }
-            if (p.bucket < 0) continue;
+            continue;
         }
-        for (const auto& e : p.owed) p.paid += e.second;
-        if (p.paid == 0) continue;
+        p.bucket = pick->bucket;
+        p.owed = pick->owed;
+        p.paid = pick->paid;
         p.relays = leaves_relayable(p, p.bucket, p.paid);
         payable.push_back(std::move(p));
     }
