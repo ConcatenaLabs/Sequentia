@@ -531,13 +531,13 @@ BOOST_AUTO_TEST_CASE(an_anchor_above_a_daemon_that_is_behind_is_not_stale)
     // The active chain a0..a7, with the daemon's blocks up to a7, and headers
     // a8..a10 on the same branch it has not connected yet.
     std::vector<uint256> a{chain.Add("a0", 0, uint256())};
-    for (int h = 1; h <= 10; ++h) a.push_back(chain.Add("a" + std::to_string(h), h, a.back()));
+    for (int h = 1; h <= 10; ++h) a.push_back(chain.Add(strprintf("a%d", h), h, a.back()));
     const int64_t active_height = 7;
     const uint256 active_tip = a[7];
     const arith_uint256 active_work = chain.Work(active_tip);
     // A branch leaving the active chain above a5: b6..b10.
     std::vector<uint256> b{a[5]};
-    for (int h = 6; h <= 10; ++h) b.push_back(chain.Add("b" + std::to_string(h), h, b.back()));
+    for (int h = 6; h <= 10; ++h) b.push_back(chain.Add(strprintf("b%d", h), h, b.back()));
     // b10 = b[5], b8 = b[3].
 
     const auto classify = [&](const uint256& anchor, bool with_work = true) {
@@ -588,10 +588,10 @@ BOOST_AUTO_TEST_CASE(an_anchor_above_a_daemon_that_is_behind_is_not_stale)
     const auto unknown = [](const uint256&) -> std::optional<uint256> { return std::nullopt; };
     BOOST_CHECK(ClassifyOffActiveAnchor(chain.Header(b[5]), active_height, active_tip, active_work, unknown) ==
                 AnchorCheckResult::NO_CONNECTION);
-    UniValue far = chain.Header(a[10]);
-    far.pushKV("height", (int64_t)active_height + ANCHOR_BEHIND_WALK_MAX + 1);
+    UniValue far_header = chain.Header(a[10]);
+    far_header.pushKV("height", (int64_t)active_height + ANCHOR_BEHIND_WALK_MAX + 1);
     chain.parent_reads = 0;
-    BOOST_CHECK(ClassifyOffActiveAnchor(far, active_height, active_tip, active_work, chain.ParentOf()) ==
+    BOOST_CHECK(ClassifyOffActiveAnchor(far_header, active_height, active_tip, active_work, chain.ParentOf()) ==
                 AnchorCheckResult::NO_CONNECTION);
     BOOST_CHECK_EQUAL(chain.parent_reads, 0);
 
