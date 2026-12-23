@@ -757,7 +757,7 @@ int BlockAssembler::UpdatePackagesForAdded(const CTxMemPool::setEntries& already
                 CTxMemPoolModifiedEntry modEntry(desc);
                 modEntry.nSizeWithAncestors -= it->GetTxSize();
                 modEntry.discountSizeWithAncestors -= it->GetDiscountTxSize();
-                modEntry.nModFeesWithAncestors -= it->GetModifiedFee();
+                modEntry.nModFeesWithAncestors -= it->GetModifiedFeeWide();
                 modEntry.nSigOpCostWithAncestors -= it->GetSigOpCost();
                 mapModifiedTx.insert(modEntry);
             } else {
@@ -961,7 +961,7 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
         uint64_t discountSize = iter->GetDiscountSizeWithAncestors();
         if (fUsingModified) {
             packageSize = modit->nSizeWithAncestors;
-            packageFees = modit->nModFeesWithAncestors;
+            packageFees = modit->GetModFeesWithAncestors();
             packageSigOpsCost = modit->nSigOpCostWithAncestors;
             discountSize = modit->discountSizeWithAncestors;
         }

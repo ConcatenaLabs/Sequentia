@@ -67,6 +67,7 @@
 #include <util/check.h> // For NDEBUG compile time check
 #include <util/hasher.h>
 #include <util/moneystr.h>
+#include <util/overflow.h>
 #include <util/rbf.h>
 #include <util/strencodings.h>
 #include <util/system.h>
@@ -2744,7 +2745,7 @@ bool MemPoolAccept::ReplacementChecks(Workspace& ws)
             return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "replacement-adds-unconfirmed", *err_string);
         }
         for (CTxMemPool::txiter it : ws.m_all_conflicting) {
-            ws.m_conflicting_fees += it->GetModifiedFee();
+            ws.m_conflicting_fees = SaturatingAdd(ws.m_conflicting_fees, it->GetModifiedFee());
             ws.m_conflicting_size += it->GetTxSize();
         }
         return true;
@@ -2776,8 +2777,10 @@ bool MemPoolAccept::ReplacementChecks(Workspace& ws)
     }
     // Check if it's economically rational to mine this transaction rather than the ones it
     // replaces and pays for its own relay fees. Enforce BIP125 Rules #3 and #4.
+    // Each modified fee carries any prioritisation, which may be anything a
+    // CAmount holds: the sum is held at its bounds rather than overflowing.
     for (CTxMemPool::txiter it : ws.m_all_conflicting) {
-        ws.m_conflicting_fees += it->GetModifiedFee();
+        ws.m_conflicting_fees = SaturatingAdd(ws.m_conflicting_fees, it->GetModifiedFee());
         ws.m_conflicting_size += it->GetTxSize();
     }
     if (const auto err_string{PaysForRBF(ws.m_conflicting_fees, ws.m_modified_fees, ws.m_vsize,
@@ -3000,7 +3003,7 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
         LogPrint(BCLog::MEMPOOL, "replacing tx %s with %s for %s additional fees, %d delta bytes\n",
                 it->GetTx().GetHash().ToString(),
                 hash.ToString(),
-                FormatMoney(ws.m_modified_fees - ws.m_conflicting_fees),
+                FormatMoney(ClampFeeTotal((__int128)ws.m_modified_fees - ws.m_conflicting_fees)),
                 (int)entry->GetTxSize() - (int)ws.m_conflicting_size);
         ws.m_replaced_transactions.push_back(it->GetSharedTx());
     }

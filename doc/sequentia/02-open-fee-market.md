@@ -106,8 +106,12 @@ Mempool entries carry `nFeeAsset` and `nFeeValue` (the rfa value); the miner
 re-values the mempool whenever rates change. Admission refuses a fee worth more
 than `MAX_MONEY` rfa (`fee-value-out-of-range`); a rate raised later can lift an
 admitted fee past that, so `RecomputeFees()` holds each re-valued fee at
-`MAX_MONEY`, and the mempool's fee totals are summed without overflow. A
-template keeps every fee asset's total in range and also their sum across
+`MAX_MONEY`. A modified fee (the rfa value plus any `prioritisetransaction`
+delta) and every total of them (the mempool's fee total, each entry's package
+fees with its ancestors and with its descendants) are kept exactly, in 128 bits,
+so a total comes back exactly as a rate is restored, a delta withdrawn or a
+relative leaves; whoever reads one as a `CAmount` (the RPCs, the orderings) reads
+it held at the bounds of a `CAmount`. A template keeps every fee asset's total in range and also their sum across
 assets: the coinbase claims each fee asset in an output of its own, and a
 transaction's explicit outputs may not sum past `MAX_MONEY`, whatever their
 assets.
