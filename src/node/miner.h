@@ -312,6 +312,14 @@ int64_t PosEarliestBlockTime(const Consensus::Params& consensusParams, const CBl
 
 /** Update an old GenerateCoinbaseCommitment from CreateNewBlock after the block txs have changed */
 void RegenerateCommitments(CBlock& block, ChainstateManager& chainman);
+
+/** SEQUENTIA: whether a template's fees (or its coinbase's claim) stay in the
+ *  range a valid block needs: every asset's total in MoneyRange
+ *  (bad-block-total-fee-outofrange), and their sum across assets too, since
+ *  the coinbase carries one output per asset and CheckTransaction holds the
+ *  sum of a transaction's explicit outputs, whatever their assets, to
+ *  MAX_MONEY (bad-txns-txouttotal-toolarge). */
+bool TemplateFeesInRange(const CAmountMap& fees);
 } // namespace node
 
 #endif // BITCOIN_NODE_MINER_H

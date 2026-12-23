@@ -6,7 +6,9 @@
 #ifndef BITCOIN_TXMEMPOOL_H
 #define BITCOIN_TXMEMPOOL_H
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -537,7 +539,11 @@ protected:
     CBlockPolicyEstimator* const minerPolicyEstimator;
 
     uint64_t totalTxSize GUARDED_BY(cs);      //!< sum of all mempool tx's virtual sizes. Differs from serialized tx size since witness data is discounted. Defined in BIP 141.
-    CValue m_total_fee GUARDED_BY(cs);        //!< sum of all mempool tx's fees (NOT modified fee)
+    //! Sum of all mempool tx's fee values (NOT modified fee), exact. Each value
+    //! is at most MAX_MONEY reference atoms (admission, RecomputeFees), and
+    //! enough of them sum past what 64 bits hold; a saturating sum could not
+    //! be taken back exactly as transactions leave.
+    __int128 m_total_fee GUARDED_BY(cs){0};
     uint64_t cachedInnerUsage GUARDED_BY(cs); //!< sum of dynamic memory usage of all the map elements (NOT the maps themselves)
 
     mutable int64_t lastRollingFeeUpdate GUARDED_BY(cs);
@@ -909,10 +915,11 @@ public:
         return totalTxSize;
     }
 
+    //! The sum of all mempool fee values, at most the largest a CValue holds.
     CValue GetTotalFee() const EXCLUSIVE_LOCKS_REQUIRED(cs)
     {
         AssertLockHeld(cs);
-        return m_total_fee;
+        return CValue((int64_t)std::min<__int128>(m_total_fee, std::numeric_limits<int64_t>::max()));
     }
 
     bool exists(const GenTxid& gtxid) const

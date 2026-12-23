@@ -3,12 +3,18 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <exchangerates.h>
+#include <policy/feerate.h>
 #include <policy/policy.h>
 #include <test/util/setup_common.h>
+#include <tinyformat.h>
+#include <txmempool.h>
+#include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <map>
+#include <vector>
 
 /**
  * SEQUENTIA: the reference unit is an abstract factor and is never itself a
@@ -179,6 +185,98 @@ BOOST_AUTO_TEST_CASE(bootstrap_seed_follows_the_configured_fee_asset)
 
     BOOST_CHECK_EQUAL(rates.ConvertAmountToValue(1000, ASSET_OTHER).GetValue(), 1000);
     BOOST_CHECK_EQUAL(rates.ConvertAmountToValue(1000, ASSET_POLICY).GetValue(), 0);
+}
+
+// A rate raised far enough puts the fee of a transaction already in the
+// mempool past what admission accepts (fee-value-out-of-range): RecomputeFees
+// holds each fee value at MAX_MONEY, so no package total and no mempool total
+// overflows, and lowering the rate again gives back the exact totals.
+namespace {
+//! A node's validation signals, which a mempool removal reports to, with the
+//! whitelist restored as above.
+struct RecomputeFeesSetup : public TestingSetup {
+    CAsset m_saved_policy_asset{::policyAsset};
+    ~RecomputeFeesSetup()
+    {
+        ::policyAsset = m_saved_policy_asset;
+        ExchangeRateMap::GetInstance().ResetToBootstrapRates();
+    }
+};
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(recompute_fees_holds_fee_values_in_range, RecomputeFeesSetup)
+{
+    struct MaxMoneyGuard {
+        const CAmount saved{MAX_MONEY};
+        ~MaxMoneyGuard() { MAX_MONEY = saved; }
+    } guard;
+    MAX_MONEY = 400000000 * COIN; // the cap of the chains that allow fees above INT64_MAX / 1000
+    ExchangeRateMap& rates = FreshMap();
+    rates.SetRates({{ASSET_OTHER, exchange_rate_scale}});
+    const CAmount fee = COIN; // worth exchange_rate_scale reference atoms at that rate
+    // More transactions than int64 holds at MAX_MONEY each, plus a parent and
+    // child, whose package totals sum two of them.
+    const int count = (int)(std::numeric_limits<int64_t>::max() / MAX_MONEY) + 20;
+    CTxMemPool pool;
+    std::vector<uint256> txids;
+    uint256 parent_id, child_id;
+    {
+        LOCK2(cs_main, pool.cs);
+        const auto add = [&](const COutPoint& prevout) {
+            CMutableTransaction tx;
+            tx.vin.emplace_back(prevout);
+            tx.vout.emplace_back(ASSET_OTHER, 1000, CScript() << OP_TRUE);
+            const CTransactionRef ref = MakeTransactionRef(tx);
+            pool.addUnchecked(CTxMemPoolEntry(ref, fee, ASSET_OTHER, rates.ConvertAmountToValue(fee, ASSET_OTHER),
+                                              /*time=*/0, /*entry_height=*/1, /*spends_coinbase=*/false,
+                                              /*sigops_cost=*/4, LockPoints(), {}));
+            txids.push_back(ref->GetHash());
+            return ref->GetHash();
+        };
+        for (int i = 0; i < count; ++i) add(COutPoint(uint256S(strprintf("%x", 0x10000 + i)), 0));
+        parent_id = add(COutPoint(uint256S("ab"), 0));
+        child_id = add(COutPoint(parent_id, 0));
+        BOOST_CHECK_EQUAL(pool.GetTotalFee().GetValue(), (int64_t)txids.size() * exchange_rate_scale);
+    }
+
+    // A rate that saturates the conversion of every fee.
+    rates.SetRates({{ASSET_OTHER, std::numeric_limits<CAmount>::max()}});
+    BOOST_REQUIRE_EQUAL(rates.ConvertAmountToValue(fee, ASSET_OTHER).GetValue(), std::numeric_limits<int64_t>::max());
+    pool.RecomputeFees();
+    {
+        LOCK(pool.cs);
+        BOOST_CHECK_EQUAL(pool.size(), txids.size()); // still worth something: none evicted
+        for (const uint256& txid : txids) {
+            const auto it = pool.mapTx.find(txid);
+            BOOST_REQUIRE(it != pool.mapTx.end());
+            BOOST_CHECK_EQUAL(it->GetFeeValue().GetValue(), MAX_MONEY);
+            BOOST_CHECK_EQUAL(it->GetModifiedFee(), MAX_MONEY);
+        }
+        // The sum is past int64: held at its ceiling, never wrapped.
+        BOOST_CHECK_EQUAL(pool.GetTotalFee().GetValue(), std::numeric_limits<int64_t>::max());
+        BOOST_CHECK_EQUAL(pool.mapTx.find(parent_id)->GetModFeesWithDescendants().GetValue(), 2 * MAX_MONEY);
+        BOOST_CHECK_EQUAL(pool.mapTx.find(child_id)->GetModFeesWithAncestors().GetValue(), 2 * MAX_MONEY);
+        // A rate this high orders by the bound: equal fee values, equal size.
+        BOOST_CHECK(CFeeRate(pool.mapTx.find(parent_id)->GetFeeValue().GetValue(), 1000) == CFeeRate(MAX_MONEY));
+    }
+
+    // The rate back where it was: every total exactly as before.
+    rates.SetRates({{ASSET_OTHER, exchange_rate_scale}});
+    pool.RecomputeFees();
+    {
+        LOCK(pool.cs);
+        BOOST_CHECK_EQUAL(pool.GetTotalFee().GetValue(), (int64_t)txids.size() * exchange_rate_scale);
+        for (const uint256& txid : txids) BOOST_CHECK_EQUAL(pool.mapTx.find(txid)->GetFeeValue().GetValue(), exchange_rate_scale);
+        BOOST_CHECK_EQUAL(pool.mapTx.find(parent_id)->GetModFeesWithDescendants().GetValue(), 2 * exchange_rate_scale);
+        BOOST_CHECK_EQUAL(pool.mapTx.find(child_id)->GetModFeesWithAncestors().GetValue(), 2 * exchange_rate_scale);
+        // Removing them takes the exact total down to nothing.
+        for (const uint256& txid : txids) {
+            const auto it = pool.mapTx.find(txid);
+            if (it != pool.mapTx.end()) pool.removeRecursive(it->GetTx(), MemPoolRemovalReason::EXPIRY);
+        }
+        BOOST_CHECK_EQUAL(pool.size(), 0U);
+        BOOST_CHECK_EQUAL(pool.GetTotalFee().GetValue(), 0);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

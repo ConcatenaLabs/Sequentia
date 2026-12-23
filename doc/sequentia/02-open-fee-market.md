@@ -103,7 +103,14 @@ by listing it with an explicit `0`.
 
 Mempool entries carry `nFeeAsset` and `nFeeValue` (the rfa value); the miner
 (`src/node/miner.cpp`) ranks packages by rfa value, and `RecomputeFees()`
-re-values the mempool whenever rates change.
+re-values the mempool whenever rates change. Admission refuses a fee worth more
+than `MAX_MONEY` rfa (`fee-value-out-of-range`); a rate raised later can lift an
+admitted fee past that, so `RecomputeFees()` holds each re-valued fee at
+`MAX_MONEY`, and the mempool's fee totals are summed without overflow. A
+template keeps every fee asset's total in range and also their sum across
+assets: the coinbase claims each fee asset in an output of its own, and a
+transaction's explicit outputs may not sum past `MAX_MONEY`, whatever their
+assets.
 
 ## 2. Per-producer acceptance: a single whitelist
 
