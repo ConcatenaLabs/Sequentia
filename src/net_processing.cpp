@@ -4442,11 +4442,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     if (first_in_flight)  {
                         // Duplicate txindexes, the block is now in-flight, so just request it
                         RequestFullBlock(pfrom, cmpctblock.header.GetHash());
-                        return;
                     } else {
-                        // Give up for this peer and wait for other peer(s)
+                        // Give up for this peer and wait for other peer(s).
+                        // This destroys partialBlock, which must not be used afterwards.
                         RemoveBlockRequest(pindex->GetBlockHash(), pfrom.GetId());
                     }
+                    return;
                 }
 
                 BlockTransactionsRequest req;

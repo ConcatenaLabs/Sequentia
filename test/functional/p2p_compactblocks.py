@@ -954,6 +954,91 @@ class CompactBlocksTest(BitcoinTestFramework):
             inbound_peer.clear_getblocktxn()
             outbound_peer.clear_getblocktxn()
 
+    def test_compactblock_short_id_collision(self, stalling_peer, peer):
+        """A compact block whose short IDs collide cannot be reconstructed. The
+        node must fall back to the full block if the announcing peer is the first
+        one it downloads the block from, and otherwise drop only that peer's
+        request and keep waiting for the first peer."""
+        node = self.nodes[0]
+
+        def peer_info(p2p_conn):
+            # Peers are listed in connection order, and none has disconnected yet.
+            assert_equal(len(node.getpeerinfo()), len(node.p2ps))
+            return node.getpeerinfo()[node.p2ps.index(p2p_conn)]
+
+        def build_announcements():
+            block = self.build_block_with_transactions(node, self.utxos.pop(0), 5)
+            self.utxos.append([block.vtx[-1].sha256, 0, block.vtx[-1].vout[0].nValue.getAmount()])
+            valid = HeaderAndShortIDs()
+            valid.initialize_from_block(block, use_witness=True)
+            colliding = HeaderAndShortIDs()
+            colliding.initialize_from_block(block, use_witness=True)
+            colliding.shortids = [colliding.shortids[0]] * len(colliding.shortids)
+            return block, msg_cmpctblock(valid.to_p2p()), msg_cmpctblock(colliding.to_p2p())
+
+        def clear_requests():
+            for p2p_conn in [stalling_peer, peer]:
+                with p2p_lock:
+                    p2p_conn.last_message.pop("getblocktxn", None)
+                    p2p_conn.last_message.pop("getdata", None)
+
+        # No other peer has the block in flight: the full block is requested.
+        block, _, colliding_msg = build_announcements()
+        clear_requests()
+        peer.send_and_ping(colliding_msg)
+        peer.wait_for_getdata([block.sha256], timeout=10)
+        with p2p_lock:
+            assert "getblocktxn" not in peer.last_message
+        assert_equal(peer_info(peer)["inflight"], [block.block_height])
+        peer.send_and_ping(msg_block(block))
+        assert_equal(int(node.getbestblockhash(), 16), block.sha256)
+        assert_equal(peer_info(peer)["inflight"], [])
+
+        # Having delivered that block, the peer is a high-bandwidth one, which is
+        # sent a getblocktxn even when another peer was first to announce.
+        assert peer_info(peer)["bip152_hb_to"]
+
+        # Another peer already has the block in flight: nothing is requested from
+        # the second peer, and its request is dropped.
+        block, valid_msg, colliding_msg = build_announcements()
+        clear_requests()
+        stalling_peer.send_and_ping(valid_msg)
+        with p2p_lock:
+            assert "getblocktxn" in stalling_peer.last_message
+        # Repeat it, as each attempt must start from a clean state.
+        for _ in range(3):
+            peer.send_and_ping(colliding_msg)
+            with p2p_lock:
+                assert "getblocktxn" not in peer.last_message
+                assert "getdata" not in peer.last_message
+            assert_equal(peer_info(peer)["inflight"], [])
+            assert_equal(peer_info(stalling_peer)["inflight"], [block.block_height])
+
+        # The same peer can still take the parallel slot with a valid announcement.
+        peer.send_and_ping(valid_msg)
+        with p2p_lock:
+            assert "getblocktxn" in peer.last_message
+        assert_equal(peer_info(peer)["inflight"], [block.block_height])
+
+        # If the transactions it then sends do not match the block, its request is
+        # dropped as well, without a fallback to the full block.
+        bad_txn = msg_blocktxn()
+        bad_txn.block_transactions = BlockTransactions(block.sha256, [block.vtx[2], block.vtx[1]] + block.vtx[3:])
+        with node.assert_debug_log(["failed to reconstruct, waiting on first download to complete"]):
+            peer.send_and_ping(bad_txn)
+        with p2p_lock:
+            assert "getdata" not in peer.last_message
+        assert_equal(peer_info(peer)["inflight"], [])
+        assert_equal(peer_info(stalling_peer)["inflight"], [block.block_height])
+        assert_equal(int(node.getbestblockhash(), 16), block.hashPrevBlock)
+
+        # The first peer's download was not disturbed.
+        good_txn = msg_blocktxn()
+        good_txn.block_transactions = BlockTransactions(block.sha256, block.vtx[1:])
+        stalling_peer.send_and_ping(good_txn)
+        assert_equal(int(node.getbestblockhash(), 16), block.sha256)
+        assert_equal(peer_info(stalling_peer)["inflight"], [])
+
     def run_test(self):
         util.node_fastmerkle = self.nodes[0]
         self.wallet = MiniWallet(self.nodes[0])
@@ -1002,6 +1087,10 @@ class CompactBlocksTest(BitcoinTestFramework):
 
         self.log.info("Testing reconstructing compact blocks from multiple peers...")
         self.test_compactblock_reconstruction_parallel_reconstruction(stalling_peer=self.segwit_node, inbound_peer=self.onemore_inbound_node, delivery_peer=self.additional_segwit_node, outbound_peer=self.outbound_node)
+
+        self.log.info("Testing compact blocks with colliding short IDs...")
+        for peer in [self.additional_segwit_node, self.outbound_node]:
+            self.test_compactblock_short_id_collision(stalling_peer=self.segwit_node, peer=peer)
 
         # Test that if we submitblock to node1, we'll get a compact block
         # announcement to all peers.
