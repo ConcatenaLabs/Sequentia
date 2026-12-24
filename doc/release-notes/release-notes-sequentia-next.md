@@ -127,3 +127,18 @@ one node (one wallet's payment to the other, and the other's payment spending
 it), each half came back at its own wallet's recheck, and the second could wait
 20 seconds more. A payment any wallet hands back now makes every loaded wallet
 look again on the next tick (or as soon as an in-progress pass finishes).
+
+## getposslot says when a staker cannot sign, and why
+
+From the finality height a node signs nothing until it has completed the
+finality sync with two outbound peers at distinct addresses, and stops again
+when it loses them. `getposslot` reported `producing: true` all the same,
+because the field only said that the producer was running, and the log was
+silent. A staker with one reachable peer could be out of the committee for days
+with nothing to show it.
+
+`producing` is now true only when the producer runs and nothing holds its
+signatures. `producer_running` keeps the old meaning, and `not_signing_reason`
+says what holds the node, for example `finality sync: 1 of 2 outbound peers at
+distinct addresses`. The Staking tab shows the same reason, and the log has a
+line when signing stops and when it resumes. What the node signs is unchanged.
