@@ -588,6 +588,12 @@ BOOST_AUTO_TEST_CASE(assembly_grace_hold_and_restart)
     BOOST_CHECK(!again.Ready(2500,188,250,126,250));
     BOOST_CHECK(again.Ready(4500,188,250,126,250));
     BOOST_CHECK(PosAssembly{}.Ready(0,250,250,126,250));
+    // So does falling below the quorum.
+    PosAssembly below;
+    BOOST_CHECK(!below.Ready(0,188,250,126,250));
+    BOOST_CHECK(!below.Ready(1000,125,250,126,250));
+    BOOST_CHECK(!below.Ready(2500,188,250,126,250));
+    BOOST_CHECK(below.Ready(4500,188,250,126,250));
     // Never later than 15 s after the quorum.
     PosAssembly late;
     BOOST_CHECK(!late.Ready(0,126,250,126,250));

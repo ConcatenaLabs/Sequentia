@@ -814,10 +814,11 @@ bool PosRevoteClock::Jump(int64_t now, uint32_t peer, bool nomination, bool polk
 
 bool PosAssembly::Ready(int64_t now, int seats, int eligible, int threshold, int total)
 {
+    const bool majority = seats >= PosRivalFreeSeats(total, threshold);
+    if (!majority) rival_free.reset();
     if (seats < threshold || threshold <= 0) return false;
     if (!quorum) quorum = now;
-    if (seats < PosRivalFreeSeats(total, threshold)) rival_free.reset();
-    else if (!rival_free) rival_free = now;
+    if (majority && !rival_free) rival_free = now;
     return seats == eligible || (rival_free && now-*rival_free >= 2000) || now-*quorum >= 15000;
 }
 
@@ -1245,6 +1246,8 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
             auto p = PosDecode<PosRevotePolka>(raw);
             if (Choice(p) == Choice(v) && s.Live(p.signers.bits) >= c.quorum) polka = true;
         });
+        // Unlike a round's certify vote (PrecommitDue), this one never leaves
+        // before its step, however many prevotes are held.
         if (!own || !polka || !schedule.MayPrecommit(e.round,view.now)) return {};
     } else if ((!row.leader && (e.kind != PosSignKind::REVOTE_PREVOTE || !schedule.MayPrevote(e.round,view.now))) ||
                row.Choose() != e.block) return {};

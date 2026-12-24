@@ -9,10 +9,12 @@ changes touches a consensus rule. One changes when a committee member signs:
 Two waits end early once a block has Q + (K - Q) / 2 seats, rounded up (188 of
 250): a member gives its certify vote without waiting for the certify step, and
 the leader completes the certificate 2 seconds later instead of waiting up to
-15 seconds for the seats still missing. Below that count both waits are unchanged, and so are the
-collection window, the 15-second finality wait and the revote. Blocks still come
-every 60 seconds; a block becomes final sooner. No activation height: updated
-and older nodes work together, and the gain grows as signers update.
+15 seconds for the seats still missing. The 15 seconds after the quorum stay the
+longest the leader waits, even when the 2 seconds have not passed. Below that
+count both waits are unchanged, and so are the collection window, the 15-second
+finality wait and the step in which a revote's certify votes are given. Blocks
+still come every 60 seconds; a block becomes final sooner. No activation height:
+updated and older nodes work together, and the gain grows as signers update.
 
 ## claimpoolrewards pays the claim that closes a round
 
