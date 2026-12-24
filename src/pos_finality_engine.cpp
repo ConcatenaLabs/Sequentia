@@ -812,11 +812,13 @@ bool PosRevoteClock::Jump(int64_t now, uint32_t peer, bool nomination, bool polk
     return true;
 }
 
-bool PosAssembly::Ready(int64_t now, int seats, int eligible, int threshold)
+bool PosAssembly::Ready(int64_t now, int seats, int eligible, int threshold, int total)
 {
     if (seats < threshold || threshold <= 0) return false;
     if (!quorum) quorum = now;
-    return seats == eligible || now-*quorum >= 15000;
+    if (seats < PosRivalFreeSeats(total, threshold)) rival_free.reset();
+    else if (!rival_free) rival_free = now;
+    return seats == eligible || (rival_free && now-*rival_free >= 2000) || now-*quorum >= 15000;
 }
 
 void PosFinalityEngine::Resynced(int64_t now)
@@ -1087,7 +1089,7 @@ std::optional<PosRoundCertMsg> PosFinalityEngine::Assemble(const PosRevote& v, c
         sigs.push_back(share->second);
         q.seats += s.committee.seats[i];
     }
-    if (!it->second.Ready(view.now,q.seats,eligible,s.committee.quorum)) return {};
+    if (!it->second.Ready(view.now,q.seats,eligible,s.committee.quorum,s.total)) return {};
     const auto agg = BlsAggregate(sigs);
     if (!agg) return {};
     q.agg_sig = *agg;

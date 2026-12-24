@@ -567,12 +567,35 @@ BOOST_AUTO_TEST_CASE(assembly_grace_hold_and_restart)
     engine.Clock(s,45000,schedule);
     BOOST_CHECK(engine.MayVote(s,id,1,clock.schedule.At(45000).round,45000));
     PosAssembly a;
-    BOOST_CHECK(a.Ready(0,4,4,3));
+    BOOST_CHECK(a.Ready(0,4,4,3,4));
     PosAssembly partial;
-    BOOST_CHECK(!partial.Ready(0,3,4,3));
-    BOOST_CHECK(!partial.Ready(14999,3,4,3));
-    BOOST_CHECK(partial.Ready(15000,3,4,3));
-    BOOST_CHECK(!partial.Ready(15000,2,3,3));
+    BOOST_CHECK(!partial.Ready(0,3,4,3,4));
+    BOOST_CHECK(!partial.Ready(14999,3,4,3,4));
+    BOOST_CHECK(partial.Ready(15000,3,4,3,4));
+    BOOST_CHECK(!partial.Ready(15000,2,3,3,4));
+    // 250 seats: 2 s after 188 the leader stops waiting; below, it waits as before.
+    PosAssembly full;
+    BOOST_CHECK(!full.Ready(0,126,250,126,250));
+    BOOST_CHECK(!full.Ready(1,187,250,126,250));
+    BOOST_CHECK(!full.Ready(100,188,250,126,250));
+    BOOST_CHECK(!full.Ready(2099,230,250,126,250));
+    BOOST_CHECK(full.Ready(2100,230,250,126,250));
+    BOOST_CHECK(full.Ready(15000,187,250,126,250));
+    // Falling below 188 (an exclusion) starts the 2 s again; all seats need none.
+    PosAssembly again;
+    BOOST_CHECK(!again.Ready(0,188,250,126,250));
+    BOOST_CHECK(!again.Ready(1000,187,250,126,250));
+    BOOST_CHECK(!again.Ready(2500,188,250,126,250));
+    BOOST_CHECK(again.Ready(4500,188,250,126,250));
+    BOOST_CHECK(PosAssembly{}.Ready(0,250,250,126,250));
+    // Never later than 15 s after the quorum.
+    PosAssembly late;
+    BOOST_CHECK(!late.Ready(0,126,250,126,250));
+    BOOST_CHECK(!late.Ready(14000,188,250,126,250));
+    BOOST_CHECK(late.Ready(15000,188,250,126,250));
+    // Excluded seats do not lower the bar: 188 live seats, or all of them.
+    BOOST_CHECK(!PosAssembly{}.Ready(0,187,200,126,250));
+    BOOST_CHECK(PosAssembly{}.Ready(0,180,180,126,250));
 }
 
 BOOST_AUTO_TEST_CASE(finality_ten_thousand_block_scaling)

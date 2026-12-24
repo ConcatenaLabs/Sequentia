@@ -2,7 +2,17 @@
 
 These notes collect the changes merged since 25.3.0 for the release that will
 carry them; the release renames this file after its version. None of these
-changes touches a consensus rule or block production.
+changes touches a consensus rule. One changes when a committee member signs:
+
+## Certificates complete sooner when most of the committee answers
+
+Two waits end early once a block has Q + (K - Q) / 2 seats, rounded up (188 of
+250): a member gives its certify vote without waiting for the certify step, and
+the leader completes the certificate 2 seconds later instead of waiting up to
+15 seconds for the seats still missing. Below that count both waits are unchanged, and so are the
+collection window, the 15-second finality wait and the revote. Blocks still come
+every 60 seconds; a block becomes final sooner. No activation height: updated
+and older nodes work together, and the gain grows as signers update.
 
 ## claimpoolrewards pays the claim that closes a round
 
