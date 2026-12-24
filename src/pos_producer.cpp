@@ -2690,6 +2690,7 @@ int64_t PosProducer::DriveRoundEngine(const CBlockIndex* tip)
     in.step = pos->step;
     in.now_ms = now;
     in.quorum = quorum;
+    in.rival_free = PosRivalFreeSeats(committee.total, quorum);
     in.stopped = stopped;
     in.escaping = escaping;
     in.nominate_due = r >= 1 && pos->step == PosRoundSchedule::Step::PROPOSE && now >= sched->NominateAtMs(r) &&

@@ -74,8 +74,11 @@ struct PosAssembly {
     uint256 parent;
     std::map<uint16_t, PosBytes> shares;
     std::set<uint16_t> own;
-    std::optional<int64_t> quorum;
-    bool Ready(int64_t now, int seats, int eligible, int threshold);
+    std::optional<int64_t> quorum, rival_free;
+    /** Complete when every eligible seat has voted, 2 s after the votes reach
+     *  PosRivalFreeSeats (the last votes in flight still get in, so that more
+     *  exclusions leave a quorum), or 15 s after the quorum. */
+    bool Ready(int64_t now, int seats, int eligible, int threshold, int total);
 };
 
 struct PosSigningView {

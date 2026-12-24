@@ -215,6 +215,67 @@ BOOST_AUTO_TEST_CASE(voter_step_precommit_takes_the_nominated_polka)
     BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u);
 }
 
+// The early precommit: in the prevote step, on PosRivalFreeSeats prevotes and
+// not on a bare quorum, which waits for the precommit step as before.
+BOOST_AUTO_TEST_CASE(voter_step_precommits_early_only_without_a_rival)
+{
+    PosRoundStepIn in = StepAt(0, PosRoundSchedule::Step::PREVOTE);
+    in.quorum = 126;
+    in.rival_free = PosRivalFreeSeats(250, 126);
+    in.ranked = {Cand(0x10, 1), Cand(0x20, 1)};
+    in.members = {PosRoundStepMember{}};
+    in.prevote_seats[{0, H(0x20)}] = 187;
+    PosRoundStepOut out = PosRoundStepDecide(in);
+    BOOST_CHECK_EQUAL(Count(out, SA::Kind::PRECOMMIT), 0u);
+    in.prevote_seats[{0, H(0x20)}] = 188;
+    out = PosRoundStepDecide(in);
+    // The member's own prevote goes first: a recorded precommit would bar it.
+    BOOST_REQUIRE_EQUAL(out.actions.size(), 2u);
+    BOOST_CHECK(out.actions[0].kind == SA::Kind::PREVOTE);
+    BOOST_CHECK(out.actions[1].kind == SA::Kind::PRECOMMIT);
+    BOOST_CHECK(out.actions[1].block == H(0x20));
+    // Not in the propose step, not once stopped, not twice, not where it is off.
+    in.step = PosRoundSchedule::Step::PROPOSE;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u);
+    in.step = PosRoundSchedule::Step::PREVOTE;
+    in.stopped = true;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u);
+    in.stopped = false;
+    in.members[0].precommitted = true;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u);
+    in.members[0].precommitted = false;
+    in.rival_free = 0;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u);
+    // The lock still binds an early precommit.
+    in.rival_free = 188;
+    in.round = 3;
+    in.prevote_seats.clear();
+    in.prevote_seats[{3, H(0x20)}] = 250;
+    in.members[0].lock.precommits.push_back(B(0x10, 1, 1));
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 0u);
+    // A bare quorum in the precommit step: as before.
+    in.members[0].lock = {};
+    in.prevote_seats[{3, H(0x20)}] = 126;
+    in.step = PosRoundSchedule::Step::PRECOMMIT;
+    BOOST_CHECK_EQUAL(Count(PosRoundStepDecide(in), SA::Kind::PRECOMMIT), 1u);
+}
+
+// For every committee size and every number of dishonest seats the protocol
+// assumes: excluding them all leaves a quorum, and no rival reaches one even
+// if each of them votes for both blocks.
+BOOST_AUTO_TEST_CASE(rival_free_seats_for_every_committee)
+{
+    BOOST_CHECK_EQUAL(PosRivalFreeSeats(250, 126), 188);
+    for (int k = 1; k <= 1000; ++k) {
+        const int q = PosPublicQuorum(k), t = PosRivalFreeSeats(k, q);
+        BOOST_REQUIRE(t >= q && t <= k);
+        for (int a = 0; 2 * a <= k - q; ++a) {
+            BOOST_REQUIRE(t - a >= q);
+            BOOST_REQUIRE((k - t) + a < q);
+        }
+    }
+}
+
 // §8: once stopped, no prevote, precommit or nomination. At the stop, each
 // free member gives one escape signature on the best-ranked valve-eligible
 // proposal valid here and in time; a member that precommitted in the last

@@ -2019,8 +2019,14 @@ blocks remain available for checking signing obligations and citations.
 Ordinary signing ends at the first conflict in that scope.
 
 The finality wait is 15 seconds; the revote settle interval is 30 seconds.
-A leader collects matching certify votes for 15 seconds after quorum unless
-every eligible seat has voted. A certify voter observing quorum holds higher
+A leader collects matching certify votes for 15 seconds after quorum, or until
+every eligible seat has voted, or until 2 seconds after the votes reach
+Q + (K - Q) / 2 seats, rounded up: 188 of 250. With at most (K - Q) / 2 dishonest seats, excluding all
+of them then leaves a quorum, and no rival can gather one in that round. A
+member gives its certify vote before the certify step begins once the prevotes
+for a block reach the same number of seats; on a bare quorum it waits for the
+step. Both are signing rules, not block validity: nodes that keep the full
+waits interoperate with nodes that do not. A certify voter observing quorum holds higher
 rounds for up to 29 seconds or until a valid certificate arrives. Public
 networks fix `-posfinalitywait=15`, `-posrevotewait=30` and
 `-posexclusionheights=100`. A private network uses the same exclusion
