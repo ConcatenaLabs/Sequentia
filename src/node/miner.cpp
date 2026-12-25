@@ -40,6 +40,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace node {
@@ -1481,21 +1483,85 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
         std::set<std::pair<uint256, COutPoint>> block_pegins_spent;
         const auto fedpegscripts = GetValidFedpegScripts(&parent, consensus, true);
 
+        enum class EscapePkgResult { ADDED, LOW_FEERATE, REJECTED };
+
         auto try_add_package = [&](const std::vector<CTransactionRef>& txs, bool enforce_min_feerate,
-                                   std::optional<std::tuple<CAmount, uint64_t, uint64_t>> mempool_feerate = std::nullopt) -> bool {
-            if (txs.empty()) return false;
+                                   std::optional<std::tuple<CAmount, uint64_t, uint64_t>> mempool_feerate = std::nullopt,
+                                   uint256* failed_txid = nullptr) -> EscapePkgResult {
+            auto reject = [&](const uint256& offending = uint256{}) {
+                if (failed_txid && !offending.IsNull()) *failed_txid = offending;
+                return EscapePkgResult::REJECTED;
+            };
+            if (txs.empty()) return reject();
             if (enforce_min_feerate && mempool_feerate) {
                 const auto [pkg_fee_value, pkg_vsize, pkg_discount_vsize] = *mempool_feerate;
                 if (pkg_fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
                     if (!Params().GetAcceptDiscountCT() || pkg_fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
-                        return false;
+                        return EscapePkgResult::LOW_FEERATE;
                     }
                 }
             }
+
+            // Fast non-cryptographic pre-pass: reject structural, missing-input,
+            // stake-mutating, and locktime failures, and check exact sigop-adjusted
+            // package feerate (aggregating explicit fees by asset first) before any
+            // expensive script or confidential-amount verification.
+            {
+                CCoinsViewCache pre_view(&view);
+                std::unordered_set<uint256, SaltedTxidHasher> pre_txids;
+                CAmountMap pre_fees;
+                int64_t pre_vsize = 0;
+                int64_t pre_discount_vsize = 0;
+                for (const CTransactionRef& tx : txs) {
+                    if (!tx || tx->IsCoinBase()) return reject();
+                    const uint256 txid = tx->GetHash();
+                    if (seen_txids.count(txid) || !pre_txids.insert(txid).second) return reject(txid);
+                    if (!fIncludeWitness && tx->HasWitness()) return reject(txid);
+                    for (const CTxIn& in : tx->vin) {
+                        if (in.m_is_pegin) continue;
+                        if (!pre_view.HaveCoin(in.prevout)) return reject(txid);
+                    }
+                    if (PosEscapeTxExcluded(*tx, pre_view)) return reject(txid);
+                    if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return reject(txid);
+                    if (enforce_min_feerate && !mempool_feerate && g_con_elementsmode) {
+                        const CAmountMap explicit_fees = GetFeeMap(*tx);
+                        if (!TemplateFeesInRange(explicit_fees)) return reject(txid);
+                        pre_fees += explicit_fees;
+                        if (!TemplateFeesInRange(pre_fees)) return reject();
+                        const int64_t cost = GetTransactionSigOpCost(*tx, pre_view, STANDARD_SCRIPT_VERIFY_FLAGS);
+                        const uint64_t w = GetTransactionWeight(*tx);
+                        const int64_t tx_vsize = GetVirtualTransactionSize(static_cast<int64_t>(w), cost);
+                        pre_vsize += tx_vsize;
+                        pre_discount_vsize += Params().GetAcceptDiscountCT()
+                                                  ? GetDiscountVirtualTransactionSize(*tx, cost, ::nBytesPerSigOp)
+                                                  : tx_vsize;
+                    }
+                    for (const CTxIn& in : tx->vin) {
+                        if (!in.m_is_pegin) pre_view.SpendCoin(in.prevout);
+                    }
+                    AddCoins(pre_view, *tx, nHeight);
+                }
+                if (enforce_min_feerate && !mempool_feerate && g_con_elementsmode) {
+                    __int128 pre_fee_value = 0;
+                    for (const auto& [asset, amt] : pre_fees) {
+                        if (!g_con_any_asset_fees && asset != ::policyAsset) continue;
+                        const CAmount v = g_con_any_asset_fees
+                                              ? ExchangeRateMap::GetInstance().ConvertAmountToValue(amt, asset).GetValue()
+                                              : amt;
+                        if (v > 0) pre_fee_value += v;
+                    }
+                    if (pre_fee_value < blockMinFeeRate.GetFee(pre_vsize)) {
+                        if (!Params().GetAcceptDiscountCT() || pre_fee_value < blockMinFeeRate.GetFee(pre_discount_vsize)) {
+                            return EscapePkgResult::LOW_FEERATE;
+                        }
+                    }
+                }
+            }
+
             CCoinsViewCache pkg_view(&view);
             PosRecordState pkg_records = *m_pos_records;
             auto pkg_pegins = block_pegins_spent;
-            std::set<uint256> pkg_txids;
+            std::unordered_set<uint256, SaltedTxidHasher> pkg_txids;
             CAmountMap pkg_fees;
             uint64_t pkg_weight = 0;
             int64_t pkg_sigops = 0;
@@ -1507,10 +1573,10 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
             tx_sigops.reserve(txs.size());
 
             for (const CTransactionRef& tx : txs) {
-                if (!tx || tx->IsCoinBase()) return false;
+                if (!tx || tx->IsCoinBase()) return reject();
                 const uint256 txid = tx->GetHash();
-                if (seen_txids.count(txid) || !pkg_txids.insert(txid).second) return false;
-                if (!fIncludeWitness && tx->HasWitness()) return false;
+                if (seen_txids.count(txid) || !pkg_txids.insert(txid).second) return reject(txid);
+                if (!fIncludeWitness && tx->HasWitness()) return reject(txid);
                 for (size_t i = 0; i < tx->vin.size(); ++i) {
                     const CTxIn& in = tx->vin[i];
                     if (in.m_is_pegin) {
@@ -1518,35 +1584,36 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
                         bool depth_failed = false;
                         if (tx->witness.vtxinwit.size() <= i ||
                             !IsValidPeginWitness(tx->witness.vtxinwit[i].m_pegin_witness, fedpegscripts, in.prevout, err, true, &depth_failed)) {
-                            return false;
+                            return reject(txid);
                         }
                         continue;
                     }
-                    if (!pkg_view.HaveCoin(in.prevout)) return false;
+                    if (!pkg_view.HaveCoin(in.prevout)) return reject(txid);
                 }
-                if (PosEscapeTxExcluded(*tx, pkg_view)) return false;
-                if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return false;
-                if (!CheckSequenceLocks(const_cast<CBlockIndex*>(&parent), pkg_view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return false;
+                if (PosEscapeTxExcluded(*tx, pkg_view)) return reject(txid);
+                if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return reject(txid);
+                if (!CheckSequenceLocks(const_cast<CBlockIndex*>(&parent), pkg_view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return reject(txid);
 
                 TxValidationState tx_state;
                 CAmountMap tx_fee_map;
                 if (!Consensus::CheckTxInputs(*tx, tx_state, pkg_view, nHeight, tx_fee_map, pkg_pegins,
-                                              nullptr, false, /*fScriptChecks=*/true, fedpegscripts)) {
-                    return false;
+                                              nullptr, /*cacheStore=*/true, /*fScriptChecks=*/true, fedpegscripts)) {
+                    return reject(txid);
                 }
-                if (!CheckTemplateTxScripts(*tx, pkg_view, &parent, consensus, tx_state, /*keep_cached=*/true)) return false;
+                if (!TemplateFeesInRange(tx_fee_map)) return reject(txid);
+                if (!CheckTemplateTxScripts(*tx, pkg_view, &parent, consensus, tx_state, /*keep_cached=*/true)) return reject(txid);
                 if (m_btcpay_active) {
                     std::string reason;
-                    if (!BtcPayTxValidForNewBlock(*tx, pkg_view, &parent, m_anchor_height, m_anchor_hash, reason)) return false;
+                    if (!BtcPayTxValidForNewBlock(*tx, pkg_view, &parent, m_anchor_height, m_anchor_hash, reason)) return reject(txid);
                 }
                 if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&
                     SupervisionInvalidates(*tx, pkg_view, SupervisionRegistry::GetInstance())) {
-                    return false;
+                    return reject(txid);
                 }
                 if (g_con_pos && consensus.PosUnbondingActiveAt(nHeight)) {
                     std::string reason;
                     if (PosUnbondingFailsNextBlock(*tx, pkg_view, &parent, consensus, reason,
-                                                   static_cast<int>(m_anchor_height))) return false;
+                                                   static_cast<int>(m_anchor_height))) return reject(txid);
                 }
                 if (g_con_pos) {
                     std::vector<Coin> spent;
@@ -1555,7 +1622,7 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
                         spent.push_back(in.m_is_pegin ? Coin() : pkg_view.AccessCoin(in.prevout));
                     }
                     std::string reason, debug;
-                    if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, pkg_records, reason, debug)) return false;
+                    if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, pkg_records, reason, debug)) return reject(txid);
                 }
 
                 const int64_t cost = GetTransactionSigOpCost(*tx, pkg_view, STANDARD_SCRIPT_VERIFY_FLAGS);
@@ -1592,18 +1659,18 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
                 }
                 if (fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
                     if (!Params().GetAcceptDiscountCT() || fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
-                        return false;
+                        return EscapePkgResult::LOW_FEERATE;
                     }
                 }
             }
             const CAmountMap fees_after = feeMap + pkg_fees;
             CAmountMap reward = fees_after;
             reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
-            if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return false;
+            if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return EscapePkgResult::REJECTED;
             const int64_t fee_sigops = AdditionalFeeSigOps(fees_after);
-            if (nBlockSigOpsCost + pkg_sigops + fee_sigops >= MAX_BLOCK_SIGOPS_COST) return false;
+            if (nBlockSigOpsCost + pkg_sigops + fee_sigops >= MAX_BLOCK_SIGOPS_COST) return EscapePkgResult::REJECTED;
             const uint64_t fee_weight = AdditionalFeeWeight(fees_after);
-            if (nBlockWeight + pkg_weight + fee_weight >= nBlockMaxWeight) return false;
+            if (nBlockWeight + pkg_weight + fee_weight >= nBlockMaxWeight) return EscapePkgResult::REJECTED;
 
             pkg_view.Flush();
             *m_pos_records = std::move(pkg_records);
@@ -1618,7 +1685,7 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
                 ++nBlockTx;
                 seen_txids.insert(txs[i]->GetHash());
             }
-            return true;
+            return EscapePkgResult::ADDED;
         };
 
         // 1) Privately submitted supervision records go in first (matching
@@ -1631,46 +1698,89 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
 
         // 2) Replay valid non-stake transactions from the dropped certified suffix
         //    in original block order so parent outputs exist before dependents,
-        //    grouping un-added in-suffix ancestors for CPFP package feerates under
-        //    this producer's local fee policy.
+        //    grouping bounded un-added low-feerate in-suffix ancestors for CPFP
+        //    package feerates under this producer's local fee policy.
         constexpr uint64_t BLOCK_FULL_ENOUGH_WEIGHT_DELTA = 4000;
         constexpr int64_t MAX_SUFFIX_CONSECUTIVE_FAILURES = 64;
+        constexpr size_t MAX_SUFFIX_PACKAGE_ANCESTORS = DEFAULT_ANCESTOR_LIMIT;
         int64_t suffix_consecutive_failed = 0;
         bool suffix_full = false;
-        std::map<uint256, CTransactionRef> pending_suffix;
-        auto collect_suffix_pkg = [&](const CTransactionRef& root) {
+        std::unordered_map<uint256, CTransactionRef, SaltedTxidHasher> pending_suffix;
+        std::unordered_set<uint256, SaltedTxidHasher> rejected_suffix;
+        auto collect_suffix_pkg = [&](const CTransactionRef& root) -> std::optional<std::vector<CTransactionRef>> {
             std::vector<CTransactionRef> pkg;
-            std::set<uint256> visited;
-            auto dfs = [&](auto& self, const CTransactionRef& cur) -> void {
-                if (!cur) return;
+            std::unordered_set<uint256, SaltedTxidHasher> visited;
+            std::unordered_set<uint256, SaltedTxidHasher> emitted;
+            std::vector<std::pair<CTransactionRef, bool>> stack;
+            stack.emplace_back(root, false);
+            while (!stack.empty()) {
+                auto [cur, post] = std::move(stack.back());
+                stack.pop_back();
+                if (!cur) continue;
                 const uint256 id = cur->GetHash();
-                if (seen_txids.count(id) || !visited.insert(id).second) return;
-                for (const CTxIn& in : cur->vin) {
-                    if (in.m_is_pegin) continue;
-                    auto it = pending_suffix.find(in.prevout.hash);
-                    if (it != pending_suffix.end()) self(self, it->second);
+                if (seen_txids.count(id)) continue;
+                if (post) {
+                    if (emitted.insert(id).second) pkg.push_back(std::move(cur));
+                    continue;
                 }
-                pkg.push_back(cur);
-            };
-            dfs(dfs, root);
+                if (!visited.insert(id).second) continue;
+                if (visited.size() > MAX_SUFFIX_PACKAGE_ANCESTORS) return std::nullopt;
+                stack.emplace_back(cur, true);
+                for (auto it = cur->vin.rbegin(); it != cur->vin.rend(); ++it) {
+                    if (it->m_is_pegin) continue;
+                    if (rejected_suffix.count(it->prevout.hash)) return std::nullopt;
+                    auto pit = pending_suffix.find(it->prevout.hash);
+                    if (pit != pending_suffix.end() && !visited.count(pit->first)) {
+                        stack.emplace_back(pit->second, false);
+                    }
+                }
+            }
             return pkg;
         };
         for (const CBlock& dropped : dropped_blocks) {
             for (size_t t = 1; t < dropped.vtx.size(); ++t) {
                 const CTransactionRef& tx = dropped.vtx[t];
-                if (!tx || seen_txids.count(tx->GetHash())) continue;
-                const auto pkg = collect_suffix_pkg(tx);
-                if (try_add_package(pkg, /*enforce_min_feerate=*/true)) {
-                    for (const auto& included : pkg) pending_suffix.erase(included->GetHash());
-                    suffix_consecutive_failed = 0;
-                } else {
-                    pending_suffix.emplace(tx->GetHash(), tx);
-                    ++suffix_consecutive_failed;
-                    if (suffix_consecutive_failed > MAX_SUFFIX_CONSECUTIVE_FAILURES &&
-                        nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA >= nBlockMaxWeight) {
-                        suffix_full = true;
+                if (!tx || tx->IsCoinBase()) continue;
+                const uint256 txid = tx->GetHash();
+                if (seen_txids.count(txid) || rejected_suffix.count(txid)) continue;
+                bool spends_rejected = false;
+                for (const CTxIn& in : tx->vin) {
+                    if (!in.m_is_pegin && rejected_suffix.count(in.prevout.hash)) {
+                        spends_rejected = true;
                         break;
                     }
+                }
+                if (spends_rejected) {
+                    rejected_suffix.insert(txid);
+                    continue;
+                }
+                const auto pkg_opt = collect_suffix_pkg(tx);
+                if (!pkg_opt) {
+                    rejected_suffix.insert(txid);
+                    ++suffix_consecutive_failed;
+                } else {
+                    uint256 failed_txid;
+                    const EscapePkgResult res = try_add_package(*pkg_opt, /*enforce_min_feerate=*/true,
+                                                                std::nullopt, &failed_txid);
+                    if (res == EscapePkgResult::ADDED) {
+                        for (const auto& included : *pkg_opt) pending_suffix.erase(included->GetHash());
+                        suffix_consecutive_failed = 0;
+                    } else if (res == EscapePkgResult::LOW_FEERATE) {
+                        pending_suffix.emplace(txid, tx);
+                        ++suffix_consecutive_failed;
+                    } else {
+                        if (!failed_txid.IsNull()) {
+                            pending_suffix.erase(failed_txid);
+                            rejected_suffix.insert(failed_txid);
+                        }
+                        rejected_suffix.insert(txid);
+                        ++suffix_consecutive_failed;
+                    }
+                }
+                if (suffix_consecutive_failed > MAX_SUFFIX_CONSECUTIVE_FAILURES &&
+                    nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA >= nBlockMaxWeight) {
+                    suffix_full = true;
+                    break;
                 }
             }
             if (suffix_full) break;
@@ -1693,6 +1803,13 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
         LOCK(m_mempool.cs);
         indexed_modified_transaction_set mapModifiedTx;
         CTxMemPool::setEntries failedTx;
+        for (const uint256& txid : seen_txids) {
+            auto it = m_mempool.mapTx.find(txid);
+            if (it != m_mempool.mapTx.end()) {
+                inBlock.insert(it);
+            }
+        }
+        UpdatePackagesForAdded(inBlock, mapModifiedTx);
         auto mi = m_mempool.mapTx.get<confidential_score>().begin();
         const int64_t MAX_CONSECUTIVE_FAILURES = 1000;
         int64_t nConsecutiveFailed = 0;
@@ -1770,8 +1887,8 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
             pkg_txs.reserve(sortedEntries.size());
             for (CTxMemPool::txiter e : sortedEntries) pkg_txs.push_back(e->GetSharedTx());
 
-            if (!try_add_package(pkg_txs, /*enforce_min_feerate=*/true,
-                                 std::make_tuple(packageFees.GetValue(), packageSize, discountSize))) {
+            if (try_add_package(pkg_txs, /*enforce_min_feerate=*/true,
+                                std::make_tuple(packageFees.GetValue(), packageSize, discountSize)) != EscapePkgResult::ADDED) {
                 if (fUsingModified) mapModifiedTx.get<confidential_score>().erase(modit);
                 failedTx.insert(iter);
                 continue;

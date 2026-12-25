@@ -3667,7 +3667,7 @@ BOOST_FIXTURE_TEST_CASE(escape_template_case2_rewinds_suffix_and_replays, Escape
         b1->m_anchor_hash = parent->m_anchor_hash.IsNull() ? uint256{171} : parent->m_anchor_hash;
         if (parent->m_anchor_hash.IsNull()) parent->m_anchor_hash = b1->m_anchor_hash;
         SetMainchainValidatedTipForTesting(b1->m_anchor_hash, b1->m_anchor_height, b1->m_anchor_hash);
-        b1->nTime = static_cast<uint32_t>(std::max<int64_t>(GetTime(), parent->GetMedianTimePast() + 1) + 60);
+        b1->nTime = static_cast<uint32_t>(std::max<int64_t>(GetTime() - 1800, parent->GetMedianTimePast() + 1));
         b1->nBits = 0;
         b1->nNonce = 0;
         b1->proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
@@ -3802,11 +3802,21 @@ BOOST_FIXTURE_TEST_CASE(escape_template_case2_rewinds_suffix_and_replays, Escape
             blk->block_height = cur_tip->nHeight + 1;
             blk->m_anchor_height = cur_tip->m_anchor_height;
             blk->m_anchor_hash = cur_tip->m_anchor_hash;
-            blk->nTime = static_cast<uint32_t>(std::max<int64_t>(cur_tip->GetMedianTimePast() + 1, cur_tip->nTime + 15));
             blk->nBits = 0;
             blk->nNonce = 0;
             blk->proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
             const auto vrf = VrfProve(leader, PosSeedForChild(cur_tip)).value();
+            const auto beta = VrfProofToHash(vrf).value();
+            const uint64_t w = live_reg.GetWeight(leader.GetPubKey());
+            const uint64_t total_w = PosTotalWeight(live_reg);
+            const uint64_t slot = PosExpRaceActive(consensus, blk->block_height)
+                                      ? PosVrfSlotExp(beta, w, total_w)
+                                      : PosVrfSlot(beta, w, total_w);
+            const int64_t slot_open = static_cast<int64_t>(cur_tip->nTime) +
+                                      PosSlotGateSeconds(consensus, blk->block_height, slot);
+            blk->nTime = static_cast<uint32_t>(std::max({cur_tip->GetMedianTimePast() + 1,
+                                                         static_cast<int64_t>(cur_tip->nTime) + 1,
+                                                         slot_open}));
             CMutableTransaction cb;
             cb.vin.resize(1);
             cb.vin[0].prevout.SetNull();
@@ -3925,5 +3935,265 @@ BOOST_AUTO_TEST_CASE(escape_journal_load_early_and_validate)
     BOOST_CHECK(!journal.LoadEscape(signer.GetPubKey(), block.hashPrevBlock, block.block_height, {17U, uint256{47}}).has_value());
     BOOST_REQUIRE(db.Write(corrupt_key, corrupt, true));
     BOOST_CHECK_THROW(journal.LoadEscape(signer.GetPubKey(), block.hashPrevBlock, block.block_height, {17U, uint256{47}}), dbwrapper_error);
+}
+
+BOOST_FIXTURE_TEST_CASE(escape_case2_suffix_bounded_replay_and_mempool_overlay, EscapePosSetup)
+{
+    auto& manager = *m_node.chainman;
+    struct Restore {
+        bool pos{g_con_pos}, vrf{g_pos_vrf}, bls{g_pos_bls}, pub{g_pos_public_committee};
+        bool heights{g_con_blockheightinheader}, sign{g_signed_blocks};
+        bool anchors{g_con_bitcoin_anchor}, validate{g_validate_anchor};
+        int activation{g_pos_finality_height}, size{g_pos_committee_size};
+        int hardening{g_pos_hardening_height};
+        uint32_t unbonding{g_pos_unbonding_period};
+        int round_certs{g_pos_round_certs_height};
+        uint64_t min_stake{g_pos_min_stake};
+        StakeRegistry* prev_scratch{StakeRegistry::t_scratch};
+        ~Restore()
+        {
+            StakeRegistry::t_scratch = prev_scratch;
+            g_con_pos = pos;
+            g_pos_vrf = vrf;
+            g_pos_bls = bls;
+            g_pos_public_committee = pub;
+            g_con_blockheightinheader = heights;
+            g_signed_blocks = sign;
+            g_con_bitcoin_anchor = anchors;
+            g_validate_anchor = validate;
+            g_pos_finality_height = activation;
+            g_pos_committee_size = size;
+            g_pos_hardening_height = hardening;
+            g_pos_unbonding_period = unbonding;
+            g_pos_round_certs_height = round_certs;
+            g_pos_min_stake = min_stake;
+            PosRoundCommitteesResetForTesting();
+            SetMainchainValidatedTipForTesting({}, -1, {});
+            SetAnchorStandingJudgeForTesting({});
+        }
+    } restore;
+    g_con_pos = g_pos_vrf = g_pos_bls = g_pos_public_committee = true;
+    g_con_blockheightinheader = g_signed_blocks = g_con_bitcoin_anchor = true;
+    g_validate_anchor = true;
+    g_pos_round_certs_height = 1;
+    g_pos_finality_height = 1;
+    g_pos_hardening_height = 0;
+    g_pos_unbonding_period = 1;
+    g_pos_committee_size = 4;
+    g_pos_min_stake = 0;
+    SetAnchorStandingJudgeForTesting([](const auto& refs) {
+        return std::vector<AnchorStanding>(refs.size(), AnchorStanding::Standing);
+    });
+
+    CKey leader, other;
+    leader.MakeNewKey(true);
+    other.MakeNewKey(true);
+    const PosBytes bls_mat(32, 19);
+    const auto bls_pk = BlsDerivePubKey(bls_mat).value();
+    const uint256 genesis_hash = Params().GetConsensus().hashGenesisBlock;
+
+    StakeRegistry live_reg;
+    live_reg.SetStake(leader.GetPubKey(), 1000 * COIN);
+    live_reg.SetBls(leader.GetPubKey(), bls_pk);
+    StakeRegistry::t_scratch = &live_reg;
+
+    const CScript op_true = CScript() << OP_TRUE;
+    CBlockIndex* parent{nullptr};
+    std::shared_ptr<CBlock> b1;
+    std::vector<uint256> excluded_stake_chain;
+    std::vector<uint256> excluded_overcap_chain;
+    std::vector<uint256> included_cpfp_pkg;
+    CMutableTransaction tx_good, tx_shared_parent, tx_mem_child, tx_mem_zero_child;
+    CAmount total_b1_fees = 0;
+
+    {
+        LOCK(cs_main);
+        parent = manager.ActiveChain().Tip();
+        BOOST_REQUIRE(parent != nullptr);
+        CCoinsViewCache& coins = manager.ActiveChainstate().CoinsTip();
+        auto seed = [&](uint8_t id) {
+            COutPoint op(uint256{id}, 0);
+            coins.AddCoin(op, Coin(CTxOut(::policyAsset, 10 * COIN, op_true), 0, false), false);
+            return op;
+        };
+        const COutPoint op_stake_root = seed(210);
+        const COutPoint op_overcap_root = seed(211);
+        const COutPoint op_cpfp_root = seed(212);
+        const COutPoint op_good_root = seed(213);
+        const COutPoint op_shared_root = seed(214);
+
+        b1 = std::make_shared<CBlock>();
+        const auto& consensus = Params().GetConsensus();
+        b1->nVersion = 0x20000000;
+        b1->hashPrevBlock = parent->GetBlockHash();
+        b1->block_height = parent->nHeight + 1;
+        b1->m_anchor_height = parent->m_anchor_height;
+        b1->m_anchor_hash = parent->m_anchor_hash.IsNull() ? uint256{219} : parent->m_anchor_hash;
+        if (parent->m_anchor_hash.IsNull()) parent->m_anchor_hash = b1->m_anchor_hash;
+        SetMainchainValidatedTipForTesting(b1->m_anchor_hash, b1->m_anchor_height, b1->m_anchor_hash);
+        b1->nTime = static_cast<uint32_t>(std::max<int64_t>(GetTime() - 1800, parent->GetMedianTimePast() + 1));
+        b1->nBits = 0;
+        b1->nNonce = 0;
+        b1->proof.challenge = BuildPosBlsChallenge(leader.GetPubKey());
+        const auto vrf = VrfProve(leader, PosSeedForChild(parent)).value();
+        b1->vtx.emplace_back(); // placeholder for coinbase
+
+        // 1) Stake-mutating root followed by 250 ordinary chained descendants.
+        CMutableTransaction stake_root;
+        stake_root.nVersion = 2;
+        stake_root.vin.emplace_back(op_stake_root);
+        stake_root.vout.emplace_back(::policyAsset, 5 * COIN, BuildStakeScript(other.GetPubKey(), 10));
+        CAmount rem = 5 * COIN - 2000;
+        stake_root.vout.emplace_back(::policyAsset, rem, op_true);
+        stake_root.vout.emplace_back(::policyAsset, 2000, CScript());
+        total_b1_fees += 2000;
+        uint256 prev_hash = stake_root.GetHash();
+        uint32_t prev_vout = 1;
+        excluded_stake_chain.push_back(prev_hash);
+        b1->vtx.push_back(MakeTransactionRef(stake_root));
+        for (int i = 0; i < 250; ++i) {
+            CMutableTransaction child;
+            child.nVersion = 2;
+            child.vin.emplace_back(prev_hash, prev_vout);
+            rem -= 1000;
+            child.vout.emplace_back(::policyAsset, rem, op_true);
+            child.vout.emplace_back(::policyAsset, 1000, CScript());
+            total_b1_fees += 1000;
+            prev_hash = child.GetHash();
+            prev_vout = 0;
+            excluded_stake_chain.push_back(prev_hash);
+            b1->vtx.push_back(MakeTransactionRef(child));
+        }
+
+        // 2) Chain of 28 zero-fee txs (> DEFAULT_ANCESTOR_LIMIT = 25) + high-fee child.
+        rem = 10 * COIN;
+        COutPoint over_in = op_overcap_root;
+        for (unsigned int i = 0; i < DEFAULT_ANCESTOR_LIMIT + 3; ++i) {
+            CMutableTransaction ztx;
+            ztx.nVersion = 2;
+            ztx.vin.emplace_back(over_in);
+            ztx.vout.emplace_back(::policyAsset, rem, op_true);
+            const uint256 h = ztx.GetHash();
+            excluded_overcap_chain.push_back(h);
+            b1->vtx.push_back(MakeTransactionRef(ztx));
+            over_in = COutPoint(h, 0);
+        }
+        CMutableTransaction over_child;
+        over_child.nVersion = 2;
+        over_child.vin.emplace_back(over_in);
+        over_child.vout.emplace_back(::policyAsset, rem - 500000, op_true);
+        over_child.vout.emplace_back(::policyAsset, 500000, CScript());
+        total_b1_fees += 500000;
+        excluded_overcap_chain.push_back(over_child.GetHash());
+        b1->vtx.push_back(MakeTransactionRef(over_child));
+
+        // 3) Valid 3-tx CPFP package (<= DEFAULT_ANCESTOR_LIMIT): 2 zero-fee parents + paying child.
+        rem = 10 * COIN;
+        COutPoint cpfp_in = op_cpfp_root;
+        for (int i = 0; i < 2; ++i) {
+            CMutableTransaction ztx;
+            ztx.nVersion = 2;
+            ztx.vin.emplace_back(cpfp_in);
+            ztx.vout.emplace_back(::policyAsset, rem, op_true);
+            const uint256 h = ztx.GetHash();
+            included_cpfp_pkg.push_back(h);
+            b1->vtx.push_back(MakeTransactionRef(ztx));
+            cpfp_in = COutPoint(h, 0);
+        }
+        CMutableTransaction cpfp_child;
+        cpfp_child.nVersion = 2;
+        cpfp_child.vin.emplace_back(cpfp_in);
+        cpfp_child.vout.emplace_back(::policyAsset, rem - 50000, op_true);
+        cpfp_child.vout.emplace_back(::policyAsset, 50000, CScript());
+        total_b1_fees += 50000;
+        included_cpfp_pkg.push_back(cpfp_child.GetHash());
+        b1->vtx.push_back(MakeTransactionRef(cpfp_child));
+
+        // 4) Independent valid ordinary payment + parent tx also tested in mempool overlay.
+        tx_good.nVersion = 2;
+        tx_good.vin.emplace_back(op_good_root);
+        tx_good.vout.emplace_back(::policyAsset, 10 * COIN - 10000, op_true);
+        tx_good.vout.emplace_back(::policyAsset, 10000, CScript());
+        total_b1_fees += 10000;
+        b1->vtx.push_back(MakeTransactionRef(tx_good));
+
+        tx_shared_parent.nVersion = 2;
+        tx_shared_parent.vin.emplace_back(op_shared_root);
+        tx_shared_parent.vout.emplace_back(::policyAsset, 5 * COIN - 50000, op_true);
+        tx_shared_parent.vout.emplace_back(::policyAsset, 5 * COIN, op_true);
+        tx_shared_parent.vout.emplace_back(::policyAsset, 50000, CScript());
+        total_b1_fees += 50000;
+        b1->vtx.push_back(MakeTransactionRef(tx_shared_parent));
+
+        const CScript required_cb = PosRequiredCoinbaseScript(leader.GetPubKey(), parent->nHeight + 1, PosPayoutSeedForChild(parent));
+        CMutableTransaction cb;
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vin[0].scriptSig = CScript{} << (parent->nHeight + 1) << OP_0;
+        cb.vout.emplace_back(::policyAsset, 0, BuildPosVrfCommitment(vrf));
+        cb.vout.emplace_back(::policyAsset, total_b1_fees, required_cb);
+        b1->vtx[0] = MakeTransactionRef(std::move(cb));
+        GenerateCoinbaseCommitment(*b1, parent, consensus);
+        b1->hashMerkleRoot = BlockMerkleRoot(*b1);
+
+        PosRoundCert q;
+        q.form = PosRoundCertForm::QUORUM;
+        q.round = 0;
+        q.bitfield = {1};
+        q.seats = 1;
+        q.agg_sig = BlsSignIn(BlsDomain::PRECOMMIT, bls_mat,
+                              PosPrecommitDigest(genesis_hash, b1->block_height, parent->GetBlockHash(), 0, b1->GetHash())).value();
+        BOOST_REQUIRE(leader.Sign(PosQuorumCertHdrDigest(genesis_hash, b1->block_height, parent->GetBlockHash(),
+                                                         0, b1->GetHash(), q.bitfield, q.agg_sig),
+                                  q.leader_sig));
+        b1->proof.solution = EncodePosRoundCertSolution(q);
+    }
+
+    bool new_block = false;
+    BOOST_REQUIRE(manager.ProcessNewBlock(Params(), b1, true, &new_block));
+    g_validate_anchor = false;
+
+    // Seed mempool with tx_shared_parent (high-fee, already in B1) plus two children:
+    // - tx_mem_child (pays 15,000 sats -> must be included)
+    // - tx_mem_zero_child (pays 0 sats -> MUST be excluded once UpdatePackagesForAdded
+    //   subtracts tx_shared_parent's 50,000-sat fee from its ancestor totals!)
+    {
+        LOCK2(cs_main, m_node.mempool->cs);
+        TestMemPoolEntryHelper entry;
+        m_node.mempool->addUnchecked(entry.Fee(50000).Time(GetTime()).FromTx(tx_shared_parent));
+        tx_mem_child.nVersion = 2;
+        tx_mem_child.vin.emplace_back(tx_shared_parent.GetHash(), 0);
+        tx_mem_child.vout.emplace_back(::policyAsset, 5 * COIN - 65000, op_true);
+        tx_mem_child.vout.emplace_back(::policyAsset, 15000, CScript());
+        m_node.mempool->addUnchecked(entry.Fee(15000).Time(GetTime()).FromTx(tx_mem_child));
+
+        tx_mem_zero_child.nVersion = 2;
+        tx_mem_zero_child.vin.emplace_back(tx_shared_parent.GetHash(), 1);
+        tx_mem_zero_child.vout.emplace_back(::policyAsset, 5 * COIN, op_true);
+        m_node.mempool->addUnchecked(entry.Fee(0).Time(GetTime()).FromTx(tx_mem_zero_child));
+
+        auto esc = PosEscapeTemplate(manager, *parent, leader, {parent->m_anchor_height + 3, uint256{220}});
+        BOOST_REQUIRE(esc != nullptr);
+        std::set<uint256> included;
+        for (size_t i = 1; i < esc->vtx.size(); ++i) included.insert(esc->vtx[i]->GetHash());
+
+        for (const uint256& h : excluded_stake_chain) {
+            BOOST_CHECK_MESSAGE(included.count(h) == 0, "stake chain tx must be excluded");
+        }
+        for (const uint256& h : excluded_overcap_chain) {
+            BOOST_CHECK_MESSAGE(included.count(h) == 0, "over-cap CPFP chain tx must be excluded");
+        }
+        for (const uint256& h : included_cpfp_pkg) {
+            BOOST_CHECK_MESSAGE(included.count(h) == 1, "bounded CPFP package tx must be included");
+        }
+        BOOST_CHECK(included.count(tx_good.GetHash()) == 1);
+        BOOST_CHECK(included.count(tx_shared_parent.GetHash()) == 1);
+        BOOST_CHECK(included.count(tx_mem_child.GetHash()) == 1);
+        BOOST_CHECK(included.count(tx_mem_zero_child.GetHash()) == 0);
+        BOOST_CHECK_EQUAL(included.size(), 6U);
+
+        BlockValidationState state;
+        BOOST_CHECK(TestEscapeBlockValidity(manager, *esc, *parent, state));
+    }
 }
 BOOST_AUTO_TEST_SUITE_END()
