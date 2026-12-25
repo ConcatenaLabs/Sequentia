@@ -1028,7 +1028,7 @@ old final-vote, header and endorsement rows as the standing active finality heig
 advances.
 Losing the required peers suspends signing.
 
-A member's own journal is never pruned. A final vote binds every later
+No row of a member's own journal is ever erased. A final vote binds every later
 signature for a block that does not extend it until Bitcoin replaces its anchor
 or an escape releases it, and Bitcoin can return to an anchor it replaced, so an
 obligation released today can bind again. A vote holds its slot (kind, height,
@@ -1037,6 +1037,14 @@ reopens that height on the same parent. A stored proposal and a stored escape
 hold their parent and anchor the same way. The journal grows by a few rows per
 signed height (three for a member that casts both votes and a final vote) and
 keeps them.
+
+A stored proposal or escape keeps its transactions only while its height is
+within 16 blocks of the final height. Below that the journal keeps the signed
+header under the same key, a few hundred bytes instead of a whole block. The
+slot stays taken: if a reorganization reopens it, the node has no body to send
+again and refuses to sign a second block there. It can still propose on another
+anchor. Blocks stored by earlier versions are reduced the same way, at most 64
+each time the final height advances.
 
 The cost of a signature does not grow with it. One journal serves every signing
 path of a node and answers from an index in memory. Final votes on the active
