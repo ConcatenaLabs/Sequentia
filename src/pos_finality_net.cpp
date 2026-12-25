@@ -1968,6 +1968,8 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
                         BlockValidationState state;
                         if (!PosReadArchives(candidate, archives) || !archives.escape) return false;
                         if (!PosVerifyFinalCertificate(candidate, p, cert, s.committee, net.genesis, true)) return false;
+                        // Template assembly validated with proof.solution empty; check the complete
+                        // signed block (solution size and final weight included) before journaling.
                         if (!TestEscapeBlockValidity(manager, candidate, *p, state)) {
                             LogPrintf("PoS: escape candidate with %u transaction(s) failed pre-journal validation (%s)\n",
                                       (unsigned)(candidate.vtx.size() > 0 ? candidate.vtx.size() - 1 : 0), state.ToString());

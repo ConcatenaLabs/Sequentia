@@ -45,10 +45,18 @@ struct PosLiveScope {
 
 static constexpr int DEFAULT_POS_REVOTE_WAIT = 30;
 static constexpr int64_t POS_REVOTE_VOTER_HOLD_MS = 29000;
-/** Delay between consecutive eligible committee ranks when producing an escape
- *  block so the best-ranked online member builds and propagates one block
- *  before lower ranks try. Producer policy only; consensus is unchanged. */
-static constexpr int64_t POS_ESCAPE_STAGGER_MS = 3000;
+/** Propagation and assembly slack added above the local anchor poll interval
+ *  so consecutive eligible committee ranks wait strictly longer than the poll
+ *  skew between nodes when producing an escape block. Producer policy only;
+ *  consensus is unchanged. */
+static constexpr int64_t POS_ESCAPE_STAGGER_SLACK_MS = 5000;
+/** Upper bound on total escape stagger delay (3 minutes), bounding the worst
+ *  case across a 250-member committee while separating the top ranks. */
+static constexpr int64_t POS_ESCAPE_MAX_STAGGER_MS = 180000;
+
+int64_t PosEscapeStaggerStepMs(int64_t anchor_poll_seconds);
+int64_t PosEscapeStaggerStepMs();
+int64_t PosEscapeStaggerDelayMs(size_t rank, int64_t step_ms);
 static_assert(DEFAULT_POS_REVOTE_WAIT * 1000 > POS_REVOTE_VOTER_HOLD_MS);
 
 extern int g_pos_finality_wait, g_pos_revote_wait;

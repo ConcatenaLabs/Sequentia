@@ -283,6 +283,10 @@ private:
      *  its place to fee pressure and hand its target another block to escape in. */
     void addSupervisionSubmissions() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void addPackageTxs(int& nPackagesSelected, int& nDescendantsUpdated, std::chrono::seconds required_wait = std::chrono::seconds(0)) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool.cs);
+    /** SEQUENTIA: populate m_early with early-set claims whose proofs end at
+     *  this block's anchor when it differs from `parent`'s anchor, computing
+     *  sigop-adjusted virtual sizes against `base_coins`. */
+    void loadEarlyCandidates(const CBlockIndex& parent, const CCoinsView& base_coins) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** SEQUENTIA: place the early packages whose fee per vB beats `fees` over
      *  `size` (every remaining one above the block's minimum when `size` is 0). */
     void addEarlyAbove(CAmount fees, uint64_t size) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

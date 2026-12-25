@@ -2,9 +2,13 @@
 #include <pos_finality_engine.h>
 
 #include <anchor.h>
+#include <chainparams.h>
+#include <chainparamsbase.h>
 #include <hash.h>
 #include <pos_round_nominate.h>
+#include <util/system.h>
 #include <vrf.h>
+#include <algorithm>
 #include <limits>
 #include <numeric>
 
@@ -964,6 +968,35 @@ std::map<CPubKey, size_t> PosFinalityEngine::EscapeRanks(const PosLiveScope& s) 
     return result;
 }
 
+int64_t PosEscapeStaggerStepMs(int64_t anchor_poll_seconds)
+{
+    const int64_t clamped_s = std::clamp<int64_t>(anchor_poll_seconds, 1, POS_ESCAPE_MAX_STAGGER_MS / 1000);
+    return std::min(POS_ESCAPE_MAX_STAGGER_MS, clamped_s * 1000 + POS_ESCAPE_STAGGER_SLACK_MS);
+}
+
+int64_t PosEscapeStaggerStepMs()
+{
+    int64_t network_floor_s = 1;
+    const std::string& chain = Params().NetworkIDString();
+    if (chain == CBaseChainParams::TESTNET) {
+        network_floor_s = 15;
+    } else if (chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::MAIN) {
+        network_floor_s = DEFAULT_ANCHOR_POLL_INTERVAL;
+    }
+    const int64_t configured_s = gArgs.GetIntArg("-anchorpollinterval", DEFAULT_ANCHOR_POLL_INTERVAL);
+    return PosEscapeStaggerStepMs(std::max(network_floor_s, configured_s));
+}
+
+int64_t PosEscapeStaggerDelayMs(size_t rank, int64_t step_ms)
+{
+    if (rank == 0 || step_ms <= 0) return 0;
+    const int64_t effective_step = std::min(step_ms, POS_ESCAPE_MAX_STAGGER_MS);
+    if (rank > static_cast<size_t>(POS_ESCAPE_MAX_STAGGER_MS / effective_step)) {
+        return POS_ESCAPE_MAX_STAGGER_MS;
+    }
+    return static_cast<int64_t>(rank) * effective_step;
+}
+
 std::optional<size_t> PosFinalityEngine::EscapeRank(const PosLiveScope& s, const CPubKey& id) const
 {
     if (s.excluded.count(id)) return std::nullopt;
@@ -1011,7 +1044,7 @@ const CBlockIndex* PosFinalityEngine::EscapeParent(const CPubKey& id, int64_t bt
     if (!escape_ready || escape_ready->first != parent_hash) {
         escape_ready = {parent_hash, view.now};
     }
-    const int64_t delay_ms = static_cast<int64_t>(*rank) * POS_ESCAPE_STAGGER_MS;
+    const int64_t delay_ms = PosEscapeStaggerDelayMs(*rank, PosEscapeStaggerStepMs());
     if (view.now - escape_ready->second < delay_ms) return nullptr;
     return p;
 }

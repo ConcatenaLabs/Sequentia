@@ -1211,9 +1211,10 @@ values fees: its one fee asset at this node's exchange rate. The candidates then
 compete for the block's space with the mempool's packages, each by the best fee
 per virtual byte of its claim with its first followers: one is placed when that
 rate is above the next mempool package's, never before, and a contested coin
-goes to whichever spend is placed first. When that prefix fails a check, a
-shorter one is tried, down to the claim alone; the followers left over then
-compete on their own rate. What fails at every length is left out and the rest
+goes to whichever spend is placed first. When that prefix fails a check, the
+failed tail is dropped and any shorter prefix competes on its own rate, down to
+the claim alone; the followers left over after a placed prefix likewise compete
+on their own rate. What fails at every length is left out and the rest
 of the template is unchanged. A finished template that took candidates and still fails the
 block's validity test is built again without them, before any fall back to a
 block without transactions.

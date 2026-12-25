@@ -4822,12 +4822,19 @@ static void BtcPayEarlyTick(ChainstateManager& chainman)
 bool BtcPayTxValidForNewBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* prev,
                               uint32_t anchor_height, const uint256& anchor_hash, std::string& reason)
 {
-    const std::pair<uint32_t, uint256> next{anchor_height, anchor_hash};
-    // The block after `prev`, judged as the mempool judges it, with the block's
-    // own anchor for the last link when the block records a new one.
-    const std::pair<uint32_t, uint256>* next_anchor = prev->m_anchor_hash != anchor_hash ? &next : nullptr;
-    return CheckTxBtcPaymentRecords(tx, view, prev, /*in_block=*/false, prev->m_anchor_height, prev->m_anchor_hash,
-                                    nullptr, reason, next_anchor) == BtcPayVerdict::OK;
+    if (prev == nullptr || anchor_height < prev->m_anchor_height ||
+        (anchor_height == prev->m_anchor_height && anchor_hash != prev->m_anchor_hash)) {
+        reason = "bad-btcpay-not-in-anchor-chain";
+        return false;
+    }
+    CBlockIndex next;
+    next.pprev = const_cast<CBlockIndex*>(prev);
+    next.nHeight = prev->nHeight + 1;
+    next.m_anchor_height = anchor_height;
+    next.m_anchor_hash = anchor_hash;
+    next.BuildSkip();
+    return CheckTxBtcPaymentRecords(tx, view, &next, /*in_block=*/true, anchor_height, anchor_hash,
+                                    nullptr, reason) == BtcPayVerdict::OK;
 }
 
 CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)

@@ -18,6 +18,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/tx_check.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
@@ -403,28 +404,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // space by fee per vB, in value terms, like any mempool package.
     // Only for a template built from this node's own mempool: generateblock
     // builds one from an empty mempool and adds exactly the transactions given.
-    if (!m_coinbase_only && !m_no_early && m_btcpay_active && g_con_bitcoin_anchor &&
-        &m_mempool == m_chainstate.GetMempool() && m_anchor_hash != pindexPrev->m_anchor_hash) {
-        for (BtcPayEarlyCandidate& c : BtcPayEarlyCandidates(m_anchor_height, m_anchor_hash)) {
-            EarlyPackage e;
-            for (const CTransactionRef& tx : c.txs) {
-                e.sizes.push_back(GetVirtualTransactionSize(*tx));
-                CAmount value = 0;
-                const CAmountMap fees = GetFeeMap(*tx);
-                if (!g_con_any_asset_fees) {
-                    const auto it = fees.find(::policyAsset);
-                    if (it != fees.end()) value = std::max<CAmount>(0, it->second);
-                } else if (fees.size() == 1 && fees.begin()->second > 0) {
-                    value = std::clamp<CAmount>(ExchangeRateMap::GetInstance().ConvertAmountToValue(
-                        fees.begin()->second, fees.begin()->first).GetValue(), 0, MAX_MONEY);
-                }
-                e.fees.push_back(value);
-            }
-            e.txs = std::move(c.txs);
-            e.best = e.Best();
-            m_early.push_back(std::move(e));
-        }
-    }
+    loadEarlyCandidates(*pindexPrev, m_chainstate.CoinsTip());
     CMutableTransaction archives;
     if (g_con_pos && PosFinalityActiveAt(nHeight)) {
         PosAddArchives(m_chainstate.m_chainman,*pindexPrev,archives);
@@ -1117,6 +1097,57 @@ std::tuple<size_t, CAmount, int64_t> BlockAssembler::EarlyPackage::Best() const
     return best;
 }
 
+void BlockAssembler::loadEarlyCandidates(const CBlockIndex& parent, const CCoinsView& base_coins)
+{
+    AssertLockHeld(cs_main);
+    if (m_coinbase_only || m_no_early || !m_btcpay_active || !g_con_bitcoin_anchor ||
+        &m_mempool != m_chainstate.GetMempool() || m_anchor_hash == parent.m_anchor_hash) {
+        return;
+    }
+    CCoinsView& mutable_base = const_cast<CCoinsView&>(base_coins);
+    for (BtcPayEarlyCandidate& c : BtcPayEarlyCandidates(m_anchor_height, m_anchor_hash)) {
+        if (c.txs.empty() || std::any_of(c.txs.begin(), c.txs.end(), [](const auto& t) { return !t; })) {
+            continue;
+        }
+        CCoinsViewCache pkg_coins(&mutable_base);
+        EarlyPackage e;
+        for (const CTransactionRef& tx : c.txs) {
+            int64_t vsize = GetVirtualTransactionSize(*tx);
+            if (!tx->IsCoinBase()) {
+                bool have_inputs = true;
+                for (const CTxIn& in : tx->vin) {
+                    if (!in.m_is_pegin && !pkg_coins.HaveCoin(in.prevout)) {
+                        have_inputs = false;
+                        break;
+                    }
+                }
+                if (have_inputs) {
+                    const int64_t cost = GetTransactionSigOpCost(*tx, pkg_coins, STANDARD_SCRIPT_VERIFY_FLAGS);
+                    vsize = GetVirtualTransactionSize(*tx, cost);
+                }
+                for (const CTxIn& in : tx->vin) {
+                    if (!in.m_is_pegin) pkg_coins.SpendCoin(in.prevout);
+                }
+                AddCoins(pkg_coins, *tx, nHeight);
+            }
+            e.sizes.push_back(std::max<int64_t>(1, vsize));
+            CAmount value = 0;
+            const CAmountMap fees = GetFeeMap(*tx);
+            if (!g_con_any_asset_fees) {
+                const auto it = fees.find(::policyAsset);
+                if (it != fees.end()) value = std::max<CAmount>(0, it->second);
+            } else if (fees.size() == 1 && fees.begin()->second > 0) {
+                value = std::clamp<CAmount>(ExchangeRateMap::GetInstance().ConvertAmountToValue(
+                    fees.begin()->second, fees.begin()->first).GetValue(), 0, MAX_MONEY);
+            }
+            e.fees.push_back(value);
+        }
+        e.txs = std::move(c.txs);
+        e.best = e.Best();
+        m_early.push_back(std::move(e));
+    }
+}
+
 void BlockAssembler::addEarlyAbove(CAmount fees, uint64_t size)
 {
     while (!m_early.empty()) {
@@ -1129,27 +1160,36 @@ void BlockAssembler::addEarlyAbove(CAmount fees, uint64_t size)
         }
         EarlyPackage& e = m_early[pick];
         const auto [len, bf, bv] = e.best;
-        if (size > 0 && !((__int128)bf * (__int128)size > (__int128)fees * (__int128)bv)) return;
-        bool placed = false;
-        if (bf >= blockMinFeeRate.GetFee(bv)) {
-            // The best prefix, or a shorter one when it fails: the claim alone at
-            // the least, whatever its dependents do.
-            for (size_t l = len; l >= 1 && !placed; --l) {
-                CAmount f = 0;
-                int64_t v = 0;
-                for (size_t i = e.start; i < e.start + l; ++i) {
-                    f += e.fees[i];
-                    v += e.sizes[i];
-                }
-                if (f < blockMinFeeRate.GetFee(v)) continue;
-                if (TryEarlyPackage(e, l)) {
-                    e.start += l;
-                    e.best = e.Best();
-                    placed = true;
-                }
-            }
+        if (len == 0) {
+            m_early.erase(m_early.begin() + pick);
+            continue;
         }
-        if (!placed || e.start >= e.txs.size()) m_early.erase(m_early.begin() + pick);
+        if (size > 0 && !((__int128)bf * (__int128)size > (__int128)fees * (__int128)bv)) return;
+        if (bf < blockMinFeeRate.GetFee(bv)) {
+            m_early.erase(m_early.begin() + pick);
+            continue;
+        }
+        if (TryEarlyPackage(e, len)) {
+            e.start += len;
+            if (e.start >= e.txs.size()) {
+                m_early.erase(m_early.begin() + pick);
+            } else {
+                e.best = e.Best();
+            }
+            continue;
+        }
+        // The chosen prefix failed: drop the unplaceable tail and recompute
+        // e.best so any shorter prefix re-competes on its own true fee rate
+        // rather than inheriting a rejected follower's CPFP boost.
+        if (len <= 1) {
+            m_early.erase(m_early.begin() + pick);
+        } else {
+            const size_t new_end = e.start + len - 1;
+            e.txs.resize(new_end);
+            e.fees.resize(new_end);
+            e.sizes.resize(new_end);
+            e.best = e.Best();
+        }
     }
 }
 
@@ -1178,13 +1218,21 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
     std::vector<int64_t> sigops;
     CAmountMap package_fees;
     int64_t package_sigops = 0;
+    int64_t adjusted_vsize = 0;
     for (const CTransactionRef& tx : txs) {
+        if (m_escape_only) {
+            TxValidationState tx_state;
+            if (tx->IsCoinBase() || !CheckTransaction(*tx, tx_state)) return skip(tx_state.ToString());
+        }
         for (const CTxIn& in : tx->vin) {
             if (in.m_is_pegin) return skip("a peg-in input");
             if (!view.HaveCoin(in.prevout)) return skip("a coin it spends is missing or spent");
-            if (!nocheck && (m_block_spent.count(in.prevout) || m_submission_spent.count(in.prevout))) {
+            if ((!nocheck || m_escape_only) && (m_block_spent.count(in.prevout) || m_submission_spent.count(in.prevout))) {
                 return skip("the block already spends " + in.prevout.ToString());
             }
+        }
+        if (m_escape_only && PosEscapeTxExcluded(*tx, view)) {
+            return skip("excluded from escape block");
         }
         CAmountMap fee_map = GetFeeMap(*tx);
         if (!nocheck) {
@@ -1208,7 +1256,8 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
                 return skip("caught by supervision");
             }
             if (g_con_pos && consensus.PosUnbondingActiveAt(nHeight) &&
-                PosUnbondingFailsNextBlock(*tx, view, tip, consensus, reason)) {
+                PosUnbondingFailsNextBlock(*tx, view, tip, consensus, reason,
+                                           m_escape_only ? static_cast<int>(m_anchor_height) : -1)) {
                 return skip(reason);
             }
             if (g_con_pos) {
@@ -1221,10 +1270,16 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
         const int64_t cost = GetTransactionSigOpCost(*tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
         sigops.push_back(cost);
         package_sigops += cost;
+        adjusted_vsize += GetVirtualTransactionSize(*tx, cost);
         package_fees += fee_map;
         fee_maps.push_back(fee_map);
         for (const CTxIn& in : tx->vin) view.SpendCoin(in.prevout);
         AddCoins(view, *tx, nHeight);
+    }
+    CAmount fee_value = 0;
+    for (size_t i = pkg.start; i < pkg.start + len; ++i) fee_value += pkg.fees[i];
+    if (fee_value < blockMinFeeRate.GetFee(adjusted_vsize)) {
+        return skip("below minimum block fee rate");
     }
     const CAmountMap fees_after = feeMap + package_fees;
     CAmountMap reward = fees_after;
@@ -1257,10 +1312,8 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
     }
     *m_pos_records = std::move(records);
     ++m_early_added;
-    CAmount fee_value = 0;
-    for (size_t i = pkg.start; i < pkg.start + len; ++i) fee_value += pkg.fees[i];
     LogPrintf("CreateNewBlock: %s %s taken: %u transaction(s) at %.3f per vB, for anchor %u %s\n", what, txid.ToString(),
-              (unsigned)len, (double)fee_value / (double)std::max<int64_t>(1, vsize), m_anchor_height,
+              (unsigned)len, (double)fee_value / (double)std::max<int64_t>(1, adjusted_vsize), m_anchor_height,
               m_anchor_hash.ToString());
     return true;
 }
@@ -1433,527 +1486,619 @@ std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& par
         return nullptr;
     }
 
-    resetBlock();
     m_escape_only = true;
-    struct ClearEscapeOnly {
-        bool& flag;
-        ~ClearEscapeOnly() { flag = false; }
-    } clear_escape_only{m_escape_only};
-
-    m_fee_output_weight = WITNESS_SCALE_FACTOR *
-        ::GetSerializeSize(CTxOut(policyAsset, 1, required_script), PROTOCOL_VERSION) + 2;
-    m_fee_output_sigops = WITNESS_SCALE_FACTOR * static_cast<int64_t>(required_script.GetSigOpCount(false));
-
-    pblocktemplate.reset(new CBlockTemplate());
-    CBlock* const pblock = &pblocktemplate->block;
-    pblock->vtx.emplace_back();
-    pblocktemplate->vTxFees.push_back(-1);
-    pblocktemplate->vTxSigOpsCost.push_back(-1);
-
-    nHeight = h;
-    PrepareSelection(&parent, *pblock, nullptr);
-    m_anchor_height = btc_tip.first;
-    m_anchor_hash = btc_tip.second;
+    struct RestoreFlags {
+        bool& escape_flag;
+        bool& no_early_flag;
+        bool prev_no_early;
+        ~RestoreFlags()
+        {
+            escape_flag = false;
+            no_early_flag = prev_no_early;
+        }
+    } restore_flags{m_escape_only, m_no_early, m_no_early};
 
     const CScript challenge = BuildPosBlsChallenge(key.GetPubKey());
-    if (challenge.size() > consensus.signblockscript.size()) {
-        nBlockWeight += (challenge.size() - consensus.signblockscript.size()) * WITNESS_SCALE_FACTOR;
-    }
     const CTxOut vrf_out(policyAsset, 0, BuildPosVrfCommitment(vrf_proof));
     const CTxOut esc_out(policyAsset, 0, CScript{} << OP_RETURN << PosBytes{'S', 'E', 'Q', 'E', 'S', 'C'});
-    CMutableTransaction archives;
-    PosAddArchives(m_chainstate.m_chainman, parent, archives);
-    nBlockWeight += PosArchiveWeight(archives);
-    nBlockWeight += (::GetSerializeSize(vrf_out, PROTOCOL_VERSION) +
-                     ::GetSerializeSize(esc_out, PROTOCOL_VERSION)) * WITNESS_SCALE_FACTOR;
-    nBlockWeight += m_fee_output_weight;
-    nBlockSigOpsCost += m_fee_output_sigops;
 
-    if (on_tip) {
-        LOCK(m_mempool.cs);
-        int nPackagesSelected = 0;
-        int nDescendantsUpdated = 0;
-        if (SupervisionActive(nHeight)) {
-            addSupervisionSubmissions();
+    for (bool skip_early : {false, true}) {
+        m_no_early = skip_early;
+        resetBlock();
+        m_fee_output_weight = WITNESS_SCALE_FACTOR *
+            ::GetSerializeSize(CTxOut(policyAsset, 1, required_script), PROTOCOL_VERSION) + 2;
+        m_fee_output_sigops = WITNESS_SCALE_FACTOR * static_cast<int64_t>(required_script.GetSigOpCount(false));
+
+        pblocktemplate.reset(new CBlockTemplate());
+        CBlock* const pblock = &pblocktemplate->block;
+        pblock->vtx.emplace_back();
+        pblocktemplate->vTxFees.push_back(-1);
+        pblocktemplate->vTxSigOpsCost.push_back(-1);
+
+        nHeight = h;
+        PrepareSelection(&parent, *pblock, nullptr);
+        m_anchor_height = btc_tip.first;
+        m_anchor_hash = btc_tip.second;
+
+        if (challenge.size() > consensus.signblockscript.size()) {
+            nBlockWeight += (challenge.size() - consensus.signblockscript.size()) * WITNESS_SCALE_FACTOR;
         }
-        addPackageTxs(nPackagesSelected, nDescendantsUpdated);
-    } else {
-        CCoinsViewCache view(parent_coins.get());
-        std::set<uint256> seen_txids;
-        std::set<std::pair<uint256, COutPoint>> block_pegins_spent;
-        const auto fedpegscripts = GetValidFedpegScripts(&parent, consensus, true);
+        CMutableTransaction archives;
+        PosAddArchives(m_chainstate.m_chainman, parent, archives);
+        nBlockWeight += PosArchiveWeight(archives);
+        nBlockWeight += (::GetSerializeSize(vrf_out, PROTOCOL_VERSION) +
+                         ::GetSerializeSize(esc_out, PROTOCOL_VERSION)) * WITNESS_SCALE_FACTOR;
+        nBlockWeight += m_fee_output_weight;
+        nBlockSigOpsCost += m_fee_output_sigops;
 
-        enum class EscapePkgResult { ADDED, LOW_FEERATE, REJECTED };
-
-        auto try_add_package = [&](const std::vector<CTransactionRef>& txs, bool enforce_min_feerate,
-                                   std::optional<std::tuple<CAmount, uint64_t, uint64_t>> mempool_feerate = std::nullopt,
-                                   uint256* failed_txid = nullptr) -> EscapePkgResult {
-            auto reject = [&](const uint256& offending = uint256{}) {
-                if (failed_txid && !offending.IsNull()) *failed_txid = offending;
-                return EscapePkgResult::REJECTED;
-            };
-            if (txs.empty()) return reject();
-            if (enforce_min_feerate && mempool_feerate) {
-                const auto [pkg_fee_value, pkg_vsize, pkg_discount_vsize] = *mempool_feerate;
-                if (pkg_fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
-                    if (!Params().GetAcceptDiscountCT() || pkg_fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
-                        return EscapePkgResult::LOW_FEERATE;
-                    }
-                }
+        if (on_tip) {
+            loadEarlyCandidates(parent, m_chainstate.CoinsTip());
+            LOCK(m_mempool.cs);
+            int nPackagesSelected = 0;
+            int nDescendantsUpdated = 0;
+            if (SupervisionActive(nHeight)) {
+                addSupervisionSubmissions();
             }
+            addPackageTxs(nPackagesSelected, nDescendantsUpdated);
+            addEarlyAbove(0, 0);
+        } else {
+            CCoinsViewCache view(parent_coins.get());
+            std::set<uint256> seen_txids;
+            std::set<std::pair<uint256, COutPoint>> block_pegins_spent;
+            const auto fedpegscripts = GetValidFedpegScripts(&parent, consensus, true);
 
-            // Fast non-cryptographic pre-pass: reject structural, missing-input,
-            // stake-mutating, and locktime failures, and check exact sigop-adjusted
-            // package feerate (aggregating explicit fees by asset first) before any
-            // expensive script or confidential-amount verification.
-            {
-                CCoinsViewCache pre_view(&view);
-                std::unordered_set<uint256, SaltedTxidHasher> pre_txids;
-                CAmountMap pre_fees;
-                int64_t pre_vsize = 0;
-                int64_t pre_discount_vsize = 0;
-                for (const CTransactionRef& tx : txs) {
-                    if (!tx || tx->IsCoinBase()) return reject();
-                    const uint256 txid = tx->GetHash();
-                    if (seen_txids.count(txid) || !pre_txids.insert(txid).second) return reject(txid);
-                    if (!fIncludeWitness && tx->HasWitness()) return reject(txid);
-                    for (const CTxIn& in : tx->vin) {
-                        if (in.m_is_pegin) continue;
-                        if (!pre_view.HaveCoin(in.prevout)) return reject(txid);
-                    }
-                    if (PosEscapeTxExcluded(*tx, pre_view)) return reject(txid);
-                    if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return reject(txid);
-                    if (enforce_min_feerate && !mempool_feerate && g_con_elementsmode) {
-                        const CAmountMap explicit_fees = GetFeeMap(*tx);
-                        if (!TemplateFeesInRange(explicit_fees)) return reject(txid);
-                        pre_fees += explicit_fees;
-                        if (!TemplateFeesInRange(pre_fees)) return reject();
-                        const int64_t cost = GetTransactionSigOpCost(*tx, pre_view, STANDARD_SCRIPT_VERIFY_FLAGS);
-                        const uint64_t w = GetTransactionWeight(*tx);
-                        const int64_t tx_vsize = GetVirtualTransactionSize(static_cast<int64_t>(w), cost);
-                        pre_vsize += tx_vsize;
-                        pre_discount_vsize += Params().GetAcceptDiscountCT()
-                                                  ? GetDiscountVirtualTransactionSize(*tx, cost, ::nBytesPerSigOp)
-                                                  : tx_vsize;
-                    }
-                    for (const CTxIn& in : tx->vin) {
-                        if (!in.m_is_pegin) pre_view.SpendCoin(in.prevout);
-                    }
-                    AddCoins(pre_view, *tx, nHeight);
-                }
-                if (enforce_min_feerate && !mempool_feerate && g_con_elementsmode) {
-                    __int128 pre_fee_value = 0;
-                    for (const auto& [asset, amt] : pre_fees) {
-                        if (!g_con_any_asset_fees && asset != ::policyAsset) continue;
-                        const CAmount v = g_con_any_asset_fees
-                                              ? ExchangeRateMap::GetInstance().ConvertAmountToValue(amt, asset).GetValue()
-                                              : amt;
-                        if (v > 0) pre_fee_value += v;
-                    }
-                    if (pre_fee_value < blockMinFeeRate.GetFee(pre_vsize)) {
-                        if (!Params().GetAcceptDiscountCT() || pre_fee_value < blockMinFeeRate.GetFee(pre_discount_vsize)) {
+            enum class EscapePkgResult { ADDED, LOW_FEERATE, REJECTED };
+
+            auto try_add_package = [&](const std::vector<CTransactionRef>& txs, bool enforce_min_feerate,
+                                       std::optional<std::tuple<CAmount, uint64_t, uint64_t>> mempool_feerate = std::nullopt,
+                                       uint256* failed_txid = nullptr) -> EscapePkgResult {
+                auto reject = [&](const uint256& offending = uint256{}) {
+                    if (failed_txid && !offending.IsNull()) *failed_txid = offending;
+                    return EscapePkgResult::REJECTED;
+                };
+                if (txs.empty()) return reject();
+                if (enforce_min_feerate && mempool_feerate) {
+                    const auto [pkg_fee_value, pkg_vsize, pkg_discount_vsize] = *mempool_feerate;
+                    if (pkg_fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
+                        if (!Params().GetAcceptDiscountCT() || pkg_fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
                             return EscapePkgResult::LOW_FEERATE;
                         }
                     }
                 }
-            }
 
-            CCoinsViewCache pkg_view(&view);
-            PosRecordState pkg_records = *m_pos_records;
-            auto pkg_pegins = block_pegins_spent;
-            std::unordered_set<uint256, SaltedTxidHasher> pkg_txids;
-            CAmountMap pkg_fees;
-            uint64_t pkg_weight = 0;
-            int64_t pkg_sigops = 0;
-            int64_t pkg_vsize = 0;
-            int64_t pkg_discount_vsize = 0;
-            std::vector<CAmount> tx_fees;
-            std::vector<int64_t> tx_sigops;
-            tx_fees.reserve(txs.size());
-            tx_sigops.reserve(txs.size());
-
-            for (const CTransactionRef& tx : txs) {
-                if (!tx || tx->IsCoinBase()) return reject();
-                const uint256 txid = tx->GetHash();
-                if (seen_txids.count(txid) || !pkg_txids.insert(txid).second) return reject(txid);
-                if (!fIncludeWitness && tx->HasWitness()) return reject(txid);
-                for (size_t i = 0; i < tx->vin.size(); ++i) {
-                    const CTxIn& in = tx->vin[i];
-                    if (in.m_is_pegin) {
-                        std::string err;
-                        bool depth_failed = false;
-                        if (tx->witness.vtxinwit.size() <= i ||
-                            !IsValidPeginWitness(tx->witness.vtxinwit[i].m_pegin_witness, fedpegscripts, in.prevout, err, true, &depth_failed)) {
-                            return reject(txid);
+                // Fast non-cryptographic pre-pass: reject structural, missing-input,
+                // stake-mutating, and locktime failures, and check exact sigop-adjusted
+                // package feerate (aggregating explicit fees by asset first) before any
+                // expensive script or confidential-amount verification.
+                {
+                    CCoinsViewCache pre_view(&view);
+                    std::unordered_set<uint256, SaltedTxidHasher> pre_txids;
+                    CAmountMap pre_fees;
+                    uint64_t pre_weight = 0;
+                    int64_t pre_vsize = 0;
+                    int64_t pre_discount_vsize = 0;
+                    for (const CTransactionRef& tx : txs) {
+                        if (!tx || tx->IsCoinBase()) return reject();
+                        const uint256 txid = tx->GetHash();
+                        TxValidationState pre_state;
+                        if (!CheckTransaction(*tx, pre_state)) return reject(txid);
+                        if (seen_txids.count(txid) || !pre_txids.insert(txid).second) return reject(txid);
+                        if (!fIncludeWitness && tx->HasWitness()) return reject(txid);
+                        const uint64_t w = GetTransactionWeight(*tx);
+                        pre_weight += w;
+                        if (nBlockWeight + pre_weight >= nBlockMaxWeight) return reject();
+                        for (const CTxIn& in : tx->vin) {
+                            if (in.m_is_pegin) continue;
+                            if (!pre_view.HaveCoin(in.prevout)) return reject(txid);
                         }
-                        continue;
+                        if (PosEscapeTxExcluded(*tx, pre_view)) return reject(txid);
+                        if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return reject(txid);
+                        if (enforce_min_feerate && !mempool_feerate && g_con_elementsmode) {
+                            const CAmountMap explicit_fees = GetFeeMap(*tx);
+                            if (!TemplateFeesInRange(explicit_fees)) return reject(txid);
+                            pre_fees += explicit_fees;
+                            if (!TemplateFeesInRange(pre_fees)) return reject();
+                            const int64_t cost = GetTransactionSigOpCost(*tx, pre_view, STANDARD_SCRIPT_VERIFY_FLAGS);
+                            const int64_t tx_vsize = GetVirtualTransactionSize(static_cast<int64_t>(w), cost);
+                            pre_vsize += tx_vsize;
+                            pre_discount_vsize += Params().GetAcceptDiscountCT()
+                                                      ? GetDiscountVirtualTransactionSize(*tx, cost, ::nBytesPerSigOp)
+                                                      : tx_vsize;
+                        }
+                        for (const CTxIn& in : tx->vin) {
+                            if (!in.m_is_pegin) pre_view.SpendCoin(in.prevout);
+                        }
+                        AddCoins(pre_view, *tx, nHeight);
                     }
-                    if (!pkg_view.HaveCoin(in.prevout)) return reject(txid);
+                    if (enforce_min_feerate && !mempool_feerate && g_con_elementsmode) {
+                        __int128 pre_fee_value = 0;
+                        for (const auto& [asset, amt] : pre_fees) {
+                            if (!g_con_any_asset_fees && asset != ::policyAsset) continue;
+                            const CAmount v = g_con_any_asset_fees
+                                                  ? ExchangeRateMap::GetInstance().ConvertAmountToValue(amt, asset).GetValue()
+                                                  : amt;
+                            if (v > 0) pre_fee_value += v;
+                        }
+                        if (pre_fee_value < blockMinFeeRate.GetFee(pre_vsize)) {
+                            if (!Params().GetAcceptDiscountCT() || pre_fee_value < blockMinFeeRate.GetFee(pre_discount_vsize)) {
+                                return EscapePkgResult::LOW_FEERATE;
+                            }
+                        }
+                    }
                 }
-                if (PosEscapeTxExcluded(*tx, pkg_view)) return reject(txid);
-                if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return reject(txid);
-                if (!CheckSequenceLocks(const_cast<CBlockIndex*>(&parent), pkg_view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return reject(txid);
 
-                TxValidationState tx_state;
-                CAmountMap tx_fee_map;
-                if (!Consensus::CheckTxInputs(*tx, tx_state, pkg_view, nHeight, tx_fee_map, pkg_pegins,
-                                              nullptr, /*cacheStore=*/true, /*fScriptChecks=*/true, fedpegscripts)) {
-                    return reject(txid);
-                }
-                if (!TemplateFeesInRange(tx_fee_map)) return reject(txid);
-                if (!CheckTemplateTxScripts(*tx, pkg_view, &parent, consensus, tx_state, /*keep_cached=*/true)) return reject(txid);
-                if (m_btcpay_active) {
-                    std::string reason;
-                    if (!BtcPayTxValidForNewBlock(*tx, pkg_view, &parent, m_anchor_height, m_anchor_hash, reason)) return reject(txid);
-                }
-                if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&
-                    SupervisionInvalidates(*tx, pkg_view, SupervisionRegistry::GetInstance())) {
-                    return reject(txid);
-                }
-                if (g_con_pos && consensus.PosUnbondingActiveAt(nHeight)) {
-                    std::string reason;
-                    if (PosUnbondingFailsNextBlock(*tx, pkg_view, &parent, consensus, reason,
-                                                   static_cast<int>(m_anchor_height))) return reject(txid);
-                }
-                if (g_con_pos) {
-                    std::vector<Coin> spent;
-                    spent.reserve(tx->vin.size());
+                CCoinsViewCache pkg_view(&view);
+                PosRecordState pkg_records = *m_pos_records;
+                auto pkg_pegins = block_pegins_spent;
+                std::unordered_set<uint256, SaltedTxidHasher> pkg_txids;
+                CAmountMap pkg_fees;
+                uint64_t pkg_weight = 0;
+                int64_t pkg_sigops = 0;
+                int64_t pkg_vsize = 0;
+                int64_t pkg_discount_vsize = 0;
+                std::vector<CAmount> tx_fees;
+                std::vector<int64_t> tx_sigops;
+                tx_fees.reserve(txs.size());
+                tx_sigops.reserve(txs.size());
+
+                for (const CTransactionRef& tx : txs) {
+                    if (!tx || tx->IsCoinBase()) return reject();
+                    const uint256 txid = tx->GetHash();
+                    TxValidationState tx_state;
+                    if (!CheckTransaction(*tx, tx_state)) return reject(txid);
+                    if (seen_txids.count(txid) || !pkg_txids.insert(txid).second) return reject(txid);
+                    if (!fIncludeWitness && tx->HasWitness()) return reject(txid);
+                    for (size_t i = 0; i < tx->vin.size(); ++i) {
+                        const CTxIn& in = tx->vin[i];
+                        if (in.m_is_pegin) {
+                            std::string err;
+                            bool depth_failed = false;
+                            if (tx->witness.vtxinwit.size() <= i ||
+                                !IsValidPeginWitness(tx->witness.vtxinwit[i].m_pegin_witness, fedpegscripts, in.prevout, err, true, &depth_failed)) {
+                                return reject(txid);
+                            }
+                            continue;
+                        }
+                        if (!pkg_view.HaveCoin(in.prevout)) return reject(txid);
+                    }
+                    if (PosEscapeTxExcluded(*tx, pkg_view)) return reject(txid);
+                    if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return reject(txid);
+                    if (!CheckSequenceLocks(const_cast<CBlockIndex*>(&parent), pkg_view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return reject(txid);
+
+                    CAmountMap tx_fee_map;
+                    if (!Consensus::CheckTxInputs(*tx, tx_state, pkg_view, nHeight, tx_fee_map, pkg_pegins,
+                                                  nullptr, /*cacheStore=*/true, /*fScriptChecks=*/true, fedpegscripts)) {
+                        return reject(txid);
+                    }
+                    if (!TemplateFeesInRange(tx_fee_map)) return reject(txid);
+                    if (!CheckTemplateTxScripts(*tx, pkg_view, &parent, consensus, tx_state, /*keep_cached=*/true)) return reject(txid);
+                    if (m_btcpay_active) {
+                        std::string reason;
+                        if (!BtcPayTxValidForNewBlock(*tx, pkg_view, &parent, m_anchor_height, m_anchor_hash, reason)) return reject(txid);
+                    }
+                    if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&
+                        SupervisionInvalidates(*tx, pkg_view, SupervisionRegistry::GetInstance())) {
+                        return reject(txid);
+                    }
+                    if (g_con_pos && consensus.PosUnbondingActiveAt(nHeight)) {
+                        std::string reason;
+                        if (PosUnbondingFailsNextBlock(*tx, pkg_view, &parent, consensus, reason,
+                                                       static_cast<int>(m_anchor_height))) return reject(txid);
+                    }
+                    if (g_con_pos) {
+                        std::vector<Coin> spent;
+                        spent.reserve(tx->vin.size());
+                        for (const CTxIn& in : tx->vin) {
+                            spent.push_back(in.m_is_pegin ? Coin() : pkg_view.AccessCoin(in.prevout));
+                        }
+                        std::string reason, debug;
+                        if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, pkg_records, reason, debug)) return reject(txid);
+                    }
+
+                    const int64_t cost = GetTransactionSigOpCost(*tx, pkg_view, STANDARD_SCRIPT_VERIFY_FLAGS);
+                    const uint64_t w = GetTransactionWeight(*tx);
+                    const int64_t tx_vsize = GetVirtualTransactionSize(static_cast<int64_t>(w), cost);
+                    pkg_sigops += cost;
+                    pkg_weight += w;
+                    pkg_vsize += tx_vsize;
+                    pkg_discount_vsize += Params().GetAcceptDiscountCT()
+                                              ? GetDiscountVirtualTransactionSize(*tx, cost, ::nBytesPerSigOp)
+                                              : tx_vsize;
+                    pkg_fees += tx_fee_map;
+                    CAmount fee_sum = 0;
+                    for (const auto& [asset, amt] : tx_fee_map) {
+                        if (g_con_any_asset_fees || asset == ::policyAsset) fee_sum += amt;
+                    }
+                    tx_fees.push_back(fee_sum);
+                    tx_sigops.push_back(cost);
+
                     for (const CTxIn& in : tx->vin) {
-                        spent.push_back(in.m_is_pegin ? Coin() : pkg_view.AccessCoin(in.prevout));
+                        if (!in.m_is_pegin) pkg_view.SpendCoin(in.prevout);
                     }
-                    std::string reason, debug;
-                    if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, pkg_records, reason, debug)) return reject(txid);
+                    AddCoins(pkg_view, *tx, nHeight);
                 }
 
-                const int64_t cost = GetTransactionSigOpCost(*tx, pkg_view, STANDARD_SCRIPT_VERIFY_FLAGS);
-                const uint64_t w = GetTransactionWeight(*tx);
-                const int64_t tx_vsize = GetVirtualTransactionSize(static_cast<int64_t>(w), cost);
-                pkg_sigops += cost;
-                pkg_weight += w;
-                pkg_vsize += tx_vsize;
-                pkg_discount_vsize += Params().GetAcceptDiscountCT()
-                                          ? GetDiscountVirtualTransactionSize(*tx, cost, ::nBytesPerSigOp)
-                                          : tx_vsize;
-                pkg_fees += tx_fee_map;
-                CAmount fee_sum = 0;
-                for (const auto& [asset, amt] : tx_fee_map) {
-                    if (g_con_any_asset_fees || asset == ::policyAsset) fee_sum += amt;
-                }
-                tx_fees.push_back(fee_sum);
-                tx_sigops.push_back(cost);
-
-                for (const CTxIn& in : tx->vin) {
-                    if (!in.m_is_pegin) pkg_view.SpendCoin(in.prevout);
-                }
-                AddCoins(pkg_view, *tx, nHeight);
-            }
-
-            if (enforce_min_feerate && !mempool_feerate) {
-                __int128 fee_value = 0;
-                for (const auto& [asset, amt] : pkg_fees) {
-                    if (!g_con_any_asset_fees && asset != ::policyAsset) continue;
-                    const CAmount v = g_con_any_asset_fees
-                                          ? ExchangeRateMap::GetInstance().ConvertAmountToValue(amt, asset).GetValue()
-                                          : amt;
-                    if (v > 0) fee_value += v;
-                }
-                if (fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
-                    if (!Params().GetAcceptDiscountCT() || fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
-                        return EscapePkgResult::LOW_FEERATE;
+                if (enforce_min_feerate && !mempool_feerate) {
+                    __int128 fee_value = 0;
+                    for (const auto& [asset, amt] : pkg_fees) {
+                        if (!g_con_any_asset_fees && asset != ::policyAsset) continue;
+                        const CAmount v = g_con_any_asset_fees
+                                              ? ExchangeRateMap::GetInstance().ConvertAmountToValue(amt, asset).GetValue()
+                                              : amt;
+                        if (v > 0) fee_value += v;
                     }
-                }
-            }
-            const CAmountMap fees_after = feeMap + pkg_fees;
-            CAmountMap reward = fees_after;
-            reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
-            if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return EscapePkgResult::REJECTED;
-            const int64_t fee_sigops = AdditionalFeeSigOps(fees_after);
-            if (nBlockSigOpsCost + pkg_sigops + fee_sigops >= MAX_BLOCK_SIGOPS_COST) return EscapePkgResult::REJECTED;
-            const uint64_t fee_weight = AdditionalFeeWeight(fees_after);
-            if (nBlockWeight + pkg_weight + fee_weight >= nBlockMaxWeight) return EscapePkgResult::REJECTED;
-
-            pkg_view.Flush();
-            *m_pos_records = std::move(pkg_records);
-            block_pegins_spent = std::move(pkg_pegins);
-            nBlockWeight += pkg_weight + fee_weight;
-            nBlockSigOpsCost += pkg_sigops + fee_sigops;
-            feeMap = fees_after;
-            for (size_t i = 0; i < txs.size(); ++i) {
-                pblock->vtx.push_back(txs[i]);
-                pblocktemplate->vTxFees.push_back(tx_fees[i]);
-                pblocktemplate->vTxSigOpsCost.push_back(tx_sigops[i]);
-                ++nBlockTx;
-                seen_txids.insert(txs[i]->GetHash());
-            }
-            return EscapePkgResult::ADDED;
-        };
-
-        // 1) Privately submitted supervision records go in first (matching
-        //    CreateNewBlock's anti-frontrunning priority).
-        if (SupervisionActive(nHeight)) {
-            for (const CTransactionRef& tx : SupervisionSubmissionQueue::GetInstance().Entries()) {
-                try_add_package({tx}, /*enforce_min_feerate=*/true);
-            }
-        }
-
-        // 2) Replay valid non-stake transactions from the dropped certified suffix
-        //    in original block order so parent outputs exist before dependents,
-        //    grouping bounded un-added low-feerate in-suffix ancestors for CPFP
-        //    package feerates under this producer's local fee policy.
-        constexpr uint64_t BLOCK_FULL_ENOUGH_WEIGHT_DELTA = 4000;
-        constexpr int64_t MAX_SUFFIX_CONSECUTIVE_FAILURES = 64;
-        constexpr size_t MAX_SUFFIX_PACKAGE_ANCESTORS = DEFAULT_ANCESTOR_LIMIT;
-        int64_t suffix_consecutive_failed = 0;
-        bool suffix_full = false;
-        std::unordered_map<uint256, CTransactionRef, SaltedTxidHasher> pending_suffix;
-        std::unordered_set<uint256, SaltedTxidHasher> rejected_suffix;
-        auto collect_suffix_pkg = [&](const CTransactionRef& root) -> std::optional<std::vector<CTransactionRef>> {
-            std::vector<CTransactionRef> pkg;
-            std::unordered_set<uint256, SaltedTxidHasher> visited;
-            std::unordered_set<uint256, SaltedTxidHasher> emitted;
-            std::vector<std::pair<CTransactionRef, bool>> stack;
-            stack.emplace_back(root, false);
-            while (!stack.empty()) {
-                auto [cur, post] = std::move(stack.back());
-                stack.pop_back();
-                if (!cur) continue;
-                const uint256 id = cur->GetHash();
-                if (seen_txids.count(id)) continue;
-                if (post) {
-                    if (emitted.insert(id).second) pkg.push_back(std::move(cur));
-                    continue;
-                }
-                if (!visited.insert(id).second) continue;
-                if (visited.size() > MAX_SUFFIX_PACKAGE_ANCESTORS) return std::nullopt;
-                stack.emplace_back(cur, true);
-                for (auto it = cur->vin.rbegin(); it != cur->vin.rend(); ++it) {
-                    if (it->m_is_pegin) continue;
-                    if (rejected_suffix.count(it->prevout.hash)) return std::nullopt;
-                    auto pit = pending_suffix.find(it->prevout.hash);
-                    if (pit != pending_suffix.end() && !visited.count(pit->first)) {
-                        stack.emplace_back(pit->second, false);
-                    }
-                }
-            }
-            return pkg;
-        };
-        for (const CBlock& dropped : dropped_blocks) {
-            for (size_t t = 1; t < dropped.vtx.size(); ++t) {
-                const CTransactionRef& tx = dropped.vtx[t];
-                if (!tx || tx->IsCoinBase()) continue;
-                const uint256 txid = tx->GetHash();
-                if (seen_txids.count(txid) || rejected_suffix.count(txid)) continue;
-                bool spends_rejected = false;
-                for (const CTxIn& in : tx->vin) {
-                    if (!in.m_is_pegin && rejected_suffix.count(in.prevout.hash)) {
-                        spends_rejected = true;
-                        break;
-                    }
-                }
-                if (spends_rejected) {
-                    rejected_suffix.insert(txid);
-                    continue;
-                }
-                const auto pkg_opt = collect_suffix_pkg(tx);
-                if (!pkg_opt) {
-                    rejected_suffix.insert(txid);
-                    ++suffix_consecutive_failed;
-                } else {
-                    uint256 failed_txid;
-                    const EscapePkgResult res = try_add_package(*pkg_opt, /*enforce_min_feerate=*/true,
-                                                                std::nullopt, &failed_txid);
-                    if (res == EscapePkgResult::ADDED) {
-                        for (const auto& included : *pkg_opt) pending_suffix.erase(included->GetHash());
-                        suffix_consecutive_failed = 0;
-                    } else if (res == EscapePkgResult::LOW_FEERATE) {
-                        pending_suffix.emplace(txid, tx);
-                        ++suffix_consecutive_failed;
-                    } else {
-                        if (!failed_txid.IsNull()) {
-                            pending_suffix.erase(failed_txid);
-                            rejected_suffix.insert(failed_txid);
+                    if (fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
+                        if (!Params().GetAcceptDiscountCT() || fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
+                            return EscapePkgResult::LOW_FEERATE;
                         }
-                        rejected_suffix.insert(txid);
-                        ++suffix_consecutive_failed;
                     }
                 }
-                if (suffix_consecutive_failed > MAX_SUFFIX_CONSECUTIVE_FAILURES &&
-                    nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA >= nBlockMaxWeight) {
-                    suffix_full = true;
-                    break;
-                }
-            }
-            if (suffix_full) break;
-        }
+                const CAmountMap fees_after = feeMap + pkg_fees;
+                CAmountMap reward = fees_after;
+                reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
+                if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return EscapePkgResult::REJECTED;
+                const int64_t fee_sigops = AdditionalFeeSigOps(fees_after);
+                if (nBlockSigOpsCost + pkg_sigops + fee_sigops >= MAX_BLOCK_SIGOPS_COST) return EscapePkgResult::REJECTED;
+                const uint64_t fee_weight = AdditionalFeeWeight(fees_after);
+                if (nBlockWeight + pkg_weight + fee_weight >= nBlockMaxWeight) return EscapePkgResult::REJECTED;
 
-        // 2b) Retry any privately submitted supervision records that depended on
-        //     a replayed dropped-suffix transaction.
-        if (SupervisionActive(nHeight)) {
-            for (const CTransactionRef& tx : SupervisionSubmissionQueue::GetInstance().Entries()) {
-                if (tx && !seen_txids.count(tx->GetHash())) {
+                pkg_view.Flush();
+                *m_pos_records = std::move(pkg_records);
+                block_pegins_spent = std::move(pkg_pegins);
+                nBlockWeight += pkg_weight + fee_weight;
+                nBlockSigOpsCost += pkg_sigops + fee_sigops;
+                feeMap = fees_after;
+                for (size_t i = 0; i < txs.size(); ++i) {
+                    pblock->vtx.push_back(txs[i]);
+                    pblocktemplate->vTxFees.push_back(tx_fees[i]);
+                    pblocktemplate->vTxSigOpsCost.push_back(tx_sigops[i]);
+                    ++nBlockTx;
+                    seen_txids.insert(txs[i]->GetHash());
+                }
+                return EscapePkgResult::ADDED;
+            };
+
+            // 1) Privately submitted supervision records go in first (matching
+            //    CreateNewBlock's anti-frontrunning priority).
+            if (SupervisionActive(nHeight)) {
+                for (const CTransactionRef& tx : SupervisionSubmissionQueue::GetInstance().Entries()) {
                     try_add_package({tx}, /*enforce_min_feerate=*/true);
                 }
             }
-        }
 
-        // 3) Include valid non-stake transactions from the active mempool in
-        //    ancestor feerate order (including those spending dropped-suffix txs
-        //    that were replayed above).
-        {
-        LOCK(m_mempool.cs);
-        indexed_modified_transaction_set mapModifiedTx;
-        CTxMemPool::setEntries failedTx;
-        for (const uint256& txid : seen_txids) {
-            auto it = m_mempool.mapTx.find(txid);
-            if (it != m_mempool.mapTx.end()) {
-                inBlock.insert(it);
+            // 2) Replay valid non-stake transactions from the dropped certified suffix
+            //    in original block order so parent outputs exist before dependents,
+            //    grouping bounded un-added low-feerate in-suffix ancestors for CPFP
+            //    package feerates under this producer's local fee policy.
+            constexpr uint64_t BLOCK_FULL_ENOUGH_WEIGHT_DELTA = 4000;
+            constexpr int64_t MAX_SUFFIX_CONSECUTIVE_FAILURES = 64;
+            constexpr size_t MAX_SUFFIX_PACKAGE_ANCESTORS = DEFAULT_ANCESTOR_LIMIT;
+            int64_t suffix_consecutive_failed = 0;
+            bool suffix_full = false;
+            std::unordered_map<uint256, CTransactionRef, SaltedTxidHasher> pending_suffix;
+            std::unordered_set<uint256, SaltedTxidHasher> rejected_suffix;
+            auto collect_suffix_pkg = [&](const CTransactionRef& root) -> std::optional<std::vector<CTransactionRef>> {
+                std::vector<CTransactionRef> pkg;
+                std::unordered_set<uint256, SaltedTxidHasher> visited;
+                std::unordered_set<uint256, SaltedTxidHasher> emitted;
+                std::vector<std::pair<CTransactionRef, bool>> stack;
+                stack.emplace_back(root, false);
+                while (!stack.empty()) {
+                    auto [cur, post] = std::move(stack.back());
+                    stack.pop_back();
+                    if (!cur) continue;
+                    const uint256 id = cur->GetHash();
+                    if (seen_txids.count(id)) continue;
+                    if (post) {
+                        if (emitted.insert(id).second) pkg.push_back(std::move(cur));
+                        continue;
+                    }
+                    if (!visited.insert(id).second) continue;
+                    if (visited.size() > MAX_SUFFIX_PACKAGE_ANCESTORS) return std::nullopt;
+                    stack.emplace_back(cur, true);
+                    for (auto it = cur->vin.rbegin(); it != cur->vin.rend(); ++it) {
+                        if (it->m_is_pegin) continue;
+                        if (rejected_suffix.count(it->prevout.hash)) return std::nullopt;
+                        auto pit = pending_suffix.find(it->prevout.hash);
+                        if (pit != pending_suffix.end() && !visited.count(pit->first)) {
+                            stack.emplace_back(pit->second, false);
+                        }
+                    }
+                }
+                return pkg;
+            };
+            for (const CBlock& dropped : dropped_blocks) {
+                for (size_t t = 1; t < dropped.vtx.size(); ++t) {
+                    const CTransactionRef& tx = dropped.vtx[t];
+                    if (!tx || tx->IsCoinBase()) continue;
+                    const uint256 txid = tx->GetHash();
+                    if (seen_txids.count(txid) || rejected_suffix.count(txid)) continue;
+                    bool spends_rejected = false;
+                    for (const CTxIn& in : tx->vin) {
+                        if (!in.m_is_pegin && rejected_suffix.count(in.prevout.hash)) {
+                            spends_rejected = true;
+                            break;
+                        }
+                    }
+                    if (spends_rejected) {
+                        rejected_suffix.insert(txid);
+                        continue;
+                    }
+                    const auto pkg_opt = collect_suffix_pkg(tx);
+                    if (!pkg_opt) {
+                        rejected_suffix.insert(txid);
+                        ++suffix_consecutive_failed;
+                    } else {
+                        uint256 failed_txid;
+                        const EscapePkgResult res = try_add_package(*pkg_opt, /*enforce_min_feerate=*/true,
+                                                                    std::nullopt, &failed_txid);
+                        if (res == EscapePkgResult::ADDED) {
+                            for (const auto& included : *pkg_opt) pending_suffix.erase(included->GetHash());
+                            suffix_consecutive_failed = 0;
+                        } else if (res == EscapePkgResult::LOW_FEERATE) {
+                            pending_suffix.emplace(txid, tx);
+                            ++suffix_consecutive_failed;
+                        } else {
+                            if (!failed_txid.IsNull()) {
+                                pending_suffix.erase(failed_txid);
+                                rejected_suffix.insert(failed_txid);
+                            }
+                            rejected_suffix.insert(txid);
+                            ++suffix_consecutive_failed;
+                        }
+                    }
+                    if (suffix_consecutive_failed > MAX_SUFFIX_CONSECUTIVE_FAILURES &&
+                        nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA >= nBlockMaxWeight) {
+                        suffix_full = true;
+                        break;
+                    }
+                }
+                if (suffix_full) break;
             }
-        }
-        UpdatePackagesForAdded(inBlock, mapModifiedTx);
-        auto mi = m_mempool.mapTx.get<confidential_score>().begin();
-        const int64_t MAX_CONSECUTIVE_FAILURES = 1000;
-        int64_t nConsecutiveFailed = 0;
 
-        while (mi != m_mempool.mapTx.get<confidential_score>().end() || !mapModifiedTx.empty()) {
-            if (mi != m_mempool.mapTx.get<confidential_score>().end() &&
-                SkipMapTxEntry(m_mempool.mapTx.project<0>(mi), mapModifiedTx, failedTx)) {
-                ++mi;
-                continue;
+            // 2b) Retry any privately submitted supervision records that depended on
+            //     a replayed dropped-suffix transaction.
+            if (SupervisionActive(nHeight)) {
+                for (const CTransactionRef& tx : SupervisionSubmissionQueue::GetInstance().Entries()) {
+                    if (tx && !seen_txids.count(tx->GetHash())) {
+                        try_add_package({tx}, /*enforce_min_feerate=*/true);
+                    }
+                }
             }
-            bool fUsingModified = false;
-            CTxMemPool::txiter iter;
-            modconftxscoreiter modit = mapModifiedTx.get<confidential_score>().begin();
-            if (mi == m_mempool.mapTx.get<confidential_score>().end()) {
-                iter = modit->iter;
-                fUsingModified = true;
-            } else {
-                iter = m_mempool.mapTx.project<0>(mi);
-                if (modit != mapModifiedTx.get<confidential_score>().end() &&
-                    CompareTxMemPoolEntryByConfidentialFee()(*modit, CTxMemPoolModifiedEntry(iter))) {
+
+            // 3) Include valid non-stake transactions from the early claim set and
+            //    the active mempool in fee-per-vB order (including mempool spends of
+            //    dropped-suffix txs that were replayed above).
+            loadEarlyCandidates(parent, view);
+            {
+            LOCK(m_mempool.cs);
+            indexed_modified_transaction_set mapModifiedTx;
+            CTxMemPool::setEntries failedTx;
+            for (const uint256& txid : seen_txids) {
+                auto it = m_mempool.mapTx.find(txid);
+                if (it != m_mempool.mapTx.end()) {
+                    inBlock.insert(it);
+                }
+            }
+            UpdatePackagesForAdded(inBlock, mapModifiedTx);
+
+            auto add_early_above = [&](CAmount fees, uint64_t size) EXCLUSIVE_LOCKS_REQUIRED(m_mempool.cs) {
+                while (!m_early.empty()) {
+                    size_t pick = 0;
+                    for (size_t k = 1; k < m_early.size(); ++k) {
+                        const auto& [la, fa, va] = m_early[k].best;
+                        const auto& [lb, fb, vb] = m_early[pick].best;
+                        if ((__int128)fa * vb > (__int128)fb * va) pick = k;
+                    }
+                    EarlyPackage& e = m_early[pick];
+                    const auto [len, bf, bv] = e.best;
+                    if (len == 0) {
+                        m_early.erase(m_early.begin() + pick);
+                        continue;
+                    }
+                    if (size > 0 && !((__int128)bf * (__int128)size > (__int128)fees * (__int128)bv)) return;
+                    if (bf < blockMinFeeRate.GetFee(bv)) {
+                        m_early.erase(m_early.begin() + pick);
+                        continue;
+                    }
+                    const std::vector<CTransactionRef> slice(e.txs.begin() + e.start, e.txs.begin() + e.start + len);
+                    if (try_add_package(slice, /*enforce_min_feerate=*/true) == EscapePkgResult::ADDED) {
+                        CTxMemPool::setEntries added_mempool;
+                        for (const CTransactionRef& added_tx : slice) {
+                            auto mit = m_mempool.mapTx.find(added_tx->GetHash());
+                            if (mit != m_mempool.mapTx.end()) {
+                                inBlock.insert(mit);
+                                mapModifiedTx.erase(mit);
+                                added_mempool.insert(mit);
+                            }
+                        }
+                        if (!added_mempool.empty()) {
+                            UpdatePackagesForAdded(added_mempool, mapModifiedTx);
+                        }
+                        e.start += len;
+                        ++m_early_added;
+                        if (e.start >= e.txs.size()) {
+                            m_early.erase(m_early.begin() + pick);
+                        } else {
+                            e.best = e.Best();
+                        }
+                        continue;
+                    }
+                    if (len <= 1) {
+                        m_early.erase(m_early.begin() + pick);
+                    } else {
+                        const size_t new_end = e.start + len - 1;
+                        e.txs.resize(new_end);
+                        e.fees.resize(new_end);
+                        e.sizes.resize(new_end);
+                        e.best = e.Best();
+                    }
+                }
+            };
+
+            auto mi = m_mempool.mapTx.get<confidential_score>().begin();
+            const int64_t MAX_CONSECUTIVE_FAILURES = 1000;
+            int64_t nConsecutiveFailed = 0;
+
+            while (mi != m_mempool.mapTx.get<confidential_score>().end() || !mapModifiedTx.empty()) {
+                if (mi != m_mempool.mapTx.get<confidential_score>().end() &&
+                    SkipMapTxEntry(m_mempool.mapTx.project<0>(mi), mapModifiedTx, failedTx)) {
+                    ++mi;
+                    continue;
+                }
+                bool fUsingModified = false;
+                CTxMemPool::txiter iter;
+                modconftxscoreiter modit = mapModifiedTx.get<confidential_score>().begin();
+                if (mi == m_mempool.mapTx.get<confidential_score>().end()) {
                     iter = modit->iter;
                     fUsingModified = true;
                 } else {
-                    ++mi;
+                    iter = m_mempool.mapTx.project<0>(mi);
+                    if (modit != mapModifiedTx.get<confidential_score>().end() &&
+                        CompareTxMemPoolEntryByConfidentialFee()(*modit, CTxMemPoolModifiedEntry(iter))) {
+                        iter = modit->iter;
+                        fUsingModified = true;
+                    } else {
+                        ++mi;
+                    }
                 }
-            }
 
-            uint64_t packageSize = iter->GetSizeWithAncestors();
-            CValue packageFees = iter->GetModFeesWithAncestors();
-            int64_t packageSigOpsCost = iter->GetSigOpCostWithAncestors();
-            uint64_t discountSize = iter->GetDiscountSizeWithAncestors();
-            if (fUsingModified) {
-                packageSize = modit->nSizeWithAncestors;
-                packageFees = modit->GetModFeesWithAncestors();
-                packageSigOpsCost = modit->nSigOpCostWithAncestors;
-                discountSize = modit->discountSizeWithAncestors;
-            }
-            if (packageFees.GetValue() < blockMinFeeRate.GetFee(packageSize)) {
-                if (!Params().GetAcceptDiscountCT() || packageFees.GetValue() < blockMinFeeRate.GetFee(discountSize)) {
-                    break;
-                }
-            }
-            if (!TestPackage(packageSize, packageSigOpsCost)) {
+                uint64_t packageSize = iter->GetSizeWithAncestors();
+                CValue packageFees = iter->GetModFeesWithAncestors();
+                int64_t packageSigOpsCost = iter->GetSigOpCostWithAncestors();
+                uint64_t discountSize = iter->GetDiscountSizeWithAncestors();
                 if (fUsingModified) {
-                    mapModifiedTx.get<confidential_score>().erase(modit);
+                    packageSize = modit->nSizeWithAncestors;
+                    packageFees = modit->GetModFeesWithAncestors();
+                    packageSigOpsCost = modit->nSigOpCostWithAncestors;
+                    discountSize = modit->discountSizeWithAncestors;
+                }
+                add_early_above(packageFees.GetValue(), packageSize);
+                if (inBlock.count(iter)) {
+                    continue;
+                }
+                if (auto updated = mapModifiedTx.find(iter); updated != mapModifiedTx.end()) {
+                    fUsingModified = true;
+                    packageSize = updated->nSizeWithAncestors;
+                    packageFees = updated->GetModFeesWithAncestors();
+                    packageSigOpsCost = updated->nSigOpCostWithAncestors;
+                    discountSize = updated->discountSizeWithAncestors;
+                }
+                if (packageFees.GetValue() < blockMinFeeRate.GetFee(packageSize)) {
+                    if (!Params().GetAcceptDiscountCT() || packageFees.GetValue() < blockMinFeeRate.GetFee(discountSize)) {
+                        break;
+                    }
+                }
+                if (!TestPackage(packageSize, packageSigOpsCost)) {
+                    if (fUsingModified) {
+                        mapModifiedTx.erase(iter);
+                        failedTx.insert(iter);
+                    }
+                    ++nConsecutiveFailed;
+                    if (nConsecutiveFailed > MAX_CONSECUTIVE_FAILURES &&
+                        nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA > nBlockMaxWeight) {
+                        break;
+                    }
+                    continue;
+                }
+
+                CTxMemPool::setEntries ancestors;
+                uint64_t nNoLimit = std::numeric_limits<uint64_t>::max();
+                std::string dummy;
+                m_mempool.CalculateMemPoolAncestors(*iter, ancestors, nNoLimit, nNoLimit, nNoLimit, nNoLimit, dummy, false);
+                onlyUnconfirmed(ancestors);
+                for (auto ait = ancestors.begin(); ait != ancestors.end();) {
+                    if (seen_txids.count((*ait)->GetTx().GetHash())) ait = ancestors.erase(ait);
+                    else ++ait;
+                }
+                if (!seen_txids.count(iter->GetTx().GetHash())) ancestors.insert(iter);
+                if (ancestors.empty()) {
+                    if (fUsingModified) mapModifiedTx.erase(iter);
+                    inBlock.insert(iter);
+                    continue;
+                }
+
+                std::vector<CTxMemPool::txiter> sortedEntries;
+                SortForBlock(ancestors, sortedEntries);
+                std::vector<CTransactionRef> pkg_txs;
+                pkg_txs.reserve(sortedEntries.size());
+                for (CTxMemPool::txiter e : sortedEntries) pkg_txs.push_back(e->GetSharedTx());
+
+                if (try_add_package(pkg_txs, /*enforce_min_feerate=*/true,
+                                    std::make_tuple(packageFees.GetValue(), packageSize, discountSize)) != EscapePkgResult::ADDED) {
+                    if (fUsingModified) mapModifiedTx.erase(iter);
                     failedTx.insert(iter);
+                    continue;
                 }
-                ++nConsecutiveFailed;
-                if (nConsecutiveFailed > MAX_CONSECUTIVE_FAILURES &&
-                    nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA > nBlockMaxWeight) {
-                    break;
+                nConsecutiveFailed = 0;
+                for (CTxMemPool::txiter e : sortedEntries) {
+                    inBlock.insert(e);
+                    mapModifiedTx.erase(e);
                 }
-                continue;
+                UpdatePackagesForAdded(ancestors, mapModifiedTx);
             }
-
-            CTxMemPool::setEntries ancestors;
-            uint64_t nNoLimit = std::numeric_limits<uint64_t>::max();
-            std::string dummy;
-            m_mempool.CalculateMemPoolAncestors(*iter, ancestors, nNoLimit, nNoLimit, nNoLimit, nNoLimit, dummy, false);
-            onlyUnconfirmed(ancestors);
-            for (auto ait = ancestors.begin(); ait != ancestors.end();) {
-                if (seen_txids.count((*ait)->GetTx().GetHash())) ait = ancestors.erase(ait);
-                else ++ait;
+            add_early_above(0, 0);
             }
-            if (!seen_txids.count(iter->GetTx().GetHash())) ancestors.insert(iter);
-            if (ancestors.empty()) {
-                if (fUsingModified) mapModifiedTx.get<confidential_score>().erase(modit);
-                inBlock.insert(iter);
-                continue;
-            }
-
-            std::vector<CTxMemPool::txiter> sortedEntries;
-            SortForBlock(ancestors, sortedEntries);
-            std::vector<CTransactionRef> pkg_txs;
-            pkg_txs.reserve(sortedEntries.size());
-            for (CTxMemPool::txiter e : sortedEntries) pkg_txs.push_back(e->GetSharedTx());
-
-            if (try_add_package(pkg_txs, /*enforce_min_feerate=*/true,
-                                std::make_tuple(packageFees.GetValue(), packageSize, discountSize)) != EscapePkgResult::ADDED) {
-                if (fUsingModified) mapModifiedTx.get<confidential_score>().erase(modit);
-                failedTx.insert(iter);
-                continue;
-            }
-            nConsecutiveFailed = 0;
-            for (CTxMemPool::txiter e : sortedEntries) {
-                inBlock.insert(e);
-                mapModifiedTx.erase(e);
-            }
-            UpdatePackagesForAdded(ancestors, mapModifiedTx);
         }
+
+        // Build final coinbase after transaction selection is complete:
+        // VRF + SEQESC + archives + compliant per-asset fee outputs -> witness commitment -> merkle root.
+        CMutableTransaction coinbaseTx;
+        coinbaseTx.vin.resize(1);
+        coinbaseTx.vin[0].prevout.SetNull();
+        coinbaseTx.vin[0].scriptSig = CScript{} << nHeight << OP_0;
+        coinbaseTx.vout.push_back(vrf_out);
+        coinbaseTx.vout.push_back(esc_out);
+        for (auto& output : archives.vout) coinbaseTx.vout.push_back(std::move(output));
+        for (const auto& [feeAsset, feeAmount] : feeMap) {
+            if (!g_con_any_asset_fees && feeAsset != ::policyAsset) continue;
+            if (feeAmount <= 0) continue;
+            coinbaseTx.vout.emplace_back(feeAsset, feeAmount, required_script);
         }
+        pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
+
+        pblock->nVersion = g_versionbitscache.ComputeBlockVersion(&parent, consensus);
+        pblock->hashPrevBlock = parent.GetBlockHash();
+        pblock->block_height = nHeight;
+        pblock->nBits = g_signed_blocks ? 0 : GetNextWorkRequired(&parent, pblock, consensus);
+        pblock->nNonce = 0;
+        pblock->nTime = static_cast<uint32_t>(*escape_time);
+        pblock->proof.challenge = challenge;
+        pblock->m_anchor_height = btc_tip.first;
+        pblock->m_anchor_hash = btc_tip.second;
+
+        GenerateCoinbaseCommitment(*pblock, &parent, consensus);
+        pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
+
+        PosArchives parsed;
+        if (!PosReadArchives(*pblock, parsed) || !parsed.escape) {
+            LogPrintf("PoS: filled escape template failed archive check; falling back to coinbase-only escape\n");
+            return nullptr;
+        }
+
+        BlockValidationState state;
+        const bool valid = on_tip
+                               ? TestBlockValidity(state, chainparams, m_chainstate, *pblock, active_tip,
+                                                   /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true)
+                               : TestBlockValidityAtParent(state, chainparams, m_chainstate, *pblock, &parent, *parent_coins,
+                                                           /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true);
+        if (!valid) {
+            if (!skip_early && m_early_added > 0) {
+                LogPrintf("PoS: filled escape template with %u early claim package(s) failed validation (%s); rebuilding without early claims\n",
+                          (unsigned)m_early_added, state.ToString());
+                continue;
+            }
+            LogPrintf("PoS: filled escape template with %u transaction(s) failed validation (%s); falling back to coinbase-only escape\n",
+                      (unsigned)nBlockTx, state.ToString());
+            return nullptr;
+        }
+
+        auto result = std::make_shared<CBlock>(std::move(*pblock));
+        LogPrintf("PosEscapeTemplate(): block weight: %u txs: %u fees: %s sigops %d\n",
+                  GetBlockWeight(*result), nBlockTx, feeMap, nBlockSigOpsCost);
+        return result;
     }
-
-    // Build final coinbase after transaction selection is complete:
-    // VRF + SEQESC + archives + compliant per-asset fee outputs -> witness commitment -> merkle root.
-    CMutableTransaction coinbaseTx;
-    coinbaseTx.vin.resize(1);
-    coinbaseTx.vin[0].prevout.SetNull();
-    coinbaseTx.vin[0].scriptSig = CScript{} << nHeight << OP_0;
-    coinbaseTx.vout.push_back(vrf_out);
-    coinbaseTx.vout.push_back(esc_out);
-    for (auto& output : archives.vout) coinbaseTx.vout.push_back(std::move(output));
-    for (const auto& [feeAsset, feeAmount] : feeMap) {
-        if (!g_con_any_asset_fees && feeAsset != ::policyAsset) continue;
-        if (feeAmount <= 0) continue;
-        coinbaseTx.vout.emplace_back(feeAsset, feeAmount, required_script);
-    }
-    pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
-
-    pblock->nVersion = g_versionbitscache.ComputeBlockVersion(&parent, consensus);
-    pblock->hashPrevBlock = parent.GetBlockHash();
-    pblock->block_height = nHeight;
-    pblock->nBits = g_signed_blocks ? 0 : GetNextWorkRequired(&parent, pblock, consensus);
-    pblock->nNonce = 0;
-    pblock->nTime = static_cast<uint32_t>(*escape_time);
-    pblock->proof.challenge = challenge;
-    pblock->m_anchor_height = btc_tip.first;
-    pblock->m_anchor_hash = btc_tip.second;
-
-    GenerateCoinbaseCommitment(*pblock, &parent, consensus);
-    pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
-
-    PosArchives parsed;
-    if (!PosReadArchives(*pblock, parsed) || !parsed.escape) {
-        LogPrintf("PoS: filled escape template failed archive check; falling back to coinbase-only escape\n");
-        return nullptr;
-    }
-
-    BlockValidationState state;
-    const bool valid = on_tip
-                           ? TestBlockValidity(state, chainparams, m_chainstate, *pblock, active_tip,
-                                               /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true)
-                           : TestBlockValidityAtParent(state, chainparams, m_chainstate, *pblock, &parent, *parent_coins,
-                                                       /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true);
-    if (!valid) {
-        LogPrintf("PoS: filled escape template with %u transaction(s) failed validation (%s); falling back to coinbase-only escape\n",
-                  (unsigned)nBlockTx, state.ToString());
-        return nullptr;
-    }
-
-    auto result = std::make_shared<CBlock>(std::move(*pblock));
-    LogPrintf("PosEscapeTemplate(): block weight: %u txs: %u fees: %s sigops %d\n",
-              GetBlockWeight(*result), nBlockTx, feeMap, nBlockSigOpsCost);
-    return result;
+    return nullptr;
 }
 } // namespace node
 

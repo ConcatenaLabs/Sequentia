@@ -1,4 +1,5 @@
 // Distributed under the MIT software license, see COPYING.
+#include <anchor.h>
 #include <chainparams.h>
 #include <chainparamsbase.h>
 #include <key.h>
@@ -13,6 +14,7 @@
 #include <validation.h>
 #include <test/util/setup_common.h>
 #include <univalue.h>
+#include <util/string.h>
 #include <util/system.h>
 #include <vrf.h>
 #include <pos_round_nominate.h>
@@ -474,6 +476,29 @@ BOOST_AUTO_TEST_CASE(escape_stalls_and_scoped_release)
 
 BOOST_AUTO_TEST_CASE(escape_election_stagger)
 {
+    // Stagger step is strictly longer than the configured anchor poll interval
+    // (poll + 5 s) across regtest, default, and testnet, with overflow-safe
+    // total delay capped at POS_ESCAPE_MAX_STAGGER_MS (180 s).
+    BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(1), 6000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(5), 10000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(15), 20000);
+    BOOST_CHECK_GT(PosEscapeStaggerStepMs(15), 15000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(0), 6000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(-10), 6000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(1000000), POS_ESCAPE_MAX_STAGGER_MS);
+
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(0, 20000), 0);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(1, 20000), 20000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(8, 20000), 160000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(9, 20000), POS_ESCAPE_MAX_STAGGER_MS);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(249, 20000), POS_ESCAPE_MAX_STAGGER_MS);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(std::numeric_limits<size_t>::max(), 20000), POS_ESCAPE_MAX_STAGGER_MS);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(1, 170000), 170000);
+    BOOST_CHECK_EQUAL(PosEscapeStaggerDelayMs(2, 170000), POS_ESCAPE_MAX_STAGGER_MS);
+
+    const int64_t step_ms = PosEscapeStaggerStepMs();
+    BOOST_CHECK_EQUAL(step_ms, 10000);
+
     auto s = engine.Scope(*base);
     std::vector<CPubKey> by_rank(std::size(keys));
     for (const auto& k : keys) {
@@ -489,9 +514,9 @@ BOOST_AUTO_TEST_CASE(escape_election_stagger)
     view.now = 1800000;
     BOOST_CHECK(engine.EscapeParent(by_rank[0], 3, 600, view) == base);
     for (size_t r = 1; r < by_rank.size(); ++r) {
-        view.now = 1800000 + static_cast<int64_t>(r) * POS_ESCAPE_STAGGER_MS - 1;
+        view.now = 1800000 + static_cast<int64_t>(r) * step_ms - 1;
         BOOST_CHECK(!engine.EscapeParent(by_rank[r], 3, 600, view));
-        view.now = 1800000 + static_cast<int64_t>(r) * POS_ESCAPE_STAGGER_MS;
+        view.now = 1800000 + static_cast<int64_t>(r) * step_ms;
         BOOST_CHECK(engine.EscapeParent(by_rank[r], 3, 600, view) == base);
     }
     // Interrupting Bitcoin-tip availability clears escape_ready so staggering
@@ -500,7 +525,7 @@ BOOST_AUTO_TEST_CASE(escape_election_stagger)
     view.now = 1900000;
     BOOST_CHECK(engine.EscapeParent(by_rank[0], 3, 600, view) == base);
     BOOST_CHECK(!engine.EscapeParent(by_rank[1], 3, 600, view));
-    view.now = 1900000 + POS_ESCAPE_STAGGER_MS;
+    view.now = 1900000 + step_ms;
     BOOST_CHECK(engine.EscapeParent(by_rank[1], 3, 600, view) == base);
     // Excluding rank 0 omits it and compresses remaining ranks to 0..N-2.
     s.excluded.insert(by_rank[0]);
@@ -513,6 +538,116 @@ BOOST_AUTO_TEST_CASE(escape_election_stagger)
     }
     BOOST_CHECK_EQUAL(remaining.size(), by_rank.size() - 1);
     BOOST_CHECK(*remaining.begin() == 0U && *remaining.rbegin() == by_rank.size() - 2);
+
+    // Testnet 15 s anchor-poll skew: rank 1 observes the 3rd Bitcoin block a
+    // full 15 s before rank 0; rank 0 still fires 5 s ahead of rank 1.
+    {
+        struct RestorePollArg {
+            std::string prev{gArgs.GetArg("-anchorpollinterval", ToString(DEFAULT_ANCHOR_POLL_INTERVAL))};
+            ~RestorePollArg()
+            {
+                gArgs.ForceSetArg("-anchorpollinterval", prev);
+            }
+        } restore_poll;
+        gArgs.ForceSetArg("-anchorpollinterval", "15");
+        BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(), 20000);
+        // On testnet (-chain=test), lowering -anchorpollinterval=1 locally still
+        // enforces the 15 s network poll floor (20 s step) so peers cannot undercut
+        // members polling at the network default.
+        {
+            const std::string prev_chain = Params().NetworkIDString();
+            struct RestoreChain {
+                std::string chain;
+                int fh{g_pos_finality_height};
+                bool pos{g_con_pos}, heights{g_con_blockheightinheader}, sign{g_signed_blocks};
+                uint64_t min_stake{g_pos_min_stake};
+                ~RestoreChain()
+                {
+                    SelectParams(chain);
+                    g_pos_finality_height = fh;
+                    g_con_pos = pos;
+                    g_con_blockheightinheader = heights;
+                    g_signed_blocks = sign;
+                    g_pos_min_stake = min_stake;
+                }
+            } restore_chain{prev_chain};
+            SelectParams(CBaseChainParams::TESTNET);
+            gArgs.ForceSetArg("-anchorpollinterval", "1");
+            BOOST_CHECK_EQUAL(PosEscapeStaggerStepMs(), 20000);
+            gArgs.ForceSetArg("-anchorpollinterval", "15");
+        }
+
+        PosFinalityEngine engine_r0{stores, genesis, history, chain, lookup};
+        PosFinalityEngine engine_r1{stores, genesis, history, chain, lookup};
+        engine_r0.Resynced(0);
+        engine_r1.Resynced(0);
+
+        PosSigningView v0 = view, v1 = view;
+        v0.now = v1.now = 0;
+        BOOST_CHECK(!engine_r0.EscapeParent(by_rank[0], 2, 0, v0));
+        BOOST_CHECK(!engine_r1.EscapeParent(by_rank[1], 2, 0, v1));
+
+        // Rank 1 observes Bitcoin height 3 at t=1,800,000 ms; rank 0 has not polled yet.
+        v1.now = 1800000;
+        BOOST_CHECK(!engine_r1.EscapeParent(by_rank[1], 3, 600, v1));
+        v1.now = 1803000; // past the old 3 s stagger
+        BOOST_CHECK(!engine_r1.EscapeParent(by_rank[1], 3, 600, v1));
+        v1.now = 1814999;
+        BOOST_CHECK(!engine_r1.EscapeParent(by_rank[1], 3, 600, v1));
+
+        // Rank 0 polls 15 s later (t=1,815,000 ms) and produces immediately,
+        // while rank 1 remains held until t=1,820,000 ms.
+        v0.now = v1.now = 1815000;
+        BOOST_CHECK(engine_r0.EscapeParent(by_rank[0], 3, 600, v0) == base);
+        BOOST_CHECK(!engine_r1.EscapeParent(by_rank[1], 3, 600, v1));
+        v1.now = 1819999;
+        BOOST_CHECK(!engine_r1.EscapeParent(by_rank[1], 3, 600, v1));
+        v1.now = 1820000;
+        BOOST_CHECK(engine_r1.EscapeParent(by_rank[1], 3, 600, v1) == base);
+
+        // 250-member committee cap: rank 249 fires at escape_ready + 180 s, not 249 * 20 s.
+        PosRoundCommitteeRecord big;
+        big.quorum = 126;
+        big.has_leader_weights = true;
+        std::vector<CKey> big_keys(250);
+        for (int i = 0; i < 250; ++i) {
+            big_keys[i].MakeNewKey(true);
+            big.identities.push_back(big_keys[i].GetPubKey());
+            big.seats.push_back(1);
+            PosBytes mat(32, 0);
+            mat[0] = static_cast<uint8_t>(i + 1);
+            mat[1] = static_cast<uint8_t>((i >> 8) + 1);
+            big.bls.push_back(BlsDerivePubKey(mat).value());
+            big.leader_weights[big_keys[i].GetPubKey()] = 100;
+        }
+        PosFinalityEngine engine_250{stores, genesis, history, chain, [&](const uint256& hash) {
+            auto c = big;
+            c.parent = hash;
+            c.height = history(hash)->nHeight + 1;
+            return std::make_optional(c);
+        }};
+        engine_250.Resynced(0);
+        const auto s250 = engine_250.Scope(*base);
+        const auto ranks250 = engine_250.EscapeRanks(s250);
+        BOOST_REQUIRE_EQUAL(ranks250.size(), 250U);
+        CPubKey last_pk;
+        for (const auto& [pk, r] : ranks250) {
+            if (r == 249U) {
+                last_pk = pk;
+                break;
+            }
+        }
+        BOOST_REQUIRE(last_pk.IsValid());
+        PosSigningView v250 = view;
+        v250.now = 0;
+        BOOST_CHECK(!engine_250.EscapeParent(last_pk, 2, 0, v250));
+        v250.now = 1800000;
+        BOOST_CHECK(!engine_250.EscapeParent(last_pk, 3, 600, v250));
+        v250.now = 1800000 + POS_ESCAPE_MAX_STAGGER_MS - 1;
+        BOOST_CHECK(!engine_250.EscapeParent(last_pk, 3, 600, v250));
+        v250.now = 1800000 + POS_ESCAPE_MAX_STAGGER_MS;
+        BOOST_CHECK(engine_250.EscapeParent(last_pk, 3, 600, v250) == base);
+    }
 
     // Stake-weighted ordering: a dominant staker wins rank 0 most of the time.
     PosLiveScope weighted = engine.Scope(*base);
