@@ -6,6 +6,7 @@
 
 #include <chainparams.h>
 #include <clientversion.h>
+#include <consensus/merkle.h>
 #include <fs.h>
 #include <hash.h>
 #include <logging.h>
@@ -5182,6 +5183,50 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain
     return db.Write(k,block,true);
 }
 
+static bool PosEscapeRecordValid(const CPubKey& id, const CBlock& block)
+{
+    PosArchives archives;
+    bool mutated = false;
+    const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+    return PosFinalityActiveAt(block.block_height) &&
+           PosReadArchives(block, archives) && archives.escape &&
+           BlockMerkleRoot(block, &mutated) == block.hashMerkleRoot && !mutated &&
+           cert && cert->form == PosRoundCertForm::ESCAPE &&
+           id.Verify(block.GetHash(), cert->leader_sig);
+}
+
+std::optional<CBlock> PosFinalityJournal::LoadEscape(const CPubKey& id, const uint256& parent_hash, uint32_t height,
+                                                     const std::pair<uint32_t, uint256>& anchor) const
+{
+    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    const auto parent = std::make_pair(id, parent_hash);
+    const auto k = std::make_pair(uint8_t{'i'}, std::make_pair(parent, anchor));
+    CBlock saved;
+    bool found = false;
+    if (db.Exists(k)) {
+        if (!db.Read(k, saved) || saved.hashPrevBlock != parent_hash || saved.block_height != height ||
+            std::make_pair(saved.m_anchor_height, saved.m_anchor_hash) != anchor) {
+            throw dbwrapper_error("invalid saved escape");
+        }
+        found = true;
+    } else {
+        const auto legacy = std::make_pair(uint8_t{'i'}, parent);
+        if (db.Exists(legacy)) {
+            if (!db.Read(legacy, saved) || saved.hashPrevBlock != parent_hash || saved.block_height != height) {
+                throw dbwrapper_error("invalid saved escape");
+            }
+            if (std::make_pair(saved.m_anchor_height, saved.m_anchor_hash) == anchor) {
+                found = true;
+            }
+        }
+    }
+    if (!found) return std::nullopt;
+    if (!PosEscapeRecordValid(id, saved)) {
+        throw dbwrapper_error("invalid saved escape");
+    }
+    return saved;
+}
+
 bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
 {
     std::lock_guard<std::mutex> guard(g_gate_mutex);
@@ -5189,24 +5234,29 @@ bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
     const auto anchor = std::make_pair(block.m_anchor_height,block.m_anchor_hash);
     const auto k = std::make_pair(uint8_t{'i'},std::make_pair(parent,anchor));
     const bool retry = db.Exists(k);
+    bool loaded_from_disk = false;
     if (retry) {
         CBlock saved;
         if (!db.Read(k,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height ||
             std::make_pair(saved.m_anchor_height,saved.m_anchor_hash) != anchor)
             throw dbwrapper_error("invalid saved escape");
         block = std::move(saved);
+        loaded_from_disk = true;
     } else {
         const auto legacy = std::make_pair(uint8_t{'i'},parent);
         if (db.Exists(legacy)) {
             CBlock saved;
             if (!db.Read(legacy,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height)
                 throw dbwrapper_error("invalid saved escape");
-            if (std::make_pair(saved.m_anchor_height,saved.m_anchor_hash) == anchor) block = std::move(saved);
+            if (std::make_pair(saved.m_anchor_height,saved.m_anchor_hash) == anchor) {
+                block = std::move(saved);
+                loaded_from_disk = true;
+            }
         }
     }
-    PosArchives archives;
-    const auto cert = ParsePosRoundCertSolution(block.proof.solution,true);
-    if (!PosFinalityActiveAt(block.block_height) || !PosReadArchives(block,archives) || !archives.escape ||
-        !cert || cert->form != PosRoundCertForm::ESCAPE || !id.Verify(block.GetHash(),cert->leader_sig)) return false;
+    if (!PosEscapeRecordValid(id, block)) {
+        if (loaded_from_disk) throw dbwrapper_error("invalid saved escape");
+        return false;
+    }
     return retry || db.Write(k,block,true);
 }

@@ -447,13 +447,17 @@ BOOST_AUTO_TEST_CASE(strict_ancestors_continuous_wait_and_journal)
 
 BOOST_AUTO_TEST_CASE(escape_stalls_and_scoped_release)
 {
-    auto id = keys[0].GetPubKey();
+    auto s = engine.Scope(*base);
+    CPubKey id;
+    for (const auto& k : keys) {
+        if (engine.EscapeRank(s, k.GetPubKey()) == 0U) { id = k.GetPubKey(); break; }
+    }
+    BOOST_REQUIRE(id.IsValid());
     BOOST_CHECK(!engine.EscapeParent(id,3,600,view));
     view.now = 240000;
     BOOST_CHECK(!engine.EscapeParent(id,2,600,view));
     BOOST_CHECK(!engine.EscapeParent(id,3,599,view));
     BOOST_CHECK(engine.EscapeParent(id,3,600,view) == base);
-    auto s = engine.Scope(*base);
     BOOST_REQUIRE(engine.Certificate(s,Cert(x)));
     BOOST_CHECK(!engine.Waited(*x,engine.Decision(s),view));
     BOOST_CHECK(!engine.EscapeParent(id,3,600,view));
@@ -466,6 +470,62 @@ BOOST_AUTO_TEST_CASE(escape_stalls_and_scoped_release)
     BOOST_CHECK(!PosEscapeReleases(*escape,*child,&chain));
     auto cousin = Add(Add(y,true));
     BOOST_CHECK(!PosEscapeReleases(*Add(x),*cousin,nullptr));
+}
+
+BOOST_AUTO_TEST_CASE(escape_election_stagger)
+{
+    auto s = engine.Scope(*base);
+    std::vector<CPubKey> by_rank(std::size(keys));
+    for (const auto& k : keys) {
+        const auto r = engine.EscapeRank(s, k.GetPubKey());
+        BOOST_REQUIRE(r && *r < std::size(keys));
+        BOOST_CHECK(!by_rank[*r].IsValid());
+        by_rank[*r] = k.GetPubKey();
+    }
+    // Start stall at t=0, but Bitcoin does not reach +3 until t=1,800,000 ms
+    // (30 minutes later). Staggering must measure from when all preconditions
+    // first hold, not from stall start, so ranks do not all fire at once.
+    BOOST_CHECK(!engine.EscapeParent(by_rank[0], 0, 0, view));
+    view.now = 1800000;
+    BOOST_CHECK(engine.EscapeParent(by_rank[0], 3, 600, view) == base);
+    for (size_t r = 1; r < by_rank.size(); ++r) {
+        view.now = 1800000 + static_cast<int64_t>(r) * POS_ESCAPE_STAGGER_MS - 1;
+        BOOST_CHECK(!engine.EscapeParent(by_rank[r], 3, 600, view));
+        view.now = 1800000 + static_cast<int64_t>(r) * POS_ESCAPE_STAGGER_MS;
+        BOOST_CHECK(engine.EscapeParent(by_rank[r], 3, 600, view) == base);
+    }
+    // Interrupting Bitcoin-tip availability clears escape_ready so staggering
+    // restarts cleanly when conditions hold again.
+    engine.ResetEscapeReady();
+    view.now = 1900000;
+    BOOST_CHECK(engine.EscapeParent(by_rank[0], 3, 600, view) == base);
+    BOOST_CHECK(!engine.EscapeParent(by_rank[1], 3, 600, view));
+    view.now = 1900000 + POS_ESCAPE_STAGGER_MS;
+    BOOST_CHECK(engine.EscapeParent(by_rank[1], 3, 600, view) == base);
+    // Excluding rank 0 omits it and compresses remaining ranks to 0..N-2.
+    s.excluded.insert(by_rank[0]);
+    BOOST_CHECK(!engine.EscapeRank(s, by_rank[0]).has_value());
+    std::set<size_t> remaining;
+    for (size_t r = 1; r < by_rank.size(); ++r) {
+        const auto nr = engine.EscapeRank(s, by_rank[r]);
+        BOOST_REQUIRE(nr);
+        remaining.insert(*nr);
+    }
+    BOOST_CHECK_EQUAL(remaining.size(), by_rank.size() - 1);
+    BOOST_CHECK(*remaining.begin() == 0U && *remaining.rbegin() == by_rank.size() - 2);
+
+    // Stake-weighted ordering: a dominant staker wins rank 0 most of the time.
+    PosLiveScope weighted = engine.Scope(*base);
+    weighted.committee.has_leader_weights = true;
+    weighted.committee.leader_weights.clear();
+    weighted.committee.leader_weights[keys[0].GetPubKey()] = 100000;
+    for (size_t i = 1; i < std::size(keys); ++i) weighted.committee.leader_weights[keys[i].GetPubKey()] = 1000;
+    int heavy_first = 0;
+    for (uint8_t trial = 1; trial <= 40; ++trial) {
+        weighted.anchor = uint256{static_cast<uint8_t>(trial + 100)};
+        if (engine.EscapeRank(weighted, keys[0].GetPubKey()) == 0U) ++heavy_first;
+    }
+    BOOST_CHECK_GT(heavy_first, 25);
 }
 
 BOOST_AUTO_TEST_CASE(transition_table)
@@ -1177,7 +1237,11 @@ BOOST_AUTO_TEST_CASE(shortest_equal_identity_citation)
 BOOST_AUTO_TEST_CASE(escape_when_winner_cannot_start_wait)
 {
     auto s = engine.Scope(*base);
-    const auto id = keys[0].GetPubKey();
+    CPubKey id;
+    for (const auto& k : keys) {
+        if (engine.EscapeRank(s, k.GetPubKey()) == 0U) { id = k.GetPubKey(); break; }
+    }
+    BOOST_REQUIRE(id.IsValid());
     BOOST_REQUIRE(engine.Certificate(s,Cert(x)));
     BOOST_CHECK(!engine.EscapeParent(id,3,600,view));
     view.now = 240000;
@@ -1218,7 +1282,11 @@ BOOST_AUTO_TEST_CASE(report_failed_authentication_only)
 BOOST_AUTO_TEST_CASE(continuous_winner_wait)
 {
     const auto s = engine.Scope(*base);
-    const auto id = keys[0].GetPubKey();
+    CPubKey id;
+    for (const auto& k : keys) {
+        if (engine.EscapeRank(s, k.GetPubKey()) == 0U) { id = k.GetPubKey(); break; }
+    }
+    BOOST_REQUIRE(id.IsValid());
     BOOST_REQUIRE(engine.Certificate(s,Cert(x)));
     auto d = engine.Decision(s);
     BOOST_CHECK(!engine.EscapeParent(id,3,600,view));

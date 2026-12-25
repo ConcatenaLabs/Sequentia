@@ -78,7 +78,7 @@ struct PosFinalityNetworkTestAccess {
     static void ResyncComplete(ChainstateManager&,int64_t);
 };
 
-std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager&, const CBlockIndex&, const CKey&, const std::pair<int,uint256>&);
+std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager&, const CBlockIndex&, const CKey&, const std::pair<int,uint256>&, bool allow_txs = true);
 void PosAddArchives(ChainstateManager&, const CBlockIndex&, CMutableTransaction&);
 bool PosDriveFinality(ChainstateManager&, CConnman*, const std::vector<CKey>&);
 bool PosCanPropose(ChainstateManager&, const CBlockIndex&);

@@ -10,6 +10,7 @@
 #include <chain.h>
 #include <musig.h>
 #include <pos.h>
+#include <pos_finality_consensus.h>
 #include <pos_finality_net.h>
 #include <vrf.h>
 #include <chainparams.h>
@@ -23,6 +24,7 @@
 #include <policy/feerate.h>
 #include <pegins.h>
 #include <policy/policy.h>
+#include <policy/settings.h>
 #include <supervision.h>
 #include <supervision_submit.h>
 #include <pow.h>
@@ -41,6 +43,31 @@
 #include <utility>
 
 namespace node {
+namespace {
+bool PosEscapeOutputExcluded(const CTxOut& out)
+{
+    return PosMutatesStake(out) ||
+           PotFromTxOut(out).has_value() ||
+           RoundFromTxOut(out).has_value() ||
+           ParsePotScript(out.scriptPubKey).has_value() ||
+           ParseRoundScript(out.scriptPubKey).has_value();
+}
+
+bool PosEscapeTxExcluded(const CTransaction& tx, const CCoinsView& view)
+{
+    for (const CTxOut& out : tx.vout) {
+        if (PosEscapeOutputExcluded(out)) return true;
+    }
+    for (const CTxIn& in : tx.vin) {
+        if (in.m_is_pegin) continue;
+        Coin coin;
+        if (!view.GetCoin(in.prevout, coin) || coin.IsSpent()) return true;
+        if (PosEscapeOutputExcluded(coin.out)) return true;
+    }
+    return false;
+}
+} // namespace
+
 void ResetChallenge(CBlockHeader& block, const CBlockIndex& indexLast, const Consensus::Params& params)
 {
     block.proof.challenge = indexLast.get_proof().challenge;
@@ -153,6 +180,7 @@ void BlockAssembler::resetBlock()
     // Offers do not yet have a payout script; reserve a Taproot output.
     m_fee_output_weight = WITNESS_SCALE_FACTOR * ::GetSerializeSize(
         CTxOut(policyAsset, 1, CScript() << OP_1 << std::vector<unsigned char>(32, 0)), PROTOCOL_VERSION) + 2;
+    m_fee_output_sigops = 0;
     m_pos_records = std::make_shared<PosRecordState>();
     m_submission_spent.clear();
     m_block_spent.clear();
@@ -187,7 +215,7 @@ bool BlockAssembler::PrepareSelection(const CBlockIndex* pindexPrev, CBlock& blo
     fIncludeWitness = DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_SEGWIT);
 
     if (DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_DYNA_FED)) {
-        const DynaFedParamEntry current_params = ComputeNextBlockCurrentParameters(m_chainstate.m_chain.Tip(), chainparams.GetConsensus());
+        const DynaFedParamEntry current_params = ComputeNextBlockCurrentParameters(pindexPrev, chainparams.GetConsensus());
         const DynaFedParams block_params(current_params, proposed_entry ? *proposed_entry : DynaFedParamEntry());
         pblock->m_dynafed_params = block_params;
         nBlockWeight += ::GetSerializeSize(block_params, PROTOCOL_VERSION)*WITNESS_SCALE_FACTOR;
@@ -576,6 +604,13 @@ uint64_t BlockAssembler::AdditionalFeeWeight(const CAmountMap& fees) const
     return (after - before) * (m_fee_output_weight + 8 * WITNESS_SCALE_FACTOR);
 }
 
+int64_t BlockAssembler::AdditionalFeeSigOps(const CAmountMap& fees) const
+{
+    const size_t before = std::max<size_t>(1, feeMap.size());
+    const size_t after = std::max<size_t>(1, fees.size());
+    return static_cast<int64_t>(after - before) * m_fee_output_sigops;
+}
+
 bool TemplateFeesInRange(const CAmountMap& fees)
 {
     // Each amount in range first, so the sum below can neither go negative
@@ -634,6 +669,16 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         for (const CTxIn& in : it->GetTx().vin) {
             if (!in.m_is_pegin && m_submission_spent.count(in.prevout)) return false;
         }
+        // SEQUENTIA: escape blocks may not mutate stake, delegation, payout, or
+        // pot-claim state (PosValidateArchives: bad-escape-stake, bad-escape-spend).
+        // Excluding an ancestor here leaves it out of inBlock, so every mempool
+        // descendant carries it in `package` and is excluded as well.
+        if (m_escape_only) {
+            CCoinsViewMemPool view(&m_chainstate.CoinsTip(), m_mempool);
+            if (PosEscapeTxExcluded(it->GetTx(), view)) {
+                return false;
+            }
+        }
         // SEQUENTIA: a coinbase spend must be mature at THIS block's height
         // under the chain's maturity there (CoinbaseMaturityAt). The mempool
         // evicts what a reorg or a maturity boundary makes premature, so this
@@ -664,7 +709,8 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
             CCoinsViewMemPool view_mempool(&m_chainstate.CoinsTip(), m_mempool);
             CCoinsViewCache view(&view_mempool);
             std::string reason;
-            if (PosUnbondingFailsNextBlock(it->GetTx(), view, m_chainstate.m_chain.Tip(), chainparams.GetConsensus(), reason)) {
+            if (PosUnbondingFailsNextBlock(it->GetTx(), view, m_chainstate.m_chain.Tip(), chainparams.GetConsensus(), reason,
+                                           m_escape_only ? static_cast<int>(m_anchor_height) : -1)) {
                 LogPrint(BCLog::MEMPOOL, "CreateNewBlock: skipping %s: %s\n", it->GetTx().GetHash().ToString(), reason);
                 return false;
             }
@@ -690,8 +736,13 @@ bool BlockAssembler::TestPackageBlockRules(const std::vector<CTxMemPool::txiter>
         return false;
     }
     uint64_t package_weight = 0;
-    for (const auto it : sorted) package_weight += it->GetTxWeight();
+    int64_t package_sigops = 0;
+    for (const auto it : sorted) {
+        package_weight += it->GetTxWeight();
+        package_sigops += it->GetSigOpCost();
+    }
     if (nBlockWeight + package_weight + AdditionalFeeWeight(fees) >= nBlockMaxWeight) return false;
+    if (nBlockSigOpsCost + package_sigops + AdditionalFeeSigOps(fees) >= MAX_BLOCK_SIGOPS_COST) return false;
     if (!g_con_pos) return true;
     CCoinsViewMemPool view(&m_chainstate.CoinsTip(), m_mempool);
     for (CTxMemPool::txiter it : sorted) {
@@ -723,6 +774,7 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     CAmountMap fees = feeMap;
     fees[iter->GetFeeAsset()] += iter->GetFee();
     nBlockWeight += AdditionalFeeWeight(fees);
+    nBlockSigOpsCost += AdditionalFeeSigOps(fees);
     feeMap = std::move(fees);
     inBlock.insert(iter);
     for (const CTxIn& in : iter->GetTx().vin) {
@@ -818,6 +870,7 @@ void BlockAssembler::addSupervisionSubmissions()
         // TestBlockValidity and cost this producer its slot -- every slot, for
         // as long as it sat in the queue.
         if (!view.HaveInputs(*tx)) continue;
+        if (m_escape_only && PosEscapeTxExcluded(*tx, view)) continue;
         const auto accepted = AcceptToMemoryPool(m_chainstate, tx, GetTime(),
                                                   /*bypass_limits=*/false, /*test_accept=*/true);
         if (accepted.m_result_type != MempoolAcceptResult::ResultType::VALID) continue;
@@ -863,7 +916,7 @@ void BlockAssembler::addSupervisionSubmissions()
             continue;
         }
         const size_t weight = GetTransactionWeight(*tx) + AdditionalFeeWeight(feeMap + fee_map);
-        const int64_t sigops = GetTransactionSigOpCost(*tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+        const int64_t sigops = GetTransactionSigOpCost(*tx, view, STANDARD_SCRIPT_VERIFY_FLAGS) + AdditionalFeeSigOps(feeMap + fee_map);
         if (nBlockWeight + weight >= nBlockMaxWeight || nBlockSigOpsCost + sigops >= MAX_BLOCK_SIGOPS_COST) continue;
         *m_pos_records = std::move(records);
 
@@ -1171,18 +1224,18 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
         for (const CTxIn& in : tx->vin) view.SpendCoin(in.prevout);
         AddCoins(view, *tx, nHeight);
     }
-    if (nBlockSigOpsCost + package_sigops >= MAX_BLOCK_SIGOPS_COST) return skip("too many signature operations");
-    // As ConnectBlock: the fees of each asset, and the coinbase's claim (fees
-    // plus subsidy), in range.
     const CAmountMap fees_after = feeMap + package_fees;
     CAmountMap reward = fees_after;
     reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
     if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return skip("the block's fees would leave the valid range");
+    const int64_t fee_sigops = AdditionalFeeSigOps(fees_after);
+    if (nBlockSigOpsCost + package_sigops + fee_sigops >= MAX_BLOCK_SIGOPS_COST) return skip("too many signature operations");
     uint64_t package_weight = 0;
     for (const auto& tx : txs) package_weight += GetTransactionWeight(*tx);
     const uint64_t fee_weight = AdditionalFeeWeight(fees_after);
     if (nBlockWeight + package_weight + fee_weight >= nBlockMaxWeight) return skip("no room for coinbase fee outputs");
     nBlockWeight += fee_weight;
+    nBlockSigOpsCost += fee_sigops;
     view.Flush();
     for (size_t i = 0; i < txs.size(); ++i) {
         const CTransactionRef& tx = txs[i];
@@ -1227,37 +1280,586 @@ void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned
     pblock->vtx[0] = MakeTransactionRef(std::move(txCoinbase));
     pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
 }
-} // namespace node
 
-/** F6 can build on a final ancestor below the current tip. Use a
- * coinbase-only template so no spend depends on a discarded suffix. */
-std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager& manager, const CBlockIndex& parent, const CKey& key,
-                                         const std::pair<int,uint256>& tip)
+namespace {
+bool PosEscapePayoutScriptAllowed(const CScript& script)
 {
-    AssertLockHeld(cs_main);
-    auto b = std::make_shared<CBlock>();
+    const CTxOut probe(::policyAsset, 1, script);
+    return !PosMutatesStake(probe) &&
+           !ParseSupervisionScript(script) &&
+           !ParseSupervisionRecordScript(script);
+}
+
+std::optional<int64_t> PosComputeEscapeTime(const CBlockIndex& parent, const Consensus::Params& consensus,
+                                            const CPubKey& leader, const std::vector<unsigned char>& vrf_proof,
+                                            bool use_live_registry)
+{
+    // Compute the mandatory consensus floor independently of GetAdjustedTime()
+    // so a positive peer clock offset > 5s never suppresses escape production.
+    int64_t floor_time = std::max(parent.GetMedianTimePast() + 1, PosEarliestBlockTime(consensus, &parent));
+    if (g_con_pos && g_pos_vrf) {
+        if (const auto beta = VrfProofToHash(vrf_proof)) {
+            uint64_t weight = 0;
+            uint64_t total_weight = 0;
+            if (use_live_registry) {
+                const StakeRegistry& registry = StakeRegistry::GetInstance();
+                weight = registry.GetWeight(leader);
+                total_weight = PosTotalWeight(registry);
+            } else if (const auto c = PosRoundCommitteeOf(parent.GetBlockHash()); c && c->has_leader_weights) {
+                weight = c->GetLeaderWeight(leader);
+                for (const auto& [pk, w] : c->leader_weights) {
+                    if (PosIsEligibleStake(w)) total_weight += w;
+                }
+            }
+            if (weight > 0 && total_weight > 0) {
+                const int h = parent.nHeight + 1;
+                const uint64_t slot = PosExpRaceActive(consensus, h)
+                                          ? PosVrfSlotExp(*beta, weight, total_weight)
+                                          : PosVrfSlot(*beta, weight, total_weight);
+                floor_time = std::max(floor_time, (int64_t)parent.nTime + PosSlotGateSeconds(consensus, h, slot));
+            }
+        }
+    }
+    const int64_t max_stamp = GetTime<std::chrono::seconds>().count() + POS_PARENT_AHEAD_SLACK_SECONDS;
+    if (floor_time > max_stamp) return std::nullopt;
+    const int64_t preferred = std::min(GetAdjustedTime(), max_stamp);
+    return std::max(floor_time, preferred);
+}
+
+std::shared_ptr<CBlock> BuildCoinbaseOnlyEscapeTemplate(ChainstateManager& manager, const CBlockIndex& parent,
+                                                        const CKey& key, const std::vector<unsigned char>& proof,
+                                                        const std::pair<int, uint256>& tip)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
     const auto& consensus = Params().GetConsensus();
-    const auto h = parent.nHeight+1;
-    const auto seed = PosSeedForChild(&parent);
-    auto proof = VrfProve(key,seed);
-    if (!proof) return {};
-    b->nVersion = g_versionbitscache.ComputeBlockVersion(&parent,consensus);
+    const auto escape_time = PosComputeEscapeTime(parent, consensus, key.GetPubKey(), proof,
+                                                  &parent == manager.ActiveChain().Tip());
+    if (!escape_time) return {};
+    auto b = std::make_shared<CBlock>();
+    const auto h = parent.nHeight + 1;
+    b->nVersion = g_versionbitscache.ComputeBlockVersion(&parent, consensus);
     b->hashPrevBlock = parent.GetBlockHash();
     b->block_height = h;
-    b->nTime = std::max({GetAdjustedTime(),parent.GetMedianTimePast()+1,node::PosEarliestBlockTime(consensus,&parent)});
+    b->nTime = static_cast<uint32_t>(*escape_time);
+    b->nBits = g_signed_blocks ? 0 : GetNextWorkRequired(&parent, b.get(), consensus);
+    b->nNonce = 0;
     b->proof.challenge = BuildPosBlsChallenge(key.GetPubKey());
-    if (tip.first < 0 || !PosEscapingStallAllowed(parent.m_anchor_height,tip.first)) return {};
     b->m_anchor_height = tip.first;
     b->m_anchor_hash = tip.second;
     CMutableTransaction tx;
     tx.vin.resize(1);
     tx.vin[0].prevout.SetNull();
     tx.vin[0].scriptSig = CScript{} << h << OP_0;
-    tx.vout.emplace_back(policyAsset,0,BuildPosVrfCommitment(*proof));
-    tx.vout.emplace_back(policyAsset,0,CScript{} << OP_RETURN << PosBytes{'S','E','Q','E','S','C'});
-    PosAddArchives(manager,parent,tx);
+    tx.vout.emplace_back(policyAsset, 0, BuildPosVrfCommitment(proof));
+    tx.vout.emplace_back(policyAsset, 0, CScript{} << OP_RETURN << PosBytes{'S', 'E', 'Q', 'E', 'S', 'C'});
+    PosAddArchives(manager, parent, tx);
     b->vtx.push_back(MakeTransactionRef(std::move(tx)));
-    GenerateCoinbaseCommitment(*b,&parent,consensus);
+    GenerateCoinbaseCommitment(*b, &parent, consensus);
     b->hashMerkleRoot = BlockMerkleRoot(*b);
+    BlockValidationState state;
+    if (!TestEscapeBlockValidity(manager, *b, parent, state)) {
+        LogPrintf("PoS: coinbase-only escape template failed validation (%s)\n", state.ToString());
+        return {};
+    }
     return b;
+}
+} // namespace
+
+std::shared_ptr<CBlock> BlockAssembler::CreateEscapeBlock(const CBlockIndex& parent, const CKey& key,
+                                                          const std::vector<unsigned char>& vrf_proof,
+                                                          const std::pair<int, uint256>& btc_tip)
+{
+    AssertLockHeld(cs_main);
+
+    const Consensus::Params& consensus = chainparams.GetConsensus();
+    CBlockIndex* active_tip = m_chainstate.m_chain.Tip();
+    if (!active_tip || !m_chainstate.m_chain.Contains(&parent)) return nullptr;
+    const bool on_tip = (active_tip == &parent);
+
+    // Quick bound before disk I/O: never assemble a block whose mandatory
+    // consensus timestamp floor exceeds the escape deferral window.
+    const int64_t floor_min = std::max(parent.GetMedianTimePast() + 1, PosEarliestBlockTime(consensus, &parent));
+    const int64_t max_stamp = GetTime<std::chrono::seconds>().count() + POS_PARENT_AHEAD_SLACK_SECONDS;
+    if (floor_min > max_stamp) return nullptr;
+
+    // When replacing a certified-but-unfinalized suffix below the active tip,
+    // reconstruct parent's UTXO, stake, and supervision state on scratch copies
+    // without mutating live chainstate (and without holding m_mempool.cs during
+    // disk reads), then replay valid non-stake transactions from both the
+    // dropped suffix blocks and the active mempool.
+    std::unique_ptr<CCoinsViewCache> parent_coins;
+    StakeRegistry scratch_stake;
+    SupervisionRegistry scratch_supervision;
+    std::vector<CBlock> dropped_blocks;
+    struct ScratchGuard {
+        StakeRegistry* prev_stake{StakeRegistry::t_scratch};
+        SupervisionRegistry* prev_sup{SupervisionRegistry::t_scratch};
+        bool active{false};
+        void Install(StakeRegistry& s, SupervisionRegistry& sup)
+        {
+            StakeRegistry::t_scratch = &s;
+            SupervisionRegistry::t_scratch = &sup;
+            active = true;
+        }
+        ~ScratchGuard()
+        {
+            if (active) {
+                StakeRegistry::t_scratch = prev_stake;
+                SupervisionRegistry::t_scratch = prev_sup;
+            }
+        }
+    } scratch_guard;
+    if (!on_tip) {
+        parent_coins = std::make_unique<CCoinsViewCache>(&m_chainstate.CoinsTip());
+        if (!PosRewindParentState(m_chainstate, parent, consensus, parent_coins.get(),
+                                  scratch_stake, scratch_supervision, &dropped_blocks)) {
+            LogPrintf("PoS: cannot rewind parent state for filled escape below tip; falling back to coinbase-only escape\n");
+            return nullptr;
+        }
+        scratch_guard.Install(scratch_stake, scratch_supervision);
+    }
+
+    const auto escape_time = PosComputeEscapeTime(parent, consensus, key.GetPubKey(), vrf_proof, /*use_live_registry=*/true);
+    if (!escape_time) return nullptr;
+
+    const int h = parent.nHeight + 1;
+    const CScript required_script = g_con_pos
+                                        ? PosRequiredCoinbaseScript(key.GetPubKey(), h, PosPayoutSeedForChild(&parent))
+                                        : (CScript() << OP_TRUE);
+    if (!PosEscapePayoutScriptAllowed(required_script)) {
+        LogPrintf("PoS: escape payout script is incompatible with escape rules; falling back to coinbase-only escape\n");
+        return nullptr;
+    }
+
+    resetBlock();
+    m_escape_only = true;
+    struct ClearEscapeOnly {
+        bool& flag;
+        ~ClearEscapeOnly() { flag = false; }
+    } clear_escape_only{m_escape_only};
+
+    m_fee_output_weight = WITNESS_SCALE_FACTOR *
+        ::GetSerializeSize(CTxOut(policyAsset, 1, required_script), PROTOCOL_VERSION) + 2;
+    m_fee_output_sigops = WITNESS_SCALE_FACTOR * static_cast<int64_t>(required_script.GetSigOpCount(false));
+
+    pblocktemplate.reset(new CBlockTemplate());
+    CBlock* const pblock = &pblocktemplate->block;
+    pblock->vtx.emplace_back();
+    pblocktemplate->vTxFees.push_back(-1);
+    pblocktemplate->vTxSigOpsCost.push_back(-1);
+
+    nHeight = h;
+    PrepareSelection(&parent, *pblock, nullptr);
+    m_anchor_height = btc_tip.first;
+    m_anchor_hash = btc_tip.second;
+
+    const CScript challenge = BuildPosBlsChallenge(key.GetPubKey());
+    if (challenge.size() > consensus.signblockscript.size()) {
+        nBlockWeight += (challenge.size() - consensus.signblockscript.size()) * WITNESS_SCALE_FACTOR;
+    }
+    const CTxOut vrf_out(policyAsset, 0, BuildPosVrfCommitment(vrf_proof));
+    const CTxOut esc_out(policyAsset, 0, CScript{} << OP_RETURN << PosBytes{'S', 'E', 'Q', 'E', 'S', 'C'});
+    CMutableTransaction archives;
+    PosAddArchives(m_chainstate.m_chainman, parent, archives);
+    nBlockWeight += PosArchiveWeight(archives);
+    nBlockWeight += (::GetSerializeSize(vrf_out, PROTOCOL_VERSION) +
+                     ::GetSerializeSize(esc_out, PROTOCOL_VERSION)) * WITNESS_SCALE_FACTOR;
+    nBlockWeight += m_fee_output_weight;
+    nBlockSigOpsCost += m_fee_output_sigops;
+
+    if (on_tip) {
+        LOCK(m_mempool.cs);
+        int nPackagesSelected = 0;
+        int nDescendantsUpdated = 0;
+        if (SupervisionActive(nHeight)) {
+            addSupervisionSubmissions();
+        }
+        addPackageTxs(nPackagesSelected, nDescendantsUpdated);
+    } else {
+        CCoinsViewCache view(parent_coins.get());
+        std::set<uint256> seen_txids;
+        std::set<std::pair<uint256, COutPoint>> block_pegins_spent;
+        const auto fedpegscripts = GetValidFedpegScripts(&parent, consensus, true);
+
+        auto try_add_package = [&](const std::vector<CTransactionRef>& txs, bool enforce_min_feerate,
+                                   std::optional<std::tuple<CAmount, uint64_t, uint64_t>> mempool_feerate = std::nullopt) -> bool {
+            if (txs.empty()) return false;
+            if (enforce_min_feerate && mempool_feerate) {
+                const auto [pkg_fee_value, pkg_vsize, pkg_discount_vsize] = *mempool_feerate;
+                if (pkg_fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
+                    if (!Params().GetAcceptDiscountCT() || pkg_fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
+                        return false;
+                    }
+                }
+            }
+            CCoinsViewCache pkg_view(&view);
+            PosRecordState pkg_records = *m_pos_records;
+            auto pkg_pegins = block_pegins_spent;
+            std::set<uint256> pkg_txids;
+            CAmountMap pkg_fees;
+            uint64_t pkg_weight = 0;
+            int64_t pkg_sigops = 0;
+            int64_t pkg_vsize = 0;
+            int64_t pkg_discount_vsize = 0;
+            std::vector<CAmount> tx_fees;
+            std::vector<int64_t> tx_sigops;
+            tx_fees.reserve(txs.size());
+            tx_sigops.reserve(txs.size());
+
+            for (const CTransactionRef& tx : txs) {
+                if (!tx || tx->IsCoinBase()) return false;
+                const uint256 txid = tx->GetHash();
+                if (seen_txids.count(txid) || !pkg_txids.insert(txid).second) return false;
+                if (!fIncludeWitness && tx->HasWitness()) return false;
+                for (size_t i = 0; i < tx->vin.size(); ++i) {
+                    const CTxIn& in = tx->vin[i];
+                    if (in.m_is_pegin) {
+                        std::string err;
+                        bool depth_failed = false;
+                        if (tx->witness.vtxinwit.size() <= i ||
+                            !IsValidPeginWitness(tx->witness.vtxinwit[i].m_pegin_witness, fedpegscripts, in.prevout, err, true, &depth_failed)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (!pkg_view.HaveCoin(in.prevout)) return false;
+                }
+                if (PosEscapeTxExcluded(*tx, pkg_view)) return false;
+                if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return false;
+                if (!CheckSequenceLocks(const_cast<CBlockIndex*>(&parent), pkg_view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return false;
+
+                TxValidationState tx_state;
+                CAmountMap tx_fee_map;
+                if (!Consensus::CheckTxInputs(*tx, tx_state, pkg_view, nHeight, tx_fee_map, pkg_pegins,
+                                              nullptr, false, /*fScriptChecks=*/true, fedpegscripts)) {
+                    return false;
+                }
+                if (!CheckTemplateTxScripts(*tx, pkg_view, &parent, consensus, tx_state, /*keep_cached=*/true)) return false;
+                if (m_btcpay_active) {
+                    std::string reason;
+                    if (!BtcPayTxValidForNewBlock(*tx, pkg_view, &parent, m_anchor_height, m_anchor_hash, reason)) return false;
+                }
+                if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&
+                    SupervisionInvalidates(*tx, pkg_view, SupervisionRegistry::GetInstance())) {
+                    return false;
+                }
+                if (g_con_pos && consensus.PosUnbondingActiveAt(nHeight)) {
+                    std::string reason;
+                    if (PosUnbondingFailsNextBlock(*tx, pkg_view, &parent, consensus, reason,
+                                                   static_cast<int>(m_anchor_height))) return false;
+                }
+                if (g_con_pos) {
+                    std::vector<Coin> spent;
+                    spent.reserve(tx->vin.size());
+                    for (const CTxIn& in : tx->vin) {
+                        spent.push_back(in.m_is_pegin ? Coin() : pkg_view.AccessCoin(in.prevout));
+                    }
+                    std::string reason, debug;
+                    if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, pkg_records, reason, debug)) return false;
+                }
+
+                const int64_t cost = GetTransactionSigOpCost(*tx, pkg_view, STANDARD_SCRIPT_VERIFY_FLAGS);
+                const uint64_t w = GetTransactionWeight(*tx);
+                const int64_t tx_vsize = GetVirtualTransactionSize(static_cast<int64_t>(w), cost);
+                pkg_sigops += cost;
+                pkg_weight += w;
+                pkg_vsize += tx_vsize;
+                pkg_discount_vsize += Params().GetAcceptDiscountCT()
+                                          ? GetDiscountVirtualTransactionSize(*tx, cost, ::nBytesPerSigOp)
+                                          : tx_vsize;
+                pkg_fees += tx_fee_map;
+                CAmount fee_sum = 0;
+                for (const auto& [asset, amt] : tx_fee_map) {
+                    if (g_con_any_asset_fees || asset == ::policyAsset) fee_sum += amt;
+                }
+                tx_fees.push_back(fee_sum);
+                tx_sigops.push_back(cost);
+
+                for (const CTxIn& in : tx->vin) {
+                    if (!in.m_is_pegin) pkg_view.SpendCoin(in.prevout);
+                }
+                AddCoins(pkg_view, *tx, nHeight);
+            }
+
+            if (enforce_min_feerate && !mempool_feerate) {
+                __int128 fee_value = 0;
+                for (const auto& [asset, amt] : pkg_fees) {
+                    if (!g_con_any_asset_fees && asset != ::policyAsset) continue;
+                    const CAmount v = g_con_any_asset_fees
+                                          ? ExchangeRateMap::GetInstance().ConvertAmountToValue(amt, asset).GetValue()
+                                          : amt;
+                    if (v > 0) fee_value += v;
+                }
+                if (fee_value < blockMinFeeRate.GetFee(pkg_vsize)) {
+                    if (!Params().GetAcceptDiscountCT() || fee_value < blockMinFeeRate.GetFee(pkg_discount_vsize)) {
+                        return false;
+                    }
+                }
+            }
+            const CAmountMap fees_after = feeMap + pkg_fees;
+            CAmountMap reward = fees_after;
+            reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
+            if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return false;
+            const int64_t fee_sigops = AdditionalFeeSigOps(fees_after);
+            if (nBlockSigOpsCost + pkg_sigops + fee_sigops >= MAX_BLOCK_SIGOPS_COST) return false;
+            const uint64_t fee_weight = AdditionalFeeWeight(fees_after);
+            if (nBlockWeight + pkg_weight + fee_weight >= nBlockMaxWeight) return false;
+
+            pkg_view.Flush();
+            *m_pos_records = std::move(pkg_records);
+            block_pegins_spent = std::move(pkg_pegins);
+            nBlockWeight += pkg_weight + fee_weight;
+            nBlockSigOpsCost += pkg_sigops + fee_sigops;
+            feeMap = fees_after;
+            for (size_t i = 0; i < txs.size(); ++i) {
+                pblock->vtx.push_back(txs[i]);
+                pblocktemplate->vTxFees.push_back(tx_fees[i]);
+                pblocktemplate->vTxSigOpsCost.push_back(tx_sigops[i]);
+                ++nBlockTx;
+                seen_txids.insert(txs[i]->GetHash());
+            }
+            return true;
+        };
+
+        // 1) Privately submitted supervision records go in first (matching
+        //    CreateNewBlock's anti-frontrunning priority).
+        if (SupervisionActive(nHeight)) {
+            for (const CTransactionRef& tx : SupervisionSubmissionQueue::GetInstance().Entries()) {
+                try_add_package({tx}, /*enforce_min_feerate=*/true);
+            }
+        }
+
+        // 2) Replay valid non-stake transactions from the dropped certified suffix
+        //    in original block order so parent outputs exist before dependents,
+        //    grouping un-added in-suffix ancestors for CPFP package feerates under
+        //    this producer's local fee policy.
+        constexpr uint64_t BLOCK_FULL_ENOUGH_WEIGHT_DELTA = 4000;
+        constexpr int64_t MAX_SUFFIX_CONSECUTIVE_FAILURES = 64;
+        int64_t suffix_consecutive_failed = 0;
+        bool suffix_full = false;
+        std::map<uint256, CTransactionRef> pending_suffix;
+        auto collect_suffix_pkg = [&](const CTransactionRef& root) {
+            std::vector<CTransactionRef> pkg;
+            std::set<uint256> visited;
+            auto dfs = [&](auto& self, const CTransactionRef& cur) -> void {
+                if (!cur) return;
+                const uint256 id = cur->GetHash();
+                if (seen_txids.count(id) || !visited.insert(id).second) return;
+                for (const CTxIn& in : cur->vin) {
+                    if (in.m_is_pegin) continue;
+                    auto it = pending_suffix.find(in.prevout.hash);
+                    if (it != pending_suffix.end()) self(self, it->second);
+                }
+                pkg.push_back(cur);
+            };
+            dfs(dfs, root);
+            return pkg;
+        };
+        for (const CBlock& dropped : dropped_blocks) {
+            for (size_t t = 1; t < dropped.vtx.size(); ++t) {
+                const CTransactionRef& tx = dropped.vtx[t];
+                if (!tx || seen_txids.count(tx->GetHash())) continue;
+                const auto pkg = collect_suffix_pkg(tx);
+                if (try_add_package(pkg, /*enforce_min_feerate=*/true)) {
+                    for (const auto& included : pkg) pending_suffix.erase(included->GetHash());
+                    suffix_consecutive_failed = 0;
+                } else {
+                    pending_suffix.emplace(tx->GetHash(), tx);
+                    ++suffix_consecutive_failed;
+                    if (suffix_consecutive_failed > MAX_SUFFIX_CONSECUTIVE_FAILURES &&
+                        nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA >= nBlockMaxWeight) {
+                        suffix_full = true;
+                        break;
+                    }
+                }
+            }
+            if (suffix_full) break;
+        }
+
+        // 2b) Retry any privately submitted supervision records that depended on
+        //     a replayed dropped-suffix transaction.
+        if (SupervisionActive(nHeight)) {
+            for (const CTransactionRef& tx : SupervisionSubmissionQueue::GetInstance().Entries()) {
+                if (tx && !seen_txids.count(tx->GetHash())) {
+                    try_add_package({tx}, /*enforce_min_feerate=*/true);
+                }
+            }
+        }
+
+        // 3) Include valid non-stake transactions from the active mempool in
+        //    ancestor feerate order (including those spending dropped-suffix txs
+        //    that were replayed above).
+        {
+        LOCK(m_mempool.cs);
+        indexed_modified_transaction_set mapModifiedTx;
+        CTxMemPool::setEntries failedTx;
+        auto mi = m_mempool.mapTx.get<confidential_score>().begin();
+        const int64_t MAX_CONSECUTIVE_FAILURES = 1000;
+        int64_t nConsecutiveFailed = 0;
+
+        while (mi != m_mempool.mapTx.get<confidential_score>().end() || !mapModifiedTx.empty()) {
+            if (mi != m_mempool.mapTx.get<confidential_score>().end() &&
+                SkipMapTxEntry(m_mempool.mapTx.project<0>(mi), mapModifiedTx, failedTx)) {
+                ++mi;
+                continue;
+            }
+            bool fUsingModified = false;
+            CTxMemPool::txiter iter;
+            modconftxscoreiter modit = mapModifiedTx.get<confidential_score>().begin();
+            if (mi == m_mempool.mapTx.get<confidential_score>().end()) {
+                iter = modit->iter;
+                fUsingModified = true;
+            } else {
+                iter = m_mempool.mapTx.project<0>(mi);
+                if (modit != mapModifiedTx.get<confidential_score>().end() &&
+                    CompareTxMemPoolEntryByConfidentialFee()(*modit, CTxMemPoolModifiedEntry(iter))) {
+                    iter = modit->iter;
+                    fUsingModified = true;
+                } else {
+                    ++mi;
+                }
+            }
+
+            uint64_t packageSize = iter->GetSizeWithAncestors();
+            CValue packageFees = iter->GetModFeesWithAncestors();
+            int64_t packageSigOpsCost = iter->GetSigOpCostWithAncestors();
+            uint64_t discountSize = iter->GetDiscountSizeWithAncestors();
+            if (fUsingModified) {
+                packageSize = modit->nSizeWithAncestors;
+                packageFees = modit->GetModFeesWithAncestors();
+                packageSigOpsCost = modit->nSigOpCostWithAncestors;
+                discountSize = modit->discountSizeWithAncestors;
+            }
+            if (packageFees.GetValue() < blockMinFeeRate.GetFee(packageSize)) {
+                if (!Params().GetAcceptDiscountCT() || packageFees.GetValue() < blockMinFeeRate.GetFee(discountSize)) {
+                    break;
+                }
+            }
+            if (!TestPackage(packageSize, packageSigOpsCost)) {
+                if (fUsingModified) {
+                    mapModifiedTx.get<confidential_score>().erase(modit);
+                    failedTx.insert(iter);
+                }
+                ++nConsecutiveFailed;
+                if (nConsecutiveFailed > MAX_CONSECUTIVE_FAILURES &&
+                    nBlockWeight + BLOCK_FULL_ENOUGH_WEIGHT_DELTA > nBlockMaxWeight) {
+                    break;
+                }
+                continue;
+            }
+
+            CTxMemPool::setEntries ancestors;
+            uint64_t nNoLimit = std::numeric_limits<uint64_t>::max();
+            std::string dummy;
+            m_mempool.CalculateMemPoolAncestors(*iter, ancestors, nNoLimit, nNoLimit, nNoLimit, nNoLimit, dummy, false);
+            onlyUnconfirmed(ancestors);
+            for (auto ait = ancestors.begin(); ait != ancestors.end();) {
+                if (seen_txids.count((*ait)->GetTx().GetHash())) ait = ancestors.erase(ait);
+                else ++ait;
+            }
+            if (!seen_txids.count(iter->GetTx().GetHash())) ancestors.insert(iter);
+            if (ancestors.empty()) {
+                if (fUsingModified) mapModifiedTx.get<confidential_score>().erase(modit);
+                inBlock.insert(iter);
+                continue;
+            }
+
+            std::vector<CTxMemPool::txiter> sortedEntries;
+            SortForBlock(ancestors, sortedEntries);
+            std::vector<CTransactionRef> pkg_txs;
+            pkg_txs.reserve(sortedEntries.size());
+            for (CTxMemPool::txiter e : sortedEntries) pkg_txs.push_back(e->GetSharedTx());
+
+            if (!try_add_package(pkg_txs, /*enforce_min_feerate=*/true,
+                                 std::make_tuple(packageFees.GetValue(), packageSize, discountSize))) {
+                if (fUsingModified) mapModifiedTx.get<confidential_score>().erase(modit);
+                failedTx.insert(iter);
+                continue;
+            }
+            nConsecutiveFailed = 0;
+            for (CTxMemPool::txiter e : sortedEntries) {
+                inBlock.insert(e);
+                mapModifiedTx.erase(e);
+            }
+            UpdatePackagesForAdded(ancestors, mapModifiedTx);
+        }
+        }
+    }
+
+    // Build final coinbase after transaction selection is complete:
+    // VRF + SEQESC + archives + compliant per-asset fee outputs -> witness commitment -> merkle root.
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript{} << nHeight << OP_0;
+    coinbaseTx.vout.push_back(vrf_out);
+    coinbaseTx.vout.push_back(esc_out);
+    for (auto& output : archives.vout) coinbaseTx.vout.push_back(std::move(output));
+    for (const auto& [feeAsset, feeAmount] : feeMap) {
+        if (!g_con_any_asset_fees && feeAsset != ::policyAsset) continue;
+        if (feeAmount <= 0) continue;
+        coinbaseTx.vout.emplace_back(feeAsset, feeAmount, required_script);
+    }
+    pblock->vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
+
+    pblock->nVersion = g_versionbitscache.ComputeBlockVersion(&parent, consensus);
+    pblock->hashPrevBlock = parent.GetBlockHash();
+    pblock->block_height = nHeight;
+    pblock->nBits = g_signed_blocks ? 0 : GetNextWorkRequired(&parent, pblock, consensus);
+    pblock->nNonce = 0;
+    pblock->nTime = static_cast<uint32_t>(*escape_time);
+    pblock->proof.challenge = challenge;
+    pblock->m_anchor_height = btc_tip.first;
+    pblock->m_anchor_hash = btc_tip.second;
+
+    GenerateCoinbaseCommitment(*pblock, &parent, consensus);
+    pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
+
+    PosArchives parsed;
+    if (!PosReadArchives(*pblock, parsed) || !parsed.escape) {
+        LogPrintf("PoS: filled escape template failed archive check; falling back to coinbase-only escape\n");
+        return nullptr;
+    }
+
+    BlockValidationState state;
+    const bool valid = on_tip
+                           ? TestBlockValidity(state, chainparams, m_chainstate, *pblock, active_tip,
+                                               /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true)
+                           : TestBlockValidityAtParent(state, chainparams, m_chainstate, *pblock, &parent, *parent_coins,
+                                                       /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true);
+    if (!valid) {
+        LogPrintf("PoS: filled escape template with %u transaction(s) failed validation (%s); falling back to coinbase-only escape\n",
+                  (unsigned)nBlockTx, state.ToString());
+        return nullptr;
+    }
+
+    auto result = std::make_shared<CBlock>(std::move(*pblock));
+    LogPrintf("PosEscapeTemplate(): block weight: %u txs: %u fees: %s sigops %d\n",
+              GetBlockWeight(*result), nBlockTx, feeMap, nBlockSigOpsCost);
+    return result;
+}
+} // namespace node
+
+/** Build an escape block on `parent`, filling it with stake-neutral transactions
+ *  (from the mempool on the active tip, or from both the dropped certified suffix
+ *  and the mempool against parent's rewound state) and falling back to a
+ *  coinbase-only escape on any assembly or validation failure. */
+std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager& manager, const CBlockIndex& parent, const CKey& key,
+                                          const std::pair<int, uint256>& tip, bool allow_txs)
+{
+    AssertLockHeld(cs_main);
+    if (tip.first < 0 || !PosEscapingStallAllowed(parent.m_anchor_height, tip.first)) return {};
+    const auto seed = PosSeedForChild(&parent);
+    auto proof = VrfProve(key, seed);
+    if (!proof) return {};
+    if (allow_txs) {
+        CChainState& chainstate = manager.ActiveChainstate();
+        if (CTxMemPool* mempool = chainstate.GetMempool(); mempool && chainstate.m_chain.Contains(&parent)) {
+            node::BlockAssembler assembler(chainstate, *mempool, Params());
+            if (auto filled = assembler.CreateEscapeBlock(parent, key, *proof, tip)) {
+                return filled;
+            }
+        }
+    }
+    return node::BuildCoinbaseOnlyEscapeTemplate(manager, parent, key, *proof, tip);
 }

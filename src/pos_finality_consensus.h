@@ -85,6 +85,7 @@ struct PosArchives {
 bool IsEscapeBlock(const CBlockIndex* p);
 const CBlockIndex* PosAnchorParent(const CBlockIndex* p);
 inline const CBlockIndex* PosScopeParent(const CBlockIndex* p) { return PosAnchorParent(p); }
+bool PosMutatesStake(const CTxOut& out);
 
 bool PosReadArchives(const CBlock& block, PosArchives& result);
 void PosSetArchiveMetadata(CBlockIndex& index, const PosArchives& archives);

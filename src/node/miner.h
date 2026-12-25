@@ -21,6 +21,7 @@
 
 class ChainstateManager;
 class CBlockIndex;
+class CKey;
 struct PosRecordState;
 class CChainParams;
 class CScript;
@@ -169,7 +170,9 @@ private:
     uint64_t nBlockSigOpsCost;
     CAmountMap feeMap;
     uint64_t m_fee_output_weight{0};
+    int64_t m_fee_output_sigops{0};
     uint64_t AdditionalFeeWeight(const CAmountMap& fees) const;
+    int64_t AdditionalFeeSigOps(const CAmountMap& fees) const;
 
     CTxMemPool::setEntries inBlock;
     //! SEQUENTIA PoS: the stake records the block's transactions create and
@@ -189,6 +192,9 @@ private:
     //! Build a coinbase-only block: the fallback when a full template fails
     //! TestBlockValidity (CreateNewBlock).
     bool m_coinbase_only{false};
+    //! Exclude stake-mutating and pot-claim transactions (and their descendants)
+    //! when assembling an escape block.
+    bool m_escape_only{false};
     //! SEQUENTIA: claims of the early set whose proofs end at this block's anchor
     //! (doc/sequentia/bitcoin-payment-proof.md 6.4), each followed by the
     //! transactions spending it. Each is placed among the mempool's packages by
@@ -245,6 +251,15 @@ public:
      *  tip's own anchor: no Bitcoin daemon, coinbase, signing or block validity
      *  test. For the per-tip offer of bitcoin-payment claims (net_processing). */
     std::vector<CTransactionRef> SelectForOffer();
+
+    /** SEQUENTIA: assemble and validate a filled escape block on `parent`
+     *  (either the active tip or a final ancestor whose certified suffix is
+     *  being replaced). Returns nullptr on any failure so the caller can fall
+     *  back cleanly to a coinbase-only escape. */
+    std::shared_ptr<CBlock> CreateEscapeBlock(const CBlockIndex& parent, const CKey& key,
+                                              const std::vector<unsigned char>& vrf_proof,
+                                              const std::pair<int, uint256>& btc_tip)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     inline static std::optional<int64_t> m_last_block_num_txs{};
     inline static std::optional<int64_t> m_last_block_weight{};
