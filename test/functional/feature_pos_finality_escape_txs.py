@@ -284,6 +284,7 @@ class EscapeFillTransactions(FinalityNetwork, BitcoinTestFramework):
             assert node.getblockheader(c2_hash)["posfinal"], "escape block must become final after certified child"
         # Verify the excluded stake tx returned to the mempool and confirms in
         # a subsequent ordinary block now that quorum is restored.
+
         def stake_confirmed():
             h = producer_a.getblockcount()
             for height in range(3, h + 1):
