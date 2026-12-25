@@ -5214,6 +5214,7 @@ void PosFinalityJournal::Compact(uint32_t final_height)
     IndexBodies();
     CDBBatch batch(db);
     size_t reduced = 0;
+    uint32_t highest = 0;
     std::unique_ptr<CDBIterator> it(db.NewIterator());
     for (it->Seek(PosStoredBody::TAG); it->Valid() && reduced < MAX_COMPACT; it->Next()) {
         std::pair<uint8_t, PosStoredBody> key;
@@ -5229,9 +5230,12 @@ void PosFinalityJournal::Compact(uint32_t final_height)
             DropBody(db, batch, std::make_pair(row.kind, std::make_pair(slot, std::make_pair(row.anchor_height, row.anchor_hash))));
         }
         batch.Erase(key);
+        highest = row.height;
         ++reduced;
     }
-    if (reduced && !db.WriteBatch(batch, true)) throw dbwrapper_error("cannot compact stored blocks");
+    if (!reduced) return;
+    if (!db.WriteBatch(batch, true)) throw dbwrapper_error("cannot compact stored blocks");
+    LogPrint(BCLog::VALIDATION, "PoS: dropped the transactions of %u stored blocks, up to height %u\n", reduced, highest);
 }
 
 bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain& active,
