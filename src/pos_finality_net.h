@@ -82,7 +82,9 @@ std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager&, const CBlockIndex&
 void PosAddArchives(ChainstateManager&, const CBlockIndex&, CMutableTransaction&);
 bool PosDriveFinality(ChainstateManager&, CConnman*, const std::vector<CKey>&);
 bool PosCanPropose(ChainstateManager&, const CBlockIndex&);
-bool PosSaveProposal(ChainstateManager&, CBlock&, const CKey&);
+/** `taken`: refused because the key's block on this parent and anchor has lost
+ *  its transactions. Only another anchor gives the key a new slot. */
+bool PosSaveProposal(ChainstateManager&, CBlock&, const CKey&, bool& taken);
 PosLockState PosOrdinaryLocks(ChainstateManager&, const CPubKey&, const CBlockIndex&, uint32_t,
                               bool& prevoted, bool& precommitted);
 std::optional<PosBytes> PosOrdinarySign(ChainstateManager&, const CBlock&, PosFinalityEntry,

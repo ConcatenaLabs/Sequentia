@@ -10,6 +10,7 @@ the final one. The committee must still
 2. finalize new blocks at the same heights when Bitcoin does not return.
 """
 
+import os
 import re
 
 from test_framework.pos_finality import FinalityNetwork
@@ -18,7 +19,6 @@ from test_framework.util import assert_equal
 
 BASE = 4      # the last height below the reorganization
 BODY_DEPTH = 16
-TOP = BASE + BODY_DEPTH + 3
 
 
 class DeepReorg(FinalityNetwork, BitcoinTestFramework):
@@ -46,22 +46,32 @@ class DeepReorg(FinalityNetwork, BitcoinTestFramework):
         self.wait_until(lambda: all(n.getblockcount() >= BASE for n in self.members))
         self.advance(1)
         orphan = self.parent.getbestblockhash()
-        self.wait_final(TOP, timeout=300)
         first = self.members[0]
+
         # The first height anchored to the block Bitcoin is about to replace.
-        low = next(h for h in range(1, TOP) if first.getblockheader(first.getblockhash(h))["anchorhash"] == orphan)
+        def lowest():
+            return next((h for h in range(1, first.getblockcount() + 1)
+                         if first.getblockheader(first.getblockhash(h))["anchorhash"] == orphan), None)
+
+        self.wait_until(lambda: lowest() is not None, timeout=60)
+        low = lowest()
+        # Its stored block is reduced once this height is final.
+        top = low + BODY_DEPTH + 1
+        self.wait_final(top, timeout=300)
+        assert_equal(lowest(), low)
         base = first.getblockhash(low - 1)
-        assert TOP - low > BODY_DEPTH
         self.wait_until(lambda: any(self.dropped(n) >= low for n in self.members), timeout=30)
         self.log.info("Restarting the committee without producers")
         for i in range(1, len(self.members) + 1):
             self.stop_node(i)
+            # A producer started by RPC would come back at the next start.
+            os.remove(os.path.join(self.nodes[i].datadir, self.chain, "settings.json"))
         for i in range(1, len(self.members) + 1):
             self.start_node(i, extra_args=self.args(i))
         self.mesh()
         self.wait_walks()
-        self.wait_final(TOP)
-        old = {h: first.getblockhash(h) for h in range(low, TOP + 1)}
+        self.wait_final(top)
+        old = {h: first.getblockhash(h) for h in range(low, top + 1)}
         # Per node: members may hold different certificates of the same block.
         bodies = [{h: n.getblock(b, 0) for h, b in old.items()} for n in self.members]
 
@@ -75,8 +85,8 @@ class DeepReorg(FinalityNetwork, BitcoinTestFramework):
         self.parent.invalidateblock(fork)
         self.parent.reconsiderblock(orphan)
         self.advance(3)
-        self.wait_until(lambda: all(n.getblockcount() >= TOP and n.getblockhash(TOP) == old[TOP] for n in self.members), timeout=120)
-        self.wait_final(TOP)
+        self.wait_until(lambda: all(n.getblockcount() >= top and n.getblockhash(top) == old[top] for n in self.members), timeout=120)
+        self.wait_final(top)
         for node, saved in zip(self.members, bodies):
             for h, block in old.items():
                 assert_equal(node.getblockhash(h), block)

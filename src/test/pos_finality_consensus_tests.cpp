@@ -39,6 +39,7 @@
 
 #include <chrono>
 #include <deque>
+#include <future>
 #include <map>
 #include <set>
 
@@ -2317,14 +2318,24 @@ BOOST_AUTO_TEST_CASE(journal_compacts_stored_blocks)
     auto loaded = load(db);
     BOOST_REQUIRE(loaded);
     BOOST_CHECK(loaded->vtx.empty() && loaded->GetHash() == saved_escape.GetHash());
+    // A reduced escape that its key did not sign is damaged storage.
+    CBlock forged = stored(escape_key);
+    ++forged.nTime;
+    BOOST_REQUIRE(db.Write(escape_key,forged,true));
+    BOOST_CHECK_THROW(load(db),dbwrapper_error);
+    block = saved_escape;
+    BOOST_CHECK_THROW(escape(),dbwrapper_error);
     // Another anchor is another slot, as before.
+    BOOST_CHECK(PosFinalityJournal(db).ProposalReduced(id,proposal));
     block = proposal;
     block.m_anchor_hash = uint256{43};
+    BOOST_CHECK(!PosFinalityJournal(db).ProposalReduced(id,block));
     BOOST_CHECK(propose());
+    BOOST_CHECK(!PosFinalityJournal(db).ProposalReduced(id,block));
     BOOST_CHECK_EQUAL(signatures,2U);
 
-    // Blocks stored by an earlier version have no row by height. The first
-    // call finds them, the escape without its anchor in the key included.
+    // Blocks stored by an earlier version have no row by height. The scan at
+    // start finds them, the escape without its anchor in the key included.
     CDBWrapper old(gArgs.GetDataDirNet() / "compact-old",1<<20);
     BOOST_REQUIRE(old.Write(proposal_key,proposal,true));
     BOOST_REQUIRE(old.Write(escape_key,saved_escape,true));
@@ -2334,6 +2345,10 @@ BOOST_AUTO_TEST_CASE(journal_compacts_stored_blocks)
     const auto recent_key = std::make_pair(uint8_t{'b'},std::make_pair(slot,uint256{44}));
     recent.m_anchor_hash = uint256{44};
     BOOST_REQUIRE(old.Write(recent_key,recent,true));
+    // Keys that cannot be decoded, each sorting before the good ones.
+    BOOST_REQUIRE(old.Write(std::make_pair(uint8_t{'b'},uint8_t{0}),uint8_t{0},true));
+    BOOST_REQUIRE(old.Write(std::make_pair(uint8_t{'h'},uint8_t{0}),uint8_t{0},true));
+    PosFinalityJournal(old).IndexBodies(1); // a batch for each row
     PosFinalityJournal(old).Compact(2 + DEPTH);
     CBlock b;
     BOOST_REQUIRE(old.Read(proposal_key,b) && b.vtx.empty() && b.GetHash() == proposal.GetHash());
@@ -2368,12 +2383,29 @@ BOOST_AUTO_TEST_CASE(journal_compacts_stored_blocks)
         }
         return heights;
     };
+    PosFinalityJournal(many).IndexBodies();
     PosFinalityJournal(many).Compact(1000);
     const auto left = whole();
     BOOST_REQUIRE_EQUAL(left.size(),EXTRA);
     BOOST_CHECK_EQUAL(left.front(),ROWS - EXTRA + 1);
     PosFinalityJournal(many).Compact(1000);
     BOOST_CHECK(whole().empty());
+}
+
+// A signing gate reaches cs_main while it holds its lock, and the journal is
+// used under cs_main: the two must not share a lock.
+BOOST_AUTO_TEST_CASE(journal_does_not_wait_for_a_signing_gate)
+{
+    CDBWrapper db(gArgs.GetDataDirNet() / "gate",1<<20);
+    std::future<void> compact;
+    bool done;
+    {
+        PosSigningGate gate{PosSigningEntry{}};
+        compact = std::async(std::launch::async,[&]{ PosFinalityJournal(db).Compact(100); });
+        done = compact.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+    }
+    compact.get();
+    BOOST_CHECK(done);
 }
 
 //! The key of a row by height (PosStoredBody), field by field.
@@ -2474,6 +2506,7 @@ BOOST_AUTO_TEST_CASE(journal_never_signs_a_second_block)
             }
             batch.Erase(uint8_t{'k'});
             BOOST_REQUIRE(db->WriteBatch(batch,true));
+            journal->IndexBodies(); // as the next start does
         }
     }
     BOOST_CHECK_EQUAL(second,0U);

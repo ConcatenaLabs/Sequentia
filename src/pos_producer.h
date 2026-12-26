@@ -576,6 +576,9 @@ private:
     //! This node's own round proposals by (height, parent, anchor): re-sent
     //! when its daemon returns to an anchor it already proposed on.
     std::map<std::tuple<int, uint256, uint256>, std::shared_ptr<const CBlock>> m_own_round_proposals;
+    //! Our keys whose slot on `parent` is taken by a block that can no longer be
+    //! sent, while the daemon's tip is `daemon_tip`: they do not lead there.
+    struct TakenSlots { uint256 parent, daemon_tip; std::set<CPubKey> ids; } m_taken_slots;
     uint256 m_round_proposed_tip; //!< the daemon's tip when this node last proposed at a round height
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
     std::map<std::pair<int, CPubKey>, size_t> m_stale_proposals; //!< per-(height, leader) stale-anchor proposals ignored, capping parent RPCs

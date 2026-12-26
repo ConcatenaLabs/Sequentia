@@ -742,6 +742,7 @@ struct PosFinalityNetwork {
     {
         restore_pending = false;
         last_restore = PosSigningSteadyMs();
+        engine.Journal().IndexBodies();
         std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
         for (it->Seek(uint8_t{'L'});it->Valid();it->Next()) {
             uint8_t tag;
@@ -1555,17 +1556,20 @@ bool PosCanPropose(ChainstateManager& manager,const CBlockIndex& tip) try
     return {};
 }
 
-bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
+bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key,bool& taken) try
 {
     LOCK(cs_main);
+    taken = false;
     auto& net = Network(manager);
     if (!EligibleProposal(net,b) || !PosCanPropose(manager,*net.chain.Tip())) return false;
-    return net.engine.Journal().Proposal(key.GetPubKey(),b,net.chain,
+    const bool saved = net.engine.Journal().Proposal(key.GetPubKey(),b,net.chain,
         [&](const auto& h){ return net.Retained(h); },net.relate,[&] {
         PosBytes sig;
         if (!key.Sign(b.GetHash(),sig)) sig.clear();
         return sig;
     });
+    taken = !saved && net.engine.Journal().ProposalReduced(key.GetPubKey(),b);
+    return saved;
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};

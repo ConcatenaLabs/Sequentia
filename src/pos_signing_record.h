@@ -921,9 +921,14 @@ public:
 private:
     Index* Settle(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Refuses&);
     Index* Authorize(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Incomparable&);
-    void IndexBodies();
 public:
+    /** Give the blocks stored by earlier versions their rows by height, once.
+     *  It reads every stored block, so it runs at start, before the network. */
+    void IndexBodies(size_t batch_bytes = 1 << 20);
     bool Proposal(const CPubKey& id, CBlock& block, const CChain&, const History&, const Incomparable&, const Sign& sign);
+    /** Whether the proposal `id` signed on this block's parent and anchor has
+     *  lost its transactions: the slot is taken, and nothing can be sent. */
+    bool ProposalReduced(const CPubKey& id, const CBlock& block) const;
     /** The escape `id` signed on this parent and anchor. Once compacted it comes
      *  back without transactions: the slot is taken, and nothing can be sent. */
     std::optional<CBlock> LoadEscape(const CPubKey& id, const uint256& parent, uint32_t height,
