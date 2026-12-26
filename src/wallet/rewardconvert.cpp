@@ -14,9 +14,9 @@ namespace wallet {
 int RewardQuote::SlippageBp() const
 {
     if (reference <= 0 || receives >= reference) return 0;
-    const int64_t shortfall = reference - receives;
-    const int64_t bp = (shortfall * 10000) / reference;
-    return (int)std::min<int64_t>(bp, 10000);
+    const __int128 shortfall = (__int128)reference - (__int128)receives;
+    const __int128 bp = (shortfall * 10000) / (__int128)reference;
+    return (int)std::min<__int128>(bp, 10000);
 }
 
 std::string RewardDecision::Reason() const

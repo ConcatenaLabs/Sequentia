@@ -408,16 +408,16 @@ std::optional<SeqobWalk> SeqobWalkBook(const std::vector<SeqobOffer>& book,
     }
     if (asks.empty()) return std::nullopt;
 
-    // Best first = most `want` per unit of `sell`.
+    // Best first = most `want` per unit of `sell`, compared exactly in 128-bit arithmetic.
     std::sort(asks.begin(), asks.end(), [](const SeqobOffer& a, const SeqobOffer& b) {
-        const double ra = a.want_amount > 0 ? (double)a.offer_amount / (double)a.want_amount : 0.0;
-        const double rb = b.want_amount > 0 ? (double)b.offer_amount / (double)b.want_amount : 0.0;
-        return ra > rb;
+        const bool a_ok = a.offer_amount > 0 && a.want_amount > 0;
+        const bool b_ok = b.offer_amount > 0 && b.want_amount > 0;
+        if (a_ok != b_ok) return a_ok;
+        if (!a_ok) return false;
+        return (__int128)a.offer_amount * b.want_amount > (__int128)b.offer_amount * a.want_amount;
     });
 
-    const double best_rate = asks[0].want_amount > 0
-        ? (double)asks[0].offer_amount / (double)asks[0].want_amount : 0.0;
-    if (best_rate <= 0) return std::nullopt;
+    if (asks[0].offer_amount <= 0 || asks[0].want_amount <= 0) return std::nullopt;
 
     SeqobWalk walk;
     CAmount left = atoms;
@@ -438,12 +438,14 @@ std::optional<SeqobWalk> SeqobWalkBook(const std::vector<SeqobOffer>& book,
             const CAmount remainder = o.offer_amount - pays;
             if (remainder != 0 && remainder < o.covenant->min_lot) continue;
         }
+        const __int128 next_receives = (__int128)walk.receives + (__int128)pays;
+        if (next_receives > std::numeric_limits<CAmount>::max()) return std::nullopt;
         SeqobWalkLeg leg;
         leg.offer = o;
         leg.pay = takes;
         leg.receive = pays;
         walk.legs.push_back(std::move(leg));
-        walk.receives += pays;
+        walk.receives = (CAmount)next_receives;
         left -= takes;
     }
     if (walk.legs.empty()) return std::nullopt;   // nothing on the book crossed
@@ -451,6 +453,8 @@ std::optional<SeqobWalk> SeqobWalkBook(const std::vector<SeqobOffer>& book,
     walk.sells = atoms - left;
     // Price the part that FILLED at the best offer, so the slippage number means
     // "what walking the book cost" rather than "how much of the batch was left".
-    walk.reference = (CAmount)(((__int128)walk.sells * asks[0].offer_amount) / asks[0].want_amount);
+    const __int128 ref128 = ((__int128)walk.sells * asks[0].offer_amount) / asks[0].want_amount;
+    if (ref128 > std::numeric_limits<CAmount>::max()) return std::nullopt;
+    walk.reference = (CAmount)ref128;
     return walk;
 }
