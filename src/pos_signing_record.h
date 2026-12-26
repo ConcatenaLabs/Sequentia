@@ -911,6 +911,8 @@ private:
     Index* Authorize(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Incomparable&);
 public:
     bool Proposal(const CPubKey& id, CBlock& block, const CChain&, const History&, const Incomparable&, const Sign& sign);
+    std::optional<CBlock> LoadEscape(const CPubKey& id, const uint256& parent, uint32_t height,
+                                     const std::pair<uint32_t, uint256>& anchor) const;
     bool SaveEscape(const CPubKey& id, CBlock& block);
     /** Return persisted bytes only after sync. A crash after reservation
      * consumes that slot even if no signed bytes survive. */

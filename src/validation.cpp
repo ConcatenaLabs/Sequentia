@@ -1362,11 +1362,14 @@ void PosSigningNoteIndexAtStart(ChainstateManager& chainman)
 }
 
 bool PosUnbondingFailsNextBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* tip,
-                                const Consensus::Params& params, std::string& reason)
+                                const Consensus::Params& params, std::string& reason,
+                                int spend_anchor_override)
 {
     if (!g_con_pos || tip == nullptr || !params.PosUnbondingActiveAt(tip->nHeight + 1)) return false;
     const bool by_anchor = g_con_bitcoin_anchor;
-    const int spend_anchor = by_anchor ? (int)tip->m_anchor_height : tip->nHeight + 1;
+    const int spend_anchor = by_anchor
+        ? (spend_anchor_override >= 0 ? spend_anchor_override : (int)tip->m_anchor_height)
+        : tip->nHeight + 1;
     const auto anchor_at = [tip, by_anchor](int h) -> int {
         if (h < 0 || h > tip->nHeight) return -1; // created in the mempool
         const CBlockIndex* a = tip->GetAncestor(h);
@@ -4819,12 +4822,19 @@ static void BtcPayEarlyTick(ChainstateManager& chainman)
 bool BtcPayTxValidForNewBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* prev,
                               uint32_t anchor_height, const uint256& anchor_hash, std::string& reason)
 {
-    const std::pair<uint32_t, uint256> next{anchor_height, anchor_hash};
-    // The block after `prev`, judged as the mempool judges it, with the block's
-    // own anchor for the last link when the block records a new one.
-    const std::pair<uint32_t, uint256>* next_anchor = prev->m_anchor_hash != anchor_hash ? &next : nullptr;
-    return CheckTxBtcPaymentRecords(tx, view, prev, /*in_block=*/false, prev->m_anchor_height, prev->m_anchor_hash,
-                                    nullptr, reason, next_anchor) == BtcPayVerdict::OK;
+    if (prev == nullptr || anchor_height < prev->m_anchor_height ||
+        (anchor_height == prev->m_anchor_height && anchor_hash != prev->m_anchor_hash)) {
+        reason = "bad-btcpay-not-in-anchor-chain";
+        return false;
+    }
+    CBlockIndex next;
+    next.pprev = const_cast<CBlockIndex*>(prev);
+    next.nHeight = prev->nHeight + 1;
+    next.m_anchor_height = anchor_height;
+    next.m_anchor_hash = anchor_hash;
+    next.BuildSkip();
+    return CheckTxBtcPaymentRecords(tx, view, &next, /*in_block=*/true, anchor_height, anchor_hash,
+                                    nullptr, reason) == BtcPayVerdict::OK;
 }
 
 CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams)
@@ -13001,20 +13011,21 @@ MempoolAcceptResult ChainstateManager::ProcessTransaction(const CTransactionRef&
     return result;
 }
 
-bool TestBlockValidity(BlockValidationState& state,
-                       const CChainParams& chainparams,
-                       CChainState& chainstate,
-                       const CBlock& block,
-                       CBlockIndex* pindexPrev,
-                       bool fCheckPOW,
-                       bool fCheckMerkleRoot)
+bool TestBlockValidityAtParent(BlockValidationState& state,
+                               const CChainParams& chainparams,
+                               CChainState& chainstate,
+                               const CBlock& block,
+                               const CBlockIndex* pindexPrev,
+                               CCoinsViewCache& base_coins,
+                               bool fCheckPOW,
+                               bool fCheckMerkleRoot)
 {
     AssertLockHeld(cs_main);
-    assert(pindexPrev && pindexPrev == chainstate.m_chain.Tip());
-    CCoinsViewCache viewNew(&chainstate.CoinsTip());
+    assert(pindexPrev != nullptr);
+    CCoinsViewCache viewNew(&base_coins);
     uint256 block_hash(block.GetHash());
     CBlockIndex indexDummy(block);
-    indexDummy.pprev = pindexPrev;
+    indexDummy.pprev = const_cast<CBlockIndex*>(pindexPrev);
     indexDummy.nHeight = pindexPrev->nHeight + 1;
     indexDummy.phashBlock = &block_hash;
 
@@ -13031,6 +13042,135 @@ bool TestBlockValidity(BlockValidationState& state,
     assert(state.IsValid());
 
     return true;
+}
+
+bool TestBlockValidity(BlockValidationState& state,
+                       const CChainParams& chainparams,
+                       CChainState& chainstate,
+                       const CBlock& block,
+                       CBlockIndex* pindexPrev,
+                       bool fCheckPOW,
+                       bool fCheckMerkleRoot)
+{
+    AssertLockHeld(cs_main);
+    assert(pindexPrev && pindexPrev == chainstate.m_chain.Tip());
+    return TestBlockValidityAtParent(state, chainparams, chainstate, block, pindexPrev,
+                                     chainstate.CoinsTip(), fCheckPOW, fCheckMerkleRoot);
+}
+
+bool PosRewindParentState(CChainState& chainstate,
+                          const CBlockIndex& parent,
+                          const Consensus::Params& consensus,
+                          CCoinsViewCache* base_coins,
+                          StakeRegistry& scratch_stake,
+                          SupervisionRegistry& scratch_supervision,
+                          std::vector<CBlock>* dropped_blocks,
+                          size_t max_depth)
+{
+    AssertLockHeld(cs_main);
+    const CBlockIndex* active_tip = chainstate.m_chain.Tip();
+    if (!active_tip || !chainstate.m_chain.Contains(&parent)) return false;
+
+    scratch_stake.CopyStateFrom(StakeRegistry::GetInstance());
+    scratch_supervision.CopyStateFrom(SupervisionRegistry::GetInstance());
+    struct Restore {
+        StakeRegistry* prev_stake{StakeRegistry::t_scratch};
+        SupervisionRegistry* prev_sup{SupervisionRegistry::t_scratch};
+        ~Restore()
+        {
+            StakeRegistry::t_scratch = prev_stake;
+            SupervisionRegistry::t_scratch = prev_sup;
+        }
+    } restore;
+    StakeRegistry::t_scratch = &scratch_stake;
+    SupervisionRegistry::t_scratch = &scratch_supervision;
+
+    if (dropped_blocks) dropped_blocks->clear();
+    size_t depth = 0;
+    for (const CBlockIndex* cur = active_tip; cur && cur != &parent; cur = cur->pprev) {
+        ++depth;
+        if (max_depth > 0 && depth > max_depth) {
+            return false;
+        }
+        if (base_coins && base_coins->DynamicMemoryUsage() > chainstate.m_coinstip_cache_size_bytes) {
+            return false;
+        }
+        CBlock block;
+        CBlockUndo undo;
+        if (!ReadBlockFromDisk(block, cur, consensus) || !UndoReadFromDisk(undo, cur)) {
+            return false;
+        }
+        if (base_coins) {
+            if (chainstate.DisconnectBlock(block, cur, *base_coins) != DISCONNECT_OK) {
+                return false;
+            }
+            UncacheBlockCoins(chainstate.CoinsTip(), block);
+        }
+        PosRevertBlockStake(block, undo, cur->nHeight);
+        if (SupervisionActive(cur->nHeight)) SupervisionRevertBlock(block, undo);
+        if (dropped_blocks) dropped_blocks->push_back(std::move(block));
+    }
+    if (base_coins && base_coins->GetBestBlock() != parent.GetBlockHash()) return false;
+    if (dropped_blocks) std::reverse(dropped_blocks->begin(), dropped_blocks->end());
+    return true;
+}
+
+bool TestEscapeBlockValidity(ChainstateManager& manager,
+                             const CBlock& block,
+                             const CBlockIndex& parent,
+                             BlockValidationState& state)
+{
+    AssertLockHeld(cs_main);
+    CChainState& chainstate = manager.ActiveChainstate();
+    const CChainParams& chainparams = Params();
+    if (&parent == chainstate.m_chain.Tip()) {
+        return TestBlockValidity(state, chainparams, chainstate, block, chainstate.m_chain.Tip(),
+                                 /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true);
+    }
+    if (!chainstate.m_chain.Contains(&parent)) {
+        return state.Error("escape-parent-not-active");
+    }
+    // Check block structure, merkle root, and contextual witness commitment
+    // before attempting any parent-state rewind so corrupted bodies always
+    // fail with their consensus error rather than escape-parent-rewind-failed.
+    if (!CheckBlock(block, state, chainparams.GetConsensus(), /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true) ||
+        !ContextualCheckBlock(block, state, chainparams.GetConsensus(), &parent)) {
+        return false;
+    }
+    StakeRegistry scratch_stake;
+    SupervisionRegistry scratch_supervision;
+    // Coinbase-only escape blocks spend no UTXOs; streaming stake/supervision
+    // rewind avoids UTXO cache growth and depth caps so deep certified suffixes
+    // can never block the coinbase-only escape fallback.
+    const bool coinbase_only = block.vtx.size() == 1;
+    CCoinsView empty_base;
+    CCoinsViewCache base_coins(coinbase_only ? static_cast<CCoinsView*>(&empty_base)
+                                             : static_cast<CCoinsView*>(&chainstate.CoinsTip()));
+    if (coinbase_only) {
+        if (!PosRewindParentState(chainstate, parent, chainparams.GetConsensus(),
+                                  /*base_coins=*/nullptr, scratch_stake, scratch_supervision,
+                                  /*dropped_blocks=*/nullptr, /*max_depth=*/0)) {
+            return state.Error("escape-parent-rewind-failed");
+        }
+        base_coins.SetBestBlock(parent.GetBlockHash());
+    } else if (!PosRewindParentState(chainstate, parent, chainparams.GetConsensus(),
+                                     &base_coins, scratch_stake, scratch_supervision,
+                                     /*dropped_blocks=*/nullptr, /*max_depth=*/0)) {
+        return state.Error("escape-parent-rewind-failed");
+    }
+    struct Restore {
+        StakeRegistry* prev_stake{StakeRegistry::t_scratch};
+        SupervisionRegistry* prev_sup{SupervisionRegistry::t_scratch};
+        ~Restore()
+        {
+            StakeRegistry::t_scratch = prev_stake;
+            SupervisionRegistry::t_scratch = prev_sup;
+        }
+    } restore;
+    StakeRegistry::t_scratch = &scratch_stake;
+    SupervisionRegistry::t_scratch = &scratch_supervision;
+    return TestBlockValidityAtParent(state, chainparams, chainstate, block, &parent, base_coins,
+                                     /*fCheckPOW=*/false, /*fCheckMerkleRoot=*/true);
 }
 
 /* This function is called from the RPC code for pruneblockchain */

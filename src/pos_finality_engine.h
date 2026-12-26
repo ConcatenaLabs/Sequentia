@@ -45,6 +45,18 @@ struct PosLiveScope {
 
 static constexpr int DEFAULT_POS_REVOTE_WAIT = 30;
 static constexpr int64_t POS_REVOTE_VOTER_HOLD_MS = 29000;
+/** Propagation and assembly slack added above the local anchor poll interval
+ *  so consecutive eligible committee ranks wait strictly longer than the poll
+ *  skew between nodes when producing an escape block. Producer policy only;
+ *  consensus is unchanged. */
+static constexpr int64_t POS_ESCAPE_STAGGER_SLACK_MS = 5000;
+/** Upper bound on total escape stagger delay (3 minutes), bounding the worst
+ *  case across a 250-member committee while separating the top ranks. */
+static constexpr int64_t POS_ESCAPE_MAX_STAGGER_MS = 180000;
+
+int64_t PosEscapeStaggerStepMs(int64_t anchor_poll_seconds);
+int64_t PosEscapeStaggerStepMs();
+int64_t PosEscapeStaggerDelayMs(size_t rank, int64_t step_ms);
 static_assert(DEFAULT_POS_REVOTE_WAIT * 1000 > POS_REVOTE_VOTER_HOLD_MS);
 
 extern int g_pos_finality_wait, g_pos_revote_wait;
@@ -122,6 +134,7 @@ class PosFinalityEngine {
     };
     std::map<PosCompetition, Wait> waits;
     std::optional<std::pair<uint256,int64_t>> stall;
+    std::optional<std::pair<uint256,int64_t>> escape_ready;
     std::map<PosCompetition, PosRevoteClock> clocks;
     using HoldKey = std::pair<std::pair<PosCompetition,CPubKey>,std::pair<PosCoordinate,uint256>>;
     std::map<HoldKey,int64_t> holds;
@@ -170,7 +183,11 @@ public:
     bool Waited(const CBlockIndex&, const PosDecision&, const PosSigningView&);
     std::optional<PosBytes> FinalSign(const CBlockIndex&, uint16_t member, const PosSigningView&,
                                       const PosFinalityJournal::Sign&);
-    const CBlockIndex* EscapeParent(const CPubKey&, int64_t btc_height, int64_t mtp_gap, const PosSigningView&);
+    std::map<CPubKey, size_t> EscapeRanks(const PosLiveScope&) const;
+    std::optional<size_t> EscapeRank(const PosLiveScope&, const CPubKey&) const;
+    void ResetEscapeReady() { escape_ready.reset(); }
+    const CBlockIndex* EscapeParent(const CPubKey&, int64_t btc_height, int64_t mtp_gap, const PosSigningView&,
+                                    std::optional<size_t> known_rank = std::nullopt);
     std::optional<PosRevotePolka> Prevotes(const PosLiveScope&, const std::vector<PosRevoteVote>&);
     bool CatchUp(const PosLiveScope&, int64_t now, const PosRevote&, const std::optional<PosRevoteNomination>&,
                  const std::vector<PosRevoteVote>&, bool precommits);

@@ -1893,34 +1893,105 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
             }
         }
         const auto btc = MainchainValidatedTip();
-        if (btc && !out.reconcile) for (const auto& key : keys) {
-            const auto id = key.GetPubKey();
+        if (!btc) {
+            net.engine.ResetEscapeReady();
+        } else if (!out.reconcile && !keys.empty()) {
             auto p = chain.Tip();
             while (p && PosFinalityActiveAt(p->nHeight) && !IsEscapeBlock(p) && !view.final(*p)) p = p->pprev;
-            if (!p) break;
-            const int64_t gap = gap_ready && checked == p && btc == sampled ? g_pos_escape_stall_mtp_gap : -1;
-            if (net.engine.EscapeParent(id,btc->first,gap,view) != p) continue;
-            const auto s = net.engine.Scope(*p);
-            const auto& ids = s.committee.identities;
-            const auto i = std::find(ids.begin(),ids.end(),id)-ids.begin();
-            auto body = PosEscapeTemplate(manager,*p,key,*btc);
-            if (!body || i >= int64_t(ids.size())) continue;
-            PosRoundCert cert;
-            cert.form = PosRoundCertForm::ESCAPE;
-            cert.seats = s.committee.seats[i];
-            cert.bitfield = PosRoundBitfield(ids.size());
-            PosBitfieldSet(cert.bitfield,i);
-            const auto hash = body->GetHash();
-            auto sig = BlsSignIn(BlsDomain::VALVE,PosBlsSeedFromKey(key),PosValveDigest(net.genesis,hash));
-            if (!sig || !key.Sign(hash,cert.leader_sig)) continue;
-            cert.agg_sig = *sig;
-            body->proof.solution = EncodePosRoundCertSolution(cert);
-            if (!PosVerifyFinalCertificate(*body,p,cert,s.committee,net.genesis,true) ||
-                !net.engine.Journal().SaveEscape(id,*body)) continue;
-            auto saved = ParsePosRoundCertSolution(body->proof.solution,true);
-            if (!saved || !PosVerifyFinalCertificate(*body,p,*saved,s.committee,net.genesis,true)) continue;
-            escape = std::move(body);
-            break;
+            if (p && p->nHeight >= g_pos_finality_height - 1) {
+                const int64_t gap = gap_ready && checked == p && btc == sampled ? g_pos_escape_stall_mtp_gap : -1;
+                const bool preconditions_met =
+                    btc->first - p->m_anchor_height >= 3 && gap >= g_pos_escape_stall_mtp_gap;
+                std::vector<std::pair<const CKey*, std::optional<size_t>>> ordered;
+                ordered.reserve(keys.size());
+                if (preconditions_met) {
+                    std::map<CPubKey, size_t> ranks;
+                    try {
+                        ranks = net.engine.EscapeRanks(net.engine.Scope(*p));
+                    } catch (const PosFinalityUnavailable&) {
+                    }
+                    for (const auto& k : keys) {
+                        auto it = ranks.find(k.GetPubKey());
+                        ordered.emplace_back(&k, it == ranks.end() ? std::nullopt : std::make_optional(it->second));
+                    }
+                    if (ordered.size() > 1) {
+                        std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+                            if (a.second && b.second) return *a.second < *b.second;
+                            return a.second.has_value() && !b.second.has_value();
+                        });
+                    }
+                } else {
+                    // Still call EscapeParent once so the engine tracks the stall
+                    // start time and clears escape_ready when preconditions fail.
+                    ordered.emplace_back(&keys.front(), std::nullopt);
+                }
+                for (const auto& [key_ptr, known_rank] : ordered) {
+                    const CKey& key = *key_ptr;
+                    const auto id = key.GetPubKey();
+                    if (net.engine.EscapeParent(id, btc->first, gap, view, known_rank) != p) continue;
+                    const auto s = net.engine.Scope(*p);
+                    const auto& ids = s.committee.identities;
+                    const auto i = std::find(ids.begin(), ids.end(), id) - ids.begin();
+                    if (i >= int64_t(ids.size())) continue;
+                    // Reuse any previously persisted escape for (id, parent, anchor)
+                    // before assembling or signing a fresh filled template.
+                    if (btc->first >= 0) {
+                        const std::pair<uint32_t, uint256> anchor_key{static_cast<uint32_t>(btc->first), btc->second};
+                        if (auto prior = net.engine.Journal().LoadEscape(id, p->GetBlockHash(), p->nHeight + 1, anchor_key)) {
+                            const int64_t max_stamp = GetTime<std::chrono::seconds>().count() + POS_PARENT_AHEAD_SLACK_SECONDS;
+                            auto saved = ParsePosRoundCertSolution(prior->proof.solution, true);
+                            BlockValidationState saved_state;
+                            if (prior->GetBlockTime() > max_stamp || !saved ||
+                                !PosVerifyFinalCertificate(*prior, p, *saved, s.committee, net.genesis, true)) {
+                                continue;
+                            }
+                            if (!TestEscapeBlockValidity(manager, *prior, *p, saved_state) &&
+                                saved_state.GetRejectReason() != "escape-parent-rewind-failed") {
+                                continue;
+                            }
+                            escape = std::make_shared<CBlock>(std::move(*prior));
+                            break;
+                        }
+                    }
+                    auto sign_and_validate = [&](CBlock& candidate) -> bool {
+                        PosRoundCert cert;
+                        cert.form = PosRoundCertForm::ESCAPE;
+                        cert.seats = s.committee.seats[i];
+                        cert.bitfield = PosRoundBitfield(ids.size());
+                        PosBitfieldSet(cert.bitfield, i);
+                        const auto hash = candidate.GetHash();
+                        auto sig = BlsSignIn(BlsDomain::VALVE, PosBlsSeedFromKey(key), PosValveDigest(net.genesis, hash));
+                        if (!sig || !key.Sign(hash, cert.leader_sig)) return false;
+                        cert.agg_sig = *sig;
+                        candidate.proof.solution = EncodePosRoundCertSolution(cert);
+                        PosArchives archives;
+                        BlockValidationState state;
+                        if (!PosReadArchives(candidate, archives) || !archives.escape) return false;
+                        if (!PosVerifyFinalCertificate(candidate, p, cert, s.committee, net.genesis, true)) return false;
+                        // Template assembly validated with proof.solution empty; check the complete
+                        // signed block (solution size and final weight included) before journaling.
+                        if (!TestEscapeBlockValidity(manager, candidate, *p, state)) {
+                            LogPrintf("PoS: escape candidate with %u transaction(s) failed pre-journal validation (%s)\n",
+                                      (unsigned)(candidate.vtx.size() > 0 ? candidate.vtx.size() - 1 : 0), state.ToString());
+                            return false;
+                        }
+                        return true;
+                    };
+                    auto body = PosEscapeTemplate(manager, *p, key, *btc, /*allow_txs=*/true);
+                    if (!body) continue;
+                    if (!sign_and_validate(*body)) {
+                        if (body->vtx.size() <= 1) continue;
+                        LogPrintf("PoS: falling back to coinbase-only escape template before journaling\n");
+                        body = PosEscapeTemplate(manager, *p, key, *btc, /*allow_txs=*/false);
+                        if (!body || !sign_and_validate(*body)) continue;
+                    }
+                    if (!net.engine.Journal().SaveEscape(id, *body)) continue;
+                    auto saved = ParsePosRoundCertSolution(body->proof.solution, true);
+                    if (!saved || !PosVerifyFinalCertificate(*body, p, *saved, s.committee, net.genesis, true)) continue;
+                    escape = std::move(body);
+                    break;
+                }
+            }
         }
         if (out.reconcile) PosInvalidateFork(net.stores);
     }

@@ -2,9 +2,13 @@
 #include <pos_finality_engine.h>
 
 #include <anchor.h>
+#include <chainparams.h>
+#include <chainparamsbase.h>
 #include <hash.h>
 #include <pos_round_nominate.h>
+#include <util/system.h>
 #include <vrf.h>
+#include <algorithm>
 #include <limits>
 #include <numeric>
 
@@ -829,6 +833,7 @@ void PosFinalityEngine::Resynced(int64_t now)
     collections.clear();
     holds.clear();
     stall.reset();
+    escape_ready.reset();
     Each<HoldKey,uint8_t>(stores.db,uint8_t{'v'},[&](const auto& k,auto){holds[k] = now;});
     stores.startup_synced = synced = true;
 }
@@ -930,28 +935,117 @@ std::optional<PosBytes> PosFinalityEngine::FinalSign(const CBlockIndex& b, uint1
     return saved;
 }
 
+std::map<CPubKey, size_t> PosFinalityEngine::EscapeRanks(const PosLiveScope& s) const
+{
+    std::map<CPubKey, size_t> result;
+    const uint256 seed = ComputePosSeed(s.anchor, s.key.first);
+    std::vector<std::pair<CPubKey, uint64_t>> eligible;
+    eligible.reserve(s.committee.identities.size());
+    uint64_t total_weight = 0;
+    for (size_t i = 0; i < s.committee.identities.size() && i < s.committee.seats.size(); ++i) {
+        const CPubKey& pk = s.committee.identities[i];
+        if (s.excluded.count(pk)) continue;
+        uint64_t w = s.committee.has_leader_weights ? s.committee.GetLeaderWeight(pk) : 0;
+        if (w == 0) w = static_cast<uint64_t>(std::max(1, s.committee.seats[i]));
+        eligible.emplace_back(pk, w);
+        total_weight += w;
+    }
+    if (eligible.empty() || total_weight == 0) return result;
+    std::vector<std::pair<arith_uint256, CPubKey>> ranked;
+    ranked.reserve(eligible.size());
+    for (const auto& [pk, w] : eligible) {
+        CHashWriter hw(SER_GETHASH, 0);
+        hw << std::string("SEQ/ESCAPE_RANK/1") << genesis << seed << s.committee.parent << pk;
+        const uint256 draw = hw.GetSHA256();
+        ranked.emplace_back(PosVrfScoreExp(draw, w, total_weight), pk);
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        return PosRoundRanksBefore(a.first, a.second, b.first, b.second);
+    });
+    for (size_t rank = 0; rank < ranked.size(); ++rank) {
+        result.emplace(ranked[rank].second, rank);
+    }
+    return result;
+}
+
+int64_t PosEscapeStaggerStepMs(int64_t anchor_poll_seconds)
+{
+    const int64_t clamped_s = std::clamp<int64_t>(anchor_poll_seconds, 1, POS_ESCAPE_MAX_STAGGER_MS / 1000);
+    return std::min(POS_ESCAPE_MAX_STAGGER_MS, clamped_s * 1000 + POS_ESCAPE_STAGGER_SLACK_MS);
+}
+
+int64_t PosEscapeStaggerStepMs()
+{
+    int64_t network_floor_s = 1;
+    const std::string& chain = Params().NetworkIDString();
+    if (chain == CBaseChainParams::TESTNET) {
+        network_floor_s = 15;
+    } else if (chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::MAIN) {
+        network_floor_s = DEFAULT_ANCHOR_POLL_INTERVAL;
+    }
+    const int64_t configured_s = gArgs.GetIntArg("-anchorpollinterval", DEFAULT_ANCHOR_POLL_INTERVAL);
+    return PosEscapeStaggerStepMs(std::max(network_floor_s, configured_s));
+}
+
+int64_t PosEscapeStaggerDelayMs(size_t rank, int64_t step_ms)
+{
+    if (rank == 0 || step_ms <= 0) return 0;
+    const int64_t effective_step = std::min(step_ms, POS_ESCAPE_MAX_STAGGER_MS);
+    if (rank > static_cast<size_t>(POS_ESCAPE_MAX_STAGGER_MS / effective_step)) {
+        return POS_ESCAPE_MAX_STAGGER_MS;
+    }
+    return static_cast<int64_t>(rank) * effective_step;
+}
+
+std::optional<size_t> PosFinalityEngine::EscapeRank(const PosLiveScope& s, const CPubKey& id) const
+{
+    if (s.excluded.count(id)) return std::nullopt;
+    const auto ranks = EscapeRanks(s);
+    const auto it = ranks.find(id);
+    if (it == ranks.end()) return std::nullopt;
+    return it->second;
+}
+
 const CBlockIndex* PosFinalityEngine::EscapeParent(const CPubKey& id, int64_t btc_height, int64_t mtp_gap,
-                                                   const PosSigningView& view)
+                                                   const PosSigningView& view, std::optional<size_t> known_rank)
 {
     if (!synced || !view.enabled || !g_pos_finality_height) return nullptr;
     auto p = active.Tip();
     while (p && PosFinalityActiveAt(p->nHeight) && !IsEscapeBlock(p) && !view.final(*p)) p = p->pprev;
-    if (!p || p->nHeight < g_pos_finality_height-1 || !view.standing(*p)) return nullptr;
-    if (!stall || stall->first != p->GetBlockHash()) stall = {p->GetBlockHash(),view.now};
-    if (view.now-stall->second < 240000 || btc_height-p->m_anchor_height < 3 || mtp_gap < g_pos_escape_stall_mtp_gap) return nullptr;
+    if (!p || p->nHeight < g_pos_finality_height-1 || !view.standing(*p)) {
+        escape_ready.reset();
+        return nullptr;
+    }
+    const uint256 parent_hash = p->GetBlockHash();
+    if (!stall || stall->first != parent_hash) {
+        stall = {parent_hash, view.now};
+        escape_ready.reset();
+    }
+    if (view.now-stall->second < 240000 || btc_height-p->m_anchor_height < 3 || mtp_gap < g_pos_escape_stall_mtp_gap) {
+        escape_ready.reset();
+        return nullptr;
+    }
     const auto s = Scope(*p);
-    if (s.excluded.count(id) || std::find(s.committee.identities.begin(),s.committee.identities.end(),id) ==
-        s.committee.identities.end()) return nullptr;
+    const auto rank = known_rank ? known_rank : EscapeRank(s, id);
+    if (!rank || s.excluded.count(id)) return nullptr;
     const auto d = Decision(s);
     const auto w = d.Winner();
     if (w && d.Certified(*w)) {
         const auto* wb = history(*w);
         if (wb && active.Contains(wb) && view.standing(*wb)) {
-            if (!Waited(*wb,d,view)) return nullptr;
+            if (!Waited(*wb,d,view)) {
+                escape_ready.reset();
+                return nullptr;
+            }
         } else {
             waits.erase(s.key);
         }
     }
+    if (!escape_ready || escape_ready->first != parent_hash) {
+        escape_ready = {parent_hash, view.now};
+    }
+    const int64_t delay_ms = PosEscapeStaggerDelayMs(*rank, PosEscapeStaggerStepMs());
+    if (view.now - escape_ready->second < delay_ms) return nullptr;
     return p;
 }
 

@@ -945,7 +945,15 @@ excludes both fields. The leader signs the exact bitfield and aggregate.
 Revote certificates carry cold citations in a sixth push tagged `SEQCP`.
 
 A zero-value coinbase output tagged `SEQESC` fixes escape status. Escapes
-preserve stake and increment the epoch. Optional `SEQFIN` and `SEQEV`
+preserve stake and increment the epoch. An escape selects stake-neutral
+transactions up to the normal block weight limit, excluding any transaction
+that creates or spends a staking, delegation, payout, or split-payout pot or
+round output together with its descendants, and pays collected per-asset fees
+to `PosRequiredCoinbaseScript`. When an escape builds on a final ancestor
+below an unfinalized certified suffix, it evaluates transactions from the
+dropped suffix and the active mempool against that ancestor's rewound UTXO,
+stake, and supervision state; if assembly or validation fails for any reason,
+it falls back to a coinbase-only escape. Optional `SEQFIN` and `SEQEV`
 outputs archive an ancestor proof and up to 32 pairs of conflicting votes.
 Verification uses the block's own ancestry and retained parent committees.
 The flat committee cache holds up to 1,440 parents. Each activated connection
@@ -2045,9 +2053,24 @@ The leader reserves the signing slot before signing the aggregate. A revote
 certificate carries its cold conflict proof in the sixth solution push
 (`SEQCP`). The coinbase can archive one outstanding ancestor proof
 (`SEQFIN`) and eligible vote pairs (`SEQEV`). An escape commits `SEQESC`
-before the producer signs the block. An escape can replace an unfinalized
-suffix only after the producer observes a stall of at least 240 seconds,
-three Bitcoin blocks and the required Bitcoin median-time gap.
+before the producer signs the block, fills the block with stake-neutral
+transactions from private supervision submissions, early-set Bitcoin payment
+claims whose proofs end at the escape's anchor, any dropped certified suffix
+and the mempool up to the normal block weight limit (paying fees to
+`PosRequiredCoinbaseScript`, rebuilding without early claims if an early
+package fails block validation, and falling back to a coinbase-only block on
+any remaining assembly or validation failure), and can replace an unfinalized
+suffix only after the producer observes a stall of at least 240 seconds, three
+Bitcoin blocks and the required Bitcoin median-time gap. Eligible committee
+members stagger escape production in deterministic stake-weighted
+election-score order (at least the network's default anchor poll interval — 15
+seconds on testnet, 5 seconds on mainnet — or a larger local
+`-anchorpollinterval`, plus 5 seconds per rank from when all escape conditions
+hold, capped at 180 seconds total) so the step exceeds normal anchor-poll skew
+among top-ranked members while bounding the fallback wait across large
+committees. The finality journal checks for an existing saved escape before
+building or signing a fresh template and validates newly built escapes before
+persisting them.
 
 At activation, selection requires a validated Bitcoin tip. Disabling
 anchor validation leaves the active tip in place. The node checks missing
