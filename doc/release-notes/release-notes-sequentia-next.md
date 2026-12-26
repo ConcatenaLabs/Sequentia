@@ -16,6 +16,21 @@ finality wait and the step in which a revote's certify votes are given. Blocks
 still come every 60 seconds; a block becomes final sooner. No activation height:
 updated and older nodes work together, and the gain grows as signers update.
 
+## Signed blocks no longer pile up in the finality journal
+
+A node that produces blocks stored every proposal and escape it signed whole,
+for good. It now keeps only the signed header once the block is more than 16
+heights below the final one. The header is what stops the node from signing a
+second block with the same parent and Bitcoin anchor, so nothing changes there.
+Blocks stored by earlier versions are indexed once, at the first start, and then
+reduced a few at a time.
+
+**Do not go back to an earlier version afterwards on a node that produces
+blocks.** If a Bitcoin reorganization reopens a slot whose block was reduced, an
+earlier version does not know the shorter form: it can crash while sending a
+proposal without its transactions, or take a reduced escape for damaged storage
+and stop signing. It would still not sign a second block.
+
 ## claimpoolrewards pays the claim that closes a round
 
 A claim that closes a split pool's round (in a pool of one bucket, every claim

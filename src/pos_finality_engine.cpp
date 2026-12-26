@@ -525,6 +525,7 @@ void PosFinalityEngine::Prune(uint32_t final_height)
         if (uint64_t(key.first.first.first)+16 < final_height) batch.Erase(Key('j',key));
     });
     if (batch.SizeEstimate() && !stores.db.WriteBatch(batch,true)) throw dbwrapper_error("cannot prune finality rows");
+    journal.Compact(final_height);
     finalized = final_height;
     auto prune = [final_height](auto& pool, auto height) {
         for (auto it = pool.begin(); it != pool.end();) {

@@ -2421,6 +2421,9 @@ void SendQueries(const std::vector<uint256>& hashes)
 }
 
 std::mutex g_gate_mutex;
+//! The finality journal's own lock, taken under cs_main. Not g_gate_mutex: a
+//! gate takes cs_main while it holds that one.
+Mutex g_journal_mutex;
 
 } // namespace
 
@@ -4913,7 +4916,7 @@ void PosFinalityJournal::NoteVote(Index& index, uint32_t height, const uint256& 
 
 std::vector<PosFinalityEntry> PosFinalityJournal::Votes(const CPubKey& id, uint32_t height)
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    LOCK(g_journal_mutex);
     std::vector<PosFinalityEntry> out;
     auto* index = Sync(id);
     if (index && !index->votes_loaded) {
@@ -5029,7 +5032,7 @@ PosFinalityJournal::Index* PosFinalityJournal::Authorize(const CPubKey& id, cons
 std::optional<PosFinalityOutstanding> PosFinalityJournal::Outstanding(const CPubKey& id, const CBlockIndex& candidate,
     const CChain& active, const History& history)
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    LOCK(g_journal_mutex);
     const auto* index = Settle(id, &candidate, active, history, {});
     if (!index) return {};
     PosFinalityOutstanding out;
@@ -5043,14 +5046,14 @@ std::optional<PosFinalityOutstanding> PosFinalityJournal::Outstanding(const CPub
 bool PosFinalityJournal::Allows(const CPubKey& id, const CBlockIndex& candidate, const CChain& active,
     const History& history, const Incomparable& incomparable)
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    LOCK(g_journal_mutex);
     return Authorize(id, &candidate, active, history, incomparable) != nullptr;
 }
 
 std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CChain& active,
     const History& history, const Incomparable& incomparable, const Sign& sign)
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    LOCK(g_journal_mutex);
     if (!PosFinalityActiveAt(e.height) || !e.staker.IsCompressed() || !e.staker.IsFullyValid() ||
         !e.bytes.empty() || e.block.IsNull()) return {};
     const auto* candidate = history(e.block);
@@ -5145,10 +5148,118 @@ std::optional<PosBytes> PosFinalityJournal::Record(PosFinalityEntry e, const CCh
     return e.bytes;
 }
 
+namespace {
+/** A stored block that still has its body, by height. The rows are ordered by
+ *  height on disk, so Compact reads only those it is about to reduce. */
+struct PosStoredBody {
+    static constexpr uint8_t TAG{'h'};
+    uint32_t height{0};
+    uint8_t kind{0}; //!< 'b' a proposal, 'i' an escape
+    CPubKey id;
+    uint256 parent;
+    uint32_t anchor_height{0};
+    uint256 anchor_hash; //!< null in an escape stored without its anchor
+    SERIALIZE_METHODS(PosStoredBody, obj)
+    {
+        READWRITE(Using<BigEndianFormatter<4>>(obj.height), obj.kind, obj.id, obj.parent, obj.anchor_height, obj.anchor_hash);
+    }
+    static PosStoredBody Of(uint8_t kind, const CPubKey& id, const CBlockHeader& b)
+    {
+        return {b.block_height, kind, id, b.hashPrevBlock, b.m_anchor_height, b.m_anchor_hash};
+    }
+};
+//! Present once the blocks stored by earlier versions have their rows.
+constexpr uint8_t BODIES_INDEXED{'k'};
+
+template <typename K>
+bool WriteStoredBlock(CDBWrapper& db, const K& key, const PosStoredBody& row, const CBlock& block)
+{
+    CDBBatch batch(db);
+    batch.Write(key, block);
+    batch.Write(std::make_pair(PosStoredBody::TAG, row), uint8_t{0});
+    return db.WriteBatch(batch, true);
+}
+
+template <typename K>
+void DropBody(CDBWrapper& db, CDBBatch& batch, const K& key)
+{
+    CBlock saved;
+    // An unreadable row keeps its slot taken as it is.
+    if (!db.Read(key, saved) || saved.vtx.empty()) return;
+    saved.vtx.clear();
+    batch.Write(key, saved);
+}
+} // namespace
+
+void PosFinalityJournal::IndexBodies(size_t batch_bytes)
+{
+    LOCK(g_journal_mutex);
+    if (db.Exists(BODIES_INDEXED)) return;
+    CDBBatch batch(db);
+    size_t indexed = 0, skipped = 0;
+    std::unique_ptr<CDBIterator> it(db.NewIterator());
+    for (const uint8_t kind : {uint8_t{'b'}, uint8_t{'i'}}) {
+        for (it->Seek(kind); it->Valid(); it->Next()) {
+            uint8_t tag;
+            if (!it->GetKey(tag) || tag != kind) break;
+            std::pair<uint8_t, std::pair<CPubKey, uint256>> slot;
+            CBlockHeader header;
+            // A damaged row stays as it is, whole: only its space is lost.
+            if (!it->GetKey(slot) || !it->GetValue(header)) {
+                ++skipped;
+                continue;
+            }
+            auto row = PosStoredBody::Of(kind, slot.second.first, header);
+            std::pair<uint8_t, std::pair<std::pair<CPubKey, uint256>, std::pair<uint32_t, uint256>>> anchored;
+            if (kind == 'i' && !it->GetKey(anchored)) row.anchor_hash.SetNull();
+            batch.Write(std::make_pair(PosStoredBody::TAG, row), uint8_t{0});
+            ++indexed;
+            if (batch.SizeEstimate() < batch_bytes) continue;
+            // Interrupted before the marker, the next start writes them again.
+            if (!db.WriteBatch(batch)) throw dbwrapper_error("cannot index stored blocks");
+            batch.Clear();
+        }
+    }
+    batch.Write(BODIES_INDEXED, uint8_t{0});
+    if (!db.WriteBatch(batch, true)) throw dbwrapper_error("cannot index stored blocks");
+    if (indexed || skipped) LogPrintf("PoS: indexed %u stored blocks by height, skipped %u unreadable\n", indexed, skipped);
+}
+
+void PosFinalityJournal::Compact(uint32_t final_height)
+{
+    LOCK(g_journal_mutex);
+    CDBBatch batch(db);
+    size_t reduced = 0;
+    uint32_t highest = 0;
+    std::unique_ptr<CDBIterator> it(db.NewIterator());
+    for (it->Seek(PosStoredBody::TAG); it->Valid() && reduced < MAX_COMPACT; it->Next()) {
+        uint8_t tag;
+        if (!it->GetKey(tag) || tag != PosStoredBody::TAG) break;
+        std::pair<uint8_t, PosStoredBody> key;
+        if (!it->GetKey(key)) continue; // damaged: it must not hold back the rows after it
+        const auto& row = key.second;
+        if (uint64_t{row.height} + BODY_DEPTH >= final_height) break;
+        const auto slot = std::make_pair(row.id, row.parent);
+        if (row.kind == 'b') {
+            DropBody(db, batch, std::make_pair(row.kind, std::make_pair(slot, row.anchor_hash)));
+        } else if (row.anchor_hash.IsNull()) {
+            DropBody(db, batch, std::make_pair(row.kind, slot));
+        } else {
+            DropBody(db, batch, std::make_pair(row.kind, std::make_pair(slot, std::make_pair(row.anchor_height, row.anchor_hash))));
+        }
+        batch.Erase(key);
+        highest = row.height;
+        ++reduced;
+    }
+    if (!reduced) return;
+    if (!db.WriteBatch(batch, true)) throw dbwrapper_error("cannot compact stored blocks");
+    LogPrint(BCLog::VALIDATION, "PoS: dropped the transactions of %u stored blocks, up to height %u\n", reduced, highest);
+}
+
 bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain& active,
     const History& history, const Incomparable& incomparable, const Sign& sign)
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    LOCK(g_journal_mutex);
     auto* parent = active.Tip();
     if (!PosFinalityActiveAt(block.block_height) || !parent || parent->GetBlockHash() != block.hashPrevBlock ||
         parent->nHeight+1 != int(block.block_height)) return false;
@@ -5168,6 +5279,12 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain
         if (!db.Read(k,saved) || saved.hashPrevBlock != block.hashPrevBlock ||
             saved.m_anchor_hash != block.m_anchor_hash || saved.m_anchor_height != block.m_anchor_height ||
             saved.block_height != block.block_height) return false;
+        // Compacted: the slot is taken, and its block can no longer be sent.
+        if (saved.vtx.empty()) {
+            LogPrint(BCLog::VALIDATION, "PoS: not proposing at height %u: block %s, signed on this parent and anchor, has lost its transactions\n",
+                     block.block_height, saved.GetHash().ToString());
+            return false;
+        }
         CScript::const_iterator it = saved.proof.solution.begin();
         opcodetype op;
         PosBytes sig;
@@ -5180,7 +5297,22 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain
     auto sig = sign();
     if (!id.Verify(block.GetHash(),sig)) return false;
     block.proof.solution = CScript{} << sig;
-    return db.Write(k,block,true);
+    return WriteStoredBlock(db,k,PosStoredBody::Of('b',id,block),block);
+}
+
+bool PosFinalityJournal::ProposalReduced(const CPubKey& id, const CBlock& block) const
+{
+    LOCK(g_journal_mutex);
+    CBlock saved;
+    return db.Read(std::make_pair(uint8_t{'b'},std::make_pair(std::make_pair(id,block.hashPrevBlock),block.m_anchor_hash)),saved) &&
+           saved.vtx.empty();
+}
+
+//! What is left to check of an escape without its transactions.
+static bool PosReducedEscapeValid(const CPubKey& id, const CBlock& block)
+{
+    const auto cert = ParsePosRoundCertSolution(block.proof.solution, true);
+    return cert && cert->form == PosRoundCertForm::ESCAPE && id.Verify(block.GetHash(), cert->leader_sig);
 }
 
 static bool PosEscapeRecordValid(const CPubKey& id, const CBlock& block)
@@ -5198,7 +5330,7 @@ static bool PosEscapeRecordValid(const CPubKey& id, const CBlock& block)
 std::optional<CBlock> PosFinalityJournal::LoadEscape(const CPubKey& id, const uint256& parent_hash, uint32_t height,
                                                      const std::pair<uint32_t, uint256>& anchor) const
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    LOCK(g_journal_mutex);
     const auto parent = std::make_pair(id, parent_hash);
     const auto k = std::make_pair(uint8_t{'i'}, std::make_pair(parent, anchor));
     CBlock saved;
@@ -5221,7 +5353,8 @@ std::optional<CBlock> PosFinalityJournal::LoadEscape(const CPubKey& id, const ui
         }
     }
     if (!found) return std::nullopt;
-    if (!PosEscapeRecordValid(id, saved)) {
+    // Compacted, it still tells that the slot is taken.
+    if (!(saved.vtx.empty() ? PosReducedEscapeValid(id, saved) : PosEscapeRecordValid(id, saved))) {
         throw dbwrapper_error("invalid saved escape");
     }
     return saved;
@@ -5229,7 +5362,7 @@ std::optional<CBlock> PosFinalityJournal::LoadEscape(const CPubKey& id, const ui
 
 bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
 {
-    std::lock_guard<std::mutex> guard(g_gate_mutex);
+    LOCK(g_journal_mutex);
     const auto parent = std::make_pair(id,block.hashPrevBlock);
     const auto anchor = std::make_pair(block.m_anchor_height,block.m_anchor_hash);
     const auto k = std::make_pair(uint8_t{'i'},std::make_pair(parent,anchor));
@@ -5240,6 +5373,10 @@ bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
         if (!db.Read(k,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height ||
             std::make_pair(saved.m_anchor_height,saved.m_anchor_hash) != anchor)
             throw dbwrapper_error("invalid saved escape");
+        if (saved.vtx.empty()) { // compacted, as in Proposal
+            if (!PosReducedEscapeValid(id, saved)) throw dbwrapper_error("invalid saved escape");
+            return false;
+        }
         block = std::move(saved);
         loaded_from_disk = true;
     } else {
@@ -5249,6 +5386,10 @@ bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
             if (!db.Read(legacy,saved) || saved.hashPrevBlock != block.hashPrevBlock || saved.block_height != block.block_height)
                 throw dbwrapper_error("invalid saved escape");
             if (std::make_pair(saved.m_anchor_height,saved.m_anchor_hash) == anchor) {
+                if (saved.vtx.empty()) {
+                    if (!PosReducedEscapeValid(id, saved)) throw dbwrapper_error("invalid saved escape");
+                    return false;
+                }
                 block = std::move(saved);
                 loaded_from_disk = true;
             }
@@ -5258,5 +5399,5 @@ bool PosFinalityJournal::SaveEscape(const CPubKey& id, CBlock& block)
         if (loaded_from_disk) throw dbwrapper_error("invalid saved escape");
         return false;
     }
-    return retry || db.Write(k,block,true);
+    return retry || WriteStoredBlock(db,k,PosStoredBody::Of('i',id,block),block);
 }

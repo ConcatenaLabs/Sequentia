@@ -39,6 +39,7 @@
 
 #include <chrono>
 #include <deque>
+#include <future>
 #include <map>
 #include <set>
 
@@ -2229,6 +2230,293 @@ BOOST_AUTO_TEST_CASE(escape_retry_restores_exact_body)
     block.proof.solution.clear();
     BOOST_REQUIRE(PosFinalityJournal(db).SaveEscape(signer.GetPubKey(),block));
     BOOST_CHECK(block.GetHash() == advanced);
+}
+
+// Stored blocks lose their transactions below the final height, and never the
+// slot: a reorganization that reopens it must not obtain a second signature.
+BOOST_AUTO_TEST_CASE(journal_compacts_stored_blocks)
+{
+    struct Restore { bool anchors{g_con_bitcoin_anchor}; ~Restore() { g_con_bitcoin_anchor = anchors; } } restore;
+    g_con_bitcoin_anchor = true;
+    constexpr uint32_t DEPTH = PosFinalityJournal::BODY_DEPTH;
+    CDBWrapper db(gArgs.GetDataDirNet() / "compact",1<<20);
+    const auto id = signer.GetPubKey();
+    CChain active;
+    active.SetTip(&index[0]);
+    const auto history = [](const uint256&) -> const CBlockIndex* { return nullptr; };
+    unsigned signatures = 0;
+    auto propose = [&] {
+        return PosFinalityJournal(db).Proposal(id,block,active,history,{},[&]{++signatures; return Sign(block.GetHash());});
+    };
+    auto escape = [&] {
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        auto q = Ordinary(hashes[0],block.GetHash());
+        q.form = PosRoundCertForm::ESCAPE;
+        q.leader_sig = Sign(block.GetHash());
+        q.agg_sig = Share(BlsDomain::VALVE,PosValveDigest(genesis,block.GetHash()));
+        block.proof.solution = EncodePosRoundCertSolution(q);
+        return PosFinalityJournal(db).SaveEscape(id,block);
+    };
+    const auto slot = std::make_pair(id,hashes[0]);
+    const auto proposal_key = std::make_pair(uint8_t{'b'},std::make_pair(slot,uint256{42}));
+    const auto escape_key = std::make_pair(uint8_t{'i'},std::make_pair(slot,std::make_pair(uint32_t{12},uint256{42})));
+    const auto legacy_key = std::make_pair(uint8_t{'i'},slot);
+    auto stored = [&](const auto& key) {
+        CBlock b;
+        BOOST_REQUIRE(db.Read(key,b));
+        return b;
+    };
+    block.m_anchor_height = 12;
+    block.m_anchor_hash = uint256{42};
+
+    Coinbase(PosBytes(5000,1));
+    BOOST_REQUIRE(propose());
+    const CBlock proposal = block;
+    Coinbase({'S','E','Q','E','S','C'});
+    BOOST_REQUIRE(escape());
+    const CBlock saved_escape = block;
+
+    // At the depth the bodies are whole, and a retry returns them.
+    PosFinalityJournal(db).Compact(1 + DEPTH);
+    BOOST_CHECK_EQUAL(stored(proposal_key).vtx.size(),1U);
+    BOOST_CHECK_EQUAL(stored(escape_key).vtx.size(),1U);
+    block = proposal;
+    ++block.nTime;
+    BOOST_REQUIRE(propose());
+    BOOST_CHECK(block.GetHash() == proposal.GetHash() && block.vtx.size() == 1);
+    BOOST_CHECK_EQUAL(signatures,1U);
+
+    // One height further only the signed header remains.
+    PosFinalityJournal(db).Compact(2 + DEPTH);
+    for (const auto& [now, before] : {std::make_pair(stored(proposal_key),proposal), std::make_pair(stored(escape_key),saved_escape)}) {
+        BOOST_CHECK(now.vtx.empty());
+        BOOST_CHECK(now.GetHash() == before.GetHash());
+        BOOST_CHECK(now.proof.solution == before.proof.solution);
+        BOOST_CHECK_LT(GetSerializeSize(now,PROTOCOL_VERSION),600U);
+    }
+    {
+        // Nothing is left to visit on the next call.
+        std::unique_ptr<CDBIterator> it(db.NewIterator());
+        uint8_t tag{0};
+        it->Seek(uint8_t{'h'});
+        BOOST_CHECK(!it->Valid() || !it->GetKey(tag) || tag != 'h');
+    }
+
+    // The slot stays taken, for the same block and for another one.
+    block = proposal;
+    BOOST_CHECK(!propose());
+    ++block.nTime;
+    BOOST_CHECK(!propose());
+    BOOST_CHECK_EQUAL(signatures,1U);
+    block = saved_escape;
+    BOOST_CHECK(!escape());
+    ++block.nTime;
+    BOOST_CHECK(!escape());
+    // A producer looks for its escape before building one: it learns that the
+    // slot is taken, and the row does not pass for damaged storage.
+    auto load = [&](CDBWrapper& from) { return PosFinalityJournal(from).LoadEscape(id,hashes[0],1,{12U,uint256{42}}); };
+    auto loaded = load(db);
+    BOOST_REQUIRE(loaded);
+    BOOST_CHECK(loaded->vtx.empty() && loaded->GetHash() == saved_escape.GetHash());
+    // A reduced escape that its key did not sign is damaged storage.
+    CBlock forged = stored(escape_key);
+    ++forged.nTime;
+    BOOST_REQUIRE(db.Write(escape_key,forged,true));
+    BOOST_CHECK_THROW(load(db),dbwrapper_error);
+    block = saved_escape;
+    BOOST_CHECK_THROW(escape(),dbwrapper_error);
+    // Another anchor is another slot, as before.
+    BOOST_CHECK(PosFinalityJournal(db).ProposalReduced(id,proposal));
+    block = proposal;
+    block.m_anchor_hash = uint256{43};
+    BOOST_CHECK(!PosFinalityJournal(db).ProposalReduced(id,block));
+    BOOST_CHECK(propose());
+    BOOST_CHECK(!PosFinalityJournal(db).ProposalReduced(id,block));
+    BOOST_CHECK_EQUAL(signatures,2U);
+
+    // Blocks stored by an earlier version have no row by height. The scan at
+    // start finds them, the escape without its anchor in the key included.
+    CDBWrapper old(gArgs.GetDataDirNet() / "compact-old",1<<20);
+    BOOST_REQUIRE(old.Write(proposal_key,proposal,true));
+    BOOST_REQUIRE(old.Write(escape_key,saved_escape,true));
+    BOOST_REQUIRE(old.Write(legacy_key,saved_escape,true));
+    CBlock recent = proposal;
+    recent.block_height = 100;
+    const auto recent_key = std::make_pair(uint8_t{'b'},std::make_pair(slot,uint256{44}));
+    recent.m_anchor_hash = uint256{44};
+    BOOST_REQUIRE(old.Write(recent_key,recent,true));
+    // Keys that cannot be decoded, each sorting before the good ones.
+    BOOST_REQUIRE(old.Write(std::make_pair(uint8_t{'b'},uint8_t{0}),uint8_t{0},true));
+    BOOST_REQUIRE(old.Write(std::make_pair(uint8_t{'h'},uint8_t{0}),uint8_t{0},true));
+    PosFinalityJournal(old).IndexBodies(1); // a batch for each row
+    PosFinalityJournal(old).Compact(2 + DEPTH);
+    CBlock b;
+    BOOST_REQUIRE(old.Read(proposal_key,b) && b.vtx.empty() && b.GetHash() == proposal.GetHash());
+    BOOST_REQUIRE(old.Read(escape_key,b) && b.vtx.empty() && b.GetHash() == saved_escape.GetHash());
+    BOOST_REQUIRE(old.Read(legacy_key,b) && b.vtx.empty() && b.GetHash() == saved_escape.GetHash());
+    BOOST_REQUIRE(old.Read(recent_key,b) && b.vtx.size() == 1);
+    BOOST_REQUIRE(old.Erase(escape_key,true));
+    block = saved_escape;
+    BOOST_CHECK(!PosFinalityJournal(old).SaveEscape(id,block));
+    loaded = load(old);
+    BOOST_REQUIRE(loaded);
+    BOOST_CHECK(loaded->vtx.empty() && loaded->GetHash() == saved_escape.GetHash());
+    PosFinalityJournal(old).Compact(101 + DEPTH);
+    BOOST_REQUIRE(old.Read(recent_key,b) && b.vtx.empty());
+
+    // A backlog is reduced a bounded number of blocks at a time, lowest first.
+    CDBWrapper many(gArgs.GetDataDirNet() / "compact-many",1<<20);
+    constexpr uint32_t EXTRA = 5, ROWS = PosFinalityJournal::MAX_COMPACT + EXTRA;
+    auto row_key = [&](uint32_t h) { return std::make_pair(uint8_t{'b'},std::make_pair(slot,ArithToUint256(arith_uint256{h}))); };
+    for (uint32_t h = 1; h <= ROWS; ++h) {
+        CBlock row = proposal;
+        row.block_height = h;
+        row.m_anchor_hash = ArithToUint256(arith_uint256{h});
+        BOOST_REQUIRE(many.Write(row_key(h),row));
+    }
+    auto whole = [&] {
+        std::vector<uint32_t> heights;
+        for (uint32_t h = 1; h <= ROWS; ++h) {
+            CBlock row;
+            BOOST_REQUIRE(many.Read(row_key(h),row));
+            if (!row.vtx.empty()) heights.push_back(h);
+        }
+        return heights;
+    };
+    PosFinalityJournal(many).IndexBodies();
+    PosFinalityJournal(many).Compact(1000);
+    const auto left = whole();
+    BOOST_REQUIRE_EQUAL(left.size(),EXTRA);
+    BOOST_CHECK_EQUAL(left.front(),ROWS - EXTRA + 1);
+    PosFinalityJournal(many).Compact(1000);
+    BOOST_CHECK(whole().empty());
+}
+
+// A signing gate reaches cs_main while it holds its lock, and the journal is
+// used under cs_main: the two must not share a lock.
+BOOST_AUTO_TEST_CASE(journal_does_not_wait_for_a_signing_gate)
+{
+    CDBWrapper db(gArgs.GetDataDirNet() / "gate",1<<20);
+    std::future<void> compact;
+    bool done;
+    {
+        PosSigningGate gate{PosSigningEntry{}};
+        compact = std::async(std::launch::async,[&]{ PosFinalityJournal(db).Compact(100); });
+        done = compact.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
+    }
+    compact.get();
+    BOOST_CHECK(done);
+}
+
+//! The key of a row by height (PosStoredBody), field by field.
+struct StoredBodyKey {
+    uint32_t height{0}, anchor_height{0};
+    uint8_t kind{0};
+    CPubKey id;
+    uint256 parent, anchor_hash;
+    SERIALIZE_METHODS(StoredBodyKey, obj)
+    {
+        READWRITE(Using<BigEndianFormatter<4>>(obj.height), obj.kind, obj.id, obj.parent, obj.anchor_height, obj.anchor_hash);
+    }
+};
+
+// Whatever the order of proposals, escapes, restarts, final heights that rise
+// and fall back, and upgrades from a version that did not index its blocks, one
+// slot (key, parent, anchor) only ever gives out one block, and gives it whole.
+BOOST_AUTO_TEST_CASE(journal_never_signs_a_second_block)
+{
+    struct Restore { bool anchors{g_con_bitcoin_anchor}; ~Restore() { g_con_bitcoin_anchor = anchors; } } restore;
+    g_con_bitcoin_anchor = true;
+    constexpr uint32_t DEPTH = PosFinalityJournal::BODY_DEPTH;
+    const auto path = gArgs.GetDataDirNet() / "one-block-per-slot";
+    auto db = std::make_unique<CDBWrapper>(path,1<<20);
+    auto journal = std::make_unique<PosFinalityJournal>(*db);
+    const auto id = signer.GetPubKey();
+    const auto history = [](const uint256&) -> const CBlockIndex* { return nullptr; };
+    FastRandomContext random(uint256{7});
+    CChain active;
+    using Slot = std::tuple<bool,int,uint32_t>; // escape, parent, anchor
+    std::map<Slot,uint256> given;
+    std::map<Slot,unsigned> signatures;
+    size_t whole{0}, refused{0}, second{0}, bodyless{0}, loads{0}, reduced{0};
+    for (int step = 0; step < 6000; ++step) {
+        const auto action = random.randrange(20);
+        if (action < 16) {
+            const bool escape = action >= 11;
+            const int parent = random.randrange(5);
+            const uint32_t anchor = 1 + random.randrange(3);
+            const Slot slot{escape,parent,anchor};
+            active.SetTip(&index[parent]);
+            Parent(parent);
+            block.m_anchor_height = 10 + anchor;
+            block.m_anchor_hash = ArithToUint256(arith_uint256{100 + anchor});
+            block.nTime = 1000 + step; // never the same block twice
+            bool sent;
+            if (escape && random.randbool()) {
+                // As a producer does before it builds an escape.
+                if (const auto prior = journal->LoadEscape(id,hashes[parent],parent+1,{block.m_anchor_height,block.m_anchor_hash})) {
+                    BOOST_REQUIRE(given.count(slot));
+                    BOOST_CHECK(prior->GetHash() == given.at(slot));
+                    ++loads;
+                    reduced += prior->vtx.empty();
+                    continue;
+                }
+                BOOST_REQUIRE(!given.count(slot));
+            }
+            if (escape) {
+                Coinbase({'S','E','Q','E','S','C'});
+                block.hashMerkleRoot = BlockMerkleRoot(block);
+                PosRoundCert q;
+                q.form = PosRoundCertForm::ESCAPE;
+                q.bitfield = {1};
+                q.seats = 1;
+                q.leader_sig = Sign(block.GetHash());
+                q.agg_sig = Share(BlsDomain::VALVE,PosValveDigest(genesis,block.GetHash()));
+                block.proof.solution = EncodePosRoundCertSolution(q);
+                sent = journal->SaveEscape(id,block);
+            } else {
+                Coinbase(PosBytes(50,1));
+                sent = journal->Proposal(id,block,active,history,{},[&]{++signatures[slot]; return Sign(block.GetHash());});
+            }
+            if (!sent) {
+                // Only a slot that has given its block out may refuse.
+                BOOST_REQUIRE(given.count(slot));
+                ++refused;
+                continue;
+            }
+            ++whole;
+            bodyless += block.vtx.empty();
+            second += given.emplace(slot,block.GetHash()).first->second != block.GetHash();
+        } else if (action < 18) {
+            // Final heights rise, and fall back as after a Bitcoin reorganization.
+            journal->Compact(random.randrange(DEPTH + 8));
+        } else if (action == 18) {
+            journal.reset();
+            db.reset();
+            db = std::make_unique<CDBWrapper>(path,1<<20);
+            journal = std::make_unique<PosFinalityJournal>(*db);
+        } else {
+            // The record as a version without the index leaves it.
+            CDBBatch batch(*db);
+            std::unique_ptr<CDBIterator> it(db->NewIterator());
+            for (it->Seek(uint8_t{'h'}); it->Valid(); it->Next()) {
+                std::pair<uint8_t,StoredBodyKey> key;
+                if (!it->GetKey(key) || key.first != 'h') break;
+                batch.Erase(key);
+            }
+            batch.Erase(uint8_t{'k'});
+            BOOST_REQUIRE(db->WriteBatch(batch,true));
+            journal->IndexBodies(); // as the next start does
+        }
+    }
+    BOOST_CHECK_EQUAL(second,0U);
+    BOOST_CHECK_EQUAL(bodyless,0U);
+    for (const auto& [slot, count] : signatures) BOOST_CHECK_EQUAL(count,1U);
+    // Every slot was used, and both answers were common.
+    BOOST_CHECK_EQUAL(given.size(),30U);
+    BOOST_CHECK_GT(whole,30U);
+    BOOST_CHECK_GT(refused,1000U);
+    BOOST_CHECK(reduced > 100 && reduced < loads);
 }
 
 BOOST_AUTO_TEST_CASE(journal_parent_slots_and_anchor_release)

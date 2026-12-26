@@ -1271,6 +1271,13 @@ int64_t PosProducer::Step()
     // One snapshot per pass: a key added at runtime (AddKeys) joins the next pass
     // rather than shifting indices under this one.
     const std::vector<CKey> keys = Keys();
+    // Building a block again for a slot already taken can only be refused again:
+    // until the daemon's tip moves, the next of our keys leads.
+    std::set<CPubKey> taken;
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_taken_slots.parent == tip->GetBlockHash() && m_taken_slots.daemon_tip == MainchainLastTip()) taken = m_taken_slots.ids;
+    }
     int best_idx = -1;
     uint64_t best_slot = 0;
     int local_committee_eligible = 0; // how many of our keys are committee members this slot
@@ -1296,13 +1303,13 @@ int64_t PosProducer::Step()
             if (!rank) continue;
             slot = (uint64_t)*rank;
         }
-        if (best_idx < 0 || slot < best_slot) {
+        if (!taken.count(pub) && (best_idx < 0 || slot < best_slot)) {
             best_idx = (int)i;
             best_slot = slot;
         }
     }
     if (best_idx < 0) {
-        // None of our keys is an eligible staker. From the round-certificate
+        // None of our keys is an eligible staker, or can lead here. From the round-certificate
         // height any node assembles (A.19): the round step still runs, and with
         // no seat of its own it only assembles certificates from what it holds.
         if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, tip->nHeight + 1)) {
@@ -1933,6 +1940,7 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     // A member that signed or certified a block here whose anchor Bitcoin
     // replaced can sign only a block on another Bitcoin branch, so its own
     // rebuild anchors at the best tip, past any contest back-off.
+    const uint256 daemon_tip = MainchainLastTip(); // read before the block is anchored
     const AnchorAtBestTipScope at_best_tip(PosSigningLostAnchorAt(next_height));
     auto block = BuildUnsignedBlsBlock(m_chainman, m_mempool, m_chainparams, leader_key, height);
     if (!block) {
@@ -2011,7 +2019,17 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     }
     const bool activated = PosFinalityActiveAt(height);
     if (activated) {
-        if (!PosSaveProposal(m_chainman,*block,leader_key)) return false;
+        bool taken = false;
+        if (!PosSaveProposal(m_chainman,*block,leader_key,taken)) {
+            if (taken && !daemon_tip.IsNull()) {
+                std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                if (m_taken_slots.parent != block->hashPrevBlock || m_taken_slots.daemon_tip != daemon_tip) {
+                    m_taken_slots = {block->hashPrevBlock, daemon_tip, {}};
+                }
+                m_taken_slots.ids.insert(leader_key.GetPubKey());
+            }
+            return false;
+        }
     } else {
         std::vector<unsigned char> leader_sig;
         if (!leader_key.Sign(block->GetHash(), leader_sig)) {

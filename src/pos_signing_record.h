@@ -836,6 +836,13 @@ struct PosFinalityOutstanding {
  * scope. A stored proposal or escape holds its parent and anchor the same
  * way. So the record grows by a few rows per signed height and keeps them.
  *
+ * What a stored proposal or escape does lose is its transactions, once its
+ * height is more than BODY_DEPTH below the final height (Compact). The header
+ * and the signature stay under the same key: the slot remains taken, and a
+ * reorganization that reopens it finds no body to send again and is refused a
+ * second block. The body only serves to send the same block again, and one
+ * that reached the chain is in the block files as well.
+ *
  * Cost. What the record grows by must not be paid again at each signature,
  * so the journal answers from an index in memory:
  *  - final votes on the active chain below the candidate form a prefix that
@@ -856,6 +863,11 @@ public:
     static constexpr size_t MAX_PREFIX{4096};
     //! Heights whose vote rows are indexed in memory, per identity.
     static constexpr size_t MAX_VOTE_HEIGHTS{4096};
+    //! Heights below the final one at which stored blocks keep their bodies.
+    static constexpr uint32_t BODY_DEPTH{16};
+    //! Stored blocks one Compact call reduces, so that a backlog left by an
+    //! earlier version is spread over many calls.
+    static constexpr size_t MAX_COMPACT{64};
     //! How much of the record was read, for a test to bound the cost.
     struct Work {
         uint64_t scans{0}; //!< passes over an identity's rows
@@ -910,10 +922,21 @@ private:
     Index* Settle(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Refuses&);
     Index* Authorize(const CPubKey&, const CBlockIndex*, const CChain&, const History&, const Incomparable&);
 public:
+    /** Give the blocks stored by earlier versions their rows by height, once.
+     *  It reads every stored block, so it runs at start, before the network. */
+    void IndexBodies(size_t batch_bytes = 1 << 20);
     bool Proposal(const CPubKey& id, CBlock& block, const CChain&, const History&, const Incomparable&, const Sign& sign);
+    /** Whether the proposal `id` signed on this block's parent and anchor has
+     *  lost its transactions: the slot is taken, and nothing can be sent. */
+    bool ProposalReduced(const CPubKey& id, const CBlock& block) const;
+    /** The escape `id` signed on this parent and anchor. Once compacted it comes
+     *  back without transactions: the slot is taken, and nothing can be sent. */
     std::optional<CBlock> LoadEscape(const CPubKey& id, const uint256& parent, uint32_t height,
                                      const std::pair<uint32_t, uint256>& anchor) const;
     bool SaveEscape(const CPubKey& id, CBlock& block);
+    /** Drop the transactions of proposals and escapes stored more than
+     *  BODY_DEPTH below `final_height`, keeping the signed header in the slot. */
+    void Compact(uint32_t final_height);
     /** Return persisted bytes only after sync. A crash after reservation
      * consumes that slot even if no signed bytes survive. */
     std::optional<std::vector<unsigned char>> Record(PosFinalityEntry entry, const CChain& active,
