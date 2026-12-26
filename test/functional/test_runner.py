@@ -316,6 +316,7 @@ BASE_SCRIPTS = [
     'feature_pos_cert_malleation.py',
     'feature_pos_round_cert_boundary.py',
     'feature_pos_finality_escape_and_sync.py',
+    'feature_pos_finality_escape_txs.py',
     'feature_pos_finality_conflict_revote.py',
     'feature_pos_finality_happy_path.py',
     'feature_pos_finality_candidates.py',

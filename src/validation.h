@@ -163,7 +163,8 @@ extern CBlockIndex *pindexBestHeader;
  *  block: admission, the activation boundary, the end of a reorg and the block
  *  template. */
 bool PosUnbondingFailsNextBlock(const CTransaction& tx, const CCoinsViewCache& view, const CBlockIndex* tip,
-                                const Consensus::Params& params, std::string& reason);
+                                const Consensus::Params& params, std::string& reason,
+                                int spend_anchor_override = -1);
 
 /** SEQUENTIA PoS: what the transactions placed so far in a block under
  *  construction have done to the stake records (see PosCheckTxRecords). */
@@ -761,6 +762,9 @@ void InitScriptExecutionCache();
 /** Context-independent validity checks */
 bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true, bool fCheckMerkleRoot = true);
 
+class StakeRegistry;
+class SupervisionRegistry;
+
 /** Check a block is completely valid from start to finish (only works on top of our current best block) */
 bool TestBlockValidity(BlockValidationState& state,
                        const CChainParams& chainparams,
@@ -769,6 +773,39 @@ bool TestBlockValidity(BlockValidationState& state,
                        CBlockIndex* pindexPrev,
                        bool fCheckPOW = true,
                        bool fCheckMerkleRoot = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/** SEQUENTIA: check a block against an explicit parent block and matching coins
+ *  view (with scratch StakeRegistry/SupervisionRegistry installed by the caller
+ *  when `pindexPrev` is below the active tip). */
+bool TestBlockValidityAtParent(BlockValidationState& state,
+                               const CChainParams& chainparams,
+                               CChainState& chainstate,
+                               const CBlock& block,
+                               const CBlockIndex* pindexPrev,
+                               CCoinsViewCache& base_coins,
+                               bool fCheckPOW = true,
+                               bool fCheckMerkleRoot = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/** SEQUENTIA: reconstruct the stake, supervision, and (when `base_coins` is
+ *  non-null) UTXO state at an active-chain ancestor `parent` on scratch copies
+ *  without mutating live chainstate. When `max_depth > 0`, fails if the suffix
+ *  exceeds `max_depth` blocks. If `dropped_blocks` is non-null, fills it in
+ *  chronological order (`parent+1 .. tip`). */
+bool PosRewindParentState(CChainState& chainstate,
+                          const CBlockIndex& parent,
+                          const Consensus::Params& consensus,
+                          CCoinsViewCache* base_coins,
+                          StakeRegistry& scratch_stake,
+                          SupervisionRegistry& scratch_supervision,
+                          std::vector<CBlock>* dropped_blocks = nullptr,
+                          size_t max_depth = 64) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/** SEQUENTIA: validate a candidate escape block against `parent` (either the
+ *  active tip or an active-chain ancestor whose certified suffix is dropped). */
+bool TestEscapeBlockValidity(ChainstateManager& manager,
+                             const CBlock& block,
+                             const CBlockIndex& parent,
+                             BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /** Update uncommitted block structures (currently: only the witness reserved value). This is safe for submitted blocks. */
 void UpdateUncommittedBlockStructures(CBlock& block, const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams);

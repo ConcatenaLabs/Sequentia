@@ -924,6 +924,10 @@ private:
     void IndexBodies();
 public:
     bool Proposal(const CPubKey& id, CBlock& block, const CChain&, const History&, const Incomparable&, const Sign& sign);
+    /** The escape `id` signed on this parent and anchor. Once compacted it comes
+     *  back without transactions: the slot is taken, and nothing can be sent. */
+    std::optional<CBlock> LoadEscape(const CPubKey& id, const uint256& parent, uint32_t height,
+                                     const std::pair<uint32_t, uint256>& anchor) const;
     bool SaveEscape(const CPubKey& id, CBlock& block);
     /** Drop the transactions of proposals and escapes stored more than
      *  BODY_DEPTH below `final_height`, keeping the signed header in the slot. */
