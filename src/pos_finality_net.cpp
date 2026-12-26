@@ -729,11 +729,27 @@ struct PosFinalityNetwork {
     }
 
     bool healthy{true};
-    bool Enough() const
+    std::vector<CNetAddr> SyncedAddresses() const
     {
         std::vector<CNetAddr> addresses;
         for (const auto& [id,peer] : peers) if (peer.walk.done) addresses.push_back(peer.ip);
-        return PosSyncQuorum(Required(),addresses);
+        return addresses;
+    }
+    bool Enough() const { return PosSyncQuorum(Required(),SyncedAddresses()); }
+
+    /** What holds every signature of this node, or empty. Reads only. */
+    std::string Hold() const EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        if (!healthy) return "finality storage unavailable (see debug.log)";
+        if (!PosSigningRecordDamage().empty()) return "signing record unreadable (see getsigningrecord)";
+        if (manager.ActiveChainstate().IsInitialBlockDownload()) return "initial block download";
+        const auto addresses = SyncedAddresses();
+        if (!PosSyncQuorum(Required(),addresses)) {
+            return strprintf("finality sync: %u of %u outbound peers at distinct addresses",
+                             std::set<CNetAddr>(addresses.begin(),addresses.end()).size(),Required());
+        }
+        if (!stores.startup_synced) return "finality sync in progress";
+        return {};
     }
 
     bool restore_pending{false};
@@ -803,8 +819,7 @@ struct PosFinalityNetwork {
 
     bool Ready()
     {
-        if (!healthy || !stores.startup_synced || !Enough() || manager.ActiveChainstate().IsInitialBlockDownload() ||
-            !PosFinalityActiveAt(chain.Height()+1) || !PosSigningRecordDamage().empty()) return false;
+        if (!PosFinalityActiveAt(chain.Height()+1) || !Hold().empty()) return false;
         Prepare();
         auto s = Scope(chain.Height()+1);
         return s.committee.has_leader_weights && s.committee.has_election_config_fingerprint;
@@ -1553,6 +1568,22 @@ bool PosCanPropose(ChainstateManager& manager,const CBlockIndex& tip) try
 } catch (const PosFinalityUnavailable& error) {
     PosLogUnavailable(manager,error);
     return {};
+}
+
+std::string PosSigningHold(ChainstateManager& manager) try
+{
+    LOCK(cs_main);
+    const CBlockIndex* tip = manager.ActiveChain().Tip();
+    if (!tip || !PosFinalityActiveAt(tip->nHeight+1)) return {};
+    if (auto hold = Network(manager).Hold(); !hold.empty()) return hold;
+    if (!PosCurrentFork(manager,{},nullptr,true).ChainAnchorsStand(*tip)) return "Bitcoin anchor of the chain tip not confirmed";
+    return {};
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
+    return "finality storage unavailable (see debug.log)";
+} catch (const PosFinalityUnavailable& error) {
+    PosLogUnavailable(manager,error);
+    return "finality state unavailable (see debug.log)";
 }
 
 bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try

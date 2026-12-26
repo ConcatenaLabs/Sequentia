@@ -596,6 +596,7 @@ private:
     int64_t m_signed_ms{0};                            //!< when we signed in m_signed_round (steady clock, ms)
     int m_refusal_logged_height{0};                    //!< the last refusal by the signing check logged in
     int m_refusal_logged_round{-1};                    //!< DriveRound: at most one line per height and round
+    std::string m_signing_hold;                        //!< the hold on signing last logged (PosSigningHold), empty when none
     int m_proposed_height{0};                          //!< height we have already proposed our own block at
     int m_disk_proposal_checked_height{0};             //!< highest height whose prior recorded proposal from disk was settled
     int m_disk_proposal_logged_height{0};              //!< height whose kept prior disk proposal was logged
