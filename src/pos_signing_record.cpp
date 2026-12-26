@@ -5262,7 +5262,11 @@ bool PosFinalityJournal::Proposal(const CPubKey& id, CBlock& block, const CChain
             saved.m_anchor_hash != block.m_anchor_hash || saved.m_anchor_height != block.m_anchor_height ||
             saved.block_height != block.block_height) return false;
         // Compacted: the slot is taken, and its block can no longer be sent.
-        if (saved.vtx.empty()) return false;
+        if (saved.vtx.empty()) {
+            LogPrint(BCLog::VALIDATION, "PoS: not proposing at height %u: block %s, signed on this parent and anchor, has lost its transactions\n",
+                     block.block_height, saved.GetHash().ToString());
+            return false;
+        }
         CScript::const_iterator it = saved.proof.solution.begin();
         opcodetype op;
         PosBytes sig;
