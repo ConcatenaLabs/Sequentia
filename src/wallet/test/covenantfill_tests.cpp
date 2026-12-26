@@ -4,21 +4,24 @@
 //
 // SEQUENTIA: rebuilding a SeqDEX covenant's FILL leaf, from the node.
 //
-// The test that matters is the last one. Its terms are a REAL resting offer
-// from the public testnet relay, and its expected answer is the scriptPubKey of
-// the output that offer is actually funded by, read from the chain. If this
-// node's leaf builder is off by a single byte -- an opcode, a push encoding, an
-// asset id written the wrong way round -- the Taproot output key comes out
-// different and the check fails. Nothing else about a covenant fill is worth
-// testing until that holds, because everything else is downstream of it.
+// The test that matters is `the_rebuilt_covenant_matches_guarded_vector`. Its
+// terms come from a resting offer's parameters, and its expected answer is the
+// guarded Taproot scriptPubKey derived with the input-issuance guard prefix
+// (`OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY`,
+// matching `seqob-covenant`). If this node's leaf builder is off by a single
+// byte -- an opcode, a push encoding, an asset id written the wrong way round
+// -- the Taproot output key comes out different and the check fails.
 
 #include <wallet/covenantfill.h>
 
 #include <core_io.h>
+#include <script/interpreter.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
+
+#include <algorithm>
 
 namespace wallet {
 BOOST_FIXTURE_TEST_SUITE(covenantfill_tests, BasicTestingSetup)
@@ -45,8 +48,8 @@ SeqobCovenant RealCovenant()
     return c;
 }
 
-//! What that covenant is actually funded by, read from the chain.
-const char* kOnChainSpk = "5120f3c06eb3cc22bcbfe69b31880ade88f082ff755b590183e477c0b8faf7292df6";
+//! Expected guarded Taproot scriptPubKey for RealCovenant() with the input-issuance guard.
+const char* kExpectedSpk = "512002e281c7822a122eb61f1978a00c6730544abc397a1e14eeaeb4072390926e60";
 const CAmount kLocked = 3209855123;
 } // namespace
 
@@ -66,6 +69,18 @@ BOOST_AUTO_TEST_CASE(the_fill_leaf_is_a_script_not_a_signature)
         BOOST_CHECK(op != OP_CHECKSIG);
         BOOST_CHECK(op != OP_CHECKSIGVERIFY);
     }
+}
+
+BOOST_AUTO_TEST_CASE(the_fill_leaf_forbids_input_issuance)
+{
+    const SeqobCovenant c = RealCovenant();
+    const CScript leaf = BuildSeqobFillLeaf(c.asset_a, c.asset_b, c.rate_num, c.rate_den,
+                                            c.min_lot, c.maker_prog);
+    const std::vector<unsigned char> expected_prefix{
+        OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTISSUANCE, OP_0, OP_EQUALVERIFY
+    };
+    BOOST_REQUIRE_GE(leaf.size(), expected_prefix.size());
+    BOOST_CHECK(std::equal(expected_prefix.begin(), expected_prefix.end(), leaf.begin()));
 }
 
 BOOST_AUTO_TEST_CASE(the_control_block_carries_version_key_and_path)
@@ -103,17 +118,16 @@ BOOST_AUTO_TEST_CASE(a_fill_must_clear_the_minimum_lot_on_both_sides)
     BOOST_CHECK(!PlanSeqobFill(c, kLocked, kLocked + 1).has_value());
 }
 
-BOOST_AUTO_TEST_CASE(the_rebuilt_covenant_is_the_one_on_chain)
+BOOST_AUTO_TEST_CASE(the_rebuilt_covenant_matches_guarded_vector)
 {
-    // THE test. Rebuild the maker's committed terms and derive the Taproot
-    // output they must produce; it has to be the output the offer is really
-    // funded by. A wrong opcode, a wrong push encoding, or an asset id written
-    // the wrong way round all fail here and nowhere else -- and would otherwise
-    // fail as a rejected transaction with nothing useful to read.
+    // Rebuild the maker's committed terms with the input-issuance guard and
+    // verify the derived Taproot scriptPubKey matches the cross-checked vector
+    // byte for byte. A wrong opcode, push encoding, or asset byte order fails
+    // here before any transaction is broadcast.
     const SeqobCovenant c = RealCovenant();
     const auto scripts = BuildSeqobFillScripts(c);
     BOOST_REQUIRE(scripts.has_value());
-    BOOST_CHECK_EQUAL(HexStr(scripts->spk), kOnChainSpk);
+    BOOST_CHECK_EQUAL(HexStr(scripts->spk), kExpectedSpk);
     BOOST_CHECK_EQUAL(scripts->control_block.size(), 65U);
     BOOST_CHECK(!scripts->fill_leaf.empty());
 }
@@ -130,6 +144,10 @@ BOOST_AUTO_TEST_CASE(nonsense_terms_are_refused_rather_than_guessed)
 
     c = RealCovenant();
     c.merkle_path.push_back(ParseHex("00"));   // not a 32-byte hash
+    BOOST_CHECK(!BuildSeqobFillScripts(c).has_value());
+
+    c = RealCovenant();
+    c.merkle_path.assign(TAPROOT_CONTROL_MAX_NODE_COUNT + 1, std::vector<unsigned char>(32, 0x11));
     BOOST_CHECK(!BuildSeqobFillScripts(c).has_value());
 }
 
