@@ -4,6 +4,7 @@
 #include <crypto/sha256.h>
 #include <logging.h>
 #include <node/blockstorage.h>
+#include <pos_auto_checkpoint.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <validation.h>
@@ -495,8 +496,10 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     auto load_proofs = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         cache.extension_base.reset();
         stores.final.ForEach([&](const PosFinalProofEntry& proof) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-            if (const auto* b = eligible(proof)) proofs.push_back(b);
-            else all_eligible = false;
+            const auto* b = eligible(proof);
+            if (!b) all_eligible = false;
+            // A change of the checkpoint invalidates the evaluation.
+            else if (!PosAutoCheckpointRefuses(manager,*b)) proofs.push_back(b);
         });
     };
     // Extend the previous evaluation when only the tip advanced and at most
@@ -511,7 +514,7 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
         const auto& last = stores.final.LastPut();
         if (!last || last->first != stores.final.revision || base_revision+1 != last->first) return false;
         appended = eligible(last->second);
-        return appended != nullptr;
+        return appended != nullptr && !PosAutoCheckpointRefuses(manager,*appended);
     };
     const bool extend = !reuse && can_extend();
     if (!reuse) {

@@ -153,6 +153,7 @@ struct PosFinalityStores {
     bool startup_synced{false};
     std::shared_ptr<struct PosFinalityNetwork> network;
     std::shared_ptr<struct PosForkCache> fork_cache;
+    std::shared_ptr<struct PosAutoCheckpointState> auto_checkpoint;
     uint64_t ack_revision{0};
     bool activation_seen{false};
     int64_t startup_btc{-1};

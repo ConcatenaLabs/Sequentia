@@ -250,6 +250,7 @@ BITCOIN_CORE_H = \
   pos_finality_engine.h \
   pos_finality_net.h \
   pos_finality_forkchoice.h \
+  pos_auto_checkpoint.h \
   pos_signing_record.h \
   bls.h \
   musig.h \
@@ -447,6 +448,7 @@ libbitcoin_node_a_SOURCES = \
   pos_finality_engine.cpp \
   pos_finality_net.cpp \
   pos_finality_forkchoice.cpp \
+  pos_auto_checkpoint.cpp \
   pos_signing_record.cpp \
   node/psbt.cpp \
   node/transaction.cpp \
