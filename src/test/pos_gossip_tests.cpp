@@ -331,9 +331,8 @@ BOOST_AUTO_TEST_CASE(conflicting_proposals_handle_unknown_race_and_stale_cap)
 
 // The message thread can take a proposal for the next height after a block
 // connects and before the producer thread notices the new tip. That proposal
-// must survive the producer's next step: it is marked as seen and its body as
-// fetched, so nothing would ask for it again. A tip that really moved back
-// still starts the height again.
+// must be there after the producer's next step, whether the tip moved forward,
+// was replaced or moved back; proposals from before the change must not.
 BOOST_AUTO_TEST_CASE(proposal_taken_before_the_producer_sees_the_tip_is_kept)
 {
     const bool saved_anchor = g_con_bitcoin_anchor;
@@ -422,7 +421,8 @@ BOOST_AUTO_TEST_CASE(proposal_taken_before_the_producer_sees_the_tip_is_kept)
             BOOST_CHECK(producer.OnProposal(old) == PosGossipAction::Relay);
             set_tip(to);
             const auto early = make_proposal(leader_a, to);
-            BOOST_CHECK(producer.OnProposal(early) == PosGossipAction::Relay);
+            producer.OnProposal(early);
+            producer.OnProposal(early);
             producer.StepForTesting();
             const auto later = make_proposal(leader_b, to);
             BOOST_CHECK(producer.OnProposal(later) == PosGossipAction::Relay);
@@ -443,7 +443,7 @@ BOOST_AUTO_TEST_CASE(proposal_taken_before_the_producer_sees_the_tip_is_kept)
             BOOST_CHECK(producer.OnProposal(old) == PosGossipAction::Relay);
             set_tip(sibling);
             const auto early = make_proposal(leader_a, sibling);
-            BOOST_CHECK(producer.OnProposal(early) == PosGossipAction::Relay);
+            producer.OnProposal(early);
             producer.StepForTesting();
             const auto later = make_proposal(leader_b, sibling);
             BOOST_CHECK(producer.OnProposal(later) == PosGossipAction::Relay);
@@ -454,7 +454,7 @@ BOOST_AUTO_TEST_CASE(proposal_taken_before_the_producer_sees_the_tip_is_kept)
 
         // The tip moved back: what was proposed there before goes, as Bitcoin
         // may have dropped the anchors of those proposals.
-        {
+        for (const bool round_above : {false, true}) {
             PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
             set_tip(first);
             producer.StepForTesting();
@@ -462,12 +462,16 @@ BOOST_AUTO_TEST_CASE(proposal_taken_before_the_producer_sees_the_tip_is_kept)
             BOOST_CHECK(producer.OnProposal(old) == PosGossipAction::Relay);
             set_tip(second);
             producer.StepForTesting();
+            if (round_above) {
+                // The round of the height above has begun.
+                BOOST_CHECK(producer.OnProposal(make_proposal(leader_a, second)) == PosGossipAction::Relay);
+            }
             set_tip(first);
+            const auto early = make_proposal(leader_b, first);
+            producer.OnProposal(early);
             producer.StepForTesting();
-            const auto fresh = make_proposal(leader_b, first);
-            BOOST_CHECK(producer.OnProposal(fresh) == PosGossipAction::Relay);
+            BOOST_CHECK(producer.GetProposalBlock(early->GetHash()) != nullptr);
             BOOST_CHECK(producer.GetProposalBlock(old->GetHash()) == nullptr);
-            BOOST_CHECK(producer.GetProposalBlock(fresh->GetHash()) != nullptr);
         }
     }
 

@@ -996,6 +996,13 @@ bool PosProducer::Start()
         }
         g_active_producer = self;
     }
+    {
+        // The rounds start at today's tip: a proposal for it that arrives
+        // before the first step is not taken for one of an older tip.
+        const uint256 tip_hash = WITH_LOCK(cs_main, const CBlockIndex* tip = m_chainman.ActiveChain().Tip(); return tip ? tip->GetBlockHash() : uint256());
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        m_last_tip = tip_hash;
+    }
     m_running = true;
     RegisterSharedValidationInterface(self);
     m_thread = std::thread(&util::TraceThread, "posproducer", [this] { ThreadLoop(); });
@@ -1091,6 +1098,19 @@ void PosProducer::ThreadLoop()
     }
 }
 
+void PosProducer::TakeEarlyProposals()
+{
+    std::vector<std::shared_ptr<const CBlock>> early;
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        early.swap(m_early_proposals);
+    }
+    // Judged as if they arrived now; one the tip has left meanwhile is ignored.
+    for (const auto& block : early) {
+        if (OnProposal(block) == PosGossipAction::Relay) FloodCompactProposal(*block);
+    }
+}
+
 int64_t PosProducer::Step()
 {
     // Note: we deliberately do NOT gate on IsInitialBlockDownload(). A fresh
@@ -1114,14 +1134,6 @@ int64_t PosProducer::Step()
         m_signing_hold = std::move(hold);
     }
 
-    if (PosFinalityActiveAt(tip->nHeight + 1) && !PosDriveFinality(m_chainman, m_connman, Keys()))
-        return POS_PRODUCER_POLL_MS;
-
-    // The round engine follows the tip (also from UpdatedBlockTip; here it
-    // retries a committee it could not compute) and does its periodic work.
-    m_round->FollowTip();
-    m_round->Tick();
-
     // A parent-chain (Bitcoin) reorganization can roll our anchored tip BACKWARD
     // (validation.cpp invalidates every block whose anchor left the parent's best
     // chain, rolling back to the last anchor-canonical height) or replace the
@@ -1133,59 +1145,36 @@ int64_t PosProducer::Step()
     // gate) — a permanent stall, even though a block extending the rolled-back
     // tip with a fresh anchor is fully consensus-valid. Detect a non-forward tip
     // change and reset the round state so the committee resumes on the new tip. A
-    // pure forward advance leaves the marks below next_height and needs no reset,
-    // unless the message thread took a proposal on the new tip before this
-    // thread saw it: that puts m_round_height at next_height too. Such a
-    // proposal must be kept. It is marked as seen and its body as fetched, so
-    // once dropped it would never be taken again, and this member could back
-    // its block in no round. Only on a tip that moved back along its own chain
-    // may the proposals already held for it be older than the rollback (and
-    // anchored where Bitcoin no longer is), so there they all go.
-    if (tip->GetBlockHash() != m_last_tip) { // only this thread writes m_last_tip
-        bool moved_back = false;
-        bool extended = true;
-        {
-            LOCK(cs_main);
-            if (const CBlockIndex* last = m_chainman.m_blockman.LookupBlockIndex(m_last_tip)) {
-                moved_back = last->GetAncestor(tip->nHeight) == tip;
-                extended = tip->GetAncestor(last->nHeight) == last;
-            }
-        }
+    // pure forward advance leaves the marks below next_height and needs no reset.
+    {
         const uint256 tip_hash = tip->GetBlockHash();
         const int next_height = tip->nHeight + 1;
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        if (m_round_height >= next_height || m_proposed_height >= next_height) {
-            std::map<CPubKey, RoundCandidate> candidates;
-            std::map<uint256, std::pair<CPubKey, RoundCandidate>> round_candidates;
-            if (!moved_back && m_round_height == next_height) {
-                for (const auto& [leader, c] : m_candidates) {
-                    if (c.block->hashPrevBlock == tip_hash) candidates.emplace(leader, c);
-                }
-                for (const auto& [hash, lc] : m_round_candidates) {
-                    if (lc.second.block->hashPrevBlock == tip_hash) round_candidates.emplace(hash, lc);
-                }
-            }
-            const size_t kept = candidates.size() + round_candidates.size();
-            // Everything held was proposed on the new tip: nothing to reset.
-            const bool all_current = extended && kept > 0 && m_proposed_height < next_height &&
-                                     kept == m_candidates.size() + m_round_candidates.size();
-            if (!all_current) {
+        if (tip_hash != m_last_tip) {
+            if (m_round_height >= next_height || m_proposed_height >= next_height) {
                 LogPrintf("PoS producer: tip moved to %s (height %d) at/below tracked round height " /* Continued */
-                          "%d/%d; resetting round state (parent-chain reorg recovery), keeping %u proposal(s) made on this tip\n",
-                          tip_hash.ToString(), tip->nHeight, m_round_height, m_proposed_height, (unsigned)kept);
+                          "%d/%d; resetting round state (parent-chain reorg recovery)\n",
+                          tip_hash.ToString(), tip->nHeight, m_round_height, m_proposed_height);
                 for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
                     it = it->first.first >= next_height ? m_stale_proposals.erase(it) : std::next(it);
                 }
                 if (m_disk_proposal_checked_height >= next_height) m_disk_proposal_checked_height = 0;
                 if (m_disk_proposal_logged_height >= next_height) m_disk_proposal_logged_height = 0;
                 ResetRound();
-                if (kept > 0) m_round_height = next_height;
-                m_candidates = std::move(candidates);
-                m_round_candidates = std::move(round_candidates);
             }
+            m_last_tip = tip_hash;
         }
-        m_last_tip = tip_hash;
     }
+    // Before anything below can hold this node back: it relays them all the same.
+    TakeEarlyProposals();
+
+    if (PosFinalityActiveAt(tip->nHeight + 1) && !PosDriveFinality(m_chainman, m_connman, Keys()))
+        return POS_PRODUCER_POLL_MS;
+
+    // The round engine follows the tip (also from UpdatedBlockTip; here it
+    // retries a committee it could not compute) and does its periodic work.
+    m_round->FollowTip();
+    m_round->Tick();
 
     // Committee-equivocation prevention (Change 4a). After an anchor rollback
     // this producer would otherwise treat the rolled-back height as vacant
@@ -3763,6 +3752,7 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
     }
     if (!tip) return PosGossipAction::Ignore;
     if (block->hashPrevBlock != tip->GetBlockHash()) return PosGossipAction::Ignore; // not on our tip (benign race)
+    bool wait_for_producer = false;
     // SEQUENTIA: a body that does not match its own signed header is its
     // sender's fault, never the leader's: the leader signed the header, which
     // binds the body through the merkle root and, through the coinbase, the
@@ -3840,6 +3830,26 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
             return PosGossipAction::Invalid;
         }
         if (!parts->leader.Verify(hash, leader_sig)) return PosGossipAction::Invalid;
+    }
+    // The tip can change a moment before the producer thread sees it. The round
+    // state is then still the old tip's: a proposal recorded into it would be
+    // dropped, if the chain moved back, or cleared when the producer catches
+    // up, and never taken again, being marked as seen and its body as fetched.
+    // So it waits, unmarked, until the producer has followed the tip
+    // (TakeEarlyProposals), which also relays it.
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (!m_last_tip.IsNull() && m_last_tip != block->hashPrevBlock) {
+            auto& early = m_early_proposals;
+            early.erase(std::remove_if(early.begin(), early.end(), [&](const auto& b) { return b->hashPrevBlock != block->hashPrevBlock; }), early.end());
+            const bool held = std::any_of(early.begin(), early.end(), [&](const auto& b) { return b->GetHash() == hash; });
+            if (!held && early.size() < 8 * (size_t)PosMaxCommitteeMembers()) early.push_back(block);
+            wait_for_producer = true;
+        }
+    }
+    if (wait_for_producer) {
+        Wake();
+        return PosGossipAction::Ignore;
     }
     // Every check a sender can fail is behind it: the proposal is the leader's,
     // as the leader signed it. Check collection exhaustion, stale-anchor reset,
