@@ -19,6 +19,7 @@
 #include <pos_finality_consensus.h>
 #include <pos_finality_net.h>
 #include <pos_finality_store.h>
+#include <pos_producer.h>
 #include <pos_round_nominate.h>
 #include <pos_signing_record.h>
 #include <primitives/bitcoin/block.h>
@@ -2232,6 +2233,18 @@ BOOST_AUTO_TEST_CASE(escape_retry_restores_exact_body)
     BOOST_CHECK(block.GetHash() == advanced);
 }
 
+//! The key of a row by height (PosStoredBody), field by field.
+struct StoredBodyKey {
+    uint32_t height{0}, anchor_height{0};
+    uint8_t kind{0};
+    CPubKey id;
+    uint256 parent, anchor_hash;
+    SERIALIZE_METHODS(StoredBodyKey, obj)
+    {
+        READWRITE(Using<BigEndianFormatter<4>>(obj.height), obj.kind, obj.id, obj.parent, obj.anchor_height, obj.anchor_hash);
+    }
+};
+
 // Stored blocks lose their transactions below the final height, and never the
 // slot: a reorganization that reopens it must not obtain a second signature.
 BOOST_AUTO_TEST_CASE(journal_compacts_stored_blocks)
@@ -2348,6 +2361,21 @@ BOOST_AUTO_TEST_CASE(journal_compacts_stored_blocks)
     // Keys that cannot be decoded, each sorting before the good ones.
     BOOST_REQUIRE(old.Write(std::make_pair(uint8_t{'b'},uint8_t{0}),uint8_t{0},true));
     BOOST_REQUIRE(old.Write(std::make_pair(uint8_t{'h'},uint8_t{0}),uint8_t{0},true));
+    // Rows by height whose keys do not read back to the same bytes, as many as a
+    // pass reduces: a good key and one byte more, and a public key that is none.
+    const auto body_key = [&](uint8_t kind, uint32_t anchor) {
+        StoredBodyKey k;
+        k.kind = kind;
+        k.id = id;
+        k.parent = hashes[0];
+        k.anchor_height = anchor;
+        return std::make_pair(uint8_t{'h'},k);
+    };
+    for (uint32_t i = 0; i < PosFinalityJournal::MAX_COMPACT; ++i) {
+        BOOST_REQUIRE(old.Write(std::make_pair(body_key('b',i),uint8_t{0}),uint8_t{0}));
+    }
+    BOOST_REQUIRE(old.Write(body_key('x',0),uint8_t{0}));
+    BOOST_REQUIRE(old.Write(std::make_pair(proposal_key,uint8_t{0}),proposal,true));
     PosFinalityJournal(old).IndexBodies(1); // a batch for each row
     PosFinalityJournal(old).Compact(2 + DEPTH);
     CBlock b;
@@ -2392,6 +2420,33 @@ BOOST_AUTO_TEST_CASE(journal_compacts_stored_blocks)
     BOOST_CHECK(whole().empty());
 }
 
+// A key is kept from leading only where building again would be refused again.
+BOOST_AUTO_TEST_CASE(taken_slots_expire)
+{
+    const auto id = signer.GetPubKey();
+    CKey key;
+    key.MakeNewKey(true);
+    const auto other = key.GetPubKey();
+    const uint256 parent{1}, tip{2}, below{3}, next{4};
+    PosTakenSlots slots;
+    slots.Add(parent,uint256{},below,id,0);
+    BOOST_CHECK(!slots.Has(parent,uint256{},id,0));
+    // Anchored at the tip: until the tip or the parent changes.
+    slots.Add(parent,tip,tip,id,0);
+    BOOST_CHECK(slots.Has(parent,tip,id,1000 * PosTakenSlots::RETRY_MS));
+    BOOST_CHECK(!slots.Has(parent,tip,other,0));
+    BOOST_CHECK(!slots.Has(parent,next,id,0));
+    BOOST_CHECK(!slots.Has(next,tip,id,0));
+    // Anchored below the tip, whose own slot may be free: for a while only.
+    slots.Add(parent,tip,below,other,100);
+    BOOST_CHECK(slots.Has(parent,tip,id,100));
+    BOOST_CHECK(slots.Has(parent,tip,other,99 + PosTakenSlots::RETRY_MS));
+    BOOST_CHECK(!slots.Has(parent,tip,other,100 + PosTakenSlots::RETRY_MS));
+    slots.Add(parent,next,next,other,0);
+    BOOST_CHECK(!slots.Has(parent,tip,id,0));
+    BOOST_CHECK(!slots.Has(parent,next,id,0));
+}
+
 // A signing gate reaches cs_main while it holds its lock, and the journal is
 // used under cs_main: the two must not share a lock.
 BOOST_AUTO_TEST_CASE(journal_does_not_wait_for_a_signing_gate)
@@ -2407,18 +2462,6 @@ BOOST_AUTO_TEST_CASE(journal_does_not_wait_for_a_signing_gate)
     compact.get();
     BOOST_CHECK(done);
 }
-
-//! The key of a row by height (PosStoredBody), field by field.
-struct StoredBodyKey {
-    uint32_t height{0}, anchor_height{0};
-    uint8_t kind{0};
-    CPubKey id;
-    uint256 parent, anchor_hash;
-    SERIALIZE_METHODS(StoredBodyKey, obj)
-    {
-        READWRITE(Using<BigEndianFormatter<4>>(obj.height), obj.kind, obj.id, obj.parent, obj.anchor_height, obj.anchor_hash);
-    }
-};
 
 // Whatever the order of proposals, escapes, restarts, final heights that rise
 // and fall back, and upgrades from a version that did not index its blocks, one

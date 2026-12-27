@@ -11,7 +11,9 @@ are siblings, so the final votes given on one do not forbid a signature on the
 other: only the reduced row does.
 1. After a restart too, the member must not sign another block there. It finds
    out once and does not go on building blocks that would be refused.
-2. The other members finalize the height on that same anchor.
+2. It holds a second key: that one proposes there instead, although the member
+   had already proposed at this height, on another anchor.
+3. The other members finalize the height on that same anchor.
 """
 
 import os
@@ -28,8 +30,7 @@ DEPTH = 16
 
 class ReopenedSlot(FinalityNetwork, BitcoinTestFramework):
     def set_test_params(self):
-        self.configure(4)
-        self.stakers = self.stakers[:4]
+        self.configure(4) # the first member holds two of the five keys
 
     def args(self, i):
         return super().args(i) + ["-posblockspacing=2", "-posrevotewait=15", "-debug=validation"]
@@ -64,7 +65,8 @@ class ReopenedSlot(FinalityNetwork, BitcoinTestFramework):
         proposed = rf"PoS gossip: proposing block ([0-9a-f]{{64}}) at height {height} "
         # On an older anchor the member may have proposed before the restart.
         older = set(self.logged(lone, proposed))
-        assert lone.startposproducer([self.stakers[0][0]])["producing"]
+        both = [self.stakers[0][0], self.stakers[4][0]]
+        assert lone.startposproducer(both)["producing"]
         self.wait_until(lambda: set(self.logged(lone, proposed)) - older, timeout=60)
         first = set(self.logged(lone, proposed)) - older
         assert_equal(len(first), 1)
@@ -78,7 +80,7 @@ class ReopenedSlot(FinalityNetwork, BitcoinTestFramework):
         # Restarted, no member still holds the lone proposal as a candidate.
         self.restart()
         for i, node in enumerate(self.members):
-            assert node.startposproducer([self.stakers[i][0]])["producing"]
+            assert node.startposproducer(both if node == lone else [self.stakers[i][0]])["producing"]
         self.wait_final(height + DEPTH + 2, timeout=300)
         rival = lone.getblockheader(lone.getblockhash(height))
         assert_equal(rival["anchorhash"], sibling)
@@ -89,16 +91,25 @@ class ReopenedSlot(FinalityNetwork, BitcoinTestFramework):
 
         self.log.info("Bitcoin returns: same parent and same anchor as at the first signature")
         self.parent.invalidateblock(sibling)
+        self.advance(1)
+        third = self.parent.getbestblockhash()
+        assert third not in (anchor, sibling)
+        self.wait_until(lambda: all(n.getbestblockhash() == parent for n in self.members), timeout=60)
+        # Alone, the member proposes on a third block, and the tip moves under it.
+        assert lone.startposproducer(both)["producing"]
+        self.wait_until(lambda: len(self.logged(lone, proposed)) == len(before) + 1, timeout=60)
+        self.parent.invalidateblock(third)
         self.parent.reconsiderblock(anchor)
         assert_equal(self.parent.getbestblockhash(), anchor)
-        self.wait_until(lambda: all(n.getbestblockhash() == parent for n in self.members), timeout=60)
-        # Alone first, so that it meets its slot before a rival can be final.
-        assert lone.startposproducer([self.stakers[0][0]])["producing"]
         refused = rf"PoS: not proposing at height {height}: block ([0-9a-f]{{64}}), signed on this parent and anchor"
         self.wait_until(lambda: self.logged(lone, refused), timeout=60)
+        # The other key of the member leads instead, on the same anchor.
+        self.wait_until(lambda: len(self.logged(lone, proposed)) == len(before) + 2, timeout=60)
         time.sleep(5)  # many polls of the producer
         assert_equal(self.logged(lone, refused), list(first))
-        assert_equal(self.logged(lone, proposed), before)
+        after = self.logged(lone, proposed)
+        assert_equal(len(after), len(before) + 2)
+        assert_equal(len(set(after[-2:]) - first - set(before)), 2)
 
         self.log.info("The other members finalize the height on the same anchor")
         for i, node in enumerate(self.members[1:], 1):
@@ -108,7 +119,7 @@ class ReopenedSlot(FinalityNetwork, BitcoinTestFramework):
         final = lone.getblockhash(height)
         assert final not in first
         assert_equal(lone.getblockheader(final)["anchorhash"], anchor)
-        assert_equal(self.logged(lone, proposed), before)
+        assert_equal(self.logged(lone, proposed), after)
 
 if __name__ == "__main__":
     ReopenedSlot().main()

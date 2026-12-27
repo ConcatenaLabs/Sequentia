@@ -5180,12 +5180,24 @@ bool WriteStoredBlock(CDBWrapper& db, const K& key, const PosStoredBody& row, co
     return db.WriteBatch(batch, true);
 }
 
+/** Read a key and require its exact bytes: GetKey ignores trailing ones and
+ *  turns a bad public key into an empty one. */
+template <typename K>
+bool ReadExactKey(CDBIterator& it, K& key)
+{
+    return it.GetKey(key) && GetSerializeSize(key, CLIENT_VERSION) == it.GetKeySize();
+}
+
 template <typename K>
 void DropBody(CDBWrapper& db, CDBBatch& batch, const K& key)
 {
     CBlock saved;
     // An unreadable row keeps its slot taken as it is.
-    if (!db.Read(key, saved) || saved.vtx.empty()) return;
+    try {
+        if (!db.Read(key, saved) || saved.vtx.empty()) return;
+    } catch (const dbwrapper_error&) {
+        return;
+    }
     saved.vtx.clear();
     batch.Write(key, saved);
 }
@@ -5203,15 +5215,18 @@ void PosFinalityJournal::IndexBodies(size_t batch_bytes)
             uint8_t tag;
             if (!it->GetKey(tag) || tag != kind) break;
             std::pair<uint8_t, std::pair<CPubKey, uint256>> slot;
+            std::pair<uint8_t, std::pair<std::pair<CPubKey, uint256>, uint256>> proposal;
+            std::pair<uint8_t, std::pair<std::pair<CPubKey, uint256>, std::pair<uint32_t, uint256>>> escape;
+            const bool legacy = kind == 'i' && ReadExactKey(*it, slot);
+            const bool exact = legacy || (kind == 'b' ? ReadExactKey(*it, proposal) : ReadExactKey(*it, escape));
             CBlockHeader header;
             // A damaged row stays as it is, whole: only its space is lost.
-            if (!it->GetKey(slot) || !it->GetValue(header)) {
+            if (!exact || !it->GetKey(slot) || !slot.second.first.IsValid() || !it->GetValue(header)) {
                 ++skipped;
                 continue;
             }
             auto row = PosStoredBody::Of(kind, slot.second.first, header);
-            std::pair<uint8_t, std::pair<std::pair<CPubKey, uint256>, std::pair<uint32_t, uint256>>> anchored;
-            if (kind == 'i' && !it->GetKey(anchored)) row.anchor_hash.SetNull();
+            if (legacy) row.anchor_hash.SetNull();
             batch.Write(std::make_pair(PosStoredBody::TAG, row), uint8_t{0});
             ++indexed;
             if (batch.SizeEstimate() < batch_bytes) continue;
@@ -5236,8 +5251,10 @@ void PosFinalityJournal::Compact(uint32_t final_height)
         uint8_t tag;
         if (!it->GetKey(tag) || tag != PosStoredBody::TAG) break;
         std::pair<uint8_t, PosStoredBody> key;
-        if (!it->GetKey(key)) continue; // damaged: it must not hold back the rows after it
         const auto& row = key.second;
+        // A damaged row must not hold back those after it. It could not be erased
+        // by its key either, so it does not count as work done.
+        if (!ReadExactKey(*it, key) || !row.id.IsValid() || (row.kind != 'b' && row.kind != 'i')) continue;
         if (uint64_t{row.height} + BODY_DEPTH >= final_height) break;
         const auto slot = std::make_pair(row.id, row.parent);
         if (row.kind == 'b') {

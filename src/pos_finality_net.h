@@ -57,6 +57,9 @@ PosNetworkResult PosReceiveFinality(ChainstateManager&, CConnman&, CNode&, const
                                     Span<const unsigned char>, bool known);
 void PosForgetFinality(ChainstateManager&, NodeId);
 bool PosRestoreFinality(ChainstateManager&);
+/** PosFinalityJournal::IndexBodies, before the network starts. It can read every
+ *  block an earlier version stored, so it does not hold cs_main meanwhile. */
+bool PosIndexFinalityJournal(ChainstateManager&) LOCKS_EXCLUDED(cs_main);
 PosNetworkResult PosSyncFinality(ChainstateManager&, CConnman&, CNode&, bool known);
 
 /** Access to bounded network state for unit fixtures, under cs_main. */

@@ -1272,12 +1272,11 @@ int64_t PosProducer::Step()
     // rather than shifting indices under this one.
     const std::vector<CKey> keys = Keys();
     // Building a block again for a slot already taken can only be refused again:
-    // until the daemon's tip moves, the next of our keys leads.
-    std::set<CPubKey> taken;
-    {
+    // the next of our keys leads instead (PosTakenSlots).
+    const auto taken = [&](const CPubKey& id) {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        if (m_taken_slots.parent == tip->GetBlockHash() && m_taken_slots.daemon_tip == MainchainLastTip()) taken = m_taken_slots.ids;
-    }
+        return m_taken_slots.Has(tip->GetBlockHash(), MainchainLastTip(), id, PosSigningSteadyMs());
+    };
     int best_idx = -1;
     uint64_t best_slot = 0;
     int local_committee_eligible = 0; // how many of our keys are committee members this slot
@@ -1303,7 +1302,7 @@ int64_t PosProducer::Step()
             if (!rank) continue;
             slot = (uint64_t)*rank;
         }
-        if (!taken.count(pub) && (best_idx < 0 || slot < best_slot)) {
+        if (!taken(pub) && (best_idx < 0 || slot < best_slot)) {
             best_idx = (int)i;
             best_slot = slot;
         }
@@ -1431,12 +1430,14 @@ int64_t PosProducer::Step()
             bool start;
             bool check_disk_proposal = false;
             int proposed_before;
+            uint256 round_tip_before;
             {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
                 // Every eligible member proposes once per height (regardless of
                 // having seen others' proposals), so the candidate set — and thus
                 // the round-robin leader order — is complete and common to all.
                 proposed_before = m_proposed_height;
+                round_tip_before = m_round_proposed_tip;
                 start = (m_proposed_height < height);
                 // From the round-certificate height a leader proposes again,
                 // anchored at its daemon's new tip, whenever that tip moves (§6).
@@ -1519,6 +1520,11 @@ int64_t PosProducer::Step()
                     // Refused by the signing check after all: try again.
                     std::lock_guard<std::mutex> lock(m_gossip_mutex);
                     if (m_proposed_height == height) m_proposed_height = proposed_before;
+                    // The next of our keys may still propose at this tip. After any
+                    // other refusal the same key would only be refused again.
+                    if (m_taken_slots.Has(tip->GetBlockHash(), MainchainLastTip(), keys[best_idx].GetPubKey(), PosSigningSteadyMs())) {
+                        m_round_proposed_tip = round_tip_before;
+                    }
                 }
                 round_poll = 150;
             }
@@ -2021,12 +2027,9 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     if (activated) {
         bool taken = false;
         if (!PosSaveProposal(m_chainman,*block,leader_key,taken)) {
-            if (taken && !daemon_tip.IsNull()) {
+            if (taken) {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
-                if (m_taken_slots.parent != block->hashPrevBlock || m_taken_slots.daemon_tip != daemon_tip) {
-                    m_taken_slots = {block->hashPrevBlock, daemon_tip, {}};
-                }
-                m_taken_slots.ids.insert(leader_key.GetPubKey());
+                m_taken_slots.Add(block->hashPrevBlock, daemon_tip, block->m_anchor_hash, leader_key.GetPubKey(), PosSigningSteadyMs());
             }
             return false;
         }

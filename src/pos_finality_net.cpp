@@ -742,7 +742,6 @@ struct PosFinalityNetwork {
     {
         restore_pending = false;
         last_restore = PosSigningSteadyMs();
-        engine.Journal().IndexBodies();
         std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
         for (it->Seek(uint8_t{'L'});it->Valid();it->Next()) {
             uint8_t tag;
@@ -1379,6 +1378,23 @@ PosNetworkResult PosReceiveFinality(ChainstateManager& manager,CConnman& conn,CN
             LogPrintf("PoS: cannot reconcile proof state: %s\n",state.ToString());
     }
     return result;
+}
+
+bool PosIndexFinalityJournal(ChainstateManager& manager)
+{
+    try {
+        std::shared_ptr<PosFinalityStores> stores;
+        {
+            LOCK(cs_main);
+            manager.FinalityStores();
+            stores = manager.m_pos_stores;
+        }
+        PosFinalityJournal(stores->db).IndexBodies();
+        return true;
+    } catch (const std::exception& e) {
+        LogPrintf("PoS: cannot index the finality journal: %s\n",e.what());
+        return false;
+    }
 }
 
 bool PosRestoreFinality(ChainstateManager& manager)

@@ -3,6 +3,7 @@
 
 from feature_pos_round_cert_forms import make_staker
 from feature_pos_signing_record_anchor import ParentGate
+from test_framework.authproxy import JSONRPCException
 from test_framework.util import assert_equal, get_auth_cookie, get_datadir_path, p2p_port, rpc_port
 
 
@@ -93,9 +94,16 @@ class FinalityNetwork:
             assert "posfinal" not in h
 
     def wait_final(self, height, timeout=60):
-        self.wait_until(lambda: all(n.getblockcount() >= height and
-                                    n.getblockheader(n.getblockhash(height))["posfinal"]
-                                    for n in self.members), timeout=timeout)
+        def final(node):
+            try:
+                return node.getblockheader(node.getblockhash(height))["posfinal"]
+            except JSONRPCException as e:
+                # Not reached yet, or dropped between two calls.
+                if e.error["code"] != -8:
+                    raise
+                return False
+
+        self.wait_until(lambda: all(final(n) for n in self.members), timeout=timeout)
         assert_equal(len({n.getblockhash(height) for n in self.members}), 1)
 
     @staticmethod
