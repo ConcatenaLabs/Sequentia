@@ -1395,6 +1395,23 @@ PosNetworkResult PosReceiveFinality(ChainstateManager& manager,CConnman& conn,CN
     return result;
 }
 
+bool PosIndexFinalityJournal(ChainstateManager& manager)
+{
+    try {
+        std::shared_ptr<PosFinalityStores> stores;
+        {
+            LOCK(cs_main);
+            manager.FinalityStores();
+            stores = manager.m_pos_stores;
+        }
+        PosFinalityJournal(stores->db).IndexBodies();
+        return true;
+    } catch (const std::exception& e) {
+        LogPrintf("PoS: cannot index the finality journal: %s\n",e.what());
+        return false;
+    }
+}
+
 bool PosRestoreFinality(ChainstateManager& manager)
 {
     AssertLockHeld(cs_main);
@@ -1586,17 +1603,20 @@ std::string PosSigningHold(ChainstateManager& manager) try
     return "finality state unavailable (see debug.log)";
 }
 
-bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
+bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key,bool& taken) try
 {
     LOCK(cs_main);
+    taken = false;
     auto& net = Network(manager);
     if (!EligibleProposal(net,b) || !PosCanPropose(manager,*net.chain.Tip())) return false;
-    return net.engine.Journal().Proposal(key.GetPubKey(),b,net.chain,
+    const bool saved = net.engine.Journal().Proposal(key.GetPubKey(),b,net.chain,
         [&](const auto& h){ return net.Retained(h); },net.relate,[&] {
         PosBytes sig;
         if (!key.Sign(b.GetHash(),sig)) sig.clear();
         return sig;
     });
+    taken = !saved && net.engine.Journal().ProposalReduced(key.GetPubKey(),b);
+    return saved;
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
@@ -1969,6 +1989,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
                     if (btc->first >= 0) {
                         const std::pair<uint32_t, uint256> anchor_key{static_cast<uint32_t>(btc->first), btc->second};
                         if (auto prior = net.engine.Journal().LoadEscape(id, p->GetBlockHash(), p->nHeight + 1, anchor_key)) {
+                            if (prior->vtx.empty()) continue; // compacted: the slot is taken
                             const int64_t max_stamp = GetTime<std::chrono::seconds>().count() + POS_PARENT_AHEAD_SLACK_SECONDS;
                             auto saved = ParsePosRoundCertSolution(prior->proof.solution, true);
                             BlockValidationState saved_state;

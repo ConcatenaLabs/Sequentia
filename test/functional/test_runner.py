@@ -323,6 +323,8 @@ BASE_SCRIPTS = [
     'feature_pos_finality_outage.py',
     'feature_pos_finality_ownership.py',
     'feature_pos_finality_replacement.py',
+    'feature_pos_finality_deep_reorg.py',
+    'feature_pos_finality_reopened_slot.py',
     'feature_pos_finality_reindex.py',
     'feature_pos_finality_block_admission.py',
     'feature_pos_round_cert_forms.py',

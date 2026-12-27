@@ -1278,6 +1278,12 @@ int64_t PosProducer::Step()
     // One snapshot per pass: a key added at runtime (AddKeys) joins the next pass
     // rather than shifting indices under this one.
     const std::vector<CKey> keys = Keys();
+    // Building a block again for a slot already taken can only be refused again:
+    // the next of our keys leads instead (PosTakenSlots).
+    const auto taken = [&](const CPubKey& id) {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_taken_slots.Has(tip->GetBlockHash(), MainchainLastTip(), id, PosSigningSteadyMs());
+    };
     int best_idx = -1;
     uint64_t best_slot = 0;
     int local_committee_eligible = 0; // how many of our keys are committee members this slot
@@ -1303,13 +1309,13 @@ int64_t PosProducer::Step()
             if (!rank) continue;
             slot = (uint64_t)*rank;
         }
-        if (best_idx < 0 || slot < best_slot) {
+        if (!taken(pub) && (best_idx < 0 || slot < best_slot)) {
             best_idx = (int)i;
             best_slot = slot;
         }
     }
     if (best_idx < 0) {
-        // None of our keys is an eligible staker. From the round-certificate
+        // None of our keys is an eligible staker, or can lead here. From the round-certificate
         // height any node assembles (A.19): the round step still runs, and with
         // no seat of its own it only assembles certificates from what it holds.
         if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, tip->nHeight + 1)) {
@@ -1431,12 +1437,14 @@ int64_t PosProducer::Step()
             bool start;
             bool check_disk_proposal = false;
             int proposed_before;
+            uint256 round_tip_before;
             {
                 std::lock_guard<std::mutex> lock(m_gossip_mutex);
                 // Every eligible member proposes once per height (regardless of
                 // having seen others' proposals), so the candidate set — and thus
                 // the round-robin leader order — is complete and common to all.
                 proposed_before = m_proposed_height;
+                round_tip_before = m_round_proposed_tip;
                 start = (m_proposed_height < height);
                 // From the round-certificate height a leader proposes again,
                 // anchored at its daemon's new tip, whenever that tip moves (§6).
@@ -1519,6 +1527,11 @@ int64_t PosProducer::Step()
                     // Refused by the signing check after all: try again.
                     std::lock_guard<std::mutex> lock(m_gossip_mutex);
                     if (m_proposed_height == height) m_proposed_height = proposed_before;
+                    // The next of our keys may still propose at this tip. After any
+                    // other refusal the same key would only be refused again.
+                    if (m_taken_slots.Has(tip->GetBlockHash(), MainchainLastTip(), keys[best_idx].GetPubKey(), PosSigningSteadyMs())) {
+                        m_round_proposed_tip = round_tip_before;
+                    }
                 }
                 round_poll = 150;
             }
@@ -1940,6 +1953,7 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     // A member that signed or certified a block here whose anchor Bitcoin
     // replaced can sign only a block on another Bitcoin branch, so its own
     // rebuild anchors at the best tip, past any contest back-off.
+    const uint256 daemon_tip = MainchainLastTip(); // read before the block is anchored
     const AnchorAtBestTipScope at_best_tip(PosSigningLostAnchorAt(next_height));
     auto block = BuildUnsignedBlsBlock(m_chainman, m_mempool, m_chainparams, leader_key, height);
     if (!block) {
@@ -2018,7 +2032,14 @@ bool PosProducer::ProposeGossip(const CKey& leader_key)
     }
     const bool activated = PosFinalityActiveAt(height);
     if (activated) {
-        if (!PosSaveProposal(m_chainman,*block,leader_key)) return false;
+        bool taken = false;
+        if (!PosSaveProposal(m_chainman,*block,leader_key,taken)) {
+            if (taken) {
+                std::lock_guard<std::mutex> lock(m_gossip_mutex);
+                m_taken_slots.Add(block->hashPrevBlock, daemon_tip, block->m_anchor_hash, leader_key.GetPubKey(), PosSigningSteadyMs());
+            }
+            return false;
+        }
     } else {
         std::vector<unsigned char> leader_sig;
         if (!leader_key.Sign(block->GetHash(), leader_sig)) {

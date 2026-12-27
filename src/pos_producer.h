@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -195,6 +196,34 @@ PosRoundOwnVoteParts PosRoundGateParts(PosSigningGate& gate, int height, uint32_
 
 std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t now_ms, int64_t round_ms, bool anchoring,
                                               const std::function<bool()>& parent_final, const std::function<bool()>& evidence);
+
+/** Our keys refused on `parent` because the slot of the anchor they were given is
+ *  taken by a block that can no longer be sent. They do not lead there until the
+ *  daemon's tip moves. A block may be anchored below that tip (a contested tip, a
+ *  daemon that did not answer): the slot of the tip itself may then be free, so
+ *  the key is tried again after RETRY_MS. */
+class PosTakenSlots
+{
+public:
+    static constexpr int64_t RETRY_MS{30000};
+    void Add(const uint256& parent, const uint256& daemon_tip, const uint256& anchor, const CPubKey& id, int64_t now_ms)
+    {
+        if (daemon_tip.IsNull()) return;
+        if (m_parent != parent || m_daemon_tip != daemon_tip) m_until.clear();
+        m_parent = parent;
+        m_daemon_tip = daemon_tip;
+        m_until[id] = anchor == daemon_tip ? std::numeric_limits<int64_t>::max() : now_ms + RETRY_MS;
+    }
+    bool Has(const uint256& parent, const uint256& daemon_tip, const CPubKey& id, int64_t now_ms) const
+    {
+        const auto it = m_until.find(id);
+        return it != m_until.end() && m_parent == parent && m_daemon_tip == daemon_tip && now_ms < it->second;
+    }
+
+private:
+    uint256 m_parent, m_daemon_tip;
+    std::map<CPubKey, int64_t> m_until;
+};
 
 class PosProducer final : public CValidationInterface, public std::enable_shared_from_this<PosProducer>
 {
@@ -576,6 +605,7 @@ private:
     //! This node's own round proposals by (height, parent, anchor): re-sent
     //! when its daemon returns to an anchor it already proposed on.
     std::map<std::tuple<int, uint256, uint256>, std::shared_ptr<const CBlock>> m_own_round_proposals;
+    PosTakenSlots m_taken_slots;
     uint256 m_round_proposed_tip; //!< the daemon's tip when this node last proposed at a round height
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
     std::map<std::pair<int, CPubKey>, size_t> m_stale_proposals; //!< per-(height, leader) stale-anchor proposals ignored, capping parent RPCs

@@ -2347,6 +2347,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     connOptions.m_i2p_accept_incoming = args.GetBoolArg("-i2pacceptincoming", true);
 
+    if (g_con_pos && chainparams.GetConsensus().pos_finality_height && !PosIndexFinalityJournal(chainman)) {
+        return InitError(_("Cannot read the local finality signing records"));
+    }
+
     if (!node.connman->Start(*node.scheduler, connOptions)) {
         return false;
     }

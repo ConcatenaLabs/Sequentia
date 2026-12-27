@@ -155,6 +155,9 @@ public:
         return true;
     }
 
+    //! The size of the key as stored. GetKey ignores what follows a key.
+    size_t GetKeySize() const { return piter->key().size(); }
+
     template<typename V> bool GetValue(V& value) {
         leveldb::Slice slValue = piter->value();
         try {
