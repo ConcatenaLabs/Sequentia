@@ -1284,6 +1284,13 @@ bool PosRoundTestSignerAllowed(const std::string& network)
     return network != CBaseChainParams::TESTNET && network != CBaseChainParams::SEQUENTIA && network != CBaseChainParams::MAIN;
 }
 
+size_t PosMinOutboundPeers(const std::string& network, size_t configured)
+{
+    if (PosRoundTestSignerAllowed(network)) return std::max<size_t>(1, configured);
+    if (network == CBaseChainParams::TESTNET) return 2;
+    return 4;
+}
+
 bool PosRoundCertsApply(const uint256& genesis, int height)
 {
     return g_pos_bls && g_pos_public_committee && g_pos_committee_size > 1 && PosRoundCertsActiveAt(genesis, height);

@@ -1060,7 +1060,7 @@ static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, con
     auto& node = EnsureAnyNodeContext(request.context);
     const auto outbound = node.connman ? node.connman->GetNodeCount(ConnectionDirection::Out) : 0;
     const auto configured = gArgs.GetArgs("-connect").size()+gArgs.GetArgs("-addnode").size();
-    const auto required = PosRoundTestSignerAllowed(Params().NetworkIDString()) ? std::max<size_t>(1,configured) : 4;
+    const auto required = PosMinOutboundPeers(Params().NetworkIDString(), configured);
     const bool trusted = PosClockAgreesWithPeers(GetPeerClockOffset());
     auto& manager = EnsureAnyChainman(request.context);
     LOCK(cs_main);
