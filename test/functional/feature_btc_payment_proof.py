@@ -201,7 +201,13 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             n.createwallet(wallet_name="w", descriptors=True)
 
     def btc_mine(self, n, addr=None):
-        return self.bminer.generatetoaddress(n, addr or self.bminer.getnewaddress())
+        """Mine n Bitcoin blocks, at most 100 per call: on a disk slow to sync, one call
+        for a thousand outlasts the RPC client's timeout."""
+        addr = addr or self.bminer.getnewaddress()
+        hashes = []
+        while len(hashes) < n:
+            hashes += self.bminer.generatetoaddress(min(100, n - len(hashes)), addr)
+        return hashes
 
     def stop_bitcoind(self):
         if getattr(self, "btc_proc", None) and self.btc_proc.poll() is None:
@@ -2235,16 +2241,25 @@ class BtcPaymentProofTest(BitcoinTestFramework):
             self.results.append((self.current + " (a)", "daemon behind: block left aside, nothing invalid, mempool: "
                                  "%s; caught up: block asked for again and taken" % why))
 
-            # (b) The node alone, its daemon behind: the payment's block leaves its
-            # daemon's chain; the payment is mined again where it cannot see yet.
+            # (b) The node alone: a longer Bitcoin branch, without the payment, replaces
+            # the payment's block on both daemons. The third node's daemon is then cut
+            # off, and the payment is mined again where it cannot see yet.
             self.disconnect_nodes(0, 2)
-            cut()
             y = pr["blockhash"]
-            b1().invalidateblock(y)
-            self.wait_for(lambda: c.getblockheader(k)["confirmations"] < 0, "the third node disconnects the claim")
             b.invalidateblock(y)
-            self.btc_mine(2)
-            assert self.bbuyer.gettransaction(ptx)["confirmations"] > 0
+            b.prioritisetransaction(ptx, 0, -100000000)
+            branch = self.btc_mine(2)
+            b.reconsiderblock(y)
+            assert_equal(b.getbestblockhash(), branch[-1])
+            assert_equal(self.bbuyer.gettransaction(ptx)["confirmations"], 0)
+            self.wait_for(lambda: b1().getbestblockhash() == branch[-1], "the second daemon follows the longer branch")
+            assert_equal(b1().getblockheader(y)["confirmations"], -1)
+            self.wait_for(lambda: c.getblockheader(k)["confirmations"] < 0, "the third node disconnects the claim")
+            cut()
+            b.prioritisetransaction(ptx, 0, 100000000)
+            again = self.btc_mine(2)[0]
+            assert ptx in b.getblock(again)["tx"]
+            assert_equal(b1().getbestblockhash(), branch[-1])
             time.sleep(8)
             assert claim.hash not in c.getrawmempool()
             assert not [line for line in self.debug_lines(c, "re-attached") if claim.hash in line]

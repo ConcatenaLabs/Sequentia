@@ -1184,6 +1184,11 @@ BOOST_AUTO_TEST_CASE(round_schedule_arithmetic)
     BOOST_CHECK(!s.MayPrecommit(1, 1011470 + 8849));
     BOOST_CHECK(s.MayPrecommit(1, 1011470 + 8850));
     BOOST_CHECK(!s.MayPrecommit(1, 1011470 + 11800));
+    // A precommit decided early, in the prevote step, is in time until the round ends.
+    BOOST_CHECK(!s.PrecommitDue(1, 1011470 + 5899));
+    BOOST_CHECK(s.PrecommitDue(1, 1011470 + 5900));
+    BOOST_CHECK(s.PrecommitDue(1, 1011470 + 11799));
+    BOOST_CHECK(!s.PrecommitDue(1, 1011470 + 11800));
     BOOST_CHECK(s.MayPrevote(0, 1006750) && !s.MayPrevote(0, 1006749));
     // The stamp bound: 5 s ahead of the member's own clock, not a millisecond more.
     BOOST_CHECK(PosRoundStampInBound(1005, 1000000));

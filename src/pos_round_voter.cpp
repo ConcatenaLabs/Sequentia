@@ -241,8 +241,14 @@ PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in)
         }
     }
     // The precommit: on a polka of this round for a block valid here and
-    // allowed by the lock.
-    if (!in.stopped && in.step == St::PRECOMMIT) {
+    // allowed by the lock. Before the precommit step begins, only on
+    // PosRivalFreeSeats prevotes: on a bare quorum two rival polkas can exist,
+    // and members that each took the first one they saw could split, where at
+    // the step's start those that hold both choose alike. In a tick that also
+    // prevotes, the prevote above is carried out first.
+    const bool early = in.step == St::PREVOTE && in.rival_free > 0;
+    if (!in.stopped && (early || in.step == St::PRECOMMIT)) {
+        const int needed = early ? std::max(in.rival_free, in.quorum) : in.quorum;
         std::vector<PosRoundTally> tallies;
         for (const auto& [rb, seats] : in.prevote_seats) {
             if (rb.first != r) continue;
@@ -254,7 +260,7 @@ PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in)
         };
         for (size_t i = 0; i < in.members.size(); ++i) {
             const PosRoundStepMember& m = in.members[i];
-            const std::optional<PosRoundBlock> pick = PosRoundPrecommitChoice(tallies, r, in.quorum, lock_of(m), in.relate, valid, m.precommitted);
+            const std::optional<PosRoundBlock> pick = PosRoundPrecommitChoice(tallies, r, needed, lock_of(m), in.relate, valid, m.precommitted);
             if (pick) out.actions.push_back(A{A::Kind::PRECOMMIT, i, pick->block, r, -1});
         }
     }
@@ -278,7 +284,7 @@ bool PosRoundVoteStillDue(const PosRoundSchedule& schedule, PosVoteKind kind, ui
 {
     switch (kind) {
     case PosVoteKind::PREVOTE: return schedule.MayPrevote(r, now_ms);
-    case PosVoteKind::PRECOMMIT: return schedule.MayPrecommit(r, now_ms);
+    case PosVoteKind::PRECOMMIT: return schedule.PrecommitDue(r, now_ms);
     case PosVoteKind::VALVE: {
         if (polka_of_round) return false;
         const PosRoundSchedule::Position at = schedule.At(now_ms);
@@ -298,7 +304,7 @@ bool PosRoundActionDue(const PosRoundSchedule& schedule, const PosRoundStepActio
     using K = PosRoundStepAction::Kind;
     switch (action.kind) {
     case K::PREVOTE: return schedule.MayPrevote(r, now_ms);
-    case K::PRECOMMIT: return schedule.MayPrecommit(r, now_ms);
+    case K::PRECOMMIT: return schedule.PrecommitDue(r, now_ms);
     case K::NOMINATE: return schedule.NominationCounts(r, now_ms);
     case K::ESCAPE_SIG: {
         const PosRoundSchedule::Position at = schedule.At(now_ms);

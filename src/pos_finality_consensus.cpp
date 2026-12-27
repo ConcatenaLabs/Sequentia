@@ -123,11 +123,12 @@ bool Aggregate(const PosRoundCommitteeRecord& c, const PosBytes& bits, const Pos
         PosBitfieldPopcount(bits) == int(keys.size()) && check(BlsFastAggregateVerifyIn(domain, keys, digest, sig));
 }
 
-bool MutatesStake(const CTxOut& out)
+} // namespace
+
+bool PosMutatesStake(const CTxOut& out)
 {
     return StakeFromTxOut(out) || DelegationFromTxOut(out) || PayoutFromTxOut(out);
 }
-} // namespace
 
 bool PosVerifyFinalCertificate(const CBlockHeader& header, const CBlockIndex* parent,
                                const PosRoundCert& cert, const PosRoundCommitteeRecord& c,
@@ -311,10 +312,10 @@ bool PosValidateArchives(const CBlock& block, const CBlockUndo& undo, const CBlo
     }
     if (result.escape) {
         for (const auto& tx : block.vtx) {
-            for (const auto& out : tx->vout) if (MutatesStake(out)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-escape-stake");
+            for (const auto& out : tx->vout) if (PosMutatesStake(out)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-escape-stake");
         }
         for (const auto& tx : undo.vtxundo) {
-            for (const auto& coin : tx.vprevout) if (MutatesStake(coin.out)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-escape-spend");
+            for (const auto& coin : tx.vprevout) if (PosMutatesStake(coin.out)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-escape-spend");
         }
     }
     if (result.proof) {

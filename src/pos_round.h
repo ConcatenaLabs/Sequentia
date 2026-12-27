@@ -400,7 +400,17 @@ struct PosRoundSchedule {
     bool PrevotesCount(uint32_t r, int64_t now_ms) const;
     /** A member precommits on a polka of round r held before r's precommit step ends. */
     bool MayPrecommit(uint32_t r, int64_t now_ms) const;
+    /** A precommit already decided for round r is still in time: r's prevote
+     *  step (the early precommit, at PosRivalFreeSeats) or its precommit step. */
+    bool PrecommitDue(uint32_t r, int64_t now_ms) const;
 };
+
+/** Seats on one block at which no rival block can reach a quorum of the same
+ *  vote and round: the quorum plus half of the K - Q seats beyond it, rounded
+ *  up (188 of 250). With at most (K - Q) / 2 dishonest seats, a, the seats left
+ *  over plus the dishonest ones that vote twice stay below Q, and the a
+ *  dishonest seats can all be excluded without taking the block below Q. */
+int PosRivalFreeSeats(int total, int quorum);
 
 /** The stamp bound (§5): a member prevotes, and an honest proposer nominates,
  *  no block stamped more than POS_PARENT_AHEAD_SLACK_SECONDS ahead of its own

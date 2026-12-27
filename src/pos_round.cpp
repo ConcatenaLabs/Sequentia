@@ -690,6 +690,17 @@ bool PosRoundSchedule::MayPrecommit(uint32_t r, int64_t now_ms) const
     return p.round == r && p.step == Step::PRECOMMIT;
 }
 
+bool PosRoundSchedule::PrecommitDue(uint32_t r, int64_t now_ms) const
+{
+    const Position p = At(now_ms);
+    return p.round == r && (p.step == Step::PREVOTE || p.step == Step::PRECOMMIT);
+}
+
+int PosRivalFreeSeats(int total, int quorum)
+{
+    return quorum + (std::max(total - quorum, 0) + 1) / 2;
+}
+
 bool PosRoundStampInBound(int64_t stamp_s, int64_t now_ms)
 {
     return (__int128)stamp_s * 1000 <= (__int128)now_ms + (__int128)POS_PARENT_AHEAD_SLACK_SECONDS * 1000;

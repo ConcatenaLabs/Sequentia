@@ -124,6 +124,7 @@ struct PosRoundStepIn {
     PosRoundSchedule::Step step{PosRoundSchedule::Step::BEFORE};
     int64_t now_ms{0};
     int quorum{0};
+    int rival_free{0};      //!< PosRivalFreeSeats: enough to precommit before the precommit step; 0: never early
     bool stopped{false};      //!< §8: no prevote, precommit or nomination
     bool escaping{false};     //!< §8: the escape signature is due
     bool nominate_due{false}; //!< the propose midpoint has passed and this node has not nominated in the round
@@ -178,7 +179,7 @@ PosRoundStepOut PosRoundStepDecide(const PosRoundStepIn& in);
 
 /** Whether an action the step decided in round `r` is still due at `now_ms`
  *  (KR188 H5): a prevote within r's prevote step, a precommit within its
- *  precommit step, an escape signature and a nomination within round r (a
+ *  prevote or precommit step, an escape signature and a nomination within round r (a
  *  nomination counts only before r's propose step ends); an assembly always.
  *  An action whose step ended while the step was deciding is dropped. */
 bool PosRoundActionDue(const PosRoundSchedule& schedule, const PosRoundStepAction& action, uint32_t r, int64_t now_ms);
