@@ -138,7 +138,7 @@ bool PosEscapeReleases(const CBlockIndex& held, const CBlockIndex& target, const
 bool PosSettlementReleases(const CBlockIndex& held, const CBlockIndex& target)
 {
     const auto* fork = LastCommonAncestor(&held,&target);
-    if (!fork || fork == &held || fork == &target) return false;
+    if (!fork || fork == &held || fork == &target || !PosConflictRuleAt(fork->nHeight+1)) return false;
     const auto progress = [&](const CBlockIndex& b) {
         return int64_t{b.m_anchor_height}-b.GetAncestor(fork->nHeight+1)->m_anchor_height;
     };

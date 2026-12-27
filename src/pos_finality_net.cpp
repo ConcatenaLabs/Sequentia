@@ -1406,6 +1406,7 @@ PosNetworkResult PosSyncFinality(ChainstateManager& manager,CConnman& conn,CNode
     Result result = Result::DROP;
     if (!g_pos_finality_height) return result;
     Output out;
+    bool replay = false;
     {
         LOCK(cs_main);
         if (!manager.m_pos_stores || !manager.m_pos_stores->network) return result;
@@ -1426,9 +1427,10 @@ PosNetworkResult PosSyncFinality(ChainstateManager& manager,CConnman& conn,CNode
             LogPrint(BCLog::NET,"PoS: sync interrupted: %s\n",e.what());
         }
         if (out.reconcile) PosInvalidateFork(net.stores);
+        replay = manager.ActiveChainstate().PosRivalReplayDue(PosSigningSteadyMs());
     }
     out.Send(conn,&node);
-    if (out.reconcile) {
+    if (out.reconcile || replay) {
         BlockValidationState state;
         if (!manager.ActiveChainstate().ActivateBestChain(state))
             LogPrintf("PoS: cannot reconcile evidence: %s\n",state.ToString());

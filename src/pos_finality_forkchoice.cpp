@@ -43,6 +43,13 @@ int64_t Progress(const CBlockIndex& p, int h)
 {
     return int64_t{p.m_anchor_height}-p.GetAncestor(h)->m_anchor_height;
 }
+
+// Below pos_conflict_height: a proof this far past the divergence prevails over
+// a rival proof of a higher epoch.
+bool Deep(const CBlockIndex& p, int h, const std::map<int,uint256>& checkpoints)
+{
+    return p.nHeight-h >= 1440 || Progress(p,h) >= 6 || Checkpointed(p,h,checkpoints);
+}
 constexpr uint8_t ACK{'a'};
 constexpr uint8_t SETTLED{'c'};
 }
@@ -88,7 +95,7 @@ const CBlockIndex* PosForkView::Strongest(std::vector<const CBlockIndex*> tips, 
         std::map<const CBlockIndex*,Branch> branches;
         for (auto t : tips) branches[t->GetAncestor(h)].tips.push_back(t);
         for (auto p : standing) {
-            if (p->nHeight < h) continue;
+            if (p->nHeight < h || disqualified.count(p)) continue;
             const auto it = branches.find(p->GetAncestor(h));
             if (it == branches.end()) continue;
             auto& b = it->second;
@@ -123,6 +130,7 @@ void PosForkView::Contests(const std::map<int,uint256>& checkpoints)
     for (auto p : standing) {
         if (!Rivals(best,p)) continue;
         const int h = LastCommonAncestor(best,p)->nHeight+1;
+        if (!PosConflictRuleAt(h)) continue;
         const auto *a = best->GetAncestor(h), *b = p->GetAncestor(h);
         auto [it,inserted] = found.try_emplace(b->GetBlockHash());
         auto& c = it->second;
@@ -247,6 +255,10 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     ordered.insert(ordered.end(),it,side.end());
     std::vector<const CBlockIndex*> off_chain;
     std::set<std::pair<int,std::string>> roots;
+    // The preferred proof by the rule below pos_conflict_height, and whether
+    // two proofs diverge there.
+    const CBlockIndex* earlier = nullptr;
+    bool earlier_conflict = false;
     for (auto q : ordered) {
         if (!PosFinalityActiveAt(q->nHeight) || !ChainAnchorsStand(*q)) continue;
         for (auto p : on_chain.count(q) ? off_chain : standing) {
@@ -257,22 +269,34 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
                 conflicting.insert(branch);
                 roots.emplace(div,HexStr(branch->GetAncestor(div)->GetBlockHash()));
             }
+            if (PosConflictRuleAt(div)) continue;
+            earlier_conflict = true;
+            if (!disqualified.count(p) && p->finality_epoch < q->finality_epoch && Deep(*p,div,checkpoints))
+                disqualified.insert(q);
         }
         if (!on_chain.count(q)) off_chain.push_back(q);
         standing.push_back(q);
+        if (!disqualified.count(q) && (!earlier || Stronger(q,earlier))) earlier = q;
     }
     if (off_chain.empty()) {
         if (!standing.empty()) best = standing.back();
     } else {
-        // Only the last proof of each branch can win.
+        // The earlier rule chooses at every divergence below the height. The
+        // proofs left diverge only at or above it.
         auto descending = standing;
+        if (earlier_conflict) {
+            descending.erase(std::remove_if(descending.begin(),descending.end(),[&](auto p) {
+                return disqualified.count(p) || (Rivals(earlier,p) && !PosConflictRuleAt(LastCommonAncestor(earlier,p)->nHeight+1));
+            }),descending.end());
+        }
+        // Only the last proof of each branch can win.
         std::sort(descending.begin(),descending.end(),[](auto a,auto b){return a->nHeight > b->nHeight;});
         std::vector<const CBlockIndex*> tips;
         for (auto p : descending) {
             if (std::none_of(tips.begin(),tips.end(),[&](auto t){return Descends(t,p);})) tips.push_back(p);
         }
         best = Strongest(tips,checkpoints);
-        if (tips.size() > 1) Contests(checkpoints);
+        Contests(checkpoints);
     }
     extendable = active && side.empty() && standing.size() == proofs.size();
     if (active) IndexFinality(*active);
@@ -395,7 +419,11 @@ bool PosForkView::Acknowledge(PosFinalityStores& stores, const std::string& id)
 bool PosForkView::Unresolved(const CBlockIndex& b) const
 {
     if (conflict_id.empty() || Acknowledged()) return false;
-    for (auto p : standing) if (Rivals(&b,p) && !Settled(*p)) return true;
+    for (auto p : standing) {
+        if (!Rivals(&b,p)) continue;
+        const bool rule = PosConflictRuleAt(LastCommonAncestor(&b,p)->nHeight+1);
+        if (rule ? !Settled(*p) : !disqualified.count(p)) return true;
+    }
     return false;
 }
 

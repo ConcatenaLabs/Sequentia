@@ -1376,6 +1376,13 @@ BOOST_FIXTURE_TEST_CASE(released_final_votes_are_not_evidence, FinalityNetworkSe
     BOOST_CHECK(result(12) == PosEvidenceResult::Accepted);
     BOOST_CHECK(result(13) == PosEvidenceResult::Accepted);
     BOOST_CHECK(result(14) == PosEvidenceResult::Released);
+    // Branches that diverge below the activation keep the earlier rule.
+    const int activation = g_pos_conflict_height;
+    g_pos_conflict_height = base->nHeight+2;
+    BOOST_CHECK(result(14) == PosEvidenceResult::Accepted);
+    g_pos_conflict_height = base->nHeight+1;
+    BOOST_CHECK(result(15) == PosEvidenceResult::Released);
+    g_pos_conflict_height = activation;
 
     // A peer that kept such a pair is not at fault. The pair is not stored. A
     // malformed one is still a fault.

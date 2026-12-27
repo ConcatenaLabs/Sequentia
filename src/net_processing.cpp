@@ -6342,7 +6342,17 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 UpdateBlockAvailability(pto->GetId(), state.pos_body);
                 m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), child, uint256()));
                 state.pos_parent = nullptr;
+            } else if (!(state.pos_parent->nStatus & BLOCK_HAVE_DATA)) {
+                // A rival branch with less work than the active chain is not
+                // downloaded otherwise. This header's certificate was checked.
+                const auto* parent = state.pos_parent;
+                if (parent->pprev && PosHeaderParentReady(*parent->pprev) &&
+                    state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                    !IsBlockRequested(parent->GetBlockHash()) && BlockRequested(pto->GetId(), *parent)) {
+                    vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), parent->GetBlockHash());
+                }
             } else if (PosHeaderParentReady(*state.pos_parent) &&
+                       m_chainman.ActiveChainstate().PosBranchCertified(*state.pos_parent) &&
                        (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
                        state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
                        !IsBlockRequested(state.pos_body) &&

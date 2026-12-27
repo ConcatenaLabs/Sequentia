@@ -1266,7 +1266,30 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     std::set<const CBlockIndex*> m_verified_branches;
     const CBlockIndex* m_pruned_floor{nullptr};
     void ResetFinalityBranches() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    bool CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! With `rival`, the walk is kept there instead, also once it reaches the
+    //! tip, so that the next block of the same branch continues it.
+    bool CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, std::shared_ptr<FinalityWalk>* rival = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Branches that leave out this node's last final block. Their final proofs
+     *  need the committees of their blocks, known only once the branch has been
+     *  replayed. The replay works on scratch state, in slices, and yields most
+     *  of the time to everything else. */
+    std::set<CBlockIndex*> m_rivals; //!< stored blocks whose parent's committee is unknown
+    bool m_rivals_loaded{false};
+    std::shared_ptr<FinalityWalk> m_rival_walk;
+    uint256 m_rival_last;            //!< the last one replayed, for a fair turn
+    bool m_rival_hurry{false};       //!< a new tip interrupted the last walk
+    int64_t m_rival_next{0}, m_rival_retry{0};
+    CBlockIndex* NextRival() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool ReplayRivals() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+public:
+    /** Whether a slice of the replay of rival branches is due. */
+    bool PosRivalReplayDue(int64_t now_ms) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Whether the certificate of this block can be checked, so that a peer may
+     *  send a body on top of it: always on the active chain's own line, and on
+     *  a rival branch once the replay has reached its parent. */
+    bool PosBranchCertified(const CBlockIndex& block) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+private:
     CBlockIndex* FinalityCandidate() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 

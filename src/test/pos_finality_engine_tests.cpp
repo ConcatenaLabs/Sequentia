@@ -32,6 +32,8 @@ struct PosFinalityTestAccess {
     {
         state.ReceivedBlockTransactions(body,index,pos);
     }
+    static bool Replay(CChainState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return state.ReplayRivals(); }
+    static const auto& Rivals(const CChainState& state) { return state.m_rivals; }
     static bool Check(CChainState& state,CBlockIndex* b,int& steps) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
         CChainState::FinalityBudget budget;
@@ -1229,6 +1231,80 @@ BOOST_FIXTURE_TEST_CASE(longer_final_history_wins, ConflictSetup)
     // A checkpoint prevails over everything.
     BOOST_CHECK(Step(7,{{1,x->GetBlockHash()}}) == a2);
     BOOST_CHECK(!fork.Unresolved(*a2) && fork.Unresolved(*b3));
+}
+
+/** Restores the height from which the length of the final history decides. */
+struct ConflictHeight {
+    int old{g_pos_conflict_height};
+    explicit ConflictHeight(int height) { g_pos_conflict_height = height; }
+    ~ConflictHeight() { g_pos_conflict_height = old; }
+};
+
+BOOST_FIXTURE_TEST_CASE(conflict_below_the_height_keeps_the_earlier_rule, ConflictSetup)
+{
+    // x and y are at height 1, below the activation.
+    ConflictHeight activation(2);
+    auto* p = Block(x,5);
+    auto* q = Block(Block(base,0,true),0);
+    // The higher epoch prevails over five Bitcoin blocks of final history.
+    BOOST_CHECK(Step(10) == q && fork.disqualified.empty());
+    BOOST_CHECK(fork.Unresolved(*q) && fork.Unresolved(*p));
+    // Nothing settles, however long it takes, and no vote is released.
+    for (int h = 11; h <= 20; ++h) {
+        BOOST_CHECK(Step(h) == q && fork.Unresolved(*q));
+        BOOST_CHECK(fork.contests.empty() && fork.followed.empty() && fork.settled.empty());
+    }
+    auto* next = Block(q,9,false,false);
+    BOOST_CHECK(!PosSettlementReleases(*x,*next) && !fork.Releases(*x,*next));
+    // Six Bitcoin blocks prevail over the epoch, buried or not.
+    p->m_anchor_height = 6;
+    BOOST_CHECK(Step(20) == p && fork.disqualified.count(q));
+    BOOST_CHECK(!fork.Unresolved(*p) && fork.Unresolved(*q));
+    // So do 1440 blocks, and one fewer does not.
+    p->m_anchor_height = 0;
+    while (p->nHeight < 1440) p = Add(p);
+    proofs = {q,p};
+    BOOST_CHECK(Step(20) == q);
+    proofs = {q,Add(p)};
+    BOOST_CHECK(Step(20) == proofs[1] && !fork.Unresolved(*proofs[1]));
+    // The divergence at the activation itself follows the new rule.
+    g_pos_conflict_height = 1;
+    BOOST_CHECK(Step(20) == q);
+    BOOST_CHECK(PosSettlementReleases(*x,*next));
+}
+
+BOOST_FIXTURE_TEST_CASE(conflicts_on_both_sides_of_the_height, ConflictSetup)
+{
+    // x and y diverge below the height, and x's branch splits again above it.
+    ConflictHeight activation(3);
+    auto* stem = Block(x,1);
+    auto* longer = Block(Block(stem,1),4);
+    auto* epoch = Block(Block(stem,1,true),1);
+    auto* other = Block(y,3);
+    for (int i = 0; i < 24; ++i) {
+        // The earlier rule takes x's branch for its epoch, the new one the
+        // longer history inside it, although its own epoch is lower.
+        BOOST_REQUIRE(Step(5) == longer);
+        BOOST_REQUIRE(fork.disqualified.count(epoch) && !fork.disqualified.count(other));
+        BOOST_REQUIRE_EQUAL(fork.contests.size(),1U);
+        BOOST_REQUIRE_EQUAL(fork.contests[0].height,3);
+        std::next_permutation(proofs.begin(),proofs.end());
+    }
+    // The upper conflict settles. The lower one needs an operator or a
+    // history long enough for the earlier rule.
+    for (int h = 6; h <= 12; ++h) {
+        longer = Block(longer,h);
+        BOOST_CHECK(Step(h) == longer);
+    }
+    BOOST_CHECK(fork.Settled(*epoch) && !fork.Settled(*other));
+    BOOST_CHECK(fork.Unresolved(*longer));
+    BOOST_CHECK(fork.Releases(*epoch,*Block(longer,12,false,false)));
+    BOOST_CHECK(!fork.Releases(*other,*Block(longer,12,false,false)));
+    // A proof that the earlier rule rejects does not count for its branch.
+    auto* late = Block(Block(y,3,true),3);
+    late = Block(Block(late,3,true),3);
+    BOOST_CHECK(Step(13) == longer && fork.disqualified.count(late));
+    BOOST_CHECK(!fork.disqualified.count(longer));
 }
 
 BOOST_FIXTURE_TEST_CASE(nested_divergences_resolve_from_the_top, ConflictSetup)
@@ -2442,6 +2518,8 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
             PosRoundCommitteesResetForTesting();
             SetMainchainValidatedTipForTesting({},-1,{});
             SetAnchorStandingJudgeForTesting({});
+            PosSigningSetSteadyClockForTesting({});
+            SetMockTime(0);
         }
     } settings;
     StakeRegistry::t_scratch = &local;
@@ -2541,6 +2619,43 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     BOOST_REQUIRE(state.ActivateBestChain(validity,nullptr));
     LOCK(cs_main);
     BOOST_CHECK(state.m_chain.Tip() == target);
+
+    // A branch that leaves out the final block is replayed apart, so that the
+    // committees of its blocks are known and its proofs can be verified.
+    int64_t now = 1000000;
+    PosSigningSetSteadyClockForTesting([&] { return now += 10; });
+    SetMockTime(target->nTime);
+    auto* root = submit(5,true);
+    auto* child = submit(6,true,root);
+    BOOST_CHECK(state.PosBranchCertified(*root) && !state.PosBranchCertified(*child));
+    BOOST_CHECK(!PosRoundCommitteeOf(root->GetBlockHash()));
+    PosFinalityTestAccess::Replay(state);
+    // Three times as long as the slice took go to other work.
+    BOOST_CHECK(!state.PosRivalReplayDue(now+29) && state.PosRivalReplayDue(now+30));
+    for (int i = 0; i < 5; ++i) {
+        now += 10000;
+        PosFinalityTestAccess::Replay(state);
+    }
+    BOOST_CHECK(PosRoundCommitteeOf(root->GetBlockHash()) && state.PosBranchCertified(*child));
+    BOOST_CHECK(child->nStatus & BLOCK_HAVE_DATA);
+    BOOST_CHECK(state.m_chain.Tip() == target && state.CoinsTip().GetBestBlock() == target->GetBlockHash());
+    BOOST_CHECK(PosFinalityTestAccess::Rivals(state).empty());
+    // With the committee known, a peer's forged body is refused at the header.
+    // One stored before is dropped when its turn comes, and no body goes on it.
+    auto* false_child = submit(3,true,child);
+    BOOST_CHECK(!state.PosBranchCertified(*false_child));
+    for (int i = 0; i < 5; ++i) {
+        now += 10000;
+        PosFinalityTestAccess::Replay(state);
+    }
+    BOOST_CHECK(!(false_child->nStatus & (BLOCK_HAVE_DATA | BLOCK_FAILED_MASK)));
+    BOOST_CHECK(PosFinalityTestAccess::Rivals(state).empty());
+    BOOST_CHECK(state.m_chain.Tip() == target);
+    // The replay goes on from where it stopped: one more block, one more step.
+    auto* honest = submit(7,true,child);
+    now += 10000;
+    PosFinalityTestAccess::Replay(state);
+    BOOST_CHECK(PosRoundCommitteeOf(child->GetBlockHash()) && state.PosBranchCertified(*honest));
 }
 
 BOOST_FIXTURE_TEST_CASE(chainstate_scratch_budget_and_failure, TestChain100Setup)
@@ -2755,6 +2870,13 @@ BOOST_AUTO_TEST_CASE(public_parameter_locks)
             BOOST_CHECK_THROW(CreateChainParams(args,network),std::runtime_error);
         BOOST_CHECK_NO_THROW(CreateChainParams(args,CBaseChainParams::REGTEST));
     }
+    ArgsManager args;
+    args.ForceSetArg("-con_pos_conflict_height","7");
+    for (auto network : {CBaseChainParams::MAIN,CBaseChainParams::SEQUENTIA,CBaseChainParams::TESTNET})
+        BOOST_CHECK_THROW(CreateChainParams(args,network),std::runtime_error);
+    BOOST_CHECK_EQUAL(CreateChainParams(args,CBaseChainParams::REGTEST)->GetConsensus().pos_conflict_height,7);
+    args.ForceSetArg("-con_pos_conflict_height","0");
+    BOOST_CHECK_THROW(CreateChainParams(args,CBaseChainParams::REGTEST),std::runtime_error);
 }
 
 BOOST_FIXTURE_TEST_CASE(activated_rpc_contract, TestChain100Setup)

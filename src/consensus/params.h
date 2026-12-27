@@ -571,6 +571,12 @@ struct Params {
     //! Mirrored into pos.h's g_pos_round_certs_* by SelectParams; read it
     //! through PosRoundCertsActiveAt.
     int pos_finality_height{0}; //!< Explicit finality and archive rules, zero disables.
+    //! Conflicts between final branches that diverge at this height or above are
+    //! decided and settled by the length of the final history, and final votes
+    //! that a settlement can release are not evidence. Below it the earlier rule
+    //! stays for good. The height of the divergence decides, not the tip, so that
+    //! all nodes apply the same rule to the same two branches.
+    int pos_conflict_height{1};
     int pos_round_certs_height{std::numeric_limits<int>::max()};
     //! Genesis hash of the chain the height above was written for (null: none).
     //! On another chain the height does not apply and the rule holds from that

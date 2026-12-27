@@ -2101,8 +2101,31 @@ reorganization can remove inherited finality. A block flagged by
 `recent_epoch_change` remains in its epoch's initial six Bitcoin heights
 as the tip advances.
 
-Two rival branches can both hold final blocks on standing anchors. Every node
-then follows, in this order:
+Two rival branches can both hold final blocks on standing anchors. The rules
+below apply when they diverge at `pos_conflict_height` or above: 275,000 on the
+testnet, the first block on a chain with no history, `-con_pos_conflict_height=N`
+on a custom chain. The height of the first block after the divergence decides,
+not the tip, so all upgraded nodes apply the same rule to the same two branches.
+Every node must be upgraded before that height: an older one could follow
+another branch in a later conflict. Branches that diverge below it keep the
+earlier rule for good: the higher epoch, then the higher final block, unless the
+other branch matches a checkpoint or has a final block 6 Bitcoin blocks or 1,440
+blocks past its first one. They do not settle by themselves and release no vote.
+
+A node learns the final proofs of a rival branch from its blocks, which carry the
+proofs of their ancestors. It downloads the certified blocks its peers announce
+on that branch even when the branch has less work than its own, and replays them
+from the common block on a scratch state that leaves the active chain untouched.
+Two groups that were cut off from each other therefore see the conflict once
+they connect again, with no operator involved. The replay runs in slices of
+about 100 ms and takes at most a quarter of the time, or half of it when a new
+block keeps interrupting it. A branch that starts with an escape block costs
+its author a single signature, so it is replayed only while the divergence is at
+most 1,440 blocks deep, and for a twentieth of the time. A conflict with a
+deeper branch of that kind is not reported. Neither is one with a branch that no
+peer of the node follows.
+
+Every node then follows, in this order:
 
 1. the branch that matches a configured checkpoint;
 2. the branch with a long final history: a final block anchored at least two

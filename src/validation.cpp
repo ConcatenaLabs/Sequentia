@@ -10614,11 +10614,12 @@ struct CChainState::FinalityWalk {
 void CChainState::ResetFinalityBranches()
 {
     m_finality_walk.reset();
+    m_rival_walk.reset();
     m_verified_branches.clear();
     if (m_chainman.m_pos_stores) PosInvalidateFork(*m_chainman.m_pos_stores);
 }
 
-bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
+bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, std::shared_ptr<FinalityWalk>* rival)
 {
     AssertLockHeld(cs_main);
     if (!tip->IsValid(BLOCK_VALID_TRANSACTIONS)) return false;
@@ -10627,7 +10628,11 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
     if (!fork || fork->nHeight < g_pos_finality_height-1) return false;
     if (fork == m_chain.Tip()) return tip->pprev == fork;
     if (tip->IsValid(BLOCK_VALID_SCRIPTS)) return true;
-    auto walk = std::move(m_finality_walk);
+    auto& slot = rival ? *rival : m_finality_walk;
+    auto walk = std::move(slot);
+    // A rival's walk goes on from the last block it replayed.
+    if (rival && walk && walk->base == m_chain.Tip() && walk->fork == fork &&
+        (m_chain.Contains(walk->at) || tip->GetAncestor(walk->at->nHeight) == walk->at)) walk->tip = tip;
     // A resumed walk gets one step even if preparation used the time slice.
     bool resume = walk && walk->tip == tip && walk->base == m_chain.Tip();
     if (!resume)
@@ -10648,7 +10653,7 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
     while (walk->at != tip) {
         if (coins.DynamicMemoryUsage() > m_coinstip_cache_size_bytes) return false;
         if (budget.remaining <= 0 || (!resume && !budget.Available())) {
-            m_finality_walk = std::move(walk);
+            slot = std::move(walk);
             return false;
         }
         resume = false;
@@ -10698,7 +10703,84 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget)
         m_verified_branches.insert(p);
         walk->at = p;
     }
+    if (rival) slot = std::move(walk);
     return true;
+}
+
+// A branch that starts with an escape block needs a single member's signature.
+// It is replayed only this many blocks back, and at a lower pace.
+static constexpr int POS_RIVAL_ESCAPE_DEPTH{1440};
+
+bool CChainState::PosBranchCertified(const CBlockIndex& block) const
+{
+    const auto* fork = m_chain.FindFork(&block);
+    return !fork || fork == &block || fork == m_chain.Tip() || PosRoundCommitteeOf(block.pprev->GetBlockHash());
+}
+
+bool CChainState::PosRivalReplayDue(int64_t now_ms) const
+{
+    return (!m_rivals_loaded || !m_rivals.empty()) && now_ms >= std::max(m_rival_next,m_rival_retry);
+}
+
+CBlockIndex* CChainState::NextRival()
+{
+    if (!m_rivals_loaded) {
+        m_rivals_loaded = true;
+        for (const auto& [hash,p] : m_blockman.m_block_index) {
+            if (PosFinalityActiveAt(p->nHeight) && !m_chain.Contains(p) && p->HaveTxsDownloaded()) m_rivals.insert(p);
+        }
+    }
+    for (auto it = m_rivals.begin(); it != m_rivals.end();) {
+        auto* p = *it;
+        const bool drop = m_chain.Contains(p) || !p->IsValid(BLOCK_VALID_TRANSACTIONS) || !p->HaveTxsDownloaded() ||
+            m_chain.FindFork(p)->nHeight < g_pos_finality_height-1 || PosRoundCommitteeOf(p->pprev->GetBlockHash());
+        it = drop ? m_rivals.erase(it) : std::next(it);
+    }
+    std::set<const CBlockIndex*> parents;
+    for (auto* p : m_rivals) parents.insert(p->pprev);
+    CBlockIndex *first = nullptr, *next = nullptr;
+    for (auto* p : m_rivals) {
+        const auto* fork = m_chain.FindFork(p);
+        if (parents.count(p) || fork == m_chain.Tip()) continue;
+        if (IsEscapeBlock(p->GetAncestor(fork->nHeight+1)) && m_chain.Height()-fork->nHeight > POS_RIVAL_ESCAPE_DEPTH) continue;
+        if (m_rival_walk && m_rival_walk->base == m_chain.Tip() && m_rival_walk->tip == p) return p;
+        const auto before = [](const auto* a, const auto* b) { return !b || a->GetBlockHash() < b->GetBlockHash(); };
+        if (before(p,first)) first = p;
+        if (m_rival_last < p->GetBlockHash() && before(p,next)) next = p;
+    }
+    return next ? next : first;
+}
+
+bool CChainState::ReplayRivals()
+{
+    AssertLockHeld(cs_main);
+    const int64_t start = PosSigningSteadyMs();
+    if (!g_con_pos || !PosFinalityActiveAt(m_chain.Height()) || !m_chainman.m_pos_stores || !g_con_bitcoin_anchor ||
+        !g_validate_anchor || this != &m_chainman.ActiveChainstate() || IsInitialBlockDownload()) {
+        m_rival_retry = start+1000;
+        return false;
+    }
+    if (!PosRivalReplayDue(start)) return false;
+    auto* p = NextRival();
+    if (!p) {
+        m_rival_retry = start+1000;
+        return false;
+    }
+    const bool escape = IsEscapeBlock(p->GetAncestor(m_chain.FindFork(p)->nHeight+1));
+    const bool interrupted = m_rival_walk && m_rival_walk->base != m_chain.Tip() && m_rival_walk->at != m_rival_walk->tip;
+    if (interrupted) m_rival_hurry = !escape;
+    m_rival_last = p->GetBlockHash();
+    const auto revision = m_chainman.m_pos_stores->final.revision;
+    FinalityBudget budget;
+    budget.remaining = 1000;
+    const bool done = CheckFinalityBranch(p,budget,&m_rival_walk);
+    if (done) m_rival_hurry = false;
+    const int64_t end = PosSigningSteadyMs();
+    // A quarter of the time at most, half of it if the walk could not finish
+    // between two blocks of the active chain.
+    m_rival_next = end+(end-start)*(escape ? 19 : m_rival_hurry ? 1 : 3);
+    if (!done && !m_rival_walk) m_rival_retry = end+1000;
+    return m_chainman.m_pos_stores->final.revision != revision;
 }
 
 CBlockIndex* CChainState::FinalityCandidate()
@@ -11308,7 +11390,9 @@ bool CChainState::ActivateBestChain(BlockValidationState& state, std::shared_ptr
                 ReaddBlockIndexCandidates();
             }
             if (!blocks_connected) {
-                if (!m_finality_walk || ShutdownRequested()) return true;
+                if (ShutdownRequested()) return true;
+                // A proof found on a rival branch can change the preferred one.
+                if (!m_finality_walk && !ReplayRivals()) return true;
                 pindexMostWork = nullptr;
                 pindexNewTip = m_chain.Tip();
                 continue;
@@ -11791,6 +11875,10 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
             if (m_chain.Tip() == nullptr || (g_con_pos && PosFinalityActiveAt(pindex->nHeight)) ||
                 !setBlockIndexCandidates.value_comp()(pindex, m_chain.Tip())) {
                 setBlockIndexCandidates.insert(pindex);
+            }
+            if (g_con_pos && PosFinalityActiveAt(pindex->nHeight) && pindex->pprev != m_chain.Tip()) {
+                m_rivals.insert(pindex);
+                m_rival_retry = 0;
             }
             std::pair<std::multimap<CBlockIndex*, CBlockIndex*>::iterator, std::multimap<CBlockIndex*, CBlockIndex*>::iterator> range = m_blockman.m_blocks_unlinked.equal_range(pindex);
             while (range.first != range.second) {
@@ -13481,6 +13569,8 @@ void CChainState::UnloadBlockIndex()
     AssertLockHeld(::cs_main);
     nBlockSequenceId = 1;
     ResetFinalityBranches();
+    m_rivals.clear();
+    m_rivals_loaded = false;
     m_pruned_floor = nullptr;
     if (m_chainman.m_pos_stores) {
         m_chainman.m_pos_stores->fork_cache.reset();
