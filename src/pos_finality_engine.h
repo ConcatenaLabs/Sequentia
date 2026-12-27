@@ -16,6 +16,15 @@ using PosCommitteeLookup = std::function<std::optional<PosRoundCommitteeRecord>(
 PosExcluded PosCarryExcl(const CBlockIndex& parent, const PosRoundCommitteeRecord& committee,
                          const PosCommitteeLookup& lookup = PosRoundCommitteeOf);
 bool PosEscapeReleases(const CBlockIndex& held, const CBlockIndex& target, const CChain* active);
+/** The Bitcoin blocks of finalized progress after which a branch is compared
+ *  by the length of its final history, and the confirmations its proof needs:
+ *  one block on top, so that a one-block reorganization cannot undo it. */
+static constexpr int64_t POS_FINAL_HISTORY{2};
+static constexpr int POS_FINAL_HISTORY_DEPTH{2};
+/** Whether a settled conflict can have released a final vote for held before
+ *  its signer voted for target. Any node can check this much from the two
+ *  blocks: target's branch is ahead by its final history, in Bitcoin blocks. */
+bool PosSettlementReleases(const CBlockIndex& held, const CBlockIndex& target);
 
 struct PosCandidate {
     int signatures{0};

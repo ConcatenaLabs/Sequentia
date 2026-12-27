@@ -1044,6 +1044,7 @@ void PosFinalityFields(UniValue& out, const CBlockIndex& b, const CChain& active
         desc.pushKV("hash",p->GetBlockHash().GetHex());
         desc.pushKV("epoch",int64_t{p->finality_epoch});
         desc.pushKV("disqualified_by_sec6_3",bool(view.disqualified.count(p)));
+        desc.pushKV("settled",view.Settled(*p));
         proofs.push_back(desc);
     }
     out.pushKV("conflictproofs",proofs);
@@ -1143,14 +1144,15 @@ static std::vector<RPCResult> WithFinalityHelp(std::vector<RPCResult> fields)
         {T::STR,"current_conflict_id",/*optional=*/true,"Digest of divergent branch roots, empty without conflict"},
         {T::BOOL,"finalityconflict_acked",/*optional=*/true,"The operator acknowledged this conflict"},
         {T::STR,"finalityconflict_acked_id",/*optional=*/true,"Persisted acknowledgement digest, or empty"},
-        {T::BOOL,"unresolvedconflict",/*optional=*/true,"An unacknowledged surviving proof conflicts with this block"},
+        {T::BOOL,"unresolvedconflict",/*optional=*/true,"A conflict with this block is neither settled nor acknowledged"},
         {T::STR,"posstatus",/*optional=*/true,"conflict, final, certified, or unverified"},
         {T::ARR,"conflictproofs",/*optional=*/true,"Conflicting standing proofs",{
             {T::OBJ,"","",{
                 {T::NUM,"height","Proved height"},
                 {T::STR_HEX,"hash","Proved block hash"},
                 {T::NUM,"epoch","Proof epoch"},
-                {T::BOOL,"disqualified_by_sec6_3","Excluded by deep reorganization protection"},
+                {T::BOOL,"disqualified_by_sec6_3","Loses to a longer final history or to a checkpoint"},
+                {T::BOOL,"settled","The conflict with this proof is settled against it"},
             }},
         }},
         {T::BOOL,"escapestall",/*optional=*/true,"Unfinalized escape tip or finality progress timeout"},

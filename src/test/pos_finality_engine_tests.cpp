@@ -1063,9 +1063,11 @@ BOOST_AUTO_TEST_CASE(waited_checks_unfinalized_escape_suffix)
 
 BOOST_AUTO_TEST_CASE(historical_proofs_are_not_redundant_across_epochs)
 {
-    auto* old = x;
-    while (old->nHeight < 1441) old = Add(old);
+    auto* old = Add(x);
+    old->m_anchor_height = POS_FINAL_HISTORY;
     auto* newest = Add(Add(old,true));
+    // The only proof with a Bitcoin block on top is the older one.
+    newest->m_anchor_height = newest->pprev->m_anchor_height = 99;
     auto* rival = Add(Add(base,true));
     chain.SetTip(newest);
     PosForkView fork(standing);
@@ -1073,14 +1075,12 @@ BOOST_AUTO_TEST_CASE(historical_proofs_are_not_redundant_across_epochs)
     BOOST_CHECK(fork.Finality(*x,chain).proof == old);
     fork.Evaluate({newest},{},&chain);
     BOOST_CHECK(fork.Finality(*x,chain).proof == newest);
-    // The older epoch supplies the Deep witness against a newly arriving
-    // rival. Retaining only the highest proof cannot reconstruct that rule.
+    // The older proof shows a long final history to a newly arriving rival.
+    // Retaining only the highest proof cannot reconstruct that rule.
     fork.Evaluate({old,newest,rival},{},&chain);
-    BOOST_CHECK(fork.disqualified.count(rival));
-    BOOST_CHECK(!fork.Unresolved(*newest));
+    BOOST_CHECK(fork.best == newest && fork.disqualified.count(rival));
     fork.Evaluate({newest,rival},{},&chain);
     BOOST_CHECK(!fork.disqualified.count(rival));
-    BOOST_CHECK(fork.Unresolved(*newest));
 }
 
 BOOST_AUTO_TEST_CASE(nonfinal_precedence)
@@ -1143,24 +1143,261 @@ BOOST_AUTO_TEST_CASE(proof_order_deep_bounds_and_ack)
     fork.Evaluate({r,p,q},{{1,x->GetBlockHash()}});
     BOOST_CHECK(fork.best == p && fork.disqualified.size() == 2);
     fork.acknowledged.clear();
-    p->m_anchor_height = 5;
+    // Two Bitcoin blocks of final history, with one more on top, prevail over
+    // any number of escape blocks. One is not enough, however many blocks.
+    p->m_anchor_height = 1;
+    while (p->nHeight < 1500) {
+        p = Add(p);
+        p->m_anchor_height = 1;
+    }
     fork.Evaluate({p,q,r},{});
-    BOOST_CHECK(fork.Unresolved(*p));
-    p->m_anchor_height = 6;
+    BOOST_CHECK(fork.best == q && fork.disqualified.empty());
+    p->m_anchor_height = 2;
     fork.Evaluate({q,r,p},{});
-    BOOST_CHECK(!fork.Unresolved(*p) && fork.Unresolved(*q) && !fork.conflict_id.empty());
     BOOST_CHECK(fork.best == p && fork.disqualified.count(q));
-    p->m_anchor_height = 0;
-    while (p->nHeight < 1440) p = Add(p);
-    fork.Evaluate({q,p},{});
-    BOOST_CHECK(fork.best == q);
-    p = Add(p);
-    fork.Evaluate({q,p},{});
-    BOOST_CHECK(fork.best == p);
+    BOOST_CHECK(fork.Unresolved(*p) && fork.Unresolved(*q));
     auto t = Add(base);
     fork.Evaluate({x,t,y},{});
     const auto min = std::min({x->GetBlockHash(),y->GetBlockHash(),t->GetBlockHash()});
     BOOST_CHECK(fork.best->GetBlockHash() == min);
+}
+
+/** Two rival branches of final blocks and a Bitcoin tip. */
+struct ConflictSetup : EngineSetup {
+    int bitcoin{0};
+    int64_t now{0};
+    std::set<const CBlockIndex*> gone;
+    std::vector<const CBlockIndex*> proofs;
+    PosForkView fork{[&](const auto& b) {
+        if (gone.count(&b)) return PosAnchorPath{AnchorStanding::Stale,-1};
+        return PosAnchorPath{AnchorStanding::Standing,bitcoin+1-int(b.m_anchor_height)};
+    }};
+    CBlockIndex* Block(CBlockIndex* parent,int anchor,bool escape = false,bool final = true)
+    {
+        auto* b = Add(parent,escape);
+        b->m_anchor_height = anchor;
+        if (final && !escape) proofs.push_back(b);
+        return b;
+    }
+    /** The node learns what there is to know at this Bitcoin height and moves
+     *  to the preferred branch. */
+    const CBlockIndex* Step(int height,const std::map<int,uint256>& checkpoints = {})
+    {
+        // Ten minutes for each Bitcoin block.
+        now += int64_t{600000}*std::max(0,height-bitcoin);
+        bitcoin = height;
+        for (int i = 0; i < 2; ++i) {
+            fork.Evaluate(proofs,checkpoints,&chain);
+            fork.Settle(chain,bitcoin,now);
+            if (chain.Contains(fork.best)) break;
+            chain.SetTip(const_cast<CBlockIndex*>(fork.best));
+        }
+        return fork.best;
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(longer_final_history_wins, ConflictSetup)
+{
+    // One escape block more prevails at first, whichever branch is higher.
+    auto* a = Block(x,0);
+    auto* e = Block(base,3,true);
+    auto* b = Block(e,3);
+    BOOST_CHECK(Step(3) == b);
+    // The other branch reaches the threshold only with a Bitcoin block on top.
+    auto* a2 = Block(a,2);
+    BOOST_CHECK(Step(2) == b);
+    BOOST_CHECK(Step(3) == a2);
+    // Then the length of the final history decides, not who arrived first,
+    // and only the final blocks with a Bitcoin block on top count.
+    auto* b2 = Block(b,5);
+    BOOST_CHECK(Step(5) == a2);
+    const bool lower = e->GetBlockHash() < x->GetBlockHash();
+    BOOST_CHECK(Step(6) == (lower ? b2 : a2)); // Equal: the lower hash.
+    auto* b3 = Block(b2,6);
+    BOOST_CHECK(Step(7) == b3);
+    // The order of arrival does not matter.
+    for (int i = 0; i < 6; ++i) {
+        std::next_permutation(proofs.begin(),proofs.end());
+        BOOST_CHECK(Step(7) == b3);
+    }
+    // A checkpoint prevails over everything.
+    BOOST_CHECK(Step(7,{{1,x->GetBlockHash()}}) == a2);
+    BOOST_CHECK(!fork.Unresolved(*a2) && fork.Unresolved(*b3));
+}
+
+BOOST_FIXTURE_TEST_CASE(nested_divergences_resolve_from_the_top, ConflictSetup)
+{
+    // Inside x's branch the longer history prevails over an escape block. x's
+    // branch is then compared with y's by that history.
+    auto* inner = Block(Block(x,0,true),0);
+    auto* longer = Block(Block(x,0),4);
+    auto* outer = Block(y,3);
+    BOOST_CHECK(Step(5) == longer);
+    BOOST_CHECK(fork.disqualified.count(inner) && fork.disqualified.count(outer));
+    BOOST_CHECK_EQUAL(fork.contests.size(),2U);
+    outer = Block(outer,5);
+    BOOST_CHECK(Step(6) == outer);
+    BOOST_CHECK_EQUAL(fork.contests.size(),1U);
+    BOOST_CHECK_EQUAL(fork.contests[0].rival_final,4);
+}
+
+BOOST_FIXTURE_TEST_CASE(conflict_inside_a_branch_does_not_reopen_it, ConflictSetup)
+{
+    // The rival's branch is a. The preferred one splits after r into s, with
+    // the longest history, and c, higher but shorter than a. Compared in
+    // pairs they would beat each other in a circle: s beats a, a beats c and
+    // c beats s.
+    auto* a = Block(x,6);
+    auto* r = Block(y,7);
+    BOOST_CHECK(Step(8) == r);
+    auto* s = Block(r,9);
+    BOOST_CHECK(Step(10) == s && !fork.Unresolved(*s));
+    a = Block(a,8);
+    BOOST_CHECK(Step(10) == s && !fork.Unresolved(*s));
+    auto* c = r;
+    for (int i = 0; i < 6; ++i) c = Block(c,7);
+    std::sort(proofs.begin(),proofs.end());
+    for (int i = 0; i < 1000; ++i) {
+        BOOST_REQUIRE(Step(10) == c);
+        std::next_permutation(proofs.begin(),proofs.end());
+    }
+    // The old conflict stays settled. The new one is not.
+    BOOST_CHECK(fork.Settled(*a));
+    BOOST_CHECK(fork.Unresolved(*s) && fork.Unresolved(*c) && !fork.Unresolved(*r));
+}
+
+BOOST_FIXTURE_TEST_CASE(settlement_allows_for_late_members, ConflictSetup)
+{
+    // Members may take a minute to follow. A Bitcoin block found meanwhile can
+    // still anchor a final block of the rival, and counts as if the node had
+    // switched then.
+    auto* win = x->GetBlockHash() < y->GetBlockHash() ? x : y;
+    auto* lose = win == x ? y : x;
+    proofs = {x,y};
+    BOOST_CHECK(Step(0) == win);
+    now -= 600000-30000;
+    BOOST_CHECK(Step(1) == win);
+    BOOST_CHECK_EQUAL(fork.followed.begin()->second.since,1);
+    auto* tip = Block(win,2);
+    BOOST_CHECK(Step(3) == tip && !fork.Unresolved(*tip));
+    Block(lose,1);
+    BOOST_CHECK(Step(3) == tip && !fork.Unresolved(*tip));
+
+    // After the minute the count stands.
+    BOOST_CHECK_EQUAL(fork.followed.begin()->second.since,1);
+    // A rival that starts later than the last common block leaves room for
+    // another one, not seen yet, that starts with it.
+    proofs.clear();
+    fork.followed.clear();
+    fork.settled.clear();
+    chain.SetTip(base);
+    now += 600000;
+    lose->m_anchor_height = 1;
+    win->m_anchor_height = 1;
+    tip->m_anchor_height = 3;
+    proofs = {win,lose,tip};
+    bitcoin = 3;
+    BOOST_CHECK(Step(3) == tip);
+    tip = Block(tip,4);
+    BOOST_CHECK(Step(5) == tip && fork.Unresolved(*tip)); // 3 against 3
+    tip = Block(tip,5);
+    BOOST_CHECK(Step(6) == tip && !fork.Unresolved(*tip));
+}
+
+BOOST_FIXTURE_TEST_CASE(conflict_settles_past_any_hidden_history, ConflictSetup)
+{
+    // Same epoch, equal height: followed since Bitcoin block 0.
+    auto* win = x->GetBlockHash() < y->GetBlockHash() ? x : y;
+    auto* lose = win == x ? y : x;
+    proofs = {x,y};
+    BOOST_CHECK(Step(0) == win);
+    auto* held = Block(lose,0,false,false);
+    auto* tip = win;
+    for (int h = 1; h <= 2; ++h) {
+        tip = Block(tip,h);
+        BOOST_CHECK(Step(h) == tip);
+        BOOST_CHECK(fork.Unresolved(*tip));
+        BOOST_CHECK(!fork.Releases(*held,*Add(tip)));
+    }
+    // Block 3 buries the proof anchored to block 2.
+    BOOST_CHECK(Step(3) == tip);
+    BOOST_CHECK(!fork.Unresolved(*tip) && !fork.conflict_id.empty());
+    BOOST_CHECK(fork.Unresolved(*lose));
+    BOOST_CHECK(!fork.Unresolved(*base));
+    BOOST_CHECK(fork.Settled(*lose) && !fork.Settled(*tip));
+    auto* next = Block(tip,3,false,false);
+    BOOST_CHECK(fork.Releases(*held,*next) && fork.Releases(*lose,*next));
+    BOOST_CHECK(!fork.Releases(*next,*held));
+    BOOST_CHECK(!fork.Releases(*Block(tip,3,false,false),*next)); // No conflict there.
+    // Any other node can check that a member had this way out.
+    BOOST_CHECK(PosSettlementReleases(*held,*next) && !PosSettlementReleases(*next,*held));
+    BOOST_CHECK(!PosSettlementReleases(*lose,*win));
+    // A proof the losers withheld, as late as they could have made it, neither
+    // changes the branch nor reopens the conflict.
+    Block(lose,1);
+    BOOST_CHECK(Step(3) == tip && !fork.Unresolved(*tip));
+}
+
+BOOST_FIXTURE_TEST_CASE(settlement_counts_from_the_last_switch, ConflictSetup)
+{
+    // The network was split: x's branch has five Bitcoin blocks of history
+    // when it meets y's, shorter by one.
+    auto* a = Block(x,5);
+    auto* b = Block(y,4);
+    proofs = {b};
+    BOOST_CHECK(Step(6) == b);
+    BOOST_CHECK(fork.contests.empty());
+    proofs = {a,b};
+    BOOST_CHECK(Step(6) == a);
+    // The rival may hide a proof anchored up to block 6, the switch. It does,
+    // is longer again and wins. The count starts again.
+    auto* shown = Block(b,6);
+    BOOST_CHECK(Step(7) == shown && fork.Unresolved(*shown));
+    BOOST_CHECK(fork.settled.empty());
+    BOOST_CHECK_EQUAL(fork.followed.size(),1U);
+    BOOST_CHECK_EQUAL(fork.followed.begin()->second.since,7);
+    shown = Block(shown,7);
+    BOOST_CHECK(Step(8) == shown && fork.Unresolved(*shown));
+    shown = Block(shown,8);
+    BOOST_CHECK(Step(8) == shown && fork.Unresolved(*shown));
+    BOOST_CHECK(Step(9) == shown && !fork.Unresolved(*shown));
+}
+
+BOOST_FIXTURE_TEST_CASE(settlement_waits_for_a_later_start, ConflictSetup)
+{
+    // The escape block started three Bitcoin blocks later than the rival. Its
+    // history has to make up for them.
+    auto* tip = Block(Block(base,3,true),3);
+    proofs.push_back(x);
+    BOOST_CHECK(Step(3) == tip);
+    for (int h = 4; h <= 7; ++h) {
+        tip = Block(tip,h);
+        BOOST_CHECK(Step(h) == tip && fork.Unresolved(*tip));
+    }
+    BOOST_CHECK(Step(8) == tip && !fork.Unresolved(*tip));
+}
+
+BOOST_FIXTURE_TEST_CASE(settlement_survives_a_bitcoin_reorg, ConflictSetup)
+{
+    auto* win = x->GetBlockHash() < y->GetBlockHash() ? x : y;
+    proofs = {x,y};
+    BOOST_CHECK(Step(0) == win);
+    auto* one = Block(win,1);
+    auto* two = Block(one,2);
+    BOOST_CHECK(Step(2) == two && fork.Unresolved(*two));
+    // The proof that was about to settle the conflict loses its anchor.
+    gone = {two};
+    BOOST_CHECK(Step(3) == one && fork.Unresolved(*one));
+    auto* again = Block(one,3);
+    BOOST_CHECK(Step(4) == again && !fork.Unresolved(*again));
+    // Once settled, it takes a change of branch to reopen it.
+    gone.insert(again);
+    BOOST_CHECK(Step(5) == one && !fork.Unresolved(*one));
+    chain.SetTip(const_cast<CBlockIndex*>(base));
+    BOOST_CHECK(fork.Settle(chain,5,now).empty() && fork.settled.size() == 1); // Not there yet.
+    chain.SetTip(win == x ? y : x);
+    const auto dropped = fork.Settle(chain,5,now);
+    BOOST_CHECK(dropped.size() == 1 && !dropped[0].second && fork.settled.empty());
 }
 
 BOOST_AUTO_TEST_CASE(inherited_proof_and_rpc_status)
@@ -1544,6 +1781,90 @@ BOOST_FIXTURE_TEST_CASE(fork_cache_ten_thousand_proofs, TestChain100Setup)
     BOOST_REQUIRE(store.final.Put(*proof));
     BOOST_CHECK(PosCurrentFork(manager).best == tip);
     BOOST_CHECK_EQUAL(anchor_queries,1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(conflict_settlement_survives_a_restart, TestChain100Setup)
+{
+    LOCK(cs_main);
+    auto& manager = *m_node.chainman;
+    auto& active = manager.ActiveChain();
+    struct Restore {
+        CChain& chain;
+        CBlockIndex* tip;
+        bool anchors{g_con_bitcoin_anchor}, validate{g_validate_anchor};
+        int activation{g_pos_finality_height};
+        ~Restore() {
+            chain.SetTip(tip);
+            g_con_bitcoin_anchor = anchors;
+            g_validate_anchor = validate;
+            g_pos_finality_height = activation;
+            SetMainchainValidatedTipForTesting({},-1,{});
+            SetAnchorStandingJudgeForTesting({});
+            PosSigningSetSteadyClockForTesting({});
+        }
+    } restore{active,active.Tip()};
+    g_con_bitcoin_anchor = g_validate_anchor = true;
+    g_pos_finality_height = active.Height()+1;
+    auto& store = manager.FinalityStores();
+    SetAnchorStandingJudgeForTesting([](const auto& refs) {
+        return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Standing);
+    });
+    int64_t now = 0;
+    PosSigningSetSteadyClockForTesting([&] { return now; });
+    auto bitcoin = [&](int h) { now += 600000; SetMainchainValidatedTipForTesting(uint256{uint8_t(h)},h,uint256{uint8_t(h)}); };
+    int made = 0;
+    auto block = [&](CBlockIndex* parent,int anchor) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        CBlockHeader header;
+        header.hashPrevBlock = parent->GetBlockHash();
+        header.nTime = parent->nTime+1+made++;
+        header.nBits = parent->nBits;
+        auto* b = manager.m_blockman.AddToBlockIndex(header);
+        b->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+        b->m_anchor_height = anchor;
+        b->m_anchor_hash = uint256{uint8_t(anchor)};
+        PosFinalProof proof;
+        proof.height = b->nHeight;
+        proof.block = b->GetBlockHash();
+        proof.parent = parent->GetBlockHash();
+        proof.signers = {1,{1}};
+        proof.sig.resize(96);
+        BOOST_REQUIRE(store.final.Put(proof));
+        return b;
+    };
+    auto* fork_point = active.Tip();
+    fork_point->m_anchor_height = 12;
+    bitcoin(12);
+    auto* rival = block(fork_point,12);
+    auto* first = block(fork_point,12);
+    auto* tip = block(first,12);
+    active.SetTip(tip);
+    BOOST_CHECK(PosCurrentFork(manager).best == tip);
+    BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
+    // A restart before the settlement starts the count again.
+    store.fork_cache.reset();
+    bitcoin(13);
+    BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
+    BOOST_CHECK_EQUAL(PosCurrentFork(manager).followed.begin()->second.since,13);
+    tip = block(tip,14);
+    active.SetTip(tip);
+    bitcoin(14);
+    BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
+    BOOST_CHECK(!PosConflictReleases(manager,*rival,*tip));
+    bitcoin(15);
+    BOOST_CHECK(!PosCurrentFork(manager).Unresolved(*tip));
+    BOOST_CHECK(!PosCurrentFork(manager).conflict_id.empty());
+    BOOST_CHECK(PosConflictReleases(manager,*rival,*tip));
+    // A restart after it does not reopen the conflict.
+    store.fork_cache.reset();
+    BOOST_CHECK(!PosCurrentFork(manager).Unresolved(*tip));
+    BOOST_CHECK(PosConflictReleases(manager,*rival,*tip));
+    // Following the rival does, on disk too.
+    active.SetTip(rival);
+    PosCurrentFork(manager);
+    active.SetTip(tip);
+    BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
+    store.fork_cache.reset();
+    BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
 }
 
 BOOST_FIXTURE_TEST_CASE(fork_cache_extends_only_appended_proofs, TestChain100Setup)

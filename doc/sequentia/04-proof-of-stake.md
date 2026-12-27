@@ -2101,7 +2101,48 @@ reorganization can remove inherited finality. A block flagged by
 `recent_epoch_change` remains in its epoch's initial six Bitcoin heights
 as the tip advances.
 
-Inspect `conflictproofs` and reconcile the affected branches before calling
+Two rival branches can both hold final blocks on standing anchors. Every node
+then follows, in this order:
+
+1. the branch that matches a configured checkpoint;
+2. the branch with a long final history: a final block anchored at least two
+   Bitcoin blocks above the first block after the divergence, with one more
+   Bitcoin block on top of that anchor;
+3. between two such branches, the longer final history, in Bitcoin blocks from
+   the first block after the divergence to the last final one with one more
+   Bitcoin block on top. Between two branches without it, the higher finality
+   epoch, then the higher final block;
+4. the lower hash of the first block after the divergence.
+
+With more than two branches the lowest divergence is decided first, by all the
+final blocks each branch holds, then the next one inside the chosen branch. A
+conflict inside a branch therefore cannot make it lose to another branch. The
+choice depends only on the proofs, the anchors and the checkpoints, so nodes
+that hold the same ones agree.
+
+The conflict is settled when the final history of the preferred branch is longer
+than any a rival could still be hiding: from the last common block to the
+Bitcoin height at which this node began to follow the preferred branch or, if
+higher, to the rival's last known proof. A Bitcoin block found in the first
+minute after the node began to follow it raises that height, because other
+members may not have followed yet. This holds while honest members learn of a
+final block within that minute: a longer partition can still change the branch
+after settlement. That takes about three Bitcoin blocks when both branches start
+from the same one. Settlement is a local observation and never changes the
+choice of the branch. It is stored, so a restart keeps it; a restart before it
+starts the count again, and so does a switch to another branch. A match with a
+checkpoint settles the conflict at once.
+
+A settled conflict clears `unresolvedconflict` on the preferred branch with no
+operator involved and marks the rival proofs `settled`; `finalityconflict`
+stays true. It also releases the final votes this node's members gave to the
+rival branch. Such a member holds final votes on two standing branches, so a
+pair of final votes is not evidence when the branch of either block is ahead of
+the other by at least two Bitcoin blocks of history in all and by one over the
+other block.
+
+To resume before that, inspect `conflictproofs` and reconcile the affected
+branches before calling
 `ackposfinalityconflict` with the exact `current_conflict_id`. This records
 consent for every client using the node. A different conflict set requires
 separate consent. The acknowledgement leaves `finalityconflict` visible

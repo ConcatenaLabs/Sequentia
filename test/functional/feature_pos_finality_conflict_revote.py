@@ -167,6 +167,27 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         assert acked["finalityconflict"] and acked["finalityconflict_acked"]
         assert not acked["unresolvedconflict"]
 
+        # The other left member acknowledged nothing. It settles the conflict
+        # by itself once its branch is ahead by its final history. Bitcoin
+        # blocks of the first minute do not count.
+        c = left[1]
+        self.wait_until(lambda: c.getblockheader(winner)["unresolvedconflict"])
+        seen = time.monotonic()
+        blocks = 0
+        while c.getblockheader(winner)["unresolvedconflict"]:
+            blocks += 1
+            assert blocks <= 20
+            height = self.parent.getblockcount()+1
+            self.advance(1)
+            self.wait_until(lambda: c.getblockheader(c.getblockhash(
+                c.getposfinality()["finalized_height"]))["anchorheight"] >= height, timeout=60)
+        assert blocks >= 3
+        assert time.monotonic()-seen > 60
+        state = c.getblockheader(winner)
+        assert state["finalityconflict"] and not state["finalityconflict_acked"]
+        assert_equal({p["hash"]: p["settled"] for p in state["conflictproofs"]}[rival], True)
+        assert_equal(c.getblockhash(2), winner)
+
         # Only final signatures cross from right to left. A separate
         # connection on the other member observes the synthesized X1(d).
         monitor = left[1].add_p2p_connection(Witness())

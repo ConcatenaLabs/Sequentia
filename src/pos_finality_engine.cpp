@@ -135,6 +135,16 @@ bool PosEscapeReleases(const CBlockIndex& held, const CBlockIndex& target, const
     return false;
 }
 
+bool PosSettlementReleases(const CBlockIndex& held, const CBlockIndex& target)
+{
+    const auto* fork = LastCommonAncestor(&held,&target);
+    if (!fork || fork == &held || fork == &target) return false;
+    const auto progress = [&](const CBlockIndex& b) {
+        return int64_t{b.m_anchor_height}-b.GetAncestor(fork->nHeight+1)->m_anchor_height;
+    };
+    return progress(target) >= POS_FINAL_HISTORY && progress(target) > progress(held);
+}
+
 std::optional<uint256> PosDecision::Winner() const
 {
     std::optional<uint256> best;
@@ -287,7 +297,8 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
             if (!CheckFinal(a,&e.staker,check) || !CheckFinal(b,&e.staker,check)) return PosEvidenceResult::Rejected;
             auto x = retained(a.block), y = retained(b.block);
             if (x->GetAncestor(y->nHeight) == y || y->GetAncestor(x->nHeight) == x ||
-                PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return PosEvidenceResult::Rejected;
+                PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr) ||
+                PosSettlementReleases(*x,*y) || PosSettlementReleases(*y,*x)) return PosEvidenceResult::Rejected;
             if (!relate) return PosEvidenceResult::Deferred;
             const auto forward = relate(*x,*y), reverse = relate(*y,*x);
             for (auto verdict : {forward,reverse}) {
@@ -1298,7 +1309,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
             if (!view.anchors) return {};
             const auto verdict = view.anchors(*held,*b);
             if (verdict.first == PosFinalityJournal::Standing::UNDECIDED) return {};
-            if (!PosEscapeReleases(*held,*b,&active) && verdict != PosFinalityJournal::AnchorVerdict{
+            if (!PosEscapeReleases(*held,*b,&active) && !journal.Released(*held,*b) && verdict != PosFinalityJournal::AnchorVerdict{
                 PosFinalityJournal::Standing::REPLACED,PosAnchorRelation::INCOMPARABLE}) return {};
         }
     }

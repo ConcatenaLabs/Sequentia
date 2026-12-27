@@ -1355,6 +1355,29 @@ BOOST_FIXTURE_TEST_CASE(missing_block_prioritizes_proof_and_certificate, Finalit
     BOOST_CHECK(Receive(lock,NetMsgType::POSRNDCERT,PosEncode(cert)) == PosNetworkResult::BAD_SIGNATURE);
 }
 
+BOOST_FIXTURE_TEST_CASE(released_final_votes_are_not_evidence, FinalityNetworkSetup)
+{
+    // A member that voted for the losing branch votes for the winning one once
+    // the conflict is settled. The pair must not exclude it.
+    WAIT_LOCK(cs_main,lock);
+    const auto comparable = [](const auto&,const auto&) {
+        return PosFinalityJournal::AnchorVerdict{PosFinalityJournal::Standing::STANDING,PosAnchorRelation::COMPARABLE};
+    };
+    const auto lost = Header(base), first = Header(base);
+    Add(lost);
+    auto* parent = Add(first);
+    Committee(parent);
+    auto result = [&](uint32_t anchor) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        auto header = Header(parent);
+        header.m_anchor_height = anchor;
+        Add(header);
+        return Engine().Evidence(Engine().Scope(*parent),Evidence(Final(lost),Final(header)),comparable,{},{},0,true);
+    };
+    BOOST_CHECK(result(12) == PosEvidenceResult::Accepted);
+    BOOST_CHECK(result(13) == PosEvidenceResult::Accepted);
+    BOOST_CHECK(result(14) == PosEvidenceResult::Rejected);
+}
+
 BOOST_FIXTURE_TEST_CASE(sync_evidence_verifies_nonidentical_representatives, FinalityNetworkSetup)
 {
     WAIT_LOCK(cs_main,lock);
@@ -2294,6 +2317,11 @@ BOOST_AUTO_TEST_CASE(journal_parent_slots_and_anchor_release)
     BOOST_CHECK(!record(Standing::UNDECIDED,PosAnchorRelation::INCOMPARABLE));
     BOOST_CHECK(!record(Standing::REPLACED,PosAnchorRelation::COMPARABLE));
     BOOST_CHECK(!record(Standing::REPLACED,PosAnchorRelation::UNKNOWN));
+    // A conflict settled against the block already voted for releases the vote.
+    BOOST_CHECK(!journal.Allows(e.staker,index[3],active,history,{}));
+    journal.SetRelease([&](const auto& held,const auto& candidate) { return &held == &index[1] && &candidate == &index[3]; });
+    BOOST_CHECK(journal.Allows(e.staker,index[3],active,history,{}));
+    journal.SetRelease({});
     BOOST_CHECK(record(Standing::REPLACED,PosAnchorRelation::INCOMPARABLE));
 
     CKey leader;

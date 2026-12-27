@@ -5018,6 +5018,7 @@ PosFinalityJournal::Index* PosFinalityJournal::Authorize(const CPubKey& id, cons
         if (candidate->GetAncestor(held->nHeight) == held || held->GetAncestor(candidate->nHeight) == candidate) return false;
         if (incomparable && held->m_anchor_hash != candidate->m_anchor_hash &&
             incomparable(*held, *candidate) == AnchorVerdict{Standing::REPLACED, PosAnchorRelation::INCOMPARABLE}) return false;
+        if (Released(*held, *candidate)) return false;
         for (auto p = candidate->pprev; p && p->finality_epoch > prior.epoch; p = p->pprev) {
             if (IsEscapeBlock(p) && active.Contains(p) && held->nHeight >= p->nHeight &&
                 held->GetAncestor(p->nHeight) != p && held->GetAncestor(p->nHeight - 1) == p->pprev) return false;

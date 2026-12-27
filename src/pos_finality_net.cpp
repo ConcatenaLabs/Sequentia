@@ -244,7 +244,12 @@ struct PosFinalityNetwork {
               return proposal && proposal->GetBlockHash() == h ? proposal : Retained(h);
           },[this](const auto& b){
               return PosCachedAnchor(manager,{b.m_anchor_height,b.m_anchor_hash}) == AnchorStanding::Stale;
-          }) {}
+          })
+    {
+        engine.Journal().SetRelease([this](const auto& held,const auto& candidate) {
+            return PosConflictReleases(manager,held,candidate);
+        });
+    }
 
     // A disconnected block can still bind a signer. Its failure flags
     // neither release the obligation nor authorize live message admission.
