@@ -13,6 +13,7 @@
 #include <key_io.h>
 #include <pos.h>
 #include <pos_finality_forkchoice.h>
+#include <pos_finality_net.h>
 #include <timedata.h>
 #include <pos_producer.h>
 #include <vrf.h>
@@ -3880,7 +3881,9 @@ static RPCHelpMan getposslot()
                     {RPCResult::Type::NUM, "slot_interval", "seconds a slot must wait per step"},
                     {RPCResult::Type::NUM, "total_weight", "total registered stake weight on the network"},
                     {RPCResult::Type::NUM, "stakers", "number of registered stakers"},
-                    {RPCResult::Type::BOOL, "producing", "true if the autonomous producer is running on this node"},
+                    {RPCResult::Type::BOOL, "producing", "true if the autonomous producer is running on this node and nothing holds its signatures"},
+                    {RPCResult::Type::BOOL, "producer_running", "true if the autonomous producer is running on this node, whether or not it can sign now"},
+                    {RPCResult::Type::STR, "not_signing_reason", /*optional=*/true, "why the running producer signs nothing now, for example \"finality sync: 1 of 2 outbound peers at distinct addresses\"; absent when nothing holds it"},
                     {RPCResult::Type::NUM, "best_slot", "lowest slot among this node's keys (-1 if none is eligible)"},
                     {RPCResult::Type::NUM_TIME, "best_propose_at", "unix time at which the best slot actually proposes"},
                     {RPCResult::Type::ARR, "keys", "one entry per producing key holding an eligible stake",
@@ -3933,7 +3936,10 @@ static RPCHelpMan getposslot()
     // Only the running producer holds the secret keys the VRF draw needs; with no
     // producer there is nothing to report beyond the network-wide numbers above.
     const std::shared_ptr<PosProducer> producer = GetActivePosProducer();
-    result.pushKV("producing", producer != nullptr);
+    const std::string hold = producer ? PosSigningHold(chainman) : std::string();
+    result.pushKV("producing", producer != nullptr && hold.empty());
+    result.pushKV("producer_running", producer != nullptr);
+    if (!hold.empty()) result.pushKV("not_signing_reason", hold);
 
     UniValue arr(UniValue::VARR);
     int64_t best_slot = -1;

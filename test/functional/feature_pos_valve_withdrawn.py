@@ -8,10 +8,11 @@ node0 is the parent ("Bitcoin") chain; four producers, one committee key each
 (quorum three), on an anchored chain with the round-certificate height N. Two
 are stopped and the height stalls; Bitcoin then meets the condition, the two
 members stop, give their escape signatures, and the escape block connects. The
-condition is then withdrawn: the three parent blocks are invalidated. The escape
-block's anchor is gone, so it drops, and the height is open again at its parent.
-A third member comes back. Pass: the rounds run again and the height is
-quorum-certified, not escaped a second time.
+condition is then withdrawn: a longer branch, on which the condition is not met,
+replaces the three parent blocks. The escape block's anchor is gone, so it
+drops, and the height is open again at its parent. A third member comes back.
+Pass: the rounds run again and the height is quorum-certified, not escaped a
+second time.
 """
 
 import os
@@ -87,6 +88,21 @@ class PosValveWithdrawnTest(BitcoinTestFramework):
             parent.setmocktime(self.parent_time)
             self.generatetoaddress(parent, 1, addr, sync_fun=self.no_op)
 
+    def replace_condition(self, condition):
+        """The three blocks give way to a branch of four, as Bitcoin drops a block only
+        for a branch with more work. Its blocks carry the earliest time the parent
+        chain accepts (one second past the median), so its median time barely moves
+        and the condition is not met on it either."""
+        parent = self.nodes[0]
+        parent.invalidateblock(condition[0])
+        addr = parent.getnewaddress()
+        for _ in range(len(condition) + 1):
+            parent.setmocktime(parent.getblockheader(parent.getbestblockhash())["mediantime"] + 1)
+            self.generatetoaddress(parent, 1, addr, sync_fun=self.no_op)
+        parent.reconsiderblock(condition[0])
+        assert parent.getblockheader(condition[-1])["confirmations"] == -1
+        parent.setmocktime(self.parent_time)
+
     def witness(self, node, height):
         return node.getblock(node.getblockhash(height))["signblock_witness_asm"].split()
 
@@ -111,8 +127,8 @@ class PosValveWithdrawnTest(BitcoinTestFramework):
         h = stalled + 1
         esc = online[0].getblockhash(h)
         assert_equal(self.witness(online[0], h)[1], "86")
-        self.log.info("The condition withdrawn: the three parent blocks invalidated")
-        parent.invalidateblock(condition_blocks[0])
+        self.log.info("The condition withdrawn: a longer branch replaces the three parent blocks")
+        self.replace_condition(condition_blocks)
         self.wait_until(lambda: all(n.getbestblockhash() == p for n in online), timeout=120)
         self.log.info("The escape block %s dropped on both; a third member comes back" % esc[:16])
         self.start_node(3, extra_args=self.producer_args(3, ["-posproducer", "-posproducerkey=%s" % self.stakers[2][0]]))

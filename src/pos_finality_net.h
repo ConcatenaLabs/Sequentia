@@ -85,6 +85,10 @@ std::shared_ptr<CBlock> PosEscapeTemplate(ChainstateManager&, const CBlockIndex&
 void PosAddArchives(ChainstateManager&, const CBlockIndex&, CMutableTransaction&);
 bool PosDriveFinality(ChainstateManager&, CConnman*, const std::vector<CKey>&);
 bool PosCanPropose(ChainstateManager&, const CBlockIndex&);
+/** Why a staker on this node signs nothing for the block after the tip, in words
+ *  for an operator; empty when nothing holds its signatures. Always empty while
+ *  the next block is below the finality height. */
+std::string PosSigningHold(ChainstateManager&);
 /** `taken`: refused because the key's block on this parent and anchor has lost
  *  its transactions. Only another anchor gives the key a new slot. */
 bool PosSaveProposal(ChainstateManager&, CBlock&, const CKey&, bool& taken);

@@ -1371,8 +1371,12 @@ void StakingPage::refreshOwnStake(const UniValue& registry)
         UniValue slot = callRpc("getposslot", UniValue(UniValue::VARR), ok, err, /*wallet=*/false);
         if (!ok || !slot.isObject()) {
             m_next_slot->setText(tr("unavailable: %1").arg(err));
-        } else if (!(slot.exists("producing") && slot["producing"].get_bool())) {
+        } else if (!(slot.exists("producer_running") && slot["producer_running"].get_bool())) {
             m_next_slot->setText(tr("not producing — no draw is made for this node"));
+        } else if (slot.exists("not_signing_reason")) {
+            // The reason is the node's own wording, shown as debug.log has it.
+            m_next_slot->setText(tr("not signing for now — %1")
+                .arg(QString::fromStdString(slot["not_signing_reason"].get_str())));
         } else if (!slot.exists("best_slot") || slot["best_slot"].get_int64() < 0) {
             m_next_slot->setText(tr("no eligible stake — your keys are not in this block's draw"));
         } else {
