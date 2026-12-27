@@ -7,6 +7,11 @@
 //   per-share PoP+sig (todays OnShare):  2.27 ms  -> K=250 sequential 569 ms   | quarter-core: 8.57 ms -> 2144 ms
 //   per-share sig-only (PoP at reg.):    1.12 ms  -> K=250 sequential 280 ms   | quarter-core: 4.50 ms -> 1125 ms
 //   K=250 batched (agg + 1 verify):      34.9 ms                                | quarter-core: 139 ms
+// Measured 2026-12-27 (i7-1165G7, WSL2, same two settings). Votes are now verified
+// without the proof of possession, which is checked when the key is registered:
+//   per-share sig-only:                  1.6 ms   -> K=250 sequential 0.4 s    | quarter-core: 7.0-7.5 ms -> 1.8-1.9 s
+//   per-share PoP+sig (as in July):      3.2 ms   -> K=250 sequential 0.8 s    | quarter-core: 14.6-15.0 ms -> 3.6-3.7 s
+//   K=250 batched (agg + 1 verify):      47-48 ms                              | quarter-core: 225-229 ms
 // Micro-benchmark mirroring Sequentia's committee-share verification paths.
 // Replicates src/bls.cpp exactly (IETF min-pk POP ciphersuite, blst.hpp calls):
 //   per-share path (OnShare, pos_producer.cpp:1227-1228):
