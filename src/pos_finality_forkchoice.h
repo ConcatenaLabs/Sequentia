@@ -108,9 +108,6 @@ public:
     // Whether a settled conflict releases a final vote for held, so that its
     // signer can vote for candidate.
     bool Releases(const CBlockIndex& held, const CBlockIndex& candidate) const;
-    // Whether the proofs known here can explain, by such a release, the final
-    // votes of one signer for held and then for target.
-    bool Explains(const CBlockIndex& held, const CBlockIndex& target) const;
     bool Unresolved(const CBlockIndex&) const;
     CBlockIndex* Select(CBlockIndex* checkpoint, const std::vector<CBlockIndex*>&, const PosDecide&);
 };
@@ -127,8 +124,6 @@ PosFinalityJournal::AnchorVerdict PosCachedRelation(ChainstateManager&,const CBl
 /** Whether a conflict between final blocks, settled on this node, releases a
  *  final vote for held on a rival branch. */
 bool PosConflictReleases(ChainstateManager&,const CBlockIndex& held,const CBlockIndex& candidate) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-/** PosForkView::Explains, or nothing while an anchor is undecided. */
-std::optional<bool> PosConflictExplains(ChainstateManager&,const CBlockIndex& held,const CBlockIndex& target) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 void PosRefreshAnchors(ChainstateManager&);
 /** Log why finality work is paused, once per reason at each active tip. */
 void PosLogUnavailable(ChainstateManager&, const PosFinalityUnavailable&);

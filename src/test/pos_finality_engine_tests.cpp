@@ -1166,9 +1166,10 @@ BOOST_AUTO_TEST_CASE(proof_order_deep_bounds_and_ack)
 struct ConflictSetup : EngineSetup {
     int bitcoin{0};
     int64_t now{0};
-    std::set<const CBlockIndex*> gone;
+    std::set<const CBlockIndex*> gone, undecided;
     std::vector<const CBlockIndex*> proofs;
     PosForkView fork{[&](const auto& b) {
+        if (undecided.count(&b)) return PosAnchorPath{AnchorStanding::Unknown,-1};
         if (gone.count(&b)) return PosAnchorPath{AnchorStanding::Stale,-1};
         return PosAnchorPath{AnchorStanding::Standing,bitcoin+1-int(b.m_anchor_height)};
     }};
@@ -1352,29 +1353,56 @@ BOOST_FIXTURE_TEST_CASE(settlement_takes_ten_minutes_in_a_block_storm, ConflictS
     BOOST_CHECK(Step(8,{},false) == tip && !fork.Unresolved(*tip));
 }
 
-BOOST_FIXTURE_TEST_CASE(only_a_conflict_explains_two_final_votes, ConflictSetup)
+BOOST_FIXTURE_TEST_CASE(a_released_vote_is_never_evidence, ConflictSetup)
 {
-    auto* tip = Block(Block(x,1),2);
-    auto* held = Block(y,0,false,false);
-    auto* next = Block(tip,2,false,false);
-    // Without a final block on y's branch there is no conflict to settle, no
-    // matter how far x's branch is.
-    proofs = {x,tip};
-    Step(3);
-    BOOST_CHECK(PosSettlementReleases(*held,*next) && !fork.Explains(*held,*next));
-    proofs = {x,y,tip};
-    Step(3);
-    BOOST_CHECK(fork.Explains(*held,*next) && !fork.Explains(*next,*held));
-    // Nor with a final history too short, or shorter than the vote given up.
-    proofs = {x,y,tip->pprev};
-    Step(3);
-    BOOST_CHECK(!fork.Explains(*held,*next));
-    proofs = {x,y,tip};
-    Step(3);
-    BOOST_CHECK(!fork.Explains(*Block(y,2,false,false),*Block(tip,3,false,false)));
-    // The Bitcoin block that buried the proof may not have arrived here.
-    Step(2);
-    BOOST_CHECK(fork.Explains(*held,*next));
+    // Whatever settles the conflict, a member is released only for a block that
+    // the evidence rule, from the two blocks alone, also accepts.
+    auto* held = Block(y,2,false,false);
+    const auto check = [&](const std::map<int,uint256>& checkpoints) {
+        int released = 0;
+        for (int anchor = 0; anchor <= 6; ++anchor) {
+            const auto* target = Block(const_cast<CBlockIndex*>(fork.best),std::max<int>(anchor,fork.best->m_anchor_height),false,false);
+            for (const auto* vote : {static_cast<const CBlockIndex*>(y),static_cast<const CBlockIndex*>(held)}) {
+                if (!fork.Releases(*vote,*target)) continue;
+                ++released;
+                BOOST_CHECK(PosSettlementReleases(*vote,*target));
+            }
+        }
+        BOOST_CHECK_EQUAL(checkpoints.empty() ? released > 0 : released == 9,true);
+    };
+    // A checkpoint settles it before the winner has any final history.
+    const std::map<int,uint256> checkpoints{{x->nHeight,x->GetBlockHash()}};
+    proofs = {x,y};
+    BOOST_CHECK(Step(0,checkpoints) == x && !fork.Unresolved(*x));
+    check(checkpoints);
+    // The final history does, at exactly the progress of the vote given up.
+    fork.settled.clear();
+    fork.followed.clear();
+    auto* tip = Block(x,2);
+    for (int h : {3,4,5}) {
+        BOOST_CHECK(Step(h) == tip);
+        tip = Block(tip,h);
+    }
+    BOOST_CHECK(Step(6) == tip && !fork.Unresolved(*tip));
+    check({});
+}
+
+BOOST_FIXTURE_TEST_CASE(undecided_anchor_does_not_stop_the_count, ConflictSetup)
+{
+    auto* win = x->GetBlockHash() < y->GetBlockHash() ? x : y;
+    proofs = {x,y};
+    BOOST_CHECK(Step(0,{},false) == win);
+    // Bitcoin goes up to block 2 while an anchor is undecided and the contest
+    // cannot be seen, and back to 1 before it can.
+    undecided = {win == x ? y : x};
+    now += 30000-2*600000;
+    BOOST_CHECK(Step(2,{},false) == win);
+    BOOST_CHECK(fork.contests.empty() && fork.HasUnknownPaths());
+    undecided.clear();
+    now += 31000;
+    BOOST_CHECK(Step(1,{},false) == win);
+    BOOST_CHECK_EQUAL(fork.followed.begin()->second.since,2);
+    BOOST_CHECK(!fork.followed.begin()->second.counting);
 }
 
 BOOST_FIXTURE_TEST_CASE(conflict_settles_past_any_hidden_history, ConflictSetup)

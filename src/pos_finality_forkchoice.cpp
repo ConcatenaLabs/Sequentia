@@ -162,20 +162,24 @@ std::vector<std::pair<PosBranches,bool>> PosForkView::Settle(const CChain& activ
         const bool contested = unknown_paths || std::any_of(contests.begin(),contests.end(),[&](const auto& c) {
             return !(c.branches < it->first) && !(it->first < c.branches);
         });
-        if (contested && follows(it->first,it->second.height)) ++it;
-        else it = followed.erase(it);
+        if (!contested || !follows(it->first,it->second.height)) {
+            it = followed.erase(it);
+            continue;
+        }
+        // The first call after the grace period still raises the height: no
+        // call may have seen the Bitcoin blocks found during it. This holds
+        // too while an undecided anchor hides the contest.
+        auto& following = (it++)->second;
+        if (following.counting && bitcoin >= 0) {
+            following.since = std::max(following.since,bitcoin);
+            following.counting = now_ms-following.started < POS_SETTLE_GRACE_MS;
+        }
     }
     if (bitcoin < 0) return changes;
     for (const auto& c : contests) {
         if (!follows(c.branches,c.height) || settled.count(c.branches)) continue;
-        auto& following = followed.try_emplace(c.branches,Following{c.height,bitcoin,now_ms}).first->second;
+        const auto& following = followed.try_emplace(c.branches,Following{c.height,bitcoin,now_ms}).first->second;
         const auto elapsed = now_ms-following.started;
-        // The first call after the grace period still raises the height: no
-        // call may have seen the Bitcoin blocks found during it.
-        if (following.counting) {
-            following.since = std::max(following.since,bitcoin);
-            following.counting = elapsed < POS_SETTLE_GRACE_MS;
-        }
         if (unknown_paths || (!c.checkpoint && elapsed < int64_t{1000}*g_pos_settle_wait)) continue;
         // Honest members follow the preferred branch within the grace period
         // and stop voting for any other, so no proof still withheld is
@@ -203,25 +207,6 @@ bool PosForkView::Releases(const CBlockIndex& held, const CBlockIndex& candidate
     // block where held leaves the preferred branch. A conflict inside that
     // branch may still be open, so the candidate must be on best's own line.
     return Settled(held) && !Rivals(best,&candidate) && PosSettlementReleases(held,candidate);
-}
-
-bool PosForkView::Explains(const CBlockIndex& held, const CBlockIndex& target) const
-{
-    if (!PosSettlementReleases(held,target)) return false;
-    const int h = LastCommonAncestor(&held,&target)->nHeight+1;
-    const auto *lost = held.GetAncestor(h), *won = target.GetAncestor(h);
-    bool conflict = false;
-    int64_t history = -1;
-    // The proof that settled the conflict was known before the Bitcoin block
-    // that buried it. Its depth is left out, so that a node which has not seen
-    // that block yet does not blame the signer.
-    for (auto p : standing) {
-        if (p->nHeight < h) continue;
-        const auto* root = p->GetAncestor(h);
-        conflict |= root == lost;
-        if (root == won) history = std::max(history,Progress(*p,h));
-    }
-    return conflict && history >= POS_FINAL_HISTORY && history > Progress(held,h);
 }
 
 void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints, const CChain* active)
@@ -613,14 +598,6 @@ bool PosConflictReleases(ChainstateManager& manager,const CBlockIndex& held,cons
 {
     auto& view = PosCurrentFork(manager,{},nullptr,true);
     return !view.incomplete && !view.HasUnknownPaths() && view.Releases(held,candidate);
-}
-
-std::optional<bool> PosConflictExplains(ChainstateManager& manager,const CBlockIndex& held,const CBlockIndex& target)
-{
-    if (!PosSettlementReleases(held,target)) return false;
-    auto& view = PosCurrentFork(manager,{},nullptr,true);
-    if (view.incomplete || view.HasUnknownPaths()) return {};
-    return view.Explains(held,target);
 }
 
 void PosRefreshAnchors(ChainstateManager& manager)

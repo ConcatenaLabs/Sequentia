@@ -2139,12 +2139,13 @@ operator involved and marks the rival proofs `settled`; `finalityconflict`
 stays true. It also releases the final votes this node's members gave to the
 rival branch, for votes on the preferred one only: never for a branch that
 competes with it further up. Such a member holds final votes on two standing
-branches. A pair of final votes is therefore not evidence when both branches
-have final blocks, and one of the two votes is for a block at least two Bitcoin
-blocks past the divergence and further than the other vote, on a branch whose
-final history also is. The pair does not show which vote came first, so during a
-real conflict a member that signs both sides can escape exclusion this way.
-Settlement does not rely on such exclusions.
+branches. A pair of final votes is therefore not evidence when one of the two
+blocks is at least two Bitcoin blocks past the first block after the
+divergence, and further than the other block is on its own branch. The two
+blocks alone decide this, so every node gives the same answer whatever proofs
+it holds. A member that signs both sides that far apart is not excluded, which
+costs no safety: a finality proof counts every signature in it, exclusions or
+not, so an exclusion never keeps a block from becoming final.
 
 To resume before that, inspect `conflictproofs` and reconcile the affected
 branches before calling

@@ -298,12 +298,7 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
             auto x = retained(a.block), y = retained(b.block);
             if (x->GetAncestor(y->nHeight) == y || y->GetAncestor(x->nHeight) == x ||
                 PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return PosEvidenceResult::Rejected;
-            if (explains) {
-                for (const auto& answer : {explains(*x,*y),explains(*y,*x)}) {
-                    if (!answer) return PosEvidenceResult::Deferred;
-                    if (*answer) return PosEvidenceResult::Rejected;
-                }
-            }
+            if (PosSettlementReleases(*x,*y) || PosSettlementReleases(*y,*x)) return PosEvidenceResult::Released;
             if (!relate) return PosEvidenceResult::Deferred;
             const auto forward = relate(*x,*y), reverse = relate(*y,*x);
             for (auto verdict : {forward,reverse}) {

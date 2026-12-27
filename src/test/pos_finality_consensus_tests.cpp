@@ -1373,20 +1373,32 @@ BOOST_FIXTURE_TEST_CASE(released_final_votes_are_not_evidence, FinalityNetworkSe
         Add(header);
         return Engine().Evidence(Engine().Scope(*parent),Evidence(Final(lost),Final(header)),comparable,{},{},0,true);
     };
-    // Two blocks far enough apart are not enough: there must be a conflict.
     BOOST_CHECK(result(12) == PosEvidenceResult::Accepted);
-    BOOST_CHECK(result(14) == PosEvidenceResult::Accepted);
-    std::optional<bool> answer;
-    const auto lost_hash = lost.GetHash();
-    Engine().SetExplains([&](const auto& held,const auto&) -> std::optional<bool> {
-        if (held.GetBlockHash() != lost_hash) return false;
-        return answer;
-    });
-    BOOST_CHECK(result(14) == PosEvidenceResult::Deferred);
-    answer = false;
-    BOOST_CHECK(result(14) == PosEvidenceResult::Accepted);
-    answer = true;
-    BOOST_CHECK(result(14) == PosEvidenceResult::Rejected);
+    BOOST_CHECK(result(13) == PosEvidenceResult::Accepted);
+    BOOST_CHECK(result(14) == PosEvidenceResult::Released);
+
+    // A peer that kept such a pair is not at fault. The pair is not stored. A
+    // malformed one is still a fault.
+    auto header = Header(parent);
+    header.m_anchor_height = 14;
+    Add(header);
+    const auto pair = Evidence(Final(lost),Final(header));
+    auto& chain = manager.ActiveChain();
+    chain.SetTip(parent);
+    const auto receive = [&](const PosEvidenceRecord& e) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        Stage(GetPosEvMsg{2,2});
+        PosEvSync page;
+        page.rows = {e};
+        return Receive(lock,NetMsgType::POSEVSYNC,PosEncode(page));
+    };
+    BOOST_CHECK(receive(pair) == PosNetworkResult::VERIFIED);
+    BOOST_CHECK(!peer.fDisconnect);
+    BOOST_CHECK(!Stores().evidence.Get(pair.Identity()));
+    auto wrong = Final(header);
+    wrong.sig.back() ^= 1;
+    BOOST_CHECK(receive(Evidence(Final(lost),wrong)) == PosNetworkResult::BAD_SIGNATURE);
+    BOOST_CHECK(peer.fDisconnect);
+    chain.SetTip(base);
 }
 
 BOOST_FIXTURE_TEST_CASE(sync_evidence_verifies_nonidentical_representatives, FinalityNetworkSetup)
