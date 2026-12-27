@@ -1107,6 +1107,13 @@ int64_t PosProducer::Step()
     }
     if (!tip) return POS_PRODUCER_POLL_MS;
 
+    // Say so when something holds this node's signatures, and when it ends.
+    if (std::string hold = PosSigningHold(m_chainman); hold != m_signing_hold) {
+        if (hold.empty()) LogPrintf("PoS producer: signing resumed\n");
+        else LogPrintf("PoS producer: signing nothing: %s\n", hold);
+        m_signing_hold = std::move(hold);
+    }
+
     if (PosFinalityActiveAt(tip->nHeight + 1) && !PosDriveFinality(m_chainman, m_connman, Keys()))
         return POS_PRODUCER_POLL_MS;
 
