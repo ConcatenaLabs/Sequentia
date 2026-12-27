@@ -1180,8 +1180,9 @@ struct ConflictSetup : EngineSetup {
         return b;
     }
     /** The node learns what there is to know at this Bitcoin height and moves
-     *  to the preferred branch. */
-    const CBlockIndex* Step(int height,const std::map<int,uint256>& checkpoints = {})
+     *  to the preferred branch. It evaluates again a minute later, unless the
+     *  test is about what happens within that minute. */
+    const CBlockIndex* Step(int height,const std::map<int,uint256>& checkpoints = {},bool minute = true)
     {
         // Ten minutes for each Bitcoin block.
         now += int64_t{600000}*std::max(0,height-bitcoin);
@@ -1191,6 +1192,10 @@ struct ConflictSetup : EngineSetup {
             fork.Settle(chain,bitcoin,now);
             if (chain.Contains(fork.best)) break;
             chain.SetTip(const_cast<CBlockIndex*>(fork.best));
+        }
+        if (minute) {
+            now += POS_SETTLE_GRACE_MS;
+            fork.Settle(chain,bitcoin,now);
         }
         return fork.best;
     }
@@ -1261,8 +1266,11 @@ BOOST_FIXTURE_TEST_CASE(conflict_inside_a_branch_does_not_reopen_it, ConflictSet
         BOOST_REQUIRE(Step(10) == c);
         std::next_permutation(proofs.begin(),proofs.end());
     }
-    // The old conflict stays settled. The new one is not.
+    // The old conflict stays settled. The new one is not, so a member that
+    // voted for a may now vote for c's branch and not for s's.
     BOOST_CHECK(fork.Settled(*a));
+    BOOST_CHECK(fork.Releases(*a,*Block(c,10,false,false)));
+    BOOST_CHECK(!fork.Releases(*a,*Block(s,10,false,false)));
     BOOST_CHECK(fork.Unresolved(*s) && fork.Unresolved(*c) && !fork.Unresolved(*r));
 }
 
@@ -1274,7 +1282,7 @@ BOOST_FIXTURE_TEST_CASE(settlement_allows_for_late_members, ConflictSetup)
     auto* win = x->GetBlockHash() < y->GetBlockHash() ? x : y;
     auto* lose = win == x ? y : x;
     proofs = {x,y};
-    BOOST_CHECK(Step(0) == win);
+    BOOST_CHECK(Step(0,{},false) == win);
     now -= 600000-30000;
     BOOST_CHECK(Step(1) == win);
     BOOST_CHECK_EQUAL(fork.followed.begin()->second.since,1);
@@ -1302,6 +1310,71 @@ BOOST_FIXTURE_TEST_CASE(settlement_allows_for_late_members, ConflictSetup)
     BOOST_CHECK(Step(5) == tip && fork.Unresolved(*tip)); // 3 against 3
     tip = Block(tip,5);
     BOOST_CHECK(Step(6) == tip && !fork.Unresolved(*tip));
+}
+
+BOOST_FIXTURE_TEST_CASE(settlement_counts_blocks_no_call_has_seen, ConflictSetup)
+{
+    // Bitcoin blocks 1 and 2 come within the minute, but nothing evaluates the
+    // conflict until after it. The rival's late members may still have used
+    // them.
+    auto* win = x->GetBlockHash() < y->GetBlockHash() ? x : y;
+    auto* lose = win == x ? y : x;
+    proofs = {x,y};
+    BOOST_CHECK(Step(0,{},false) == win);
+    auto* tip = Block(win,2);
+    now += 61000-3*600000;
+    BOOST_CHECK(Step(3) == tip && fork.Unresolved(*tip));
+    BOOST_CHECK_EQUAL(fork.followed.begin()->second.since,3);
+    BOOST_CHECK(!fork.followed.begin()->second.counting);
+    tip = Block(tip,3);
+    BOOST_CHECK(Step(4) == tip && fork.Unresolved(*tip));
+    Block(lose,2);
+    BOOST_CHECK(Step(4) == tip && fork.Unresolved(*tip));
+    tip = Block(tip,4);
+    BOOST_CHECK(Step(5) == tip && !fork.Unresolved(*tip));
+}
+
+BOOST_FIXTURE_TEST_CASE(settlement_takes_ten_minutes_in_a_block_storm, ConflictSetup)
+{
+    auto* win = x->GetBlockHash() < y->GetBlockHash() ? x : y;
+    proofs = {x,y};
+    BOOST_CHECK(Step(0) == win);
+    // Eight Bitcoin blocks in eight seconds, right after the first minute.
+    auto* tip = win;
+    for (int h = 1; h <= 8; ++h) {
+        tip = Block(tip,h);
+        now += 1000-600000;
+        BOOST_CHECK(Step(h,{},false) == tip && fork.Unresolved(*tip));
+    }
+    now = 599999;
+    BOOST_CHECK(Step(8,{},false) == tip && fork.Unresolved(*tip));
+    now = 600000;
+    BOOST_CHECK(Step(8,{},false) == tip && !fork.Unresolved(*tip));
+}
+
+BOOST_FIXTURE_TEST_CASE(only_a_conflict_explains_two_final_votes, ConflictSetup)
+{
+    auto* tip = Block(Block(x,1),2);
+    auto* held = Block(y,0,false,false);
+    auto* next = Block(tip,2,false,false);
+    // Without a final block on y's branch there is no conflict to settle, no
+    // matter how far x's branch is.
+    proofs = {x,tip};
+    Step(3);
+    BOOST_CHECK(PosSettlementReleases(*held,*next) && !fork.Explains(*held,*next));
+    proofs = {x,y,tip};
+    Step(3);
+    BOOST_CHECK(fork.Explains(*held,*next) && !fork.Explains(*next,*held));
+    // Nor with a final history too short, or shorter than the vote given up.
+    proofs = {x,y,tip->pprev};
+    Step(3);
+    BOOST_CHECK(!fork.Explains(*held,*next));
+    proofs = {x,y,tip};
+    Step(3);
+    BOOST_CHECK(!fork.Explains(*Block(y,2,false,false),*Block(tip,3,false,false)));
+    // The Bitcoin block that buried the proof may not have arrived here.
+    Step(2);
+    BOOST_CHECK(fork.Explains(*held,*next));
 }
 
 BOOST_FIXTURE_TEST_CASE(conflict_settles_past_any_hidden_history, ConflictSetup)
@@ -1844,6 +1917,7 @@ BOOST_FIXTURE_TEST_CASE(conflict_settlement_survives_a_restart, TestChain100Setu
     store.fork_cache.reset();
     bitcoin(13);
     BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
+    now += POS_SETTLE_GRACE_MS;
     BOOST_CHECK_EQUAL(PosCurrentFork(manager).followed.begin()->second.since,13);
     tip = block(tip,14);
     active.SetTip(tip);
@@ -2646,7 +2720,7 @@ BOOST_FIXTURE_TEST_CASE(chainstate_floor_restore_and_live_valves, TestChain100Se
 
 BOOST_AUTO_TEST_CASE(public_parameter_locks)
 {
-    for (const auto* flag : {"-posfinalitywait","-posrevotewait","-posexclusionheights"}) {
+    for (const auto* flag : {"-posfinalitywait","-posrevotewait","-possettlewait","-posexclusionheights"}) {
         ArgsManager args;
         args.ForceSetArg(flag,"1");
         for (auto network : {CBaseChainParams::MAIN,CBaseChainParams::SEQUENTIA,CBaseChainParams::TESTNET})

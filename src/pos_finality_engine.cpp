@@ -297,8 +297,13 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
             if (!CheckFinal(a,&e.staker,check) || !CheckFinal(b,&e.staker,check)) return PosEvidenceResult::Rejected;
             auto x = retained(a.block), y = retained(b.block);
             if (x->GetAncestor(y->nHeight) == y || y->GetAncestor(x->nHeight) == x ||
-                PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr) ||
-                PosSettlementReleases(*x,*y) || PosSettlementReleases(*y,*x)) return PosEvidenceResult::Rejected;
+                PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return PosEvidenceResult::Rejected;
+            if (explains) {
+                for (const auto& answer : {explains(*x,*y),explains(*y,*x)}) {
+                    if (!answer) return PosEvidenceResult::Deferred;
+                    if (*answer) return PosEvidenceResult::Rejected;
+                }
+            }
             if (!relate) return PosEvidenceResult::Deferred;
             const auto forward = relate(*x,*y), reverse = relate(*y,*x);
             for (auto verdict : {forward,reverse}) {
@@ -769,7 +774,7 @@ bool PosFinalityEngine::Polka(const PosLiveScope& s, const PosRevotePolka& p, Po
     return KeepPolka(s,p);
 }
 
-int g_pos_finality_wait{15}, g_pos_revote_wait{DEFAULT_POS_REVOTE_WAIT};
+int g_pos_finality_wait{15}, g_pos_revote_wait{DEFAULT_POS_REVOTE_WAIT}, g_pos_settle_wait{DEFAULT_POS_SETTLE_WAIT};
 
 std::optional<uint256> PosTransition::Choose()
 {
@@ -1327,7 +1332,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
     if (row.lock) {
         const auto* held = retained(row.lock->block);
         if (!held) return {};
-        row.released = PosEscapeReleases(*held,*b,&active);
+        row.released = PosEscapeReleases(*held,*b,&active) || journal.Released(*held,*b);
         if (held != b && view.anchors) {
             auto verdict = view.anchors(*held,*b);
             if (verdict.first == PosFinalityJournal::Standing::UNDECIDED) return {};

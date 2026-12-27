@@ -2036,7 +2036,7 @@ for a block reach the same number of seats; on a bare quorum it waits for the
 step. Both are signing rules, not block validity: nodes that keep the full
 waits interoperate with nodes that do not. A certify voter observing quorum holds higher
 rounds for up to 29 seconds or until a valid certificate arrives. Public
-networks fix `-posfinalitywait=15`, `-posrevotewait=30` and
+networks fix `-posfinalitywait=15`, `-posrevotewait=30`, `-possettlewait=600` and
 `-posexclusionheights=100`. A private network uses the same exclusion
 window on every node for both archival validation and live carry-over.
 
@@ -2127,7 +2127,8 @@ higher, to the rival's last known proof. A Bitcoin block found in the first
 minute after the node began to follow it raises that height, because other
 members may not have followed yet. This holds while honest members learn of a
 final block within that minute: a longer partition can still change the branch
-after settlement. That takes about three Bitcoin blocks when both branches start
+after settlement. However fast Bitcoin blocks come, a node also follows a branch
+for at least ten minutes before it settles a conflict in its favor. That takes about three Bitcoin blocks when both branches start
 from the same one. Settlement is a local observation and never changes the
 choice of the branch. It is stored, so a restart keeps it; a restart before it
 starts the count again, and so does a switch to another branch. A match with a
@@ -2136,10 +2137,14 @@ checkpoint settles the conflict at once.
 A settled conflict clears `unresolvedconflict` on the preferred branch with no
 operator involved and marks the rival proofs `settled`; `finalityconflict`
 stays true. It also releases the final votes this node's members gave to the
-rival branch. Such a member holds final votes on two standing branches, so a
-pair of final votes is not evidence when the branch of either block is ahead of
-the other by at least two Bitcoin blocks of history in all and by one over the
-other block.
+rival branch, for votes on the preferred one only: never for a branch that
+competes with it further up. Such a member holds final votes on two standing
+branches. A pair of final votes is therefore not evidence when both branches
+have final blocks, and one of the two votes is for a block at least two Bitcoin
+blocks past the divergence and further than the other vote, on a branch whose
+final history also is. The pair does not show which vote came first, so during a
+real conflict a member that signs both sides can escape exclusion this way.
+Settlement does not rely on such exclusions.
 
 To resume before that, inspect `conflictproofs` and reconcile the affected
 branches before calling

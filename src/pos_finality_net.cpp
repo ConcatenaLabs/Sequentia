@@ -249,6 +249,9 @@ struct PosFinalityNetwork {
         engine.Journal().SetRelease([this](const auto& held,const auto& candidate) {
             return PosConflictReleases(manager,held,candidate);
         });
+        engine.SetExplains([this](const auto& held,const auto& target) {
+            return PosConflictExplains(manager,held,target);
+        });
     }
 
     // A disconnected block can still bind a signer. Its failure flags
@@ -928,6 +931,15 @@ struct PosFinalityNetwork {
         return !parent.IsNull() && (missing(parent) || !PosRoundCommitteeOf(parent));
     }
 
+    bool Explained(const PosEvidenceRecord& e) const
+    {
+        if (e.type != 4) return false;
+        const auto a = PosDecode<PosFinalSig>(e.first), b = PosDecode<PosFinalSig>(e.second);
+        const auto *x = Retained(a.block), *y = Retained(b.block);
+        return x && y && engine.CheckFinal(a,&e.staker) && engine.CheckFinal(b,&e.staker) &&
+            (PosConflictExplains(manager,*x,*y).value_or(false) || PosConflictExplains(manager,*y,*x).value_or(false));
+    }
+
     bool Drain(Connection& peer,const std::string& ip,int64_t now,Output& out)
     {
         auto& w = peer.walk;
@@ -936,7 +948,10 @@ struct PosFinalityNetwork {
             if (Waiting(peer,e,now,out)) return false;
             const auto result = Evidence(peer,e,ip,now,out,true);
             if (result == PosEvidenceResult::Deferred) return false;
-            if (result != PosEvidenceResult::Accepted) throw std::ios_base::failure("invalid evidence");
+            // The peer may have accepted a pair of final votes before it knew
+            // the proofs of the conflict that explains them.
+            const bool explained = result == PosEvidenceResult::Rejected && Explained(e);
+            if (result != PosEvidenceResult::Accepted && !explained) throw std::ios_base::failure("invalid evidence");
             w.evidence.pop_front();
         }
         while (!w.shares.empty()) {

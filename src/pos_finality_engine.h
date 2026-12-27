@@ -21,9 +21,10 @@ bool PosEscapeReleases(const CBlockIndex& held, const CBlockIndex& target, const
  *  one block on top, so that a one-block reorganization cannot undo it. */
 static constexpr int64_t POS_FINAL_HISTORY{2};
 static constexpr int POS_FINAL_HISTORY_DEPTH{2};
-/** Whether a settled conflict can have released a final vote for held before
- *  its signer voted for target. Any node can check this much from the two
- *  blocks: target's branch is ahead by its final history, in Bitcoin blocks. */
+/** What the two blocks alone show of a release by a settled conflict, of a
+ *  final vote for held before one for target: target is further along its
+ *  branch, in Bitcoin blocks. Necessary, never enough: PosForkView::Releases
+ *  and PosForkView::Explains also look at the proofs. */
 bool PosSettlementReleases(const CBlockIndex& held, const CBlockIndex& target);
 
 struct PosCandidate {
@@ -53,6 +54,9 @@ struct PosLiveScope {
 };
 
 static constexpr int DEFAULT_POS_REVOTE_WAIT = 30;
+/** Seconds a node follows a branch before it settles a conflict in its favor,
+ *  however fast Bitcoin blocks come. */
+static constexpr int DEFAULT_POS_SETTLE_WAIT = 600;
 static constexpr int64_t POS_REVOTE_VOTER_HOLD_MS = 29000;
 /** Propagation and assembly slack added above the local anchor poll interval
  *  so consecutive eligible committee ranks wait strictly longer than the poll
@@ -68,7 +72,7 @@ int64_t PosEscapeStaggerStepMs();
 int64_t PosEscapeStaggerDelayMs(size_t rank, int64_t step_ms);
 static_assert(DEFAULT_POS_REVOTE_WAIT * 1000 > POS_REVOTE_VOTER_HOLD_MS);
 
-extern int g_pos_finality_wait, g_pos_revote_wait;
+extern int g_pos_finality_wait, g_pos_revote_wait, g_pos_settle_wait;
 using PosPredicate = std::function<bool(const CBlockIndex&)>;
 struct PosLock {
     uint256 block;
@@ -133,6 +137,7 @@ class PosFinalityEngine {
     // Historical obligations and conflict citations survive anchor invalidation.
     PosHistory retained;
     PosPredicate replaced;
+    std::function<std::optional<bool>(const CBlockIndex&, const CBlockIndex&)> explains;
     PosCommitteeLookup lookup;
     const CChain& active;
     PosFinalityJournal journal;
@@ -172,6 +177,9 @@ public:
     /** The one journal of this database: every signing path shares it, so
      *  its index in memory is built once and kept. */
     PosFinalityJournal& Journal() { return journal; }
+    /** How to tell whether a settled conflict explains final votes for the
+     *  first block and then for the second. Without it, none does. */
+    void SetExplains(std::function<std::optional<bool>(const CBlockIndex&, const CBlockIndex&)> fn) { explains = std::move(fn); }
     PosDecision Decision(const PosLiveScope&) const;
     PosEvidenceResult Evidence(const PosLiveScope&, const PosEvidenceRecord&, const PosFinalityJournal::Incomparable&,
                   const std::optional<PosHeaderPair>& = {}, const std::string& peer = {}, int64_t now = 0, bool verify_only = false, PosSignatureCheck = {});

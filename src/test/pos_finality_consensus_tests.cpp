@@ -1373,8 +1373,19 @@ BOOST_FIXTURE_TEST_CASE(released_final_votes_are_not_evidence, FinalityNetworkSe
         Add(header);
         return Engine().Evidence(Engine().Scope(*parent),Evidence(Final(lost),Final(header)),comparable,{},{},0,true);
     };
+    // Two blocks far enough apart are not enough: there must be a conflict.
     BOOST_CHECK(result(12) == PosEvidenceResult::Accepted);
-    BOOST_CHECK(result(13) == PosEvidenceResult::Accepted);
+    BOOST_CHECK(result(14) == PosEvidenceResult::Accepted);
+    std::optional<bool> answer;
+    const auto lost_hash = lost.GetHash();
+    Engine().SetExplains([&](const auto& held,const auto&) -> std::optional<bool> {
+        if (held.GetBlockHash() != lost_hash) return false;
+        return answer;
+    });
+    BOOST_CHECK(result(14) == PosEvidenceResult::Deferred);
+    answer = false;
+    BOOST_CHECK(result(14) == PosEvidenceResult::Accepted);
+    answer = true;
     BOOST_CHECK(result(14) == PosEvidenceResult::Rejected);
 }
 

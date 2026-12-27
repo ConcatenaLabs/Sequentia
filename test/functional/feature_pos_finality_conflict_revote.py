@@ -55,7 +55,7 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         self.configure(4)
 
     def args(self, i):
-        return super().args(i) + ["-posfinalitywait=5", "-posblockspacing=7"]
+        return super().args(i) + ["-posfinalitywait=5", "-possettlewait=75", "-posblockspacing=7"]
 
     def mesh(self):
         for i, j in ((1, 2), (2, 1), (3, 4), (4, 3)):
@@ -182,7 +182,7 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
             self.wait_until(lambda: c.getblockheader(c.getblockhash(
                 c.getposfinality()["finalized_height"]))["anchorheight"] >= height, timeout=60)
         assert blocks >= 3
-        assert time.monotonic()-seen > 60
+        assert time.monotonic()-seen > 70
         state = c.getblockheader(winner)
         assert state["finalityconflict"] and not state["finalityconflict_acked"]
         assert_equal({p["hash"]: p["settled"] for p in state["conflictproofs"]}[rival], True)
