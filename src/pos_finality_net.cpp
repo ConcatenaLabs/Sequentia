@@ -737,12 +737,23 @@ struct PosFinalityNetwork {
     }
     bool Enough() const { return PosSyncQuorum(Required(),SyncedAddresses()); }
 
+    /** Whether blocks are still to be downloaded. A chain with finality from
+     *  its first block counts as in initial download until that block exists,
+     *  and the block needs these signatures. So a node at the genesis block has
+     *  nothing to wait for, unless a peer has shown it a longer chain. */
+    bool Downloading() const EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        if (!manager.ActiveChainstate().IsInitialBlockDownload()) return false;
+        return node::fImporting || node::fReindex || chain.Height() != 0 || !PosFinalityActiveAt(1) ||
+            !pindexBestHeader || pindexBestHeader->nHeight != 0;
+    }
+
     /** What holds every signature of this node, or empty. Reads only. */
     std::string Hold() const EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
         if (!healthy) return "finality storage unavailable (see debug.log)";
         if (!PosSigningRecordDamage().empty()) return "signing record unreadable (see getsigningrecord)";
-        if (manager.ActiveChainstate().IsInitialBlockDownload()) return "initial block download";
+        if (Downloading()) return "initial block download";
         const auto addresses = SyncedAddresses();
         if (!PosSyncQuorum(Required(),addresses)) {
             return strprintf("finality sync: %u of %u outbound peers at distinct addresses",
@@ -1085,7 +1096,7 @@ struct PosFinalityNetwork {
 
     void Tick(CNode& node, int64_t now, Output& out,bool known)
     {
-        if (!healthy || manager.ActiveChainstate().IsInitialBlockDownload() || !PosFinalityActiveAt(chain.Height()+1)) {
+        if (!healthy || Downloading() || !PosFinalityActiveAt(chain.Height()+1)) {
             stores.startup_synced = false;
             peers.clear();
             return;

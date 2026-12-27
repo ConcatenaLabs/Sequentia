@@ -115,6 +115,12 @@ The launch sequence runs through three regimes:
 1. **Empty → founder-only.** Genesis distributes the 400M supply and seeds the
    founder's CSV-locked staking output. As of block 1 the founder is the rank-0
    leader and the entire size-1 committee.
+   Explicit finality is in force from that block (`pos_finality_height` is 1), so
+   the founder's node signs only after it has synchronized final votes with two
+   outbound peers at different addresses. The launch therefore needs at least two
+   more nodes online before block 1; they need no stake. A node still at the
+   genesis block does not wait for a first download to finish, unless a peer
+   has shown it a longer chain.
 2. **Founder-only certification.** Under the public fixed-size committee (the
    current testnet's regime) the founder is a size-1 committee with quorum 1,
    so it certifies blocks at full cadence immediately. Under threshold
