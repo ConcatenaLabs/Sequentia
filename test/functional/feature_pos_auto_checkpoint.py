@@ -113,9 +113,12 @@ class AutoCheckpoint(FinalityNetwork, BitcoinTestFramework):
         self.wait_until(lambda: self.info()["pending"] >= 1)
         assert_equal(self.info()["next_btc_height"], self.parent.getblockcount() + DEPTH)
 
+        parted = 3
         if not above:
             self.log.info("The two groups part and both go on")
             self.halt(3, 4)
+            # The second group may have taken one block more by then.
+            parted = keeper.getblockcount() + 1
             if bitcoin:
                 self.advance(1)
                 orphan = self.parent.getbestblockhash()
@@ -123,7 +126,8 @@ class AutoCheckpoint(FinalityNetwork, BitcoinTestFramework):
                 self.second_group()
                 self.group(1)
         self.grow(DEPTH + 2)
-        self.wait_until(lambda: self.info()["height"] > 3)
+        while self.info()["height"] <= parted:
+            self.grow(1)
         if above:
             self.log.info("The two groups part only now")
             self.halt(3, 4)
