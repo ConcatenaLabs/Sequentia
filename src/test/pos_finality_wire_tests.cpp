@@ -76,7 +76,7 @@ BOOST_AUTO_TEST_CASE(commands_and_network_gates)
         args.ForceSetArg("-poscheckpoint", "4:" + uint256::ONE.GetHex());
         const auto params = CreateChainParams(args, network);
         const auto& c = params->GetConsensus();
-        const int expected_finality = network == CBaseChainParams::TESTNET ? 265500 : 0;
+        const int expected_finality = network == CBaseChainParams::TESTNET ? 265500 : 1;
         BOOST_CHECK_EQUAL(c.pos_finality_height, expected_finality);
         if (network == CBaseChainParams::TESTNET) {
             BOOST_CHECK_EQUAL(c.pos_stake_auth_height, 265500);
