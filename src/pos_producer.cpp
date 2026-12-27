@@ -1133,25 +1133,58 @@ int64_t PosProducer::Step()
     // gate) — a permanent stall, even though a block extending the rolled-back
     // tip with a fresh anchor is fully consensus-valid. Detect a non-forward tip
     // change and reset the round state so the committee resumes on the new tip. A
-    // pure forward advance leaves the marks below next_height and needs no reset.
-    {
+    // pure forward advance leaves the marks below next_height and needs no reset,
+    // unless the message thread took a proposal on the new tip before this
+    // thread saw it: that puts m_round_height at next_height too. Such a
+    // proposal must be kept. It is marked as seen and its body as fetched, so
+    // once dropped it would never be taken again, and this member could back
+    // its block in no round. Only on a tip that moved back along its own chain
+    // may the proposals already held for it be older than the rollback (and
+    // anchored where Bitcoin no longer is), so there they all go.
+    if (tip->GetBlockHash() != m_last_tip) { // only this thread writes m_last_tip
+        bool moved_back = false;
+        bool extended = true;
+        {
+            LOCK(cs_main);
+            if (const CBlockIndex* last = m_chainman.m_blockman.LookupBlockIndex(m_last_tip)) {
+                moved_back = last->GetAncestor(tip->nHeight) == tip;
+                extended = tip->GetAncestor(last->nHeight) == last;
+            }
+        }
         const uint256 tip_hash = tip->GetBlockHash();
         const int next_height = tip->nHeight + 1;
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
-        if (tip_hash != m_last_tip) {
-            if (m_round_height >= next_height || m_proposed_height >= next_height) {
+        if (m_round_height >= next_height || m_proposed_height >= next_height) {
+            std::map<CPubKey, RoundCandidate> candidates;
+            std::map<uint256, std::pair<CPubKey, RoundCandidate>> round_candidates;
+            if (!moved_back && m_round_height == next_height) {
+                for (const auto& [leader, c] : m_candidates) {
+                    if (c.block->hashPrevBlock == tip_hash) candidates.emplace(leader, c);
+                }
+                for (const auto& [hash, lc] : m_round_candidates) {
+                    if (lc.second.block->hashPrevBlock == tip_hash) round_candidates.emplace(hash, lc);
+                }
+            }
+            const size_t kept = candidates.size() + round_candidates.size();
+            // Everything held was proposed on the new tip: nothing to reset.
+            const bool all_current = extended && kept > 0 && m_proposed_height < next_height &&
+                                     kept == m_candidates.size() + m_round_candidates.size();
+            if (!all_current) {
                 LogPrintf("PoS producer: tip moved to %s (height %d) at/below tracked round height " /* Continued */
-                          "%d/%d; resetting round state (parent-chain reorg recovery)\n",
-                          tip_hash.ToString(), tip->nHeight, m_round_height, m_proposed_height);
+                          "%d/%d; resetting round state (parent-chain reorg recovery), keeping %u proposal(s) made on this tip\n",
+                          tip_hash.ToString(), tip->nHeight, m_round_height, m_proposed_height, (unsigned)kept);
                 for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
                     it = it->first.first >= next_height ? m_stale_proposals.erase(it) : std::next(it);
                 }
                 if (m_disk_proposal_checked_height >= next_height) m_disk_proposal_checked_height = 0;
                 if (m_disk_proposal_logged_height >= next_height) m_disk_proposal_logged_height = 0;
                 ResetRound();
+                if (kept > 0) m_round_height = next_height;
+                m_candidates = std::move(candidates);
+                m_round_candidates = std::move(round_candidates);
             }
-            m_last_tip = tip_hash;
         }
+        m_last_tip = tip_hash;
     }
 
     // Committee-equivocation prevention (Change 4a). After an anchor rollback
