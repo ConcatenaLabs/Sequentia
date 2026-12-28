@@ -10415,6 +10415,7 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
     }
     // Update m_chain & related variables.
     m_chain.SetTip(pindexNew);
+    m_rivals.erase(pindexNew);
     if (g_con_pos && pindexNew->nHeight == g_pos_finality_height && g_pos_finality_height > 0 &&
         m_chainman.m_active_chainstate == this) {
         const auto btc = MainchainValidatedTip();
@@ -10822,7 +10823,7 @@ bool CChainState::RivalEscape(const CBlockIndex& block) const
 {
     const auto it = m_rivals.find(const_cast<CBlockIndex*>(&block));
     if (it != m_rivals.end()) return it->second.escape;
-    return block.nStatus & BLOCK_HAVE_DATA ? IsEscapeBlock(&block) : PosEscapeForm(block);
+    return IsEscapeBlock(&block) || PosEscapeForm(block);
 }
 
 bool CChainState::RivalTooDeep(const CBlockIndex& block) const
@@ -10857,7 +10858,9 @@ void CChainState::AddRival(CBlockIndex& block, bool escape)
 
 bool CChainState::RivalWalkLeadsTo(const FinalityWalk* walk, const CBlockIndex& block, const CBlockIndex& fork) const
 {
-    return walk && (m_chain.Contains(walk->at) ? walk->at->nHeight >= fork.nHeight :
+    // Not from the block itself: a walk that stands on it has not recorded what
+    // follows it, or the block would not need a replay.
+    return walk && walk->at != &block && (m_chain.Contains(walk->at) ? walk->at->nHeight >= fork.nHeight :
         block.GetAncestor(walk->at->nHeight) == walk->at);
 }
 
@@ -10903,28 +10906,33 @@ bool CChainState::ReplayRivals()
     m_rival_check = start+1000;
     if (!g_con_pos || !PosFinalityActiveAt(m_chain.Height()) || !m_chainman.m_pos_stores || !g_con_bitcoin_anchor ||
         !g_validate_anchor || this != &m_chainman.ActiveChainstate() || fImporting || fReindex) return false;
-    auto* p = NextRival(start);
     for (auto& walk : m_rival_walks) if (walk && start-walk->used >= POS_RIVAL_IDLE_MS) walk.reset();
+    auto* p = NextRival(start);
     if (!p) {
         for (const auto next : {m_rival_next,m_rival_escape_next}) if (next > start) m_rival_check = std::min(m_rival_check,next);
         return false;
     }
     const bool escape = m_rivals.at(p).escape;
     // A quorum can build on an escape block. That branch goes on in the walk
-    // which has replayed the escape block.
+    // which has replayed the escape block, if it is the nearest to this block.
     auto& walks = m_rival_walks;
     const auto* fork = m_chain.FindFork(p);
-    if (!escape && walks[1] && !m_chain.Contains(walks[1]->at) && RivalWalkLeadsTo(walks[1].get(),*p,*fork)) std::swap(walks[0],walks[1]);
+    const auto replayed = [&](const auto& walk) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        return RivalWalkLeadsTo(walk.get(),*p,*fork) && !m_chain.Contains(walk->at) ? walk->at->nHeight : -1;
+    };
+    if (!escape && replayed(walks[1]) > replayed(walks[0])) std::swap(walks[0],walks[1]);
     const auto revision = m_chainman.m_pos_stores->final.revision;
     FinalityBudget budget;
     budget.remaining = 1000;
     const bool done = CheckFinalityBranch(p,budget,&walks[escape]);
     const int64_t end = PosSigningSteadyMs();
     if (walks[escape]) walks[escape]->used = end;
+    LimitRivalWalks();
     // A quarter of the time at most, and a twentieth for escape blocks.
     if (escape) m_rival_escape_next = end+(end-start)*19;
     else m_rival_next = end+(end-start)*3;
-    m_rival_check = std::min(end+1000,escape ? m_rival_escape_next : m_rival_next);
+    m_rival_check = end+1000;
+    for (const auto next : {m_rival_next,m_rival_escape_next}) if (next >= end) m_rival_check = std::min(m_rival_check,next);
     const auto it = m_rivals.find(p);
     if (!done && !budget.paused && it != m_rivals.end() && p->IsValid(BLOCK_VALID_TRANSACTIONS) && p->HaveTxsDownloaded()) {
         // It does not fit in the cache, needs a pruned block, or cannot be
@@ -12032,7 +12040,8 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
                 !setBlockIndexCandidates.value_comp()(pindex, m_chain.Tip())) {
                 setBlockIndexCandidates.insert(pindex);
             }
-            if (g_con_pos && PosFinalityActiveAt(pindex->nHeight) && pindex->pprev != m_chain.Tip()) {
+            if (g_con_pos && PosFinalityActiveAt(pindex->nHeight)) {
+                // Also a child of the tip: another one can connect instead.
                 // AcceptBlock has checked that the archives and the certificate
                 // agree on whether it is an escape block.
                 PosArchives archives;

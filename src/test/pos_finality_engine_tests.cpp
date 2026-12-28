@@ -35,6 +35,10 @@ struct PosFinalityTestAccess {
     static bool Replay(CChainState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return state.ReplayRivals(); }
     static const auto& Rivals(const CChainState& state) { return state.m_rivals; }
     static bool Walking(const CChainState& state) { return state.m_rival_walks[0] || state.m_rival_walks[1]; }
+    static bool Leads(CChainState& state,int walk,const CBlockIndex* b) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        return state.RivalWalkLeadsTo(state.m_rival_walks[walk].get(),*b,*state.m_chain.FindFork(b));
+    }
     static void Limit(CChainState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { state.LimitRivalWalks(); }
     static void Reload(CChainState& state) { state.m_rivals_loaded = false; }
     //! Steps the rivals' walk needs to reach this block.
@@ -2524,6 +2528,7 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
         bool pub{g_pos_public_committee}, bls{g_pos_bls}, heights{g_con_blockheightinheader}, signed_blocks{g_signed_blocks};
         int size{g_pos_committee_size}, activation{g_pos_finality_height};
         uint64_t minimum{g_pos_min_stake};
+        decltype(g_pos_escape_stall_mtp_gap) gap{g_pos_escape_stall_mtp_gap};
         StakeRegistry* registry{StakeRegistry::t_scratch};
         ~Settings() {
             StakeRegistry::t_scratch = registry;
@@ -2538,6 +2543,7 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
             g_pos_committee_size = size;
             g_pos_finality_height = activation;
             g_pos_min_stake = minimum;
+            g_pos_escape_stall_mtp_gap = gap;
             PosRoundCommitteesResetForTesting();
             SetMainchainValidatedTipForTesting({},-1,{});
             SetAnchorStandingJudgeForTesting({});
@@ -2550,8 +2556,9 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     g_signed_blocks = g_pos_bls = g_con_blockheightinheader = true;
     g_pos_finality_height = 1;
     g_pos_min_stake = 0;
+    g_pos_escape_stall_mtp_gap = 0;
     g_pos_committee_size = 4;
-    SetMainchainValidatedTipForTesting(uint256{1},12,uint256{1});
+    SetMainchainValidatedTipForTesting(uint256{1},30,uint256{1});
     SetAnchorStandingJudgeForTesting([](const auto& refs) {
         return std::vector<AnchorStanding>(refs.size(),AnchorStanding::Standing);
     });
@@ -2565,7 +2572,7 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     auto& state = manager.ActiveChainstate();
     auto* base = WITH_LOCK(cs_main,return state.m_chain.Tip());
     const auto genesis = base->GetBlockHash();
-    auto submit = [&](int offset,bool vrf,CBlockIndex* parent = nullptr,bool escape = false) {
+    auto submit = [&](int offset,bool vrf,CBlockIndex* parent = nullptr,bool escape = false,bool mixed = false) {
         LOCK(cs_main);
         if (!parent) parent = base;
         const auto h = uint32_t(parent->nHeight+1);
@@ -2575,8 +2582,9 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
         body.hashPrevBlock = parent->GetBlockHash();
         body.nTime = parent->nTime+3600+offset;
         body.nBits = base->nBits;
-        body.m_anchor_height = 12;
-        body.m_anchor_hash = uint256{1};
+        // An escape block needs an anchor three Bitcoin blocks past its parent's.
+        body.m_anchor_height = std::max(12U,parent->m_anchor_height)+(escape ? 3 : 0);
+        body.m_anchor_hash = uint256{uint8_t(body.m_anchor_height-11)};
         body.proof.challenge = BuildPosBlsChallenge(id);
         CMutableTransaction tx;
         tx.vin.emplace_back(COutPoint(),CScript() << int64_t(h) << OP_0);
@@ -2590,7 +2598,11 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
         cert.bitfield = {1};
         cert.seats = 1;
         cert.agg_sig = BlsSignIn(BlsDomain::PRECOMMIT,material,PosPrecommitDigest(genesis,h,body.hashPrevBlock,0,hash)).value();
-        BOOST_REQUIRE(leader.Sign(PosQuorumCertHdrDigest(genesis,h,body.hashPrevBlock,0,hash,cert.bitfield,cert.agg_sig),cert.leader_sig));
+        if (escape && !mixed) {
+            cert.form = PosRoundCertForm::ESCAPE;
+            cert.agg_sig = BlsSignIn(BlsDomain::VALVE,material,PosValveDigest(genesis,hash)).value();
+            BOOST_REQUIRE(leader.Sign(hash,cert.leader_sig));
+        } else BOOST_REQUIRE(leader.Sign(PosQuorumCertHdrDigest(genesis,h,body.hashPrevBlock,0,hash,cert.bitfield,cert.agg_sig),cert.leader_sig));
         if (offset == 3) cert.agg_sig.front() ^= 1;
         body.proof.solution = EncodePosRoundCertSolution(cert);
         auto* index = manager.m_blockman.AddToBlockIndex(body);
@@ -2692,9 +2704,12 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
 
     // The walk goes on after the active chain has grown. Each block here is one
     // step only if the chain is not disconnected again.
+    // A child of the tip can lose to a sibling, so it is listed until it connects.
     auto* grown = submit(0,true,target);
+    BOOST_CHECK(rivals.count(grown));
     BOOST_REQUIRE(state.ActivateBestChain(validity,nullptr));
     BOOST_REQUIRE(state.m_chain.Tip() == grown);
+    BOOST_CHECK(!rivals.count(grown));
     auto* next = submit(9,true,honest);
     now += 10000;
     BOOST_CHECK_EQUAL(PosFinalityTestAccess::Steps(state,next),1);
@@ -2723,6 +2738,22 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     now += 10000;
     BOOST_CHECK_EQUAL(PosFinalityTestAccess::Steps(state,later),1);
     BOOST_CHECK(state.CoinsTip().GetBestBlock() == target->GetBlockHash());
+
+    // A walk does not lead to the block it stands on: with nothing left to do it
+    // would never record what a listed block lacks.
+    BOOST_CHECK(!PosFinalityTestAccess::Leads(state,0,later));
+
+    // A quorum builds on an escape block. Its branch moves to the first walk and
+    // stays there: the other one is not taken again for each block.
+    auto* restart = submit(18,true,later,true);
+    BOOST_CHECK(PosFinalityTestAccess::Leads(state,0,restart));
+    replay(8);
+    auto* second = submit(19,true,restart);
+    replay(8);
+    auto* third = submit(20,true,second);
+    replay(8);
+    BOOST_CHECK(rivals.empty() && PosRoundCommitteeOf(third->GetBlockHash()));
+    BOOST_CHECK(PosFinalityTestAccess::Leads(state,1,restart) && !PosFinalityTestAccess::Leads(state,0,third));
 
     // Without room in the coins cache both walks are freed, and a block that
     // cannot be replayed waits before the next try.
@@ -2762,7 +2793,7 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     BOOST_REQUIRE(state.ActivateBestChain(validity,nullptr));
     BOOST_REQUIRE(state.m_chain.Tip() == grown);
     std::vector<CBlockIndex*> parked;
-    for (int i = 0; i < 16; ++i) parked.push_back(submit(100+i,true,target,true));
+    for (int i = 0; i < 16; ++i) parked.push_back(submit(100+i,true,target,true,true));
     auto* ordinary = parked.front();
     BOOST_CHECK(!state.PosRivalBranch(*ordinary) && !state.PosRivalWanted(*ordinary));
     BOOST_CHECK(state.PosKeepsFinal(*ordinary) && !state.PosKeepsFinal(*root));

@@ -786,15 +786,23 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     // A synchronous evaluation can retry missing dependencies immediately.
     view.incomplete = cached_only && (changed || !missing.empty() || view.HasUnknownPaths());
     if (!changed && !view.incomplete && active.Tip()) {
+        const auto stored = view.settled;
         const auto changes = view.Settle(active,tip ? tip->first : -1,PosSigningSteadyMs());
-        for (auto it = changes.begin(); it != changes.end(); ++it) {
-            const auto& [branches,added] = *it;
-            const auto row = std::make_pair(SETTLED,branches);
-            if (!(added ? stores.db.Write(row,view.settled.at(branches),true) : stores.db.Erase(row,true))) {
-                // What is not stored is not settled: it is tried again.
-                for (; it != changes.end(); ++it) if (it->second) view.settled.erase(it->first);
-                throw dbwrapper_error("cannot store the settlement of a conflict");
+        if (!changes.empty()) {
+            CDBBatch batch(stores.db);
+            for (const auto& [branches,added] : changes) {
+                const auto row = std::make_pair(SETTLED,branches);
+                if (added) batch.Write(row,view.settled.at(branches));
+                else batch.Erase(row);
             }
+            try {
+                stores.db.WriteBatch(batch,true);
+            } catch (const dbwrapper_error&) {
+                view.settled = stored; // as on disk, so that it is tried again
+                throw;
+            }
+        }
+        for (const auto& [branches,added] : changes) {
             LogPrintf("PoS: conflict between final branches %s: %s preferred over %s\n",added ? "settled" : "reopened",
                 branches.winner.ToString(),branches.rival.ToString());
         }
