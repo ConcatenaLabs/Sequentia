@@ -1074,8 +1074,14 @@ freely-spendable stake output is the general form of the same trick.
 
 ## 9. Long-range-attack defenses
 
-Two complementary layers (see [`04-proof-of-stake.md`](04-proof-of-stake.md)):
+Three complementary layers (see [`04-proof-of-stake.md`](04-proof-of-stake.md)):
 
+- **Automatic checkpoint.** Nothing to configure. Once a block has been final on
+  your node for 2,016 Bitcoin blocks (about two weeks), the node refuses every
+  branch that leaves it out. `getcheckpointinfo` shows it under
+  `auto_checkpoint`, with the height that comes next. A network divided for
+  longer than that needs its operators: see
+  [`04-proof-of-stake.md`](04-proof-of-stake.md) §8.
 - **Dynamic Bitcoin checkpoints.** Anyone commits a block hash into the parent
   chain - `getcheckpointpayload` produces the OP_RETURN to embed. Once buried
   `-poscheckpointdepth` deep on the parent, nodes that already validated the
@@ -1114,7 +1120,7 @@ Two complementary layers (see [`04-proof-of-stake.md`](04-proof-of-stake.md)):
 | `claimpoolrewards` | builds and broadcasts the claim that distributes a `split` pool's pot; anyone may run it, and the claimer keeps the bounded margin |
 | `listdelegations` | where this wallet's stake signs, and any payout change a pool has announced against it but not yet bound (the delegator's watch) |
 | `getdelegationinfo` / `getpayoutinfo` | the raw controller -> signer map, and every payout policy committed on-chain |
-| `getcheckpointinfo` | checkpoints, finality height, conflict alarm, configured pins |
+| `getcheckpointinfo` | checkpoints, finality height, conflict alarm, configured pins, automatic checkpoint |
 | `getfeeacceptancepolicy` | the current fee-asset acceptance whitelist |
 
 ## 12. Launch checklist

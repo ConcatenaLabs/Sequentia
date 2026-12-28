@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -195,6 +196,34 @@ PosRoundOwnVoteParts PosRoundGateParts(PosSigningGate& gate, int height, uint32_
 
 std::optional<PosBoundBlock> PosRoundArmRival(const CBlockIndex* tip, int64_t now_ms, int64_t round_ms, bool anchoring,
                                               const std::function<bool()>& parent_final, const std::function<bool()>& evidence);
+
+/** Our keys refused on `parent` because the slot of the anchor they were given is
+ *  taken by a block that can no longer be sent. They do not lead there until the
+ *  daemon's tip moves. A block may be anchored below that tip (a contested tip, a
+ *  daemon that did not answer): the slot of the tip itself may then be free, so
+ *  the key is tried again after RETRY_MS. */
+class PosTakenSlots
+{
+public:
+    static constexpr int64_t RETRY_MS{30000};
+    void Add(const uint256& parent, const uint256& daemon_tip, const uint256& anchor, const CPubKey& id, int64_t now_ms)
+    {
+        if (daemon_tip.IsNull()) return;
+        if (m_parent != parent || m_daemon_tip != daemon_tip) m_until.clear();
+        m_parent = parent;
+        m_daemon_tip = daemon_tip;
+        m_until[id] = anchor == daemon_tip ? std::numeric_limits<int64_t>::max() : now_ms + RETRY_MS;
+    }
+    bool Has(const uint256& parent, const uint256& daemon_tip, const CPubKey& id, int64_t now_ms) const
+    {
+        const auto it = m_until.find(id);
+        return it != m_until.end() && m_parent == parent && m_daemon_tip == daemon_tip && now_ms < it->second;
+    }
+
+private:
+    uint256 m_parent, m_daemon_tip;
+    std::map<CPubKey, int64_t> m_until;
+};
 
 class PosProducer final : public CValidationInterface, public std::enable_shared_from_this<PosProducer>
 {
@@ -463,6 +492,8 @@ private:
                          size_t members_n,
                          int signer_units,
                          bool carries_quorum);
+    //! Judge the proposals that arrived before Step() saw the tip they build on.
+    void TakeEarlyProposals();
     //! Clear the round state of the height being collected, as after a parent-
     //! chain rollback; the signing record is untouched. m_gossip_mutex held.
     void ResetRound();
@@ -576,6 +607,7 @@ private:
     //! This node's own round proposals by (height, parent, anchor): re-sent
     //! when its daemon returns to an anchor it already proposed on.
     std::map<std::tuple<int, uint256, uint256>, std::shared_ptr<const CBlock>> m_own_round_proposals;
+    PosTakenSlots m_taken_slots;
     uint256 m_round_proposed_tip; //!< the daemon's tip when this node last proposed at a round height
     std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
     std::map<std::pair<int, CPubKey>, size_t> m_stale_proposals; //!< per-(height, leader) stale-anchor proposals ignored, capping parent RPCs
@@ -596,6 +628,7 @@ private:
     int64_t m_signed_ms{0};                            //!< when we signed in m_signed_round (steady clock, ms)
     int m_refusal_logged_height{0};                    //!< the last refusal by the signing check logged in
     int m_refusal_logged_round{-1};                    //!< DriveRound: at most one line per height and round
+    std::string m_signing_hold;                        //!< the hold on signing last logged (PosSigningHold), empty when none
     int m_proposed_height{0};                          //!< height we have already proposed our own block at
     int m_disk_proposal_checked_height{0};             //!< highest height whose prior recorded proposal from disk was settled
     int m_disk_proposal_logged_height{0};              //!< height whose kept prior disk proposal was logged
@@ -608,6 +641,9 @@ private:
     int64_t m_tip_seen_ms{0};
     int64_t m_propose_at_ms{0};                        //!< whole-second instant to propose at once the slot is open (see Step)
     uint256 m_last_tip;                                //!< active tip last seen by Step(); detects parent-reorg rollbacks
+    //! Proposals on a tip Step() has not seen yet, checked but not judged; they
+    //! all build on one tip and are bounded like the round candidates.
+    std::vector<std::shared_ptr<const CBlock>> m_early_proposals;
     std::set<uint256> m_seen_proposals;                //!< proposal dedup, by hash and staging solution
     //! SEQUENTIA: per proposal, who announced it and whom its body was asked of.
     struct ProposalFetch {

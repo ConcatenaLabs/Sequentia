@@ -483,9 +483,14 @@ public:
         // a chain with no history can simply have. Mainnet has a placeholder
         // genesis and no blocks yet; were it ever launched from an existing
         // history, both heights below must be set past that history.
-        // Round-bound certificates (params.h) are not scheduled yet: no
-        // released binary carries the round engine that produces them. Once one
-        // does, a chain with no history takes them from its first block (0).
+        // Explicit finality (params.h): in force from mainnet's first block,
+        // like every rule a chain with no history can simply have, so the
+        // launch needs no later flag day for it. 1 and not 0 because 0 turns
+        // the rule off. The genesis block carries no certificate and is the
+        // parent of the first block judged by this rule.
+        consensus.pos_finality_height = 1;
+        // Round-bound certificates come with explicit finality at the height
+        // above, as on the testnet, so they need no height of their own.
         consensus.pos_round_certs_height = POS_ROUND_CERTS_NEVER;
         consensus.pos_hardening_height = 1;
         g_pos_hardening_height = consensus.pos_hardening_height;
@@ -3187,7 +3192,7 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
 {
     const bool locked = !PosRoundTestSignerAllowed(chain);
     for (const auto& [option, expected] : std::map<std::string,int>{
-        {"-posfinalitywait",15},{"-posrevotewait",30},{"-possettlewait",600},{"-posexclusionheights",100}}) {
+        {"-posfinalitywait",15},{"-posrevotewait",30},{"-possettlewait",600},{"-posexclusionheights",100},{"-posautocheckpointdepth",2016}}) {
         if (!args.IsArgSet(option)) continue;
         int32_t value;
         if (!ParseInt32(args.GetArg(option,""),&value) || value < 0 || (locked && value != expected))

@@ -82,6 +82,8 @@ EXPECTED_CIRCULAR_DEPENDENCIES=(
     "pos_cert_service -> pos_producer -> pos_cert_service"
     "pos_cert_service -> validation -> pos_cert_service"
     "pos_finality_forkchoice -> validation -> pos_finality_forkchoice"
+    "pos_auto_checkpoint -> pos_finality_forkchoice -> pos_auto_checkpoint"
+    "pos_auto_checkpoint -> validation -> pos_auto_checkpoint"
     "pos_signing_record -> validation -> pos_signing_record"
     "anchor -> validation -> pos_finality_consensus -> anchor"
     "chain -> validation -> pos_finality_consensus -> chain"

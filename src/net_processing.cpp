@@ -18,6 +18,7 @@
 #include <merkleblock.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
+#include <pos_auto_checkpoint.h>
 #include <pos_cert_service.h>
 #include <pos_finality_consensus.h>
 #include <pos_finality_net.h>
@@ -6351,7 +6352,10 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         std::vector<CInv> vGetData;
         if (state.pos_parent) {
             const auto* child = m_chainman.m_blockman.LookupBlockIndex(state.pos_body);
-            if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK))) {
+            if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK)) ||
+                // Without a body the parent is itself the block to judge.
+                (state.pos_body.IsNull() ? PosAutoCheckpointRefuses(m_chainman, *state.pos_parent) :
+                    PosAutoCheckpointRefuses(m_chainman, state.pos_body, *state.pos_parent))) {
                 state.pos_parent = nullptr;
             } else if (child && PosHeaderParentReady(*child)) {
                 UpdateBlockAvailability(pto->GetId(), state.pos_body);

@@ -934,7 +934,9 @@ aggregate forms above are the paper-scale path.)
 
 On custom PoS chains, `-con_pos_finality_height=N` selects the first height
 with finality certificates and archive commitments. Zero disables activation.
-The public networks pin the height to zero. The format requires header heights
+The testnet pins it to 265,500, reached on 23 December 2026. Mainnet, which has
+not launched, pins it to 1: finality is in force from its first block, and only
+the genesis block has no certificate. The format requires header heights
 and a public BLS committee. The finality, revote prevote and revote certify vote
 domains are separate. Each revote leader draw uses the anchor of the nearest
 non-escape ancestor and samples a seat in committee order.
@@ -1036,7 +1038,7 @@ old final-vote, header and endorsement rows as the standing active finality heig
 advances.
 Losing the required peers suspends signing.
 
-A member's own journal is never pruned. A final vote binds every later
+No row of a member's own journal is ever erased. A final vote binds every later
 signature for a block that does not extend it until Bitcoin replaces its anchor
 or an escape releases it, and Bitcoin can return to an anchor it replaced, so an
 obligation released today can bind again. A vote holds its slot (kind, height,
@@ -1045,6 +1047,14 @@ reopens that height on the same parent. A stored proposal and a stored escape
 hold their parent and anchor the same way. The journal grows by a few rows per
 signed height (three for a member that casts both votes and a final vote) and
 keeps them.
+
+A stored proposal or escape keeps its transactions only while its height is
+within 16 blocks of the final height. Below that the journal keeps the signed
+header under the same key, a few hundred bytes instead of a whole block. The
+slot stays taken: if a reorganization reopens it, the node has no body to send
+again and refuses to sign a second block there. It can still propose on another
+anchor. Blocks stored by earlier versions are reduced the same way, at most 64
+each time the final height advances.
 
 The cost of a signature does not grow with it. One journal serves every signing
 path of a node and answers from an index in memory. Final votes on the active
@@ -1456,8 +1466,58 @@ Freshness is delivered at two safe layers:
 
 ## 8. Long-range-attack defenses
 
-Two checkpoint mechanisms, combined with the CSV stake locktimes of §2 (which
-must exceed the checkpoint cadence), close the posterior-corruption window.
+Three checkpoint mechanisms, combined with the stake locks of §2, close the
+posterior-corruption window. The first protects a node that stays online; the
+other two are for a node that is new or was off for a long time.
+
+**Automatic checkpoint.** From the explicit finality height, a node never follows
+a branch that leaves its chain below a block that has been final on it for 2,016
+Bitcoin blocks, about two weeks. That is the time the coins of a departing
+staker stay locked, so the keys of coins that have left the stake cannot rewrite
+what the node already holds as final. A header on such a branch is refused
+(`bad-fork-prior-to-auto-checkpoint`), and final proofs already stored for one
+are left out of fork choice.
+
+- *The count starts when the node sees the block final* while it follows the live
+  chain (the tip's anchor at most 6 Bitcoin blocks behind). It is not the depth
+  of the block's anchor: that would bind a node to the first history it
+  downloads, before it had any chance to compare it with another. A node that
+  has just synced takes two weeks to set its first checkpoint, and until then
+  relies on the two mechanisms below.
+- *It moves back only for Bitcoin.* If Bitcoin replaces the anchor of the
+  checkpoint block or of one of its ancestors, the checkpoint falls to the
+  highest ancestor that still stands. If Bitcoin returns before another branch
+  has taken over, the checkpoint returns too. A node that does not validate
+  anchors has no automatic checkpoint, because nothing could lower it.
+- *It survives* a restart, a reindex and pruning. It is kept in the finality
+  database with one entry per Bitcoin block for the blocks still counting.
+- *It is local policy.* A refused block is not marked invalid, and the peer that
+  sent it is not punished. `getcheckpointinfo` shows it as `auto_checkpoint`.
+  The period is fixed on the public networks; `-posautocheckpointdepth` changes
+  it on test chains.
+
+*When the network stays divided for more than two weeks.* If both sides kept
+producing final blocks, each side's nodes end up with a checkpoint on their own
+branch and will not join the other by themselves, even once they can talk again.
+This is deliberate: a program cannot tell such a split from an attack. The
+operators must agree on the branch to keep, and move the nodes of the other side
+by hand:
+
+1. Take from operators you trust, not from a peer or a message, the height and
+   the hash of the first block of the branch to keep after the split.
+2. Stop the node and set its data directory aside. Keep it: on a committee member
+   it holds the record of what the node signed.
+3. Start with an empty data directory and `-poscheckpoint=<height>:<hash>`. The
+   node downloads the chain again and refuses the other branch from the start.
+4. On a committee member, first follow "Restoring a member's data directory"
+   (section 9).
+
+`invalidateblock` on the first block of the branch to leave also lowers the
+checkpoint, but it is not enough here: the node still holds two certificates for
+the same height and waits for that conflict to be settled. A side that could not
+produce final blocks sets no new checkpoint.
+
+Tested in `pos_auto_checkpoint_tests` and `feature_pos_auto_checkpoint.py`.
 
 **Dynamic Bitcoin checkpoints.** Anyone may commit a Sequentia block hash into
 the Bitcoin parent chain (a `SEQCKPT` OP_RETURN; `getcheckpointpayload`). Once
@@ -2139,6 +2199,9 @@ is freed after ten minutes without a block.
 A branch that keeps the node's last final block needs no replay. The node
 downloads it as usual, also when its own tip is stale and the branch seems to
 have less work at first.
+
+A branch that the node's automatic checkpoint refuses is neither downloaded nor
+replayed. Its blocks count again if Bitcoin or the operator lowers the checkpoint.
 
 Every node then follows, in this order:
 

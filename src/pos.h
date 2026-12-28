@@ -1567,6 +1567,9 @@ bool PosRoundCertsApply(const uint256& genesis, int height);
  *  member's lock) may run on the chain named `network`: never on test,
  *  sequentia or main. */
 bool PosRoundTestSignerAllowed(const std::string& network);
+/** Minimum outbound peer connections required for local RPC `peers_synced`
+ *  reporting: 4 on mainnet, 2 on testnet, max(1, configured) on custom chains. */
+size_t PosMinOutboundPeers(const std::string& network, size_t configured);
 
 /** Round-bound certificate forms. Revotes require finality activation. */
 enum class PosRoundCertForm : uint8_t {

@@ -1310,6 +1310,8 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     CBlockIndex* NextRival(int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool ReplayRivals() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 public:
+    /** Look again at every stored rival branch: one dropped before may count now. */
+    void PosReloadRivals() EXCLUSIVE_LOCKS_REQUIRED(cs_main) { m_rivals_loaded = false; m_rival_check = 0; }
     /** Whether a slice of the replay of rival branches is due. */
     bool PosRivalReplayDue(int64_t now_ms) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Whether the block is on a branch that leaves out this node's last final

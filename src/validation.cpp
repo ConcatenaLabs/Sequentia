@@ -41,6 +41,7 @@
 #include <pos.h>
 #include <pos_finality_consensus.h>
 #include <pos_finality_store.h>
+#include <pos_auto_checkpoint.h>
 #include <pos_finality_forkchoice.h>
 #include <chainparamsbase.h>
 #include <pos_cert_service.h>
@@ -10578,9 +10579,10 @@ bool CChainState::PosFinalityGateRefuses(const CBlockIndex* pindex) const
     // Activated selection preserves the active tip until anchor validation
     // is enabled and a validated Bitcoin tip is available.
     if (g_con_bitcoin_anchor && !g_validate_anchor) return false;
-    if (g_pos_immediate_final_height < 0) return false;
     // Blocks already on the active chain are never gated.
     if (m_chain.Contains(pindex)) return false;
+    if (PosAutoCheckpointRefuses(m_chainman, *pindex)) return true;
+    if (g_pos_immediate_final_height < 0) return false;
     // Anchoring supremacy: if the finalized block has itself been invalidated
     // because its Bitcoin anchor was orphaned, finality no longer protects it.
     const CBlockIndex* pf = m_blockman.LookupBlockIndex(g_pos_immediate_final_hash);
@@ -10871,7 +10873,8 @@ CBlockIndex* CChainState::NextRival(int64_t now_ms)
     for (auto it = m_rivals.begin(); it != m_rivals.end();) {
         const auto* p = it->first;
         const bool drop = m_chain.Contains(p) || !p->IsValid(BLOCK_VALID_TRANSACTIONS) || !p->HaveTxsDownloaded() ||
-            !PosConflictRuleAt(m_chain.FindFork(p)->nHeight+1) || (RivalBranch(*p,last) && RivalTooDeep(*p));
+            !PosConflictRuleAt(m_chain.FindFork(p)->nHeight+1) || (RivalBranch(*p,last) && RivalTooDeep(*p)) ||
+            PosAutoCheckpointRefuses(m_chainman,*p);
         it = drop ? m_rivals.erase(it) : std::next(it);
     }
     // Blocks of a quorum come before escape blocks, and the ones a walk leads to
@@ -10960,7 +10963,8 @@ try {
     std::set<CBlockIndex*> parents;
     for (auto p : setBlockIndexCandidates) {
         if (p == floor || !p->IsValid(BLOCK_VALID_TRANSACTIONS) ||
-            p->GetAncestor(floor->nHeight) != floor || m_chain.Contains(p)) continue;
+            p->GetAncestor(floor->nHeight) != floor || m_chain.Contains(p) ||
+            PosAutoCheckpointRefuses(m_chainman,*p)) continue;
         frontier.push_back(p);
         parents.insert(p->pprev);
     }
@@ -12864,6 +12868,19 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
         // cause it. Every other header check keeps its place. Below the
         // finality height nothing changes.
         const bool certified_height = g_con_pos && PosFinalityActiveAt(pindexPrev->nHeight + 1);
+        // The node's own checkpoint (pos_auto_checkpoint.h). The result is the
+        // soft one: a peer on the other side of a long split is not lying, and
+        // a Bitcoin reorganization can lower the limit.
+        if (PosAutoCheckpointRefuses(*this, hash, *pindexPrev)) {
+            // Once per limit in the plain log: a peer can repeat it at no cost.
+            bool& logged = PosAutoCheckpoint(FinalityStores()).logged;
+            if (!logged || LogAcceptCategory(BCLog::VALIDATION)) {
+                LogPrintf("ERROR: %s: rejecting block %s (height %d), which forks below the automatic checkpoint; see getcheckpointinfo\n",
+                          __func__, hash.ToString(), pindexPrev->nHeight + 1);
+                logged = true;
+            }
+            return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "bad-fork-prior-to-auto-checkpoint");
+        }
         if (!ContextualCheckBlockHeader(block, state, m_blockman, chainparams, pindexPrev, GetAdjustedTime(),
                                         /*ask_parent_daemon=*/!certified_height)) {
             LogPrint(BCLog::VALIDATION, "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());

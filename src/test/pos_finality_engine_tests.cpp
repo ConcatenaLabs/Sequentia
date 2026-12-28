@@ -1642,6 +1642,18 @@ BOOST_AUTO_TEST_CASE(inherited_proof_and_rpc_status)
     BOOST_CHECK_EQUAL(obj["finalityconflict_acked_id"].get_str(),fork.conflict_id);
 }
 
+BOOST_AUTO_TEST_CASE(min_outbound_peers_by_network)
+{
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers(CBaseChainParams::TESTNET, 0), 2U);
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers(CBaseChainParams::TESTNET, 5), 2U);
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers(CBaseChainParams::SEQUENTIA, 0), 4U);
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers(CBaseChainParams::SEQUENTIA, 1), 4U);
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers(CBaseChainParams::MAIN, 0), 4U);
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers("elementsregtest", 0), 1U);
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers("elementsregtest", 3), 3U);
+    BOOST_CHECK_EQUAL(PosMinOutboundPeers("anycustomchain", 2), 2U);
+}
+
 BOOST_AUTO_TEST_CASE(epoch_and_stall_boundaries)
 {
     auto e = Add(base,true), child = Add(e);

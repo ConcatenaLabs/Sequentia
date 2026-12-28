@@ -13,6 +13,7 @@
 #include <banman.h>
 #include <anchor.h>
 #include <pos.h>
+#include <pos_auto_checkpoint.h>
 #include <pos_finality_engine.h>
 #include <pos_finality_net.h>
 #include <supervision.h>
@@ -749,6 +750,7 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-posfinalitywait=<n>", "Seconds of continuous finality eligibility before signing (default 15)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posrevotewait=<n>", "Seconds to settle a conflict before revoting (default 30)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posexclusionheights=<n>", "Height window for archived evidence and carry-over (default 100)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
+    argsman.AddArg("-posautocheckpointdepth=<n>", strprintf("Bitcoin blocks a Sequentia block must have been final on this node before the node refuses every branch that leaves it out. Test chains only: the public networks fix it. 0 turns the rule off (default %d)", DEFAULT_POS_AUTO_CHECKPOINT_DEPTH), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posfinalitydelayms=<n>", strprintf("SEQUENTIA: finality observation window in milliseconds. A quorum-certified block becomes immediately final only after it has been on the active chain this long without a competing quorum-certified block at the same height; if one appears (provable equivocation by committee members), every node converges on the same block via the deterministic fork-choice comparator. Local fork-choice timing, not a consensus rule. 0 = final on connection. (default: %d)", DEFAULT_POS_FINALITY_DELAY_MS), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posfinalityholdms=<n>", strprintf("SEQUENTIA: longest this node keeps a height undecided after verifying a competing quorum certificate for it whose block it has not yet received and judged. Local fork-choice timing, not a consensus rule. (default: %d)", DEFAULT_POS_FINALITY_HOLD_MS), ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     argsman.AddArg("-posreconcile", "SEQUENTIA: enable the finality reconciliation monitor. When this node's finalized branch has received no quorum-certified block for -posreconcilepatience seconds while a rival branch carries quorum certificates strictly above the local finalized height with anchors settled on the parent best chain, release the local finalized point and adopt the network's branch (heals a finality partition; the local blocks are not invalidated, they become inactive history). Requires -validateanchor. (default: true)", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
@@ -1832,6 +1834,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     g_pos_revote_wait = gArgs.GetIntArg("-posrevotewait", DEFAULT_POS_REVOTE_WAIT);
     g_pos_settle_wait = gArgs.GetIntArg("-possettlewait", DEFAULT_POS_SETTLE_WAIT);
     g_pos_exclusion_heights = gArgs.GetIntArg("-posexclusionheights",100);
+    g_pos_auto_checkpoint_depth = gArgs.GetIntArg("-posautocheckpointdepth", DEFAULT_POS_AUTO_CHECKPOINT_DEPTH);
     g_pos_finality_hold_ms = std::clamp<int64_t>(
         gArgs.GetIntArg("-posfinalityholdms", DEFAULT_POS_FINALITY_HOLD_MS), 0, 600000);
     g_pos_finality_delay_ms = std::clamp<int64_t>(
@@ -2349,6 +2352,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     connOptions.m_i2p_accept_incoming = args.GetBoolArg("-i2pacceptincoming", true);
 
+    if (g_con_pos && chainparams.GetConsensus().pos_finality_height && !PosIndexFinalityJournal(chainman)) {
+        return InitError(_("Cannot read the local finality signing records"));
+    }
+
     if (!node.connman->Start(*node.scheduler, connOptions)) {
         return false;
     }
@@ -2652,6 +2659,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         });
         node.finality_anchor_scheduler->scheduleEvery([pchainman]{
             PosRefreshAnchors(*pchainman);
+            try {
+                LOCK(cs_main);
+                PosUpdateAutoCheckpoint(*pchainman);
+            } catch (const std::runtime_error& e) {
+                LogPrintf("PoS: automatic checkpoint not updated: %s\n", e.what());
+            }
         }, std::chrono::milliseconds{200});
     }
     node.reverification_scheduler->scheduleEvery([pchainman]{

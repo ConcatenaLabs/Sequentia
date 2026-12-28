@@ -735,11 +735,38 @@ struct PosFinalityNetwork {
     }
 
     bool healthy{true};
-    bool Enough() const
+    std::vector<CNetAddr> SyncedAddresses() const
     {
         std::vector<CNetAddr> addresses;
         for (const auto& [id,peer] : peers) if (peer.walk.done) addresses.push_back(peer.ip);
-        return PosSyncQuorum(Required(),addresses);
+        return addresses;
+    }
+    bool Enough() const { return PosSyncQuorum(Required(),SyncedAddresses()); }
+
+    /** Whether blocks are still to be downloaded. A chain with finality from
+     *  its first block counts as in initial download until that block exists,
+     *  and the block needs these signatures. So a node at the genesis block has
+     *  nothing to wait for, unless a peer has shown it a longer chain. */
+    bool Downloading() const EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        if (!manager.ActiveChainstate().IsInitialBlockDownload()) return false;
+        return node::fImporting || node::fReindex || chain.Height() != 0 || !PosFinalityActiveAt(1) ||
+            !pindexBestHeader || pindexBestHeader->nHeight != 0;
+    }
+
+    /** What holds every signature of this node, or empty. Reads only. */
+    std::string Hold() const EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        if (!healthy) return "finality storage unavailable (see debug.log)";
+        if (!PosSigningRecordDamage().empty()) return "signing record unreadable (see getsigningrecord)";
+        if (Downloading()) return "initial block download";
+        const auto addresses = SyncedAddresses();
+        if (!PosSyncQuorum(Required(),addresses)) {
+            return strprintf("finality sync: %u of %u outbound peers at distinct addresses",
+                             std::set<CNetAddr>(addresses.begin(),addresses.end()).size(),Required());
+        }
+        if (!stores.startup_synced) return "finality sync in progress";
+        return {};
     }
 
     bool restore_pending{false};
@@ -797,8 +824,7 @@ struct PosFinalityNetwork {
 
     bool Ready()
     {
-        if (!healthy || !stores.startup_synced || !Enough() || manager.ActiveChainstate().IsInitialBlockDownload() ||
-            !PosFinalityActiveAt(chain.Height()+1) || !PosSigningRecordDamage().empty()) return false;
+        if (!PosFinalityActiveAt(chain.Height()+1) || !Hold().empty()) return false;
         Prepare();
         auto s = Scope(chain.Height()+1);
         return s.committee.has_leader_weights && s.committee.has_election_config_fingerprint;
@@ -1066,7 +1092,7 @@ struct PosFinalityNetwork {
 
     void Tick(CNode& node, int64_t now, Output& out,bool known)
     {
-        if (!healthy || manager.ActiveChainstate().IsInitialBlockDownload() || !PosFinalityActiveAt(chain.Height()+1)) {
+        if (!healthy || Downloading() || !PosFinalityActiveAt(chain.Height()+1)) {
             stores.startup_synced = false;
             peers.clear();
             return;
@@ -1385,6 +1411,23 @@ PosNetworkResult PosReceiveFinality(ChainstateManager& manager,CConnman& conn,CN
     return result;
 }
 
+bool PosIndexFinalityJournal(ChainstateManager& manager)
+{
+    try {
+        std::shared_ptr<PosFinalityStores> stores;
+        {
+            LOCK(cs_main);
+            manager.FinalityStores();
+            stores = manager.m_pos_stores;
+        }
+        PosFinalityJournal(stores->db).IndexBodies();
+        return true;
+    } catch (const std::exception& e) {
+        LogPrintf("PoS: cannot index the finality journal: %s\n",e.what());
+        return false;
+    }
+}
+
 bool PosRestoreFinality(ChainstateManager& manager)
 {
     AssertLockHeld(cs_main);
@@ -1562,17 +1605,36 @@ bool PosCanPropose(ChainstateManager& manager,const CBlockIndex& tip) try
     return {};
 }
 
-bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key) try
+std::string PosSigningHold(ChainstateManager& manager) try
 {
     LOCK(cs_main);
+    const CBlockIndex* tip = manager.ActiveChain().Tip();
+    if (!tip || !PosFinalityActiveAt(tip->nHeight+1)) return {};
+    if (auto hold = Network(manager).Hold(); !hold.empty()) return hold;
+    if (!PosCurrentFork(manager,{},nullptr,true).ChainAnchorsStand(*tip)) return "Bitcoin anchor of the chain tip not confirmed";
+    return {};
+} catch (const dbwrapper_error& error) {
+    SigningFailure(manager,error);
+    return "finality storage unavailable (see debug.log)";
+} catch (const PosFinalityUnavailable& error) {
+    PosLogUnavailable(manager,error);
+    return "finality state unavailable (see debug.log)";
+}
+
+bool PosSaveProposal(ChainstateManager& manager,CBlock& b,const CKey& key,bool& taken) try
+{
+    LOCK(cs_main);
+    taken = false;
     auto& net = Network(manager);
     if (!EligibleProposal(net,b) || !PosCanPropose(manager,*net.chain.Tip())) return false;
-    return net.engine.Journal().Proposal(key.GetPubKey(),b,net.chain,
+    const bool saved = net.engine.Journal().Proposal(key.GetPubKey(),b,net.chain,
         [&](const auto& h){ return net.Retained(h); },net.relate,[&] {
         PosBytes sig;
         if (!key.Sign(b.GetHash(),sig)) sig.clear();
         return sig;
     });
+    taken = !saved && net.engine.Journal().ProposalReduced(key.GetPubKey(),b);
+    return saved;
 } catch (const dbwrapper_error& error) {
     SigningFailure(manager,error);
     return {};
@@ -1945,6 +2007,7 @@ bool PosDriveFinality(ChainstateManager& manager,CConnman* conn,const std::vecto
                     if (btc->first >= 0) {
                         const std::pair<uint32_t, uint256> anchor_key{static_cast<uint32_t>(btc->first), btc->second};
                         if (auto prior = net.engine.Journal().LoadEscape(id, p->GetBlockHash(), p->nHeight + 1, anchor_key)) {
+                            if (prior->vtx.empty()) continue; // compacted: the slot is taken
                             const int64_t max_stamp = GetTime<std::chrono::seconds>().count() + POS_PARENT_AHEAD_SLACK_SECONDS;
                             auto saved = ParsePosRoundCertSolution(prior->proof.solution, true);
                             BlockValidationState saved_state;

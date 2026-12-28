@@ -148,6 +148,38 @@ BOOST_AUTO_TEST_CASE(supervised_assets_activation_is_pinned)
     SelectParams(CBaseChainParams::REGTEST);
 }
 
+//! Explicit finality is in force from mainnet's first block, and the format it
+//! needs is there with it. The height is a consensus rule: 0 turns finality
+//! off, and any other value leaves the first blocks of the chain without it.
+BOOST_AUTO_TEST_CASE(mainnet_finality_from_the_first_block)
+{
+    SelectParams(CBaseChainParams::SEQUENTIA);
+    const Consensus::Params& consensus = Params().GetConsensus();
+    BOOST_CHECK_EQUAL(consensus.pos_finality_height, 1);
+    // SelectParams hands the height to the code that applies the rule.
+    BOOST_CHECK(!PosFinalityActiveAt(0));
+    BOOST_CHECK(PosFinalityActiveAt(1));
+    BOOST_CHECK(PosRoundCertsActiveAt(consensus.hashGenesisBlock, 1));
+    // What a custom chain must have to turn finality on (CCustomParams).
+    BOOST_CHECK(g_con_pos);
+    BOOST_CHECK(g_pos_bls);
+    BOOST_CHECK(g_pos_public_committee);
+    BOOST_CHECK(g_con_blockheightinheader);
+    BOOST_CHECK(g_pos_committee_size > 1);
+    // The rules finality relies on start with it.
+    BOOST_CHECK(g_con_bitcoin_anchor);
+    BOOST_CHECK_EQUAL(consensus.pos_stake_auth_height, 1);
+    BOOST_CHECK_EQUAL(consensus.pos_hardening_height, 1);
+    BOOST_CHECK_EQUAL(consensus.pos_unbond_height, 1);
+    // It cannot be moved from the configuration.
+    for (const char* value : {"0", "1", "100"}) {
+        ArgsManager args;
+        args.ForceSetArg("-con_pos_finality_height", value);
+        BOOST_CHECK_THROW(CreateChainParams(args, CBaseChainParams::SEQUENTIA), std::runtime_error);
+    }
+    SelectParams(CBaseChainParams::REGTEST);
+}
+
 //! The Bitcoin soft forks Sequentia depends on are buried-active on the mainnet
 //! chain. CSV in particular: without BIP112 the staking output's unbonding lock
 //! is unenforceable (nothing-at-stake), and CLTV backs any absolute-timelock
