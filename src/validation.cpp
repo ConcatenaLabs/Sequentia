@@ -12409,14 +12409,19 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
         // be a whole tick or a daemon outage away; until then this gate would
         // refuse, and punish, exactly the peers serving the recovery branch.
         if (have_floor && !(fin_index && (fin_index->nStatus & BLOCK_FAILED_MASK))) {
-            if (nHeight <= fin_height) {
-                LogPrintf("ERROR: %s: rejecting block at height %d at or below the checkpoint-finalized height %d\n", __func__, nHeight, fin_height);
-                return state.Invalid(BlockValidationResult::BLOCK_CHECKPOINT, "bad-fork-prior-to-pos-checkpoint");
-            }
-            const CBlockIndex* ancestor = pindexPrev->GetAncestor(fin_height);
+            const CBlockIndex* ancestor = nHeight <= fin_height ? nullptr : pindexPrev->GetAncestor(fin_height);
             if (ancestor == nullptr || ancestor->GetBlockHash() != fin_hash) {
-                LogPrintf("ERROR: %s: rejecting block that forks below the checkpoint-finalized block %s (height %d)\n", __func__, fin_hash.ToString(), fin_height);
-                return state.Invalid(BlockValidationResult::BLOCK_CHECKPOINT, "bad-fork-prior-to-pos-checkpoint");
+                // The soft result, as for the automatic checkpoint. A peer that
+                // has followed the wrong branch is not lying, and it learns of
+                // this one, and raises its alarm, only from a peer that stays
+                // connected and sends it the headers.
+                // Once per checkpoint in the plain log: a peer can repeat it.
+                static uint256 logged GUARDED_BY(::cs_main);
+                if (logged != fin_hash || LogAcceptCategory(BCLog::VALIDATION)) {
+                    LogPrintf("ERROR: %s: rejecting block at height %d that forks below the checkpoint-finalized block %s (height %d)\n", __func__, nHeight, fin_hash.ToString(), fin_height);
+                    logged = fin_hash;
+                }
+                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "bad-fork-prior-to-pos-checkpoint");
             }
         }
 

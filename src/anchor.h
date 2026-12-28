@@ -754,11 +754,21 @@ struct PosCheckpoint {
 std::vector<PosCheckpoint> GetPosCheckpoints();
 
 /** Buried, parent-canonical checkpoints committing blocks that are NOT on
- *  this node's active chain at heights it has already passed — the alarm
- *  that this node may be on the losing side of a long-range fork (or that a
- *  bogus checkpoint exists; the node cannot tell alone). Surfaced via
- *  getcheckpointinfo. */
+ *  this node's active chain at heights it has already passed, and whose header
+ *  it has checked — the alarm that this node may be on the losing side of a
+ *  long-range fork. Surfaced via getcheckpointinfo. */
 std::vector<PosCheckpoint> GetPosCheckpointConflicts();
+
+/** The same, for blocks this node has no valid header of. They may be invented,
+ *  or on a branch none of its peers follows: shown, but no alarm. */
+std::vector<PosCheckpoint> GetPosCheckpointUnverified();
+
+/** Forget commitments until at most `max_entries` are left: first those whose
+ *  block is unknown, last the one that holds the finality point. */
+void TrimPosCheckpoints(ChainstateManager& chainman, size_t max_entries);
+
+void UpdatePosFinalityForTesting(ChainstateManager& chainman, int btc_tip_height);
+void ClearPosCheckpointsForTesting();
 
 // Operator-configured static checkpoints (-poscheckpoint=height:hash) live in
 // the common layer (pos.h / pos.cpp), not here: chainparams.cpp configures them

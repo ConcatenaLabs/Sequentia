@@ -1086,9 +1086,11 @@ Three complementary layers (see [`04-proof-of-stake.md`](04-proof-of-stake.md)):
   chain - `getcheckpointpayload` produces the OP_RETURN to embed. Once buried
   `-poscheckpointdepth` deep on the parent, nodes that already validated the
   block treat it as final and reject forks below it. `getcheckpointinfo` shows
-  the checkpoints, the finality height, a `conflicts` alarm if this node ever
-  passed a checkpointed height without the checkpointed block, and the
-  configured pins.
+  the checkpoints, the finality height and the configured pins. A checkpoint of
+  a valid block that is not on this node's chain appears under `conflicts`: that
+  is an alarm. One of a block the node does not know appears under `unverified`:
+  most likely someone made it up. Compare the block at that height with other
+  operators or an explorer if you are in doubt.
 - **Configured static checkpoints.** For a node syncing from genesis, pin known
   heights so a long-range alternate history is refused before any block is
   downloaded:

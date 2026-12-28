@@ -1525,10 +1525,28 @@ that commitment is buried `-poscheckpointdepth` deep, a node that has the block
 on its active chain treats it as finalized and rejects forks below it
 (`bad-fork-prior-to-pos-checkpoint`) - even longer, validly-signed branches.
 Checkpoints only lock in history a node has *already validated* and never replace
-it, so conflicting or bogus commitments are harmless; a node that passed a
-checkpointed height *without* the checkpointed block raises a `conflicts` alarm
-(`getcheckpointinfo`) rather than silently following a checkpoint it never
-validated. Tested in `feature_pos_checkpoints.py`.
+it, so conflicting or bogus commitments cannot change the chain. When a node has
+passed a checkpointed height *without* the checkpointed block, `getcheckpointinfo`
+lists the commitment in one of two places:
+
+- `conflicts`, with a warning in the log and in the wallet, if the node has the
+  header of that block and it is valid: another valid branch exists.
+- `unverified`, without a warning, if it has no valid header of that block.
+  Anyone can commit an invented hash for the price of a Bitcoin transaction. It
+  stays visible, because a node whose peers all follow the wrong branch would
+  not receive the header of the right one.
+
+A peer on another branch sends its headers in the ordinary sync. For that reason
+a node does not disconnect a peer for headers that fork below the finalized
+block, it only refuses them. An unverified commitment becomes a conflict as soon
+as the header has passed its checks. A header of a branch that the automatic
+checkpoint refuses never enters the index, so a commitment to it stays
+`unverified`.
+
+A node keeps at most 100,000 commitments. Over that it first drops those to
+unknown blocks, then those to other branches, then those to the lowest blocks of
+its own chain. Tested in `checkpoint_scan_tests`,
+`feature_pos_checkpoints.py` and `feature_pos_checkpoint_rival.py`.
 
 **Configured static checkpoints.** `-poscheckpoint=height:hash` (repeatable)
 pins a height-to-hash mapping in configuration, known before any block is

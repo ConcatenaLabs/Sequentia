@@ -4958,7 +4958,11 @@ static RPCHelpMan getcheckpointinfo()
                                         {RPCResult::Type::STR_HEX, "btc_hash", "parent-chain block containing it"},
                                     }},
                             }},
-                        {RPCResult::Type::ARR, "conflicts", "buried checkpoints committing blocks NOT on this node's active chain at heights it has passed — a long-range-fork alarm",
+                        {RPCResult::Type::ARR, "conflicts", "buried checkpoints committing valid blocks NOT on this node's active chain at heights it has passed — a long-range-fork alarm",
+                            {
+                                {RPCResult::Type::ELISION, "", "same fields as checkpoints[]"},
+                            }},
+                        {RPCResult::Type::ARR, "unverified", "the same, for blocks this node has no valid header of: made up by someone, or on a branch none of its peers follows",
                             {
                                 {RPCResult::Type::ELISION, "", "same fields as checkpoints[]"},
                             }},
@@ -4997,28 +5001,23 @@ static RPCHelpMan getcheckpointinfo()
     } else {
         result.pushKV("finalized_height", -1);
     }
-    UniValue arr(UniValue::VARR);
-    for (const PosCheckpoint& ckpt : GetPosCheckpoints()) {
-        UniValue entry(UniValue::VOBJ);
-        entry.pushKV("blockhash", ckpt.seq_hash.GetHex());
-        entry.pushKV("height", (int64_t)ckpt.seq_height);
-        entry.pushKV("btc_height", ckpt.btc_height);
-        entry.pushKV("btc_hash", ckpt.btc_hash.GetHex());
-        arr.push_back(entry);
-    }
-    result.pushKV("checkpoints", arr);
-    // Long-range-fork alarm: buried checkpoints whose blocks we do not have
-    // at heights our chain already passed.
-    UniValue conflicts(UniValue::VARR);
-    for (const PosCheckpoint& ckpt : GetPosCheckpointConflicts()) {
-        UniValue entry(UniValue::VOBJ);
-        entry.pushKV("blockhash", ckpt.seq_hash.GetHex());
-        entry.pushKV("height", (int64_t)ckpt.seq_height);
-        entry.pushKV("btc_height", ckpt.btc_height);
-        entry.pushKV("btc_hash", ckpt.btc_hash.GetHex());
-        conflicts.push_back(entry);
-    }
-    result.pushKV("conflicts", conflicts);
+    const auto list = [](const std::vector<PosCheckpoint>& checkpoints) {
+        UniValue arr(UniValue::VARR);
+        for (const PosCheckpoint& ckpt : checkpoints) {
+            UniValue entry(UniValue::VOBJ);
+            entry.pushKV("blockhash", ckpt.seq_hash.GetHex());
+            entry.pushKV("height", (int64_t)ckpt.seq_height);
+            entry.pushKV("btc_height", ckpt.btc_height);
+            entry.pushKV("btc_hash", ckpt.btc_hash.GetHex());
+            arr.push_back(entry);
+        }
+        return arr;
+    };
+    result.pushKV("checkpoints", list(GetPosCheckpoints()));
+    // Long-range-fork alarm: buried checkpoints of valid blocks that are not on
+    // our chain, at heights it already passed.
+    result.pushKV("conflicts", list(GetPosCheckpointConflicts()));
+    result.pushKV("unverified", list(GetPosCheckpointUnverified()));
     UniValue configured(UniValue::VARR);
     for (const auto& [height, hash] : GetConfiguredPosCheckpoints()) {
         UniValue entry(UniValue::VOBJ);

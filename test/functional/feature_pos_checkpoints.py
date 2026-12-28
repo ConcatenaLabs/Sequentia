@@ -8,7 +8,9 @@ A Sequentia block hash committed into the parent chain ("SEQCKPT" OP_RETURN)
 and buried -poscheckpointdepth confirmations deep becomes *finalized* on every
 node that has it on its active chain: forks below it are rejected even if
 longer/validly signed. Checkpoints never force a chain — a node only locks in
-history it already validated — so bogus checkpoints are harmless.
+history it already validated — so bogus checkpoints are harmless. One that
+names a block nobody has is listed as unverified and raises no alarm; one that
+names a valid block of another branch does.
 
 Topology:
   node0: the parent chain (stands in for Bitcoin), holds a wallet to embed
@@ -69,6 +71,8 @@ class PosCheckpointsTest(BitcoinTestFramework):
             "-signblockscript=51",
             "-blindedaddresses=0",
             "-fallbackfee=0.0001",
+            "-addresstype=bech32",
+            "-changetype=bech32",
         ]
         self.add_nodes(1, [parent_args], chain=[parent_chain])
         self.start_node(0)
@@ -113,6 +117,23 @@ class PosCheckpointsTest(BitcoinTestFramework):
         raise AssertionError("checkpoint did not finalize within %ds: %s" %
                              (timeout, node.getcheckpointinfo()))
 
+    def commit(self, payload):
+        """Write a payload in the parent chain and bury it."""
+        parent = self.nodes[0]
+        raw = parent.createrawtransaction([], [{"data": payload}])
+        # SEQUENTIA: an open-fee-market chain has no default fee asset.
+        funded = parent.fundrawtransaction(raw, {'fee_asset': 'bitcoin'})['hex']
+        parent.sendrawtransaction(parent.signrawtransactionwithwallet(funded)['hex'])
+        self.generatetoaddress(parent, CHECKPOINT_DEPTH, parent.getnewaddress(), sync_fun=self.no_op)
+
+    def wait_for_judged(self, node, unverified, conflicts):
+        """The two lists hold exactly these blocks."""
+        def judged():
+            info = node.getcheckpointinfo()
+            return [sorted(c['blockhash'] for c in info[k]) for k in ('unverified', 'conflicts')] == \
+                [sorted(unverified), sorted(conflicts)]
+        self.wait_until(judged, timeout=30)
+
     def run_test(self):
         parent, honest, attacker = self.nodes[0], self.nodes[1], self.nodes[2]
 
@@ -127,14 +148,7 @@ class PosCheckpointsTest(BitcoinTestFramework):
         ckpt = honest.getcheckpointpayload()
         assert_equal(ckpt['height'], 4)
 
-        # Commit the payload in a parent-chain transaction (a `data` output)
-        raw = parent.createrawtransaction([], [{"data": ckpt['payload']}])
-        # SEQUENTIA: an open-fee-market chain has no default fee asset.
-        funded = parent.fundrawtransaction(raw, {'fee_asset': 'bitcoin'})['hex']
-        signed = parent.signrawtransactionwithwallet(funded)['hex']
-        parent.sendrawtransaction(signed)
-        # Bury it CHECKPOINT_DEPTH deep
-        self.generatetoaddress(parent, CHECKPOINT_DEPTH, addr, sync_fun=self.no_op)
+        self.commit(ckpt['payload'])
 
         # The honest node's watcher observes and finalizes the checkpoint
         self.wait_for_finality(honest, 4)
@@ -154,15 +168,21 @@ class PosCheckpointsTest(BitcoinTestFramework):
         assert_equal(attacker.getblockcount(), 8)
         assert attacker.getbestblockhash() != honest_tip
 
+        # The attacker's node has not met the honest branch yet: it cannot tell
+        # this checkpoint from one that names an invented block.
+        self.wait_for_judged(attacker, [ckpt['blockhash']], [])
         # Without checkpoints, longer wins in signed-block chains. Connect the
         # attacker to the honest node: the honest node must REJECT the longer
         # branch because it forks below the finalized block.
-        self.connect_nodes(1, 2)
+        self.connect_nodes(2, 1)
         time.sleep(3)  # give headers/blocks time to (fail to) propagate
         # The honest node rejects the attacker's longer branch (forks below
         # its finalized block) and keeps its own chain...
         assert_equal(honest.getbestblockhash(), honest_tip)
         assert_equal(honest.getblockcount(), 5)
+        # ... without dropping the peer. The attacker's node here stands for any
+        # node on the wrong branch, which must hear of the right one.
+        assert_equal(len(honest.getpeerinfo()), 1)
         # The finality point is intact
         assert_equal(honest.getcheckpointinfo()['finalized_hash'], ckpt['blockhash'])
 
@@ -171,25 +191,43 @@ class PosCheckpointsTest(BitcoinTestFramework):
         assert_equal(honest.getblockcount(), 6)
         assert_equal(honest.getblockhash(4), ckpt['blockhash'])
 
-        # --- The long-range-fork ALARM: the attacker node also watches the
-        # parent chain and sees the buried checkpoint committing a block it
-        # does NOT have at a height its chain has passed. It cannot finalize
-        # it (checkpoints never replace validated history), but it must
-        # surface the conflict — this is what tells a freshly-synced node it
-        # may be on the losing side of a long-range fork. ---
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            ainfo = attacker.getcheckpointinfo()
-            if len(ainfo.get('conflicts', [])) == 1:
-                break
-            time.sleep(0.25)
+        # --- The long-range-fork ALARM: the honest node has now sent the
+        # attacker's node the header of the checkpointed block, on a branch with
+        # less work. It cannot finalize it (checkpoints never replace validated
+        # history), but it must surface the conflict — this is what tells a
+        # freshly-synced node it may be on the losing side of a long-range
+        # fork. ---
+        self.wait_for_judged(attacker, [], [ckpt['blockhash']])
         ainfo = attacker.getcheckpointinfo()
         assert_equal(len(ainfo['conflicts']), 1)
         assert_equal(ainfo['conflicts'][0]['blockhash'], ckpt['blockhash'])
         assert_equal(ainfo['conflicts'][0]['height'], 4)
         assert_equal(ainfo['finalized_height'], -1)
         # The honest node, by contrast, has no conflicts.
-        assert_equal(honest.getcheckpointinfo()['conflicts'], [])
+        self.wait_for_judged(honest, [], [])
+
+        # --- Anyone can commit an invented hash. It costs one transaction and
+        # must not raise the alarm, on any node. ---
+        fake = "ab" * 32
+        tag = ckpt['payload'][:-72]
+        fake_payload = tag + fake + ckpt['payload'][-8:]
+        with honest.assert_debug_log(["1 more parent-chain checkpoint(s) name a block this node has not verified"],
+                                     unexpected_msgs=["losing side of a long-range fork"], timeout=30):
+            self.commit(fake_payload)
+        self.wait_for_judged(honest, [fake], [])
+        self.wait_for_judged(attacker, [fake], [ckpt['blockhash']])
+        assert_equal(honest.getcheckpointinfo()['finalized_hash'], ckpt['blockhash'])
+
+        # An invalid block is no evidence of another branch either.
+        attacker.invalidateblock(ckpt['blockhash'])
+        self.wait_for_judged(attacker, [fake, ckpt['blockhash']], [])
+        attacker.reconsiderblock(ckpt['blockhash'])
+        self.wait_for_judged(attacker, [fake], [ckpt['blockhash']])
+
+        # Judged the same way after a restart.
+        self.restart_node(1)
+        self.wait_for_judged(honest, [fake], [])
+        self.wait_for_finality(honest, 4)
 
 
 if __name__ == '__main__':
