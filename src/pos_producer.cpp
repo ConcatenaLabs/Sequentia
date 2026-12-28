@@ -1721,6 +1721,7 @@ void PosProducer::RecordCandidate(const std::shared_ptr<const CBlock>& block, co
         m_round_candidates.clear();
         m_round_store.PruneBelow((uint32_t)height);
         m_excluded.clear();
+        m_invalid_blocks.clear();
         for (auto it = m_stale_proposals.begin(); it != m_stale_proposals.end();) {
             it = it->first.first < height ? m_stale_proposals.erase(it) : std::next(it);
         }
@@ -1812,24 +1813,33 @@ std::vector<const PosProducer::RoundCandidate*> PosProducer::RankedCandidates(bo
     std::vector<Entry> ordered;
     ordered.reserve(m_candidates.size());
     for (const auto& [leader, cand] : m_candidates) {
-        if (!include_deferred && m_anchor_deferred.count(leader)) continue;
+        if (!include_deferred && (m_anchor_deferred.count(leader) || (cand.block && m_invalid_blocks.count(cand.block->GetHash())))) continue;
         arith_uint256 score;
         if (exprace) score = PosVrfScoreExp(cand.beta, registry.GetWeight(leader), total_weight);
         ordered.push_back({&cand, score});
     }
     for (const auto& [hash, lc] : m_round_candidates) {
-        if (!include_deferred && m_anchor_deferred.count(lc.first)) continue;
+        if (!include_deferred && (m_anchor_deferred.count(lc.first) || m_invalid_blocks.count(hash))) continue;
         if (m_excluded.count(lc.first)) continue;
         arith_uint256 score;
         if (exprace) score = PosVrfScoreExp(lc.second.beta, registry.GetWeight(lc.first), total_weight);
         ordered.push_back({&lc.second, score});
     }
     std::sort(ordered.begin(), ordered.end(),
-              [exprace, &ranked_anchor](const Entry& a, const Entry& b) {
-                  const int64_t anchor_a = ranked_anchor(a.cand), anchor_b = ranked_anchor(b.cand);
-                  if (anchor_a != anchor_b) return anchor_a > anchor_b; // fresher anchor first
-                  if (exprace) return a.score < b.score;   // exp-race: lowest weighted score
-                  return a.cand->beta < b.cand->beta;       // legacy: lowest raw VRF
+              [exprace, include_deferred, &ranked_anchor](const Entry& a, const Entry& b) {
+                  if (!include_deferred) {
+                      const int64_t anchor_a = ranked_anchor(a.cand), anchor_b = ranked_anchor(b.cand);
+                      if (anchor_a != anchor_b) return anchor_a > anchor_b; // fresher anchor first when picking what to back
+                  }
+                  if (exprace) {
+                      if (a.score != b.score) return a.score < b.score;   // exp-race: lowest weighted score
+                  } else if (a.cand->beta != b.cand->beta) {
+                      return a.cand->beta < b.cand->beta;                 // legacy: lowest raw VRF
+                  }
+                  if (include_deferred && a.cand->origin_ms != b.cand->origin_ms) {
+                      return a.cand->origin_ms < b.cand->origin_ms;       // earliest stamp first so later proposals cannot move schedule
+                  }
+                  return a.cand->block->GetHash() < b.cand->block->GetHash();
               });
     out.reserve(ordered.size());
     for (const Entry& e : ordered) out.push_back(e.cand);
@@ -1897,13 +1907,15 @@ std::optional<int64_t> PosProducer::ScheduleOriginMs() const
     // left aside still runs out on time and restarts, so the members propose
     // again on Bitcoin's chain as it then is.
     //
-    // An excluded leader's proposal (it equivocated, or its block is invalid)
-    // is dropped from the candidates and the schedule moves to the next one.
-    // Every member makes that move alike: the evidence of an equivocation is
-    // relayed to all of them, and an invalid block is invalid everywhere.
-    // Keeping the excluded proposal's stamp instead would let an equivocating
-    // round-0 leader split the schedule by the gap between its two blocks'
-    // stamps, as each member would keep whichever block reached it first.
+    // An equivocating leader's proposal is dropped from the candidates and the
+    // schedule moves to the next one: equivocation evidence is relayed to every
+    // member, whereas keeping an equivocator's stamp would let it split the
+    // schedule by the gap between its two blocks' stamps. A proposal rejected
+    // as invalid (m_invalid_blocks) stays in m_candidates/m_round_candidates
+    // for the schedule just like a deferred proposal, and RankedCandidates(true)
+    // orders strictly by view-independent election score (ignoring local
+    // m_parent_tip_seen), so members with different Bitcoin-anchor views share
+    // the exact schedule origin (#419).
     const std::vector<const RoundCandidate*> ordered = RankedCandidates(/*include_deferred=*/true);
     if (!ordered.empty()) return ordered.front()->origin_ms;
     return m_empty_origin_ms; // collection whose last candidate was dropped still runs out and restarts
@@ -1928,6 +1940,7 @@ std::vector<uint256> PosProducer::RestartCollection(int height, int64_t now)
         it = it->first.first <= height ? m_stale_proposals.erase(it) : std::next(it);
     }
     m_anchor_deferred.clear();
+    m_invalid_blocks.clear();
     m_collected.clear();
     m_backed_hash.SetNull();
     m_backed_block.reset();
@@ -2292,9 +2305,11 @@ void PosProducer::ResetRound()
     m_disk_proposal_logged_height = 0;
     m_propose_at_height = 0;
     m_candidates.clear();
+    m_round_candidates.clear();
     m_empty_origin_ms.reset();
     m_collected.clear();
     m_excluded.clear();
+    m_invalid_blocks.clear();
     m_anchor_deferred.clear();
     m_backed_hash.SetNull();
     m_backed_block.reset();
@@ -3384,26 +3399,37 @@ int64_t PosProducer::DriveRound()
         }
         if (!valid) {
             std::lock_guard<std::mutex> lock(m_gossip_mutex);
-            if (auto parts = ParsePosBlockChallenge(backed->proof.challenge)) {
-                if (PosAnchorRejectIsProvisional(reject_reason)) {
-                    // Not invalid, only not verifiable on this node's view of
-                    // the parent chain yet: an honest leader that saw a new
-                    // Bitcoin block first lands here too. Leave the proposal
-                    // aside, sign the next one, and try it again once this
-                    // node's view moves (#286).
-                    LogPrintf("PoS gossip: leaving aside proposal %s at height %d for now (%s)\n",
-                              backed->GetHash().GetHex(), height, reject_reason);
-                    m_anchor_deferred[parts->leader] = m_parent_tip_seen;
-                } else {
-                    // A leader is excluded only on a verdict about content the
-                    // leader signed, reached by validating it on the parent it
-                    // was built on: a body its header does not bind, and a
-                    // parent that is no longer the tip, are handled above and
-                    // exclude nobody.
-                    LogPrintf("PoS gossip: proposal %s at height %d is invalid (%s); excluding its leader\n",
-                              backed->GetHash().GetHex(), height, reject_reason);
-                    m_excluded.insert(parts->leader);
-                    DropCandidate(parts->leader);
+            if (m_round_height == height) {
+                if (auto parts = ParsePosBlockChallenge(backed->proof.challenge)) {
+                    const uint256 bhash = backed->GetHash();
+                    const auto it = m_candidates.find(parts->leader);
+                    const bool still_current =
+                        !m_excluded.count(parts->leader) &&
+                        ((it != m_candidates.end() && it->second.block && it->second.block->GetHash() == bhash) ||
+                         m_round_candidates.count(bhash) > 0);
+                    if (still_current) {
+                        if (PosAnchorRejectIsProvisional(reject_reason)) {
+                            // Not invalid, only not verifiable on this node's view of
+                            // the parent chain yet: an honest leader that saw a new
+                            // Bitcoin block first lands here too. Leave the proposal
+                            // aside, sign the next one, and try it again once this
+                            // node's view moves (#286).
+                            LogPrintf("PoS gossip: leaving aside proposal %s at height %d for now (%s)\n",
+                                      bhash.GetHex(), height, reject_reason);
+                            m_anchor_deferred[parts->leader] = m_parent_tip_seen;
+                        } else {
+                            // A leader is excluded from backing on a verdict about
+                            // content it signed, reached by validating it on the
+                            // parent it was built on. Keep this proposal in
+                            // m_candidates/m_round_candidates and record its block
+                            // hash in m_invalid_blocks so nodes that saw the anchor
+                            // share the schedule of nodes that deferred it (#419);
+                            // equivocation still drops it everywhere.
+                            LogPrintf("PoS gossip: proposal %s at height %d is invalid (%s); excluding proposal from backing\n",
+                                      bhash.GetHex(), height, reject_reason);
+                            m_invalid_blocks.insert(bhash);
+                        }
+                    }
                 }
             }
             return 150; // re-pick the next-lowest valid leader promptly
@@ -3901,35 +3927,39 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         if (m_seen_proposals.count(content_id)) return PosGossipAction::Ignore;
-        if (m_round_height == height && (m_excluded.count(parts->leader) || m_candidates.count(parts->leader))) {
+        const bool round_height = PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height);
+        if (!round_height && m_round_height == height &&
+            (m_excluded.count(parts->leader) || m_candidates.count(parts->leader))) {
             const int64_t now = GetTimeMillis() + m_debug_round_skew_ms;
             const std::optional<int64_t> exhausted = RoundsExhaustedAtMs(height);
             if (exhausted && now + RoundMs() / 2 >= *exhausted) {
                 restart_lock = RestartCollection(height, now);
             }
         }
-        if (PosRoundCertsApply(m_chainparams.GetConsensus().hashGenesisBlock, height)) {
+        if (round_height) {
             // From the round-certificate height (§6): a leader proposes again on
             // each new anchor, so a second block is equivocation only on one
             // (leader, height, parent, anchor); the store keeps at most 8 anchors
             // per leader and always the one on this node's daemon's current tip.
-            if (m_excluded.count(parts->leader)) {
-                mark_seen_and_fetched();
-                return PosGossipAction::Ignore;
-            }
             if (m_round_height < height) {
                 m_round_height = height;
                 m_candidates.clear();
                 m_empty_origin_ms.reset();
                 m_round_candidates.clear();
                 m_excluded.clear();
+                m_invalid_blocks.clear();
                 m_anchor_deferred.clear();
                 m_round_store.PruneBelow((uint32_t)height);
+            }
+            if (m_excluded.count(parts->leader)) {
+                mark_seen_and_fetched();
+                return PosGossipAction::Ignore;
             }
             const int known = MainchainKnownHeight();
             switch (m_round_store.Add(parts->leader, (uint32_t)height, block->hashPrevBlock, block->m_anchor_height, block->m_anchor_hash,
                                       hash, known >= 0 ? (uint32_t)known : 0, MainchainLastTip())) {
-            case PosProposalStore::Verdict::KEPT: break;
+            case PosProposalStore::Verdict::KEPT:
+                break;
             case PosProposalStore::Verdict::DUPLICATE:
                 mark_seen_and_fetched();
                 return PosGossipAction::Ignore;
@@ -3938,8 +3968,22 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
             case PosProposalStore::Verdict::EQUIVOCATION:
                 mark_seen_and_fetched();
                 m_excluded.insert(parts->leader);
-                for (auto it = m_round_candidates.begin(); it != m_round_candidates.end();) {
-                    it = it->second.first == parts->leader ? m_round_candidates.erase(it) : std::next(it);
+                {
+                    std::optional<int64_t> dropped_origin;
+                    for (auto it = m_round_candidates.begin(); it != m_round_candidates.end();) {
+                        if (it->second.first == parts->leader) {
+                            if (!dropped_origin || it->second.second.origin_ms < *dropped_origin) {
+                                dropped_origin = it->second.second.origin_ms;
+                            }
+                            m_invalid_blocks.erase(it->first);
+                            it = m_round_candidates.erase(it);
+                        } else {
+                            it = std::next(it);
+                        }
+                    }
+                    if (m_candidates.empty() && m_round_candidates.empty() && dropped_origin) {
+                        m_empty_origin_ms = *dropped_origin;
+                    }
                 }
                 equivocation_evidence = true;
                 break;
@@ -3955,7 +3999,20 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                     mark_seen_and_fetched();
                     return PosGossipAction::Ignore; // same block, duplicate
                 }
-                if (g_con_bitcoin_anchor && g_validate_anchor) {
+                // Two distinct proposals from the same leader on the exact same
+                // (height, parent, anchor) are unconditional equivocation even
+                // before this node sees that Bitcoin anchor (and cannot be
+                // masked by an earlier stale-anchor proposal).
+                const bool same_anchor =
+                    it->second.block->m_anchor_height == block->m_anchor_height &&
+                    it->second.block->m_anchor_hash == block->m_anchor_hash;
+                if (same_anchor || !(g_con_bitcoin_anchor && g_validate_anchor)) {
+                    mark_seen_and_fetched();
+                    m_excluded.insert(parts->leader); // exclude the equivocator
+                    m_invalid_blocks.erase(it->second.block->GetHash());
+                    DropCandidate(parts->leader);     // drop the block we had backed too
+                    equivocation_evidence = true;
+                } else {
                     if (const auto st = m_stale_proposals.find({height, parts->leader});
                         st != m_stale_proposals.end() && st->second >= 1) {
                         mark_seen_and_fetched();
@@ -3966,11 +4023,6 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
                     existing_block_hash = it->second.block->GetHash();
                     existing_anchor_height = it->second.block->m_anchor_height;
                     existing_anchor_hash = it->second.block->m_anchor_hash;
-                } else {
-                    mark_seen_and_fetched();
-                    m_excluded.insert(parts->leader); // exclude the equivocator
-                    DropCandidate(parts->leader);     // drop the block we had backed too
-                    equivocation_evidence = true;
                 }
             }
         }
@@ -3986,60 +4038,79 @@ PosGossipAction PosProducer::OnProposal(const std::shared_ptr<const CBlock>& blo
         const AnchorStanding incoming = standing.size() == 2 ? standing[1] : AnchorStanding::Unknown;
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
         if (m_seen_proposals.count(content_id)) return PosGossipAction::Ignore;
-        if (existing == AnchorStanding::Unknown || incoming == AnchorStanding::Unknown) {
-            return PosGossipAction::Ignore;
+        // Re-check unconditional same-anchor equivocation against the current
+        // candidate before Unknown/Stale early returns in case a concurrent
+        // proposal replaced it while CheckMainchainAnchorsStandingFresh ran.
+        if (m_round_height == height && !m_excluded.count(parts->leader)) {
+            auto it = m_candidates.find(parts->leader);
+            if (it != m_candidates.end() && it->second.block->GetHash() != hash &&
+                it->second.block->m_anchor_height == block->m_anchor_height &&
+                it->second.block->m_anchor_hash == block->m_anchor_hash) {
+                mark_seen_and_fetched();
+                m_excluded.insert(parts->leader);
+                m_invalid_blocks.erase(it->second.block->GetHash());
+                DropCandidate(parts->leader);
+                equivocation_evidence = true;
+            }
         }
-        if (existing == AnchorStanding::Stale) {
-            if (m_round_height == height) {
-                auto it = m_candidates.find(parts->leader);
-                if (it != m_candidates.end() && it->second.block->GetHash() == existing_block_hash) {
-                    if (m_collection_seq == seq_before && incoming == AnchorStanding::Standing) {
-                        LogPrintf("PoS gossip: candidate %s at height %d lost its Bitcoin anchor; starting the height again\n",
-                                  existing_block_hash.GetHex(), height);
-                        ResetRound();
-                    } else {
-                        LogPrintf("PoS gossip: dropping stale-anchor candidate %s at height %d without wiping concurrent proposals\n",
-                                  existing_block_hash.GetHex(), height);
-                        DropCandidate(parts->leader);
-                        m_anchor_deferred.erase(parts->leader);
-                        if (m_backed_hash == existing_block_hash) {
-                            m_collected.clear();
-                            m_backed_hash.SetNull();
-                            m_backed_block.reset();
-                            m_signed_round = -1;
+        if (!equivocation_evidence) {
+            if (existing == AnchorStanding::Unknown || incoming == AnchorStanding::Unknown) {
+                return PosGossipAction::Ignore;
+            }
+            if (existing == AnchorStanding::Stale) {
+                if (m_round_height == height) {
+                    auto it = m_candidates.find(parts->leader);
+                    if (it != m_candidates.end() && it->second.block->GetHash() == existing_block_hash) {
+                        if (m_collection_seq == seq_before && incoming == AnchorStanding::Standing) {
+                            LogPrintf("PoS gossip: candidate %s at height %d lost its Bitcoin anchor; starting the height again\n",
+                                      existing_block_hash.GetHex(), height);
+                            ResetRound();
+                        } else {
+                            LogPrintf("PoS gossip: dropping stale-anchor candidate %s at height %d without wiping concurrent proposals\n",
+                                      existing_block_hash.GetHex(), height);
+                            DropCandidate(parts->leader);
+                            m_anchor_deferred.erase(parts->leader);
+                            m_invalid_blocks.erase(existing_block_hash);
+                            if (m_backed_hash == existing_block_hash) {
+                                m_collected.clear();
+                                m_backed_hash.SetNull();
+                                m_backed_block.reset();
+                                m_signed_round = -1;
+                            }
                         }
                     }
                 }
             }
-        }
-        if (incoming == AnchorStanding::Stale) {
-            if (m_stale_proposals.size() >= 4 * (size_t)PosMaxCommitteeMembers() &&
-                !m_stale_proposals.count({height, parts->leader})) {
-                m_stale_proposals.clear();
-            }
-            ++m_stale_proposals[{height, parts->leader}];
-            mark_seen_and_fetched();
-            return PosGossipAction::Ignore;
-        }
-        if (m_round_height == height) {
-            if (m_excluded.count(parts->leader)) {
+            if (incoming == AnchorStanding::Stale) {
+                if (m_stale_proposals.size() >= 4 * (size_t)PosMaxCommitteeMembers() &&
+                    !m_stale_proposals.count({height, parts->leader})) {
+                    m_stale_proposals.clear();
+                }
+                ++m_stale_proposals[{height, parts->leader}];
                 mark_seen_and_fetched();
                 return PosGossipAction::Ignore;
             }
-            auto it = m_candidates.find(parts->leader);
-            if (it != m_candidates.end()) {
-                if (it->second.block->GetHash() == hash) {
+            if (m_round_height == height) {
+                if (m_excluded.count(parts->leader)) {
                     mark_seen_and_fetched();
                     return PosGossipAction::Ignore;
                 }
-                if (existing == AnchorStanding::Standing && incoming == AnchorStanding::Standing &&
-                    it->second.block->GetHash() == existing_block_hash) {
-                    mark_seen_and_fetched();
-                    m_excluded.insert(parts->leader);
-                    DropCandidate(parts->leader);
-                    equivocation_evidence = true;
-                } else {
-                    return PosGossipAction::Ignore;
+                auto it = m_candidates.find(parts->leader);
+                if (it != m_candidates.end()) {
+                    if (it->second.block->GetHash() == hash) {
+                        mark_seen_and_fetched();
+                        return PosGossipAction::Ignore;
+                    }
+                    if (existing == AnchorStanding::Standing && incoming == AnchorStanding::Standing &&
+                        it->second.block->GetHash() == existing_block_hash) {
+                        mark_seen_and_fetched();
+                        m_excluded.insert(parts->leader);
+                        m_invalid_blocks.erase(it->second.block->GetHash());
+                        DropCandidate(parts->leader);
+                        equivocation_evidence = true;
+                    } else {
+                        return PosGossipAction::Ignore;
+                    }
                 }
             }
         }
@@ -4133,6 +4204,7 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
     const uint256 share_id = SerializeHash(share);
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_invalid_blocks.count(share.block_hash)) return PosGossipAction::Ignore;
         if (!m_seen_shares.insert(share_id).second) return PosGossipAction::Ignore;
         if (m_seen_shares.size() > 200000) m_seen_shares.clear();
     }
@@ -4178,9 +4250,11 @@ PosGossipAction PosProducer::OnShare(const PosShare& share)
     bool is_backed = false, is_candidate = false;
     {
         std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        if (m_invalid_blocks.count(share.block_hash)) return PosGossipAction::Ignore;
         is_backed = (!m_backed_hash.IsNull() && share.block_hash == m_backed_hash);
         if (!is_backed) {
             for (const auto& [leader, cand] : m_candidates) {
+                (void)leader;
                 if (cand.block->GetHash() == share.block_hash) { is_candidate = true; break; }
             }
         }
