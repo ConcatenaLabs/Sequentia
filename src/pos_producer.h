@@ -492,6 +492,8 @@ private:
                          size_t members_n,
                          int signer_units,
                          bool carries_quorum);
+    //! Judge the proposals that arrived before Step() saw the tip they build on.
+    void TakeEarlyProposals();
     //! Clear the round state of the height being collected, as after a parent-
     //! chain rollback; the signing record is untouched. m_gossip_mutex held.
     void ResetRound();
@@ -639,6 +641,9 @@ private:
     int64_t m_tip_seen_ms{0};
     int64_t m_propose_at_ms{0};                        //!< whole-second instant to propose at once the slot is open (see Step)
     uint256 m_last_tip;                                //!< active tip last seen by Step(); detects parent-reorg rollbacks
+    //! Proposals on a tip Step() has not seen yet, checked but not judged; they
+    //! all build on one tip and are bounded like the round candidates.
+    std::vector<std::shared_ptr<const CBlock>> m_early_proposals;
     std::set<uint256> m_seen_proposals;                //!< proposal dedup, by hash and staging solution
     //! SEQUENTIA: per proposal, who announced it and whom its body was asked of.
     struct ProposalFetch {

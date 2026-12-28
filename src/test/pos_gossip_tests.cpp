@@ -329,6 +329,165 @@ BOOST_AUTO_TEST_CASE(conflicting_proposals_handle_unknown_race_and_stale_cap)
     g_pos_committee_size = saved_comm;
 }
 
+// The message thread can take a proposal for the next height after a block
+// connects and before the producer thread notices the new tip. That proposal
+// must be there after the producer's next step, whether the tip moved forward,
+// was replaced or moved back; proposals from before the change must not.
+BOOST_AUTO_TEST_CASE(proposal_taken_before_the_producer_sees_the_tip_is_kept)
+{
+    const bool saved_anchor = g_con_bitcoin_anchor;
+    const bool saved_validate = g_validate_anchor;
+    const bool saved_pos = g_con_pos;
+    const bool saved_vrf = g_pos_vrf;
+    const bool saved_bls = g_pos_bls;
+    const bool saved_public = g_pos_public_committee;
+    const int saved_comm = g_pos_committee_size;
+    const int saved_round_certs = g_pos_round_certs_height;
+    g_con_bitcoin_anchor = false;
+    g_validate_anchor = false;
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 20;
+
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+    CKey leader_a, leader_b;
+    leader_a.MakeNewKey(true);
+    leader_b.MakeNewKey(true);
+    reg.SetStake(leader_a.GetPubKey(), 100 * COIN);
+    reg.SetStake(leader_b.GetPubKey(), 100 * COIN);
+
+    CChain& chain = m_node.chainman->ActiveChain();
+    CBlockIndex* genesis = WITH_LOCK(cs_main, return chain.Tip());
+    BOOST_REQUIRE(genesis != nullptr);
+    const int64_t base_time = std::max<int64_t>(GetTime(), genesis->GetBlockTime() + 600);
+    SetMockTime(base_time + 10);
+
+    // Index entries only: the producer reads the tip, never these blocks.
+    const auto add_index = [&](CBlockIndex* prev) {
+        LOCK(cs_main);
+        CBlockIndex* idx = m_node.chainman->m_blockman.InsertBlockIndex(InsecureRand256());
+        idx->pprev = prev;
+        idx->nHeight = prev->nHeight + 1;
+        idx->nTime = prev->nTime + 60;
+        idx->nBits = prev->nBits;
+        idx->nStatus = prev->nStatus;
+        idx->BuildSkip();
+        return idx;
+    };
+    const auto set_tip = [&](CBlockIndex* idx) {
+        LOCK(cs_main);
+        chain.SetTip(idx);
+        m_node.chainman->ActiveChainstate().CoinsTip().SetBestBlock(idx->GetBlockHash());
+    };
+    const auto make_proposal = [&](const CKey& key, const CBlockIndex* parent) {
+        auto b = std::make_shared<CBlock>();
+        b->nVersion = 0x20000000;
+        b->hashPrevBlock = parent->GetBlockHash();
+        b->nTime = (uint32_t)base_time;
+        b->block_height = parent->nHeight + 1;
+        b->proof.challenge = BuildPosBlsChallenge(key.GetPubKey());
+        const uint256 seed = PosSeedForChild(parent);
+        auto vrf_proof = VrfProve(key, Span<const unsigned char>(seed.begin(), 32));
+        BOOST_REQUIRE(vrf_proof.has_value());
+        CMutableTransaction cb;
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vin[0].scriptSig = CScript() << (parent->nHeight + 1) << OP_0;
+        cb.vout.emplace_back(CAsset(), CAmount{0}, BuildPosVrfCommitment(*vrf_proof));
+        b->vtx.push_back(MakeTransactionRef(std::move(cb)));
+        b->hashMerkleRoot = BlockMerkleRoot(*b);
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(key.Sign(b->GetHash(), sig));
+        b->proof.solution = CScript() << sig;
+        return b;
+    };
+
+    CBlockIndex* first = add_index(genesis);
+    CBlockIndex* second = add_index(first);
+    CBlockIndex* sibling = add_index(first);
+
+    for (const bool round_certs : {false, true}) {
+        g_pos_round_certs_height = round_certs ? 1 : POS_ROUND_CERTS_NEVER;
+        // `early` arrives once `to` is the tip but before the producer, which
+        // last saw `from`, looks. A second proposal then shows what is left.
+        const auto kept = [&](CBlockIndex* from, CBlockIndex* to) {
+            PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+            set_tip(from);
+            producer.StepForTesting();
+            const auto old = make_proposal(leader_b, from);
+            BOOST_CHECK(producer.OnProposal(old) == PosGossipAction::Relay);
+            set_tip(to);
+            const auto early = make_proposal(leader_a, to);
+            producer.OnProposal(early);
+            producer.OnProposal(early);
+            producer.StepForTesting();
+            const auto later = make_proposal(leader_b, to);
+            BOOST_CHECK(producer.OnProposal(later) == PosGossipAction::Relay);
+            BOOST_CHECK(producer.GetProposalBlock(later->GetHash()) != nullptr);
+            BOOST_CHECK(producer.GetProposalBlock(old->GetHash()) == nullptr);
+            return producer.GetProposalBlock(early->GetHash()) != nullptr;
+        };
+        BOOST_CHECK_MESSAGE(kept(first, second), "tip extended, round certificates " << round_certs);
+        BOOST_CHECK_MESSAGE(kept(genesis, second), "tip extended by two, round certificates " << round_certs);
+
+        // The tip replaced by another at its height: the proposal on the new
+        // one stays, the one on the old one goes.
+        {
+            PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+            set_tip(second);
+            producer.StepForTesting();
+            const auto old = make_proposal(leader_b, second);
+            BOOST_CHECK(producer.OnProposal(old) == PosGossipAction::Relay);
+            set_tip(sibling);
+            const auto early = make_proposal(leader_a, sibling);
+            producer.OnProposal(early);
+            producer.StepForTesting();
+            const auto later = make_proposal(leader_b, sibling);
+            BOOST_CHECK(producer.OnProposal(later) == PosGossipAction::Relay);
+            BOOST_CHECK(producer.GetProposalBlock(early->GetHash()) != nullptr);
+            BOOST_CHECK(producer.GetProposalBlock(later->GetHash()) != nullptr);
+            BOOST_CHECK(producer.GetProposalBlock(old->GetHash()) == nullptr);
+        }
+
+        // The tip moved back: what was proposed there before goes, as Bitcoin
+        // may have dropped the anchors of those proposals.
+        for (const bool round_above : {false, true}) {
+            PosProducer producer(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+            set_tip(first);
+            producer.StepForTesting();
+            const auto old = make_proposal(leader_a, first);
+            BOOST_CHECK(producer.OnProposal(old) == PosGossipAction::Relay);
+            set_tip(second);
+            producer.StepForTesting();
+            if (round_above) {
+                // The round of the height above has begun.
+                BOOST_CHECK(producer.OnProposal(make_proposal(leader_a, second)) == PosGossipAction::Relay);
+            }
+            set_tip(first);
+            const auto early = make_proposal(leader_b, first);
+            producer.OnProposal(early);
+            producer.StepForTesting();
+            BOOST_CHECK(producer.GetProposalBlock(early->GetHash()) != nullptr);
+            BOOST_CHECK(producer.GetProposalBlock(old->GetHash()) == nullptr);
+        }
+    }
+
+    set_tip(genesis);
+    SetMockTime(0);
+    reg.Clear();
+    g_con_bitcoin_anchor = saved_anchor;
+    g_validate_anchor = saved_validate;
+    g_con_pos = saved_pos;
+    g_pos_vrf = saved_vrf;
+    g_pos_bls = saved_bls;
+    g_pos_public_committee = saved_public;
+    g_pos_committee_size = saved_comm;
+    g_pos_round_certs_height = saved_round_certs;
+}
+
 namespace {
 struct ElementsPosSetup : public TestingSetup {
     ElementsPosSetup()
