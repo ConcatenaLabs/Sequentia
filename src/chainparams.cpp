@@ -3184,7 +3184,7 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
 {
     const bool locked = !PosRoundTestSignerAllowed(chain);
     for (const auto& [option, expected] : std::map<std::string,int>{
-        {"-posfinalitywait",15},{"-posrevotewait",30},{"-posexclusionheights",100}}) {
+        {"-posfinalitywait",15},{"-posrevotewait",30},{"-posexclusionheights",100},{"-posautocheckpointdepth",2016}}) {
         if (!args.IsArgSet(option)) continue;
         int32_t value;
         if (!ParseInt32(args.GetArg(option,""),&value) || value < 0 || (locked && value != expected))

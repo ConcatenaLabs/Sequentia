@@ -12,6 +12,7 @@
 #include <chainparams.h>
 #include <key_io.h>
 #include <pos.h>
+#include <pos_auto_checkpoint.h>
 #include <pos_finality_forkchoice.h>
 #include <pos_finality_net.h>
 #include <timedata.h>
@@ -4935,8 +4936,9 @@ static RPCHelpMan getposfinality()
 static RPCHelpMan getcheckpointinfo()
 {
     return RPCHelpMan{"getcheckpointinfo",
-                "\nFor Proof-of-Stake chains: returns the checkpoints observed on the parent chain and the current "
-                "finality point (the highest checkpointed-and-buried block on the active chain).\n",
+                "\nFor Proof-of-Stake chains: returns the checkpoints observed on the parent chain, the current "
+                "finality point (the highest checkpointed-and-buried block on the active chain) and the automatic "
+                "checkpoint this node keeps from the final blocks it has seen.\n",
                 {},
                 RPCResult{
                     RPCResult::Type::OBJ, "", "",
@@ -4965,6 +4967,16 @@ static RPCHelpMan getcheckpointinfo()
                                         {RPCResult::Type::NUM, "height", "the pinned height"},
                                         {RPCResult::Type::STR_HEX, "blockhash", "the required block hash at that height"},
                                     }},
+                            }},
+                        {RPCResult::Type::OBJ, "auto_checkpoint", "the node's own checkpoint: it refuses every branch that leaves this block out",
+                            {
+                                {RPCResult::Type::NUM, "depth", "parent-chain blocks a block must have been final on this node (0: rule off)"},
+                                {RPCResult::Type::NUM, "height", "height of the block, or -1 when there is none yet"},
+                                {RPCResult::Type::STR_HEX, "blockhash", /*optional=*/true, "its hash"},
+                                {RPCResult::Type::NUM, "final_since", /*optional=*/true, "parent-chain height at which this node saw it final"},
+                                {RPCResult::Type::NUM, "pending", "later final blocks recorded and not yet old enough"},
+                                {RPCResult::Type::NUM, "next_height", /*optional=*/true, "height of the next checkpoint block"},
+                                {RPCResult::Type::NUM, "next_btc_height", /*optional=*/true, "parent-chain height at which it takes effect"},
                             }},
                     }},
                 RPCExamples{HelpExampleCli("getcheckpointinfo", "")},
@@ -5013,6 +5025,32 @@ static RPCHelpMan getcheckpointinfo()
         configured.push_back(entry);
     }
     result.pushKV("configured", configured);
+    UniValue automatic(UniValue::VOBJ);
+    automatic.pushKV("depth", g_pos_auto_checkpoint_depth);
+    {
+        ChainstateManager& chainman = EnsureAnyChainman(request.context);
+        LOCK(cs_main);
+        const CBlockIndex* limit = nullptr;
+        std::map<int32_t, PosAutoCheckpointMark> pending;
+        std::optional<PosAutoCheckpointMark> saved;
+        if (g_pos_finality_height > 0) {
+            limit = PosAutoCheckpointLimit(chainman);
+            const PosAutoCheckpointState& state = PosAutoCheckpoint(chainman.FinalityStores());
+            pending = state.pending;
+            saved = state.checkpoint;
+        }
+        automatic.pushKV("height", limit ? limit->nHeight : -1);
+        if (limit) {
+            automatic.pushKV("blockhash", limit->GetBlockHash().GetHex());
+            automatic.pushKV("final_since", saved->bitcoin);
+        }
+        automatic.pushKV("pending", (int64_t)pending.size());
+        if (!pending.empty()) {
+            automatic.pushKV("next_height", pending.begin()->second.height);
+            automatic.pushKV("next_btc_height", int64_t{pending.begin()->first} + g_pos_auto_checkpoint_depth);
+        }
+    }
+    result.pushKV("auto_checkpoint", automatic);
     return result;
 },
     };
