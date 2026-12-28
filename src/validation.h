@@ -29,6 +29,7 @@
 #include <util/hasher.h>
 #include <util/translation.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -1061,7 +1062,7 @@ public:
     //! Destructs all objects related to accessing the UTXO set.
     void ResetCoinsViews() EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
-        m_rival_walk.reset();
+        m_rival_walks = {};
         m_coins_views.reset();
     }
 
@@ -1263,6 +1264,7 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     struct FinalityWalk;
     struct FinalityBudget {
         int remaining{32};
+        bool paused{false}; //!< the walk stopped because the budget was used up
         std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::now()+std::chrono::milliseconds{100}};
         bool Available() const { return remaining > 0 && std::chrono::steady_clock::now() < deadline; }
     };
@@ -1287,17 +1289,24 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     std::map<CBlockIndex*,Rival> m_rivals;
     uint64_t m_rival_order{0};
     bool m_rivals_loaded{false};
-    std::shared_ptr<FinalityWalk> m_rival_walk;
-    //! When a quorum's block and an escape block may be replayed next, when to
-    //! look for one again, and when the last slice ended.
-    int64_t m_rival_next{0}, m_rival_escape_next{0}, m_rival_check{0}, m_rival_used{0};
+    //! One walk for the blocks of a quorum and one for escape blocks, so that
+    //! neither makes the other start over. Together they fit in the coins cache.
+    std::array<std::shared_ptr<FinalityWalk>,2> m_rival_walks;
+    //! When a quorum's block and an escape block may be replayed next, and when
+    //! to look for one again.
+    int64_t m_rival_next{0}, m_rival_escape_next{0}, m_rival_check{0};
+    //! Height of this node's last final block, -1 if there is none.
+    int LastFinalHeight() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RivalBranch(const CBlockIndex& block, int last_final) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool PosReplayed(const CBlockIndex& block) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     void AddRival(CBlockIndex& block, bool escape) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool RivalEscape(const CBlockIndex& block) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool RivalTooDeep(const CBlockIndex& block) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    bool RivalWalkLeadsTo(const FinalityWalk& walk, const CBlockIndex& block, const CBlockIndex& fork) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    //! Keep the walk's view as it is while `changes` go to the active one.
-    void PreserveRivalWalk(const CCoinsViewCache& changes) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RivalWalkLeadsTo(const FinalityWalk* walk, const CBlockIndex& block, const CBlockIndex& fork) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! Free the walk for escape blocks, then the other one, if they are too large.
+    void LimitRivalWalks() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! Keep the walks' views as they are while `changes` go to the active one.
+    void PreserveRivalWalks(const CCoinsViewCache& changes) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* NextRival(int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool ReplayRivals() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 public:
@@ -1307,6 +1316,8 @@ public:
      *  block and parts at a height where the conflict rule applies. Any other
      *  branch is downloaded and followed as usual. */
     bool PosRivalBranch(const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Whether the block's branch keeps this node's last final block, if any. */
+    bool PosKeepsFinal(const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Whether to ask a peer for the body of this block of a rival branch. */
     bool PosRivalWanted(const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 private:

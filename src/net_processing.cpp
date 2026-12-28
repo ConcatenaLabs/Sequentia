@@ -2709,6 +2709,9 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
             nodestate->pos_body.SetNull();
             // The rest of its headers can be judged after its replay.
             if (!nodestate->pos_next.empty() && nodestate->pos_next.front() == pindexLast->GetBlockHash()) return;
+            // It is not the header asked for: the peer may have left the branch
+            // it named before.
+            nodestate->pos_next.clear();
         }
 
         // From here, pindexBestKnownBlock should be guaranteed to be non-null,
@@ -6372,8 +6375,23 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                            !IsBlockRequested(parent->GetBlockHash()) && BlockRequested(pto->GetId(), *parent)) {
                     vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), parent->GetBlockHash());
                 }
+            } else if (!PosHeaderParentReady(*state.pos_parent) && !(state.pos_parent->nStatus & BLOCK_HAVE_DATA)) {
+                // The certificate of this header was checked, but the branch has
+                // less work so far than a stale tip of ours, so nothing else
+                // asks for the body. The next header cannot be judged without it.
+                const auto* parent = state.pos_parent;
+                if (!m_chainman.ActiveChainstate().PosKeepsFinal(*parent)) {
+                    if (state.pos_body.IsNull()) state.pos_parent = nullptr;
+                } else if (state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                           !IsBlockRequested(parent->GetBlockHash()) && BlockRequested(pto->GetId(), *parent)) {
+                    vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), parent->GetBlockHash());
+                }
             } else if (state.pos_body.IsNull()) {
+                // No longer a rival branch, for example because the active chain
+                // has moved to it. Ask for the rest of its headers.
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), state.pos_parent, uint256()));
                 state.pos_parent = nullptr;
+                state.pos_next.clear();
             } else if (PosHeaderParentReady(*state.pos_parent) &&
                        (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
                        state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&

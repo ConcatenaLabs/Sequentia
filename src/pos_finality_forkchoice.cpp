@@ -783,10 +783,15 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     // A synchronous evaluation can retry missing dependencies immediately.
     view.incomplete = cached_only && (changed || !missing.empty() || view.HasUnknownPaths());
     if (!changed && !view.incomplete && active.Tip()) {
-        for (const auto& [branches,added] : view.Settle(active,tip ? tip->first : -1,PosSigningSteadyMs())) {
+        const auto changes = view.Settle(active,tip ? tip->first : -1,PosSigningSteadyMs());
+        for (auto it = changes.begin(); it != changes.end(); ++it) {
+            const auto& [branches,added] = *it;
             const auto row = std::make_pair(SETTLED,branches);
-            if (!(added ? stores.db.Write(row,view.settled.at(branches),true) : stores.db.Erase(row,true)))
+            if (!(added ? stores.db.Write(row,view.settled.at(branches),true) : stores.db.Erase(row,true))) {
+                // What is not stored is not settled: it is tried again.
+                for (; it != changes.end(); ++it) if (it->second) view.settled.erase(it->first);
                 throw dbwrapper_error("cannot store the settlement of a conflict");
+            }
             LogPrintf("PoS: conflict between final branches %s: %s preferred over %s\n",added ? "settled" : "reopened",
                 branches.winner.ToString(),branches.rival.ToString());
         }

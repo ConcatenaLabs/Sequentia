@@ -319,6 +319,7 @@ BASE_SCRIPTS = [
     'feature_pos_finality_escape_txs.py',
     'feature_pos_finality_conflict_revote.py',
     'feature_pos_finality_split.py',
+    'feature_pos_finality_stale_tip.py',
     'feature_pos_finality_happy_path.py',
     'feature_pos_finality_candidates.py',
     'feature_pos_finality_outage.py',

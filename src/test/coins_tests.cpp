@@ -895,7 +895,7 @@ BOOST_AUTO_TEST_CASE(ccoins_preserve)
     scratch.AccessCoin(o[1]);
     scratch.SpendCoin(o[2]);
     scratch.AddCoin(o[5],coin(2),false);
-    const auto best = scratch.GetBestBlock();
+    const auto best = tip.GetBestBlock();
 
     CCoinsViewCacheTest block(&tip);
     for (int i : {0,1,2}) block.SpendCoin(o[i]);

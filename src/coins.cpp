@@ -345,6 +345,7 @@ void CCoinsViewCache::Uncache(const COutPoint& point)
 void CCoinsViewCache::Preserve(const CCoinsViewCache& changes)
 {
     assert(base == changes.base);
+    GetBestBlock(); // read it before the backend moves on
     for (const auto& [key, entry] : changes.cacheCoins) {
         if (!(entry.flags & CCoinsCacheEntry::DIRTY)) continue;
         if (key.first.IsNull()) FetchCoin(key.second);

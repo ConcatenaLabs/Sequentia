@@ -34,7 +34,8 @@ struct PosFinalityTestAccess {
     }
     static bool Replay(CChainState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return state.ReplayRivals(); }
     static const auto& Rivals(const CChainState& state) { return state.m_rivals; }
-    static bool Walking(const CChainState& state) { return bool(state.m_rival_walk); }
+    static bool Walking(const CChainState& state) { return state.m_rival_walks[0] || state.m_rival_walks[1]; }
+    static void Limit(CChainState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { state.LimitRivalWalks(); }
     static void Reload(CChainState& state) { state.m_rivals_loaded = false; }
     //! Steps the rivals' walk needs to reach this block.
     static int Steps(CChainState& state,CBlockIndex* b) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -42,7 +43,7 @@ struct PosFinalityTestAccess {
         CChainState::FinalityBudget budget;
         budget.remaining = 1000;
         budget.deadline += std::chrono::hours{1};
-        return state.CheckFinalityBranch(b,budget,&state.m_rival_walk) ? 1000-budget.remaining : -1;
+        return state.CheckFinalityBranch(b,budget,&state.m_rival_walks[0]) ? 1000-budget.remaining : -1;
     }
     static bool Check(CChainState& state,CBlockIndex* b,int& steps) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     {
@@ -2659,7 +2660,7 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     // Three times as long as the slice took go to other work. It took one tick
     // of this clock at least, and at most all of them.
     BOOST_CHECK(!state.PosRivalReplayDue(now+29) && state.PosRivalReplayDue(now+3*(now-before)));
-    replay(4);
+    replay(20);
     // The committee after each block is known as soon as it is replayed, before
     // any child of it is there.
     BOOST_CHECK(rivals.empty());
@@ -2672,7 +2673,7 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     auto* refused = submit(8,false,child);
     auto* honest = submit(7,true,child);
     BOOST_CHECK_EQUAL(rivals.size(),3U);
-    replay(3);
+    replay(20);
     BOOST_CHECK(!(forged->nStatus & (BLOCK_HAVE_DATA | BLOCK_FAILED_MASK)));
     BOOST_CHECK(refused->nStatus & BLOCK_FAILED_VALID);
     BOOST_CHECK(rivals.empty() && PosRoundCommitteeOf(honest->GetBlockHash()));
@@ -2688,30 +2689,56 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     BOOST_CHECK(rivals.empty() && PosRoundCommitteeOf(next->GetBlockHash()));
     BOOST_CHECK(state.CoinsTip().GetBestBlock() == grown->GetBlockHash());
 
-    // An escape block waits while blocks of a quorum come in, whatever the order
-    // of arrival. Its archives tell what it is, not its certificate.
+    // An escape block waits until the blocks of a quorum have been replayed,
+    // whatever the order of arrival.
     auto* escape = submit(10,true,next,true);
     auto* quorum = submit(11,true,next);
     BOOST_CHECK(rivals.at(escape).escape && !rivals.at(quorum).escape);
     now += 1000;
     PosFinalityTestAccess::Replay(state);
     BOOST_CHECK(!rivals.count(quorum) && rivals.count(escape));
-    now += 9000;
-    PosFinalityTestAccess::Replay(state);
-    BOOST_CHECK(rivals.count(escape));
-    replay(2);
+    // A slice ends after 100 ms of real time, so a busy machine needs several.
+    replay(20);
     BOOST_CHECK(!rivals.count(escape));
+    // It has a walk of its own: the other one has not started over.
+    auto* after = submit(14,true,quorum);
+    now += 10000;
+    BOOST_CHECK_EQUAL(PosFinalityTestAccess::Steps(state,after),1);
+    // It does not start over when the active chain loses a block either.
+    BOOST_REQUIRE(state.InvalidateBlock(validity,grown));
+    BOOST_REQUIRE(state.m_chain.Tip() == target);
+    auto* later = submit(15,true,after);
+    now += 10000;
+    BOOST_CHECK_EQUAL(PosFinalityTestAccess::Steps(state,later),1);
+    BOOST_CHECK(state.CoinsTip().GetBestBlock() == target->GetBlockHash());
+
+    // Without room in the coins cache both walks are freed, and a block that
+    // cannot be replayed waits before the next try.
+    BOOST_CHECK(PosFinalityTestAccess::Walking(state));
+    const auto room = state.m_coinstip_cache_size_bytes;
+    state.m_coinstip_cache_size_bytes = 0;
+    PosFinalityTestAccess::Limit(state);
+    BOOST_CHECK(!PosFinalityTestAccess::Walking(state));
+    auto* large = submit(16,true,later);
+    replay(1);
+    BOOST_CHECK(rivals.at(large).delay > 0 && rivals.at(large).retry > now);
+    state.m_coinstip_cache_size_bytes = room;
+    replay(20);
+    BOOST_CHECK(rivals.empty() && PosRoundCommitteeOf(large->GetBlockHash()));
 
     // A block that was connected once, but whose committee was never recorded,
     // is replayed too: its children need the committee.
     auto* former = submit(12,true,quorum);
     former->RaiseValidity(BLOCK_VALID_SCRIPTS);
-    replay(1);
+    replay(20);
     BOOST_CHECK(rivals.empty() && PosRoundCommitteeOf(former->GetBlockHash()));
+    former->nStatus = (former->nStatus & ~BLOCK_VALID_MASK) | BLOCK_VALID_TRANSACTIONS;
 
     // The scratch state is freed when no block has come for a while.
     BOOST_CHECK(PosFinalityTestAccess::Walking(state));
-    replay(8);
+    replay(30);
+    BOOST_CHECK(PosFinalityTestAccess::Walking(state));
+    replay(62);
     BOOST_CHECK(!PosFinalityTestAccess::Walking(state) && !state.PosRivalReplayDue(now+60000));
     // What has been replayed is remembered: a restart does not replay it again.
     PosFinalityTestAccess::Reload(state);
@@ -2719,10 +2746,37 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     BOOST_CHECK(rivals.empty() && !PosFinalityTestAccess::Walking(state));
     // A branch that parts above the last final block is no rival. A node left
     // on a stale tip downloads it as usual and must not wait for a replay.
-    auto* ordinary = submit(13,true,target);
+    state.ResetBlockFailureFlags(grown);
+    BOOST_REQUIRE(state.ActivateBestChain(validity,nullptr));
+    BOOST_REQUIRE(state.m_chain.Tip() == grown);
+    std::vector<CBlockIndex*> parked;
+    for (int i = 0; i < 16; ++i) parked.push_back(submit(100+i,true,target,true));
+    auto* ordinary = parked.front();
     BOOST_CHECK(!state.PosRivalBranch(*ordinary) && !state.PosRivalWanted(*ordinary));
+    BOOST_CHECK(state.PosKeepsFinal(*ordinary) && !state.PosKeepsFinal(*root));
     replay(3);
     BOOST_CHECK(!PosRoundCommitteeOf(ordinary->GetBlockHash()) && !PosFinalityTestAccess::Walking(state));
+    // They take no place of the escape blocks of a rival branch.
+    BOOST_CHECK_EQUAL(rivals.size(),16U);
+    for (int i = 0; i < 16; ++i) {
+        auto* rival = submit(200+i,true,former,true);
+        BOOST_CHECK_EQUAL(state.PosRivalWanted(*rival),i < 15);
+    }
+
+    // A block whose archives and certificate differ on whether it is an escape
+    // block is refused on arrival, whatever its branch, and not marked failed.
+    CBlock mixed;
+    BOOST_REQUIRE(node::ReadBlockFromDisk(mixed,ordinary,Params().GetConsensus()));
+    // As if the body had not come yet. The blocks here are made by hand, so the
+    // consistency check of the index does not apply.
+    const bool check_index = std::exchange(fCheckBlockIndex,false);
+    ordinary->nStatus &= ~BLOCK_HAVE_DATA;
+    BlockValidationState refusal;
+    BOOST_CHECK(!state.AcceptBlock(std::make_shared<const CBlock>(mixed),refusal,nullptr,true,nullptr,nullptr));
+    BOOST_CHECK_EQUAL(refusal.GetRejectReason(),"bad-pos-archive-form");
+    BOOST_CHECK(!(ordinary->nStatus & BLOCK_FAILED_MASK));
+    ordinary->nStatus |= BLOCK_HAVE_DATA;
+    fCheckBlockIndex = check_index;
 }
 
 BOOST_FIXTURE_TEST_CASE(chainstate_scratch_budget_and_failure, TestChain100Setup)

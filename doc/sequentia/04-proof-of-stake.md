@@ -2124,15 +2124,21 @@ groups that were cut off from each other therefore see the conflict once they
 connect again, with no operator involved.
 
 The replay runs in slices of about 100 ms, for at most a quarter of the time,
-and goes on from where it was when the active chain grows. An escape block costs
-its author a single signature. Escape blocks are therefore replayed after the
-blocks of a quorum and for a twentieth of the time, no more than 16 wait at once,
-and a branch that starts with one is followed only while the divergence is at
-most 1,440 blocks deep. A conflict with a deeper branch of that kind is not
-reported. Neither is one with a branch that no peer of the node follows, one
-whose replay does not fit in the coins cache (`-dbcache`), or one that parts
-below the pruned blocks: the node tries those again at intervals of up to one
-hour. It could not switch to such a branch by itself in any case.
+and goes on from where it was when the active chain changes. An escape block
+costs its author a single signature. Escape blocks are therefore replayed after
+the blocks of a quorum, apart from them, and for a twentieth of the time. No more
+than 16 wait at once, and a branch that starts with one is followed only while
+the divergence is at most 1,440 blocks deep. A conflict with a deeper branch of
+that kind is not reported. Neither is one with a branch that no peer of the node
+follows, one whose replay does not fit in the coins cache (`-dbcache`), or one
+that parts below the pruned blocks: the node tries those again at intervals of
+up to one hour. It could not switch to such a branch by itself in any case. The
+replays together use at most as much memory as the coins cache, and their state
+is freed after ten minutes without a block.
+
+A branch that keeps the node's last final block needs no replay. The node
+downloads it as usual, also when its own tip is stale and the branch seems to
+have less work at first.
 
 Every node then follows, in this order:
 
