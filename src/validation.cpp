@@ -10834,7 +10834,7 @@ bool CChainState::RivalTooDeep(const CBlockIndex& block) const
 
 bool CChainState::PosRivalWanted(const CBlockIndex& block)
 {
-    if (!PosRivalBranch(block) || RivalTooDeep(block)) return false;
+    if (!PosRivalBranch(block) || RivalTooDeep(block) || PosCheckpointRefuses(m_chainman,block)) return false;
     if (!RivalEscape(block)) return true;
     // The list also holds blocks of branches that are not rivals yet. They wait
     // for no replay.
@@ -10877,7 +10877,7 @@ CBlockIndex* CChainState::NextRival(int64_t now_ms)
         const auto* p = it->first;
         const bool drop = m_chain.Contains(p) || !p->IsValid(BLOCK_VALID_TRANSACTIONS) || !p->HaveTxsDownloaded() ||
             !PosConflictRuleAt(m_chain.FindFork(p)->nHeight+1) || (RivalBranch(*p,last) && RivalTooDeep(*p)) ||
-            PosAutoCheckpointRefuses(m_chainman,*p);
+            PosCheckpointRefuses(m_chainman,*p);
         it = drop ? m_rivals.erase(it) : std::next(it);
     }
     // Blocks of a quorum come before escape blocks, and the ones a walk leads to
@@ -12003,6 +12003,55 @@ void CChainState::ReaddBlockIndexCandidates()
     }
 }
 
+//! SEQUENTIA: refuse a header that forks below the block a checkpoint in Bitcoin
+//! has made final. The soft result, as for the automatic checkpoint: a peer that
+//! has followed the wrong branch is not lying, and it learns of this one, and
+//! raises its alarm, only from a peer that stays connected and sends it the
+//! headers.
+static bool RefusedByBitcoinCheckpoint(const BlockManager& blockman, const uint256& hash, const CBlockIndex& parent,
+                                       BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    if (!PosBitcoinCheckpointRefuses(blockman, hash, parent)) return false;
+    int height = -1;
+    uint256 final_hash;
+    GetPosFinalizedCheckpoint(height, final_hash);
+    // Once per checkpoint in the plain log: a peer can repeat it at no cost.
+    static uint256 logged GUARDED_BY(::cs_main);
+    if (logged != final_hash || LogAcceptCategory(BCLog::VALIDATION)) {
+        LogPrintf("ERROR: %s: rejecting block %s (height %d), which forks below the checkpoint-finalized block %s (height %d)\n",
+                  __func__, hash.ToString(), parent.nHeight + 1, final_hash.ToString(), height);
+        logged = final_hash;
+    }
+    state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "bad-fork-prior-to-pos-checkpoint");
+    return true;
+}
+
+//! SEQUENTIA: the same for either checkpoint, for a header without an index
+//! entry. Neither refusal punishes the peer, so it can repeat the message for
+//! ever: this comes before the signature of the header and the body are checked.
+static bool RefusedByCheckpoint(ChainstateManager& manager, const uint256& hash, const uint256& prev_hash,
+                                BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    if (!g_con_pos) return false;
+    const CBlockIndex* parent = manager.m_blockman.LookupBlockIndex(prev_hash);
+    // A child of a failed block has its own verdict.
+    if (!parent || (parent->nStatus & BLOCK_FAILED_MASK)) return false;
+    if (RefusedByBitcoinCheckpoint(manager.m_blockman, hash, *parent, state)) return true;
+    // The node's own checkpoint (pos_auto_checkpoint.h). The result is the
+    // soft one: a peer on the other side of a long split is not lying, and
+    // a Bitcoin reorganization can lower the limit.
+    if (!PosAutoCheckpointRefuses(manager, hash, *parent)) return false;
+    // Once per limit in the plain log.
+    bool& logged = PosAutoCheckpoint(manager.FinalityStores()).logged;
+    if (!logged || LogAcceptCategory(BCLog::VALIDATION)) {
+        LogPrintf("ERROR: %s: rejecting block %s (height %d), which forks below the automatic checkpoint; see getcheckpointinfo\n",
+                  __func__, hash.ToString(), parent->nHeight + 1);
+        logged = true;
+    }
+    state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "bad-fork-prior-to-auto-checkpoint");
+    return true;
+}
+
 /** Mark a block as having its data received and checked (up to BLOCK_VALID_TRANSACTIONS). */
 void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pindexNew, const FlatFilePos& pos)
 {
@@ -12397,33 +12446,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     // This is the long-range-attack defense: history below the finality point
     // cannot be replaced, even by validly-signed competing branches.
     if (g_con_pos) {
-        int fin_height = -1;
-        uint256 fin_hash;
-        const CBlockIndex* fin_index = nullptr;
-        const bool have_floor = GetPosFinalizedCheckpoint(fin_height, fin_hash);
-        if (have_floor) fin_index = blockman.LookupBlockIndex(fin_hash);
-        // Anchoring supremacy, as in PosFinalityGateRefuses: once the anchor
-        // watcher has invalidated the finalized block itself, its commitment is
-        // off Bitcoin's best chain and the floor no longer holds. The floor only
-        // retreats on the watcher's next pass over the checkpoints, which may
-        // be a whole tick or a daemon outage away; until then this gate would
-        // refuse, and punish, exactly the peers serving the recovery branch.
-        if (have_floor && !(fin_index && (fin_index->nStatus & BLOCK_FAILED_MASK))) {
-            const CBlockIndex* ancestor = nHeight <= fin_height ? nullptr : pindexPrev->GetAncestor(fin_height);
-            if (ancestor == nullptr || ancestor->GetBlockHash() != fin_hash) {
-                // The soft result, as for the automatic checkpoint. A peer that
-                // has followed the wrong branch is not lying, and it learns of
-                // this one, and raises its alarm, only from a peer that stays
-                // connected and sends it the headers.
-                // Once per checkpoint in the plain log: a peer can repeat it.
-                static uint256 logged GUARDED_BY(::cs_main);
-                if (logged != fin_hash || LogAcceptCategory(BCLog::VALIDATION)) {
-                    LogPrintf("ERROR: %s: rejecting block at height %d that forks below the checkpoint-finalized block %s (height %d)\n", __func__, nHeight, fin_hash.ToString(), fin_height);
-                    logged = fin_hash;
-                }
-                return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "bad-fork-prior-to-pos-checkpoint");
-            }
-        }
+        if (RefusedByBitcoinCheckpoint(blockman, block.GetHash(), *pindexPrev, state)) return false;
 
         // Operator-configured static checkpoints: a fresh-sync long-range
         // backstop known before any block is downloaded. A block at a
@@ -12858,6 +12881,8 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
             return true;
         }
 
+        if (RefusedByCheckpoint(*this, hash, block.hashPrevBlock, state)) return false;
+
         if (!CheckBlockHeader(block, state, chainparams.GetConsensus())) {
             LogPrint(BCLog::VALIDATION, "%s: Consensus::CheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
             return false;
@@ -12882,19 +12907,6 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
         // cause it. Every other header check keeps its place. Below the
         // finality height nothing changes.
         const bool certified_height = g_con_pos && PosFinalityActiveAt(pindexPrev->nHeight + 1);
-        // The node's own checkpoint (pos_auto_checkpoint.h). The result is the
-        // soft one: a peer on the other side of a long split is not lying, and
-        // a Bitcoin reorganization can lower the limit.
-        if (PosAutoCheckpointRefuses(*this, hash, *pindexPrev)) {
-            // Once per limit in the plain log: a peer can repeat it at no cost.
-            bool& logged = PosAutoCheckpoint(FinalityStores()).logged;
-            if (!logged || LogAcceptCategory(BCLog::VALIDATION)) {
-                LogPrintf("ERROR: %s: rejecting block %s (height %d), which forks below the automatic checkpoint; see getcheckpointinfo\n",
-                          __func__, hash.ToString(), pindexPrev->nHeight + 1);
-                logged = true;
-            }
-            return state.Invalid(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, "bad-fork-prior-to-auto-checkpoint");
-        }
         if (!ContextualCheckBlockHeader(block, state, m_blockman, chainparams, pindexPrev, GetAdjustedTime(),
                                         /*ask_parent_daemon=*/!certified_height)) {
             LogPrint(BCLog::VALIDATION, "%s: Consensus::ContextualCheckBlockHeader: %s, %s\n", __func__, hash.ToString(), state.ToString());
@@ -13262,7 +13274,14 @@ bool ChainstateManager::ProcessNewBlock(const CChainParams& chainparams, const s
         //
         // SEQUENTIA: a peer's body is worked on only once the certificate in its header has passed the admission
         // check. A refusal there leaves no more behind than a CheckBlock() failure does.
-        bool ret = !PosPeerDeliversBlock() || PosPrecheckPeerBlock(*block, PosCurrentP2PBlockWasRequested(), state);
+        bool ret = true;
+        if (PosPeerDeliversBlock()) {
+            // A block whose header is in the index was accepted before the
+            // checkpoint: its body is stored, or it would be asked for again.
+            const uint256 hash = block->GetHash();
+            ret = (m_blockman.LookupBlockIndex(hash) || !RefusedByCheckpoint(*this, hash, block->hashPrevBlock, state)) &&
+                PosPrecheckPeerBlock(*block, PosCurrentP2PBlockWasRequested(), state);
+        }
         if (ret) ret = CheckBlock(*block, state, chainparams.GetConsensus());
         if (ret) {
             // Store to disk

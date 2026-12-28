@@ -25,6 +25,8 @@ branch) — exactly what an attacker with unbonded keys could otherwise do.
 
 import time
 
+from feature_pos_round_messages import raw_message
+from test_framework.p2p import P2PInterface
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -183,6 +185,16 @@ class PosCheckpointsTest(BitcoinTestFramework):
         # ... without dropping the peer. The attacker's node here stands for any
         # node on the wrong branch, which must hear of the right one.
         assert_equal(len(honest.getpeerinfo()), 1)
+        # Nor does it drop one that goes on announcing blocks of that branch.
+        first, later = (bytes.fromhex(attacker.getblockheader(attacker.getblockhash(h), False)) for h in (1, 6))
+        peer = honest.add_p2p_connection(P2PInterface())
+        for _ in range(7):
+            for header in [later] * 9 + [first]:
+                peer.send_message(raw_message(b"headers")(b"\x01" + header + b"\x00"))
+        peer.sync_with_ping()
+        assert_equal(len(honest.getpeerinfo()), 2)
+        peer.peer_disconnect()
+        peer.wait_for_disconnect()
         # The finality point is intact
         assert_equal(honest.getcheckpointinfo()['finalized_hash'], ckpt['blockhash'])
 

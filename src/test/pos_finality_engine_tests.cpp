@@ -6,6 +6,7 @@
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
 #include <node/blockstorage.h>
+#include <primitives/bitcoin/block.h>
 #include <pow.h>
 #include <pos_finality_forkchoice.h>
 #include <pos_finality_net.h>
@@ -2677,6 +2678,25 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
         // Below the height of the conflict rule nothing is fetched or replayed.
         ConflictHeight later(2);
         BOOST_CHECK(!state.PosRivalBranch(*root) && !state.PosRivalWanted(*child));
+    }
+    {
+        // Nor below a checkpoint in Bitcoin, for as long as it stands.
+        Sidechain::Bitcoin::CMutableTransaction tx;
+        tx.vout.emplace_back(0,CScript() << OP_RETURN << BuildCheckpointPayload(target->GetBlockHash(),target->nHeight));
+        Sidechain::Bitcoin::CBlock bitcoin;
+        bitcoin.vtx.push_back(Sidechain::Bitcoin::MakeTransactionRef(Sidechain::Bitcoin::CTransaction(tx)));
+        ClearPosCheckpointsForTesting();
+        ScanRawBlockForCheckpoints(bitcoin,900000,uint256{9});
+        CacheAnchorVerdictForTesting(900000,uint256{9},AnchorCheckResult::OK);
+        UpdatePosFinalityForTesting(manager,900000+DEFAULT_POS_CHECKPOINT_DEPTH);
+        BOOST_CHECK(state.PosRivalBranch(*child) && !state.PosRivalWanted(*child));
+        BOOST_CHECK_EQUAL(rivals.size(),2U);
+        replay(1);
+        BOOST_CHECK(rivals.empty());
+        // Bitcoin has gone back, and the checkpoint is no longer deep enough.
+        UpdatePosFinalityForTesting(manager,900000);
+        BOOST_CHECK(state.PosRivalWanted(*child));
+        ClearPosCheckpointsForTesting();
     }
     BOOST_CHECK(!PosRoundCommitteeOf(root->GetBlockHash()));
     const auto before = now;

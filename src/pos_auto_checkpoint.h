@@ -13,6 +13,9 @@ class CBlockHeader;
 class CBlockIndex;
 class ChainstateManager;
 struct PosFinalityStores;
+namespace node {
+class BlockManager;
+} // namespace node
 
 extern RecursiveMutex cs_main;
 
@@ -66,5 +69,14 @@ const CBlockIndex* PosAutoCheckpointLimit(ChainstateManager& manager) EXCLUSIVE_
 bool PosAutoCheckpointRefuses(ChainstateManager& manager, const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 /** The same for a header that has no index entry yet. */
 bool PosAutoCheckpointRefuses(ChainstateManager& manager, const uint256& hash, const CBlockIndex& parent) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/** Whether a header leaves the chain below the block that a checkpoint in
+ *  Bitcoin has made final (GetPosFinalizedCheckpoint). */
+bool PosBitcoinCheckpointRefuses(const node::BlockManager& blockman, const uint256& hash, const CBlockIndex& parent) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+/** Whether either checkpoint, in Bitcoin or automatic, refuses the branch of
+ *  this block: its headers are not accepted, so nothing on it is worth asking
+ *  a peer for or replaying. */
+bool PosCheckpointRefuses(ChainstateManager& manager, const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+bool PosCheckpointRefuses(ChainstateManager& manager, const uint256& hash, const CBlockIndex& parent) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 #endif // BITCOIN_POS_AUTO_CHECKPOINT_H

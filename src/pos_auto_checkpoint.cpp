@@ -42,6 +42,36 @@ bool Refuses(ChainstateManager& manager, int height, const HashAt& hash_at) EXCL
     const int common = std::min(height, limit->nHeight);
     return hash_at(common) != limit->GetAncestor(common)->GetBlockHash();
 }
+
+template<typename HashAt>
+bool BitcoinRefuses(const node::BlockManager& blockman, int height, const HashAt& hash_at) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    AssertLockHeld(cs_main);
+    int final_height;
+    uint256 final_hash;
+    if (!GetPosFinalizedCheckpoint(final_height, final_hash)) return false;
+    const CBlockIndex* final_block = blockman.LookupBlockIndex(final_hash);
+    if (!final_block) return height >= final_height && hash_at(final_height) != final_hash;
+    // Anchoring supremacy, as in PosFinalityGateRefuses: once the anchor
+    // watcher has invalidated the finalized block itself, its commitment is
+    // off Bitcoin's best chain and the floor no longer holds. The floor only
+    // retreats on the watcher's next pass over the checkpoints, which may
+    // be a whole tick or a daemon outage away; until then this gate would
+    // refuse exactly the peers serving the recovery branch.
+    if (final_block->nStatus & BLOCK_FAILED_MASK) return false;
+    const int common = std::min(height, final_height);
+    return hash_at(common) != final_block->GetAncestor(common)->GetBlockHash();
+}
+
+auto HashAtOf(const CBlockIndex& block)
+{
+    return [&block](int h) { return block.GetAncestor(h)->GetBlockHash(); };
+}
+
+auto HashAtOf(const uint256& hash, const CBlockIndex& parent)
+{
+    return [&hash, &parent](int h) { return h > parent.nHeight ? hash : parent.GetAncestor(h)->GetBlockHash(); };
+}
 } // namespace
 
 PosAutoCheckpointState& PosAutoCheckpoint(PosFinalityStores& stores)
@@ -80,14 +110,27 @@ const CBlockIndex* PosAutoCheckpointLimit(ChainstateManager& manager)
 
 bool PosAutoCheckpointRefuses(ChainstateManager& manager, const CBlockIndex& block)
 {
-    return Refuses(manager, block.nHeight, [&](int h) { return block.GetAncestor(h)->GetBlockHash(); });
+    return Refuses(manager, block.nHeight, HashAtOf(block));
 }
 
 bool PosAutoCheckpointRefuses(ChainstateManager& manager, const uint256& hash, const CBlockIndex& parent)
 {
-    return Refuses(manager, parent.nHeight + 1, [&](int h) {
-        return h > parent.nHeight ? hash : parent.GetAncestor(h)->GetBlockHash();
-    });
+    return Refuses(manager, parent.nHeight + 1, HashAtOf(hash, parent));
+}
+
+bool PosBitcoinCheckpointRefuses(const node::BlockManager& blockman, const uint256& hash, const CBlockIndex& parent)
+{
+    return BitcoinRefuses(blockman, parent.nHeight + 1, HashAtOf(hash, parent));
+}
+
+bool PosCheckpointRefuses(ChainstateManager& manager, const CBlockIndex& block)
+{
+    return BitcoinRefuses(manager.m_blockman, block.nHeight, HashAtOf(block)) || PosAutoCheckpointRefuses(manager, block);
+}
+
+bool PosCheckpointRefuses(ChainstateManager& manager, const uint256& hash, const CBlockIndex& parent)
+{
+    return PosBitcoinCheckpointRefuses(manager.m_blockman, hash, parent) || PosAutoCheckpointRefuses(manager, hash, parent);
 }
 
 void PosUpdateAutoCheckpoint(ChainstateManager& manager)

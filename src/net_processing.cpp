@@ -2687,6 +2687,13 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
             return;
         }
         if (state.IsInvalid()) {
+            if (state.GetRejectReason() == "bad-fork-prior-to-pos-checkpoint" ||
+                state.GetRejectReason() == "bad-fork-prior-to-auto-checkpoint") {
+                // The headers do connect. A peer that goes on with a refused
+                // branch must not be dropped for announcing its new blocks.
+                LOCK(cs_main);
+                State(pfrom.GetId())->nUnconnectingHeaders = 0;
+            }
             MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
             return;
         }
@@ -6354,9 +6361,10 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
             const auto* child = m_chainman.m_blockman.LookupBlockIndex(state.pos_body);
             if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK)) ||
                 // Without a body the parent is itself the block to judge.
-                (state.pos_body.IsNull() ? PosAutoCheckpointRefuses(m_chainman, *state.pos_parent) :
-                    PosAutoCheckpointRefuses(m_chainman, state.pos_body, *state.pos_parent))) {
+                (state.pos_body.IsNull() ? PosCheckpointRefuses(m_chainman, *state.pos_parent) :
+                    PosCheckpointRefuses(m_chainman, state.pos_body, *state.pos_parent))) {
                 state.pos_parent = nullptr;
+                state.pos_next.clear();
             } else if (child && PosHeaderParentReady(*child)) {
                 UpdateBlockAvailability(pto->GetId(), state.pos_body);
                 m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), child, uint256()));

@@ -764,8 +764,10 @@ std::vector<PosCheckpoint> GetPosCheckpointConflicts();
 std::vector<PosCheckpoint> GetPosCheckpointUnverified();
 
 /** Forget commitments until at most `max_entries` are left: first those whose
- *  block is unknown, last the one that holds the finality point. */
-void TrimPosCheckpoints(ChainstateManager& chainman, size_t max_entries);
+ *  block is unknown, last the ones that hold the finality point or set it next.
+ *  Does nothing while the parent chain daemon cannot be asked which of them are
+ *  still on its best chain. */
+void TrimPosCheckpoints(ChainstateManager& chainman, size_t max_entries, int btc_tip_height);
 
 void UpdatePosFinalityForTesting(ChainstateManager& chainman, int btc_tip_height);
 void ClearPosCheckpointsForTesting();

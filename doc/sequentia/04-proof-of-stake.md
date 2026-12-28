@@ -1538,14 +1538,18 @@ lists the commitment in one of two places:
 
 A peer on another branch sends its headers in the ordinary sync. For that reason
 a node does not disconnect a peer for headers that fork below the finalized
-block, it only refuses them. An unverified commitment becomes a conflict as soon
-as the header has passed its checks. A header of a branch that the automatic
+block, it only refuses them. The refusal comes before any signature is checked,
+so it costs the node very little. An unverified commitment becomes a conflict as
+soon as the header has passed its checks. A header of a branch that the automatic
 checkpoint refuses never enters the index, so a commitment to it stays
 `unverified`.
 
 A node keeps at most 100,000 commitments. Over that it first drops those to
-unknown blocks, then those to other branches, then those to the lowest blocks of
-its own chain. Tested in `checkpoint_scan_tests`,
+unknown blocks, then those that no longer count (off Bitcoin's best chain, or a
+later one for the same block), then those to blocks of its own chain from the
+lowest, and only then those to valid blocks of other branches. It never drops the
+one that holds the finality point, nor the one that sets it next. Nothing is
+dropped while the Bitcoin node does not answer. Tested in `checkpoint_scan_tests`,
 `feature_pos_checkpoints.py` and `feature_pos_checkpoint_rival.py`.
 
 **Configured static checkpoints.** `-poscheckpoint=height:hash` (repeatable)
