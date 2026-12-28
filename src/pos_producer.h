@@ -437,6 +437,46 @@ public:
         const auto it = m_certified_heights.find(height);
         return it != m_certified_heights.end() ? it->second : std::set<uint256>{};
     }
+    std::optional<int64_t> ScheduleOriginMsForTesting()
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return ScheduleOriginMs();
+    }
+    std::optional<int64_t> RoundsExhaustedAtMsForTesting(int height)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return RoundsExhaustedAtMs(height);
+    }
+    std::shared_ptr<const CBlock> BackedForRoundForTesting(int r)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return BackedForRound(r);
+    }
+    bool IsInvalidBlockForTesting(const uint256& block_hash)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_invalid_blocks.count(block_hash) > 0;
+    }
+    bool IsAnchorDeferredForTesting(const CPubKey& leader)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_anchor_deferred.count(leader) > 0;
+    }
+    bool IsEquivocationExcludedForTesting(const CPubKey& leader)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_excluded.count(leader) > 0;
+    }
+    void SetParentTipSeenForTesting(int parent_tip)
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        m_parent_tip_seen = parent_tip;
+    }
+    int RoundHeightForTesting()
+    {
+        std::lock_guard<std::mutex> lock(m_gossip_mutex);
+        return m_round_height;
+    }
 
 private:
     //! The proposal backed in round `r`: the (r+1)-th lowest-leader-VRF candidate,
@@ -609,7 +649,13 @@ private:
     std::map<std::tuple<int, uint256, uint256>, std::shared_ptr<const CBlock>> m_own_round_proposals;
     PosTakenSlots m_taken_slots;
     uint256 m_round_proposed_tip; //!< the daemon's tip when this node last proposed at a round height
-    std::set<CPubKey> m_excluded;                      //!< leaders excluded this height (equivocated, or proposed an invalid block)
+    std::set<CPubKey> m_excluded;                      //!< leaders excluded this height for equivocation (dropped from schedule)
+    //! Proposal block hashes rejected as invalid at m_round_height. Keyed by
+    //! block hash so a rejected block stays in m_candidates/m_round_candidates
+    //! for view-independent ScheduleOriginMs() parity with anchor-blind peers
+    //! (#419) without suppressing later permitted §6 proposals on other anchors
+    //! or polluting a restarted collection via an unlocked validation race.
+    std::set<uint256> m_invalid_blocks;
     std::map<std::pair<int, CPubKey>, size_t> m_stale_proposals; //!< per-(height, leader) stale-anchor proposals ignored, capping parent RPCs
     //! Leaders whose proposal this height could not be validated YET because
     //! its anchor is not (yet) on this node's view of the parent chain

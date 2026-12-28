@@ -1918,4 +1918,271 @@ BOOST_FIXTURE_TEST_CASE(invalid_poscert_flood_does_not_evict_seen_valid_certs, E
     g_pos_committee_size = saved_comm;
 }
 
+BOOST_AUTO_TEST_CASE(invalid_proposal_keeps_schedule_origin_matching_deferred_peer)
+{
+    struct ScopeGuard {
+        bool saved_signed{g_signed_blocks};
+        bool saved_anchor{g_con_bitcoin_anchor};
+        bool saved_validate{g_validate_anchor};
+        bool saved_pos{g_con_pos};
+        bool saved_vrf{g_pos_vrf};
+        bool saved_bls{g_pos_bls};
+        bool saved_agg{g_pos_agg_committee};
+        bool saved_public{g_pos_public_committee};
+        int saved_comm{g_pos_committee_size};
+        ~ScopeGuard() {
+            SetAnchorStandingJudgeForTesting(nullptr);
+            DropAnchorCachesForTesting(-1);
+            PosSigningRecordResetForTesting();
+            SetMockTime(0);
+            StakeRegistry::GetInstance().Clear();
+            g_signed_blocks = saved_signed;
+            g_con_bitcoin_anchor = saved_anchor;
+            g_validate_anchor = saved_validate;
+            g_con_pos = saved_pos;
+            g_pos_vrf = saved_vrf;
+            g_pos_bls = saved_bls;
+            g_pos_agg_committee = saved_agg;
+            g_pos_public_committee = saved_public;
+            g_pos_committee_size = saved_comm;
+        }
+    } guard;
+
+    g_signed_blocks = true;
+    g_con_bitcoin_anchor = true;
+    g_validate_anchor = true;
+    g_con_pos = true;
+    g_pos_vrf = true;
+    g_pos_bls = true;
+    g_pos_agg_committee = true;
+    g_pos_public_committee = true;
+    g_pos_committee_size = 20;
+
+    PosSigningRecordResetForTesting();
+    StakeRegistry& reg = StakeRegistry::GetInstance();
+    reg.Clear();
+
+    const CBlockIndex* tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip());
+    BOOST_REQUIRE(tip != nullptr);
+    const int next_height = tip->nHeight + 1;
+    const uint256 seed = PosSeedForChild(tip);
+
+    // Pick two equal-stake leaders and order them by the active election key
+    // (exp-race score when active, else raw VRF beta) so leader_a strictly
+    // outranks leader_b regardless of random key draw.
+    CKey leader_a, leader_b;
+    leader_a.MakeNewKey(true);
+    leader_b.MakeNewKey(true);
+    auto proof_a = VrfProve(leader_a, Span<const unsigned char>(seed.begin(), 32));
+    auto proof_b = VrfProve(leader_b, Span<const unsigned char>(seed.begin(), 32));
+    BOOST_REQUIRE(proof_a.has_value() && proof_b.has_value());
+    uint256 beta_a, beta_b;
+    BOOST_REQUIRE(VrfVerify(leader_a.GetPubKey(), Span<const unsigned char>(seed.begin(), 32), *proof_a, beta_a));
+    BOOST_REQUIRE(VrfVerify(leader_b.GetPubKey(), Span<const unsigned char>(seed.begin(), 32), *proof_b, beta_b));
+
+    const bool exprace = PosExpRaceActive(Params().GetConsensus(), next_height);
+    if (exprace) {
+        const auto score_a = PosVrfScoreExp(beta_a, 100 * COIN, 200 * COIN);
+        const auto score_b = PosVrfScoreExp(beta_b, 100 * COIN, 200 * COIN);
+        BOOST_REQUIRE(score_a != score_b);
+        if (score_b < score_a) {
+            std::swap(leader_a, leader_b);
+            std::swap(proof_a, proof_b);
+            std::swap(beta_a, beta_b);
+        }
+    } else {
+        BOOST_REQUIRE(beta_a != beta_b);
+        if (beta_b < beta_a) {
+            std::swap(leader_a, leader_b);
+            std::swap(proof_a, proof_b);
+            std::swap(beta_a, beta_b);
+        }
+    }
+
+    auto bls_pub_a = BlsDerivePubKey(PosBlsSeedFromKey(leader_a));
+    auto bls_pub_b = BlsDerivePubKey(PosBlsSeedFromKey(leader_b));
+    BOOST_REQUIRE(bls_pub_a.has_value() && bls_pub_b.has_value());
+    reg.SetStake(leader_a.GetPubKey(), 100 * COIN);
+    reg.SetBls(leader_a.GetPubKey(), *bls_pub_a);
+    reg.SetStake(leader_b.GetPubKey(), 100 * COIN);
+    reg.SetBls(leader_b.GetPubKey(), *bls_pub_b);
+
+    const int64_t t0 = std::max<int64_t>(GetTime(), tip->GetBlockTime() + 60);
+    const int64_t t1 = t0 + 5;
+    SetMockTime(t0 + 1);
+
+    const auto make_proposal = [&](const CKey& key, const std::vector<unsigned char>& vrf_proof,
+                                   uint32_t ntime, uint32_t anchor_h, const uint256& anchor_hash,
+                                   bool invalid_body, uint32_t salt = 0) {
+        auto b = std::make_shared<CBlock>();
+        b->nVersion = 0x20000000;
+        b->hashPrevBlock = tip->GetBlockHash();
+        b->nTime = ntime;
+        b->block_height = next_height;
+        b->m_anchor_height = anchor_h;
+        b->m_anchor_hash = anchor_hash;
+        b->proof.challenge = BuildPosBlsChallenge(key.GetPubKey());
+
+        CMutableTransaction cb;
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vin[0].scriptSig = CScript() << next_height << salt;
+        cb.vout.emplace_back(CAsset(), CAmount{0}, BuildPosVrfCommitment(vrf_proof));
+        b->vtx.push_back(MakeTransactionRef(std::move(cb)));
+        if (invalid_body) {
+            // Spends a nonexistent prevout so anchor-passing nodes reject the
+            // block as invalid while anchor-blind nodes defer provisionally.
+            CMutableTransaction bad_tx;
+            bad_tx.vin.emplace_back(COutPoint(InsecureRand256(), 0));
+            bad_tx.vout.emplace_back(CAsset(), CAmount{1}, CScript() << OP_TRUE);
+            b->vtx.push_back(MakeTransactionRef(std::move(bad_tx)));
+        }
+        b->hashMerkleRoot = BlockMerkleRoot(*b);
+
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(key.Sign(b->GetHash(), sig));
+        b->proof.solution = CScript() << sig;
+        return b;
+    };
+
+    const uint256 anchor_100 = InsecureRand256();
+    const uint256 anchor_101 = InsecureRand256();
+    auto bad_a = make_proposal(leader_a, *proof_a, (uint32_t)t0, 101, anchor_101, /*invalid_body=*/true);
+    auto good_b = make_proposal(leader_b, *proof_b, (uint32_t)t1, 100, anchor_100, /*invalid_body=*/false);
+
+    // 1. Peer 1 sees anchor_101 (parent tip 101) -> rejects bad_a as invalid (m_invalid_blocks).
+    //    Peer 2 is behind at parent tip 100 and defers anchor_101 provisionally (m_anchor_deferred).
+    //    Both MUST keep bad_a's schedule origin (t0) and identical exhaustion time (#419),
+    //    while both skip bad_a and back good_b for round 0.
+    PosProducer peer_saw_anchor(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+    PosProducer peer_blind_anchor(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+    peer_saw_anchor.SetParentTipSeenForTesting(101);
+    peer_blind_anchor.SetParentTipSeenForTesting(100);
+    BOOST_REQUIRE(peer_saw_anchor.OnProposal(bad_a) == PosGossipAction::Relay);
+    BOOST_REQUIRE(peer_saw_anchor.OnProposal(good_b) == PosGossipAction::Relay);
+    BOOST_REQUIRE(peer_blind_anchor.OnProposal(bad_a) == PosGossipAction::Relay);
+    BOOST_REQUIRE(peer_blind_anchor.OnProposal(good_b) == PosGossipAction::Relay);
+
+    // Advance past the collection window into round 0 so DriveRound validates bad_a.
+    SetMockTime(t0 + 2);
+    DropAnchorCachesForTesting(-1);
+    CacheAnchorVerdictForTesting(101, anchor_101, AnchorCheckResult::OK);
+    peer_saw_anchor.DriveRoundForTesting();
+    BOOST_CHECK(peer_saw_anchor.IsInvalidBlockForTesting(bad_a->GetHash()));
+    BOOST_CHECK(!peer_saw_anchor.IsAnchorDeferredForTesting(leader_a.GetPubKey()));
+    BOOST_CHECK(!peer_saw_anchor.IsEquivocationExcludedForTesting(leader_a.GetPubKey()));
+
+    DropAnchorCachesForTesting(-1);
+    CacheAnchorVerdictForTesting(101, anchor_101, AnchorCheckResult::STALE);
+    peer_blind_anchor.DriveRoundForTesting();
+    BOOST_CHECK(peer_blind_anchor.IsAnchorDeferredForTesting(leader_a.GetPubKey()));
+    BOOST_CHECK(!peer_blind_anchor.IsInvalidBlockForTesting(bad_a->GetHash()));
+
+    const auto origin_saw = peer_saw_anchor.ScheduleOriginMsForTesting();
+    const auto origin_blind = peer_blind_anchor.ScheduleOriginMsForTesting();
+    BOOST_REQUIRE(origin_saw.has_value() && origin_blind.has_value());
+    BOOST_CHECK_EQUAL(*origin_saw, t0 * 1000);
+    BOOST_CHECK_EQUAL(*origin_saw, *origin_blind);
+    const auto exhaust_saw = peer_saw_anchor.RoundsExhaustedAtMsForTesting(next_height);
+    const auto exhaust_blind = peer_blind_anchor.RoundsExhaustedAtMsForTesting(next_height);
+    BOOST_REQUIRE(exhaust_saw.has_value() && exhaust_blind.has_value());
+    BOOST_CHECK_EQUAL(*exhaust_saw, *exhaust_blind);
+
+    auto backed_saw = peer_saw_anchor.BackedForRoundForTesting(0);
+    auto backed_blind = peer_blind_anchor.BackedForRoundForTesting(0);
+    BOOST_REQUIRE(backed_saw != nullptr && backed_blind != nullptr);
+    BOOST_CHECK(backed_saw->GetHash() == good_b->GetHash());
+    BOOST_CHECK(backed_blind->GetHash() == good_b->GetHash());
+
+    // 2. Opposite VRF ordering with unequal anchor heights and unequal parent tips:
+    //    leader_b (worse VRF) claims fresher anchor 101 with earlier stamp t0;
+    //    leader_a (better VRF) claims anchor 100 with later stamp t1.
+    //    Because ScheduleOriginMs() is view-independent (pure election order),
+    //    both peers agree on leader_a's origin t1 even though their parent tips differ.
+    {
+        auto b_fresher_invalid = make_proposal(leader_b, *proof_b, (uint32_t)t0, 101, anchor_101, /*invalid_body=*/true, /*salt=*/1);
+        auto a_older_valid = make_proposal(leader_a, *proof_a, (uint32_t)t1, 100, anchor_100, /*invalid_body=*/false, /*salt=*/2);
+        PosProducer p_tip101(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        PosProducer p_tip100(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+        p_tip101.SetParentTipSeenForTesting(101);
+        p_tip100.SetParentTipSeenForTesting(100);
+        SetMockTime(t0 + 1);
+        BOOST_REQUIRE(p_tip101.OnProposal(b_fresher_invalid) == PosGossipAction::Relay);
+        BOOST_REQUIRE(p_tip101.OnProposal(a_older_valid) == PosGossipAction::Relay);
+        BOOST_REQUIRE(p_tip100.OnProposal(b_fresher_invalid) == PosGossipAction::Relay);
+        BOOST_REQUIRE(p_tip100.OnProposal(a_older_valid) == PosGossipAction::Relay);
+        const auto o101 = p_tip101.ScheduleOriginMsForTesting();
+        const auto o100 = p_tip100.ScheduleOriginMsForTesting();
+        BOOST_REQUIRE(o101.has_value() && o100.has_value());
+        BOOST_CHECK_EQUAL(*o101, t1 * 1000);
+        BOOST_CHECK_EQUAL(*o101, *o100);
+        // Freshness-sensitive backing order is preserved: tip 101 still tries
+        // fresher anchor 101 first, while tip 100 caps 101 to 100 and picks leader_a.
+        auto b101 = p_tip101.BackedForRoundForTesting(0);
+        auto b100 = p_tip100.BackedForRoundForTesting(0);
+        BOOST_REQUIRE(b101 != nullptr && b100 != nullptr);
+        BOOST_CHECK(b101->GetHash() == b_fresher_invalid->GetHash());
+        BOOST_CHECK(b100->GetHash() == a_older_valid->GetHash());
+    }
+
+    // 3. Shares for an invalid block are ignored on peer_saw_anchor while the
+    //    identical valid share is relayed by peer_blind_anchor (positive control).
+    SetMockTime(t0 + 2);
+    PosShare bad_share;
+    bad_share.block_hash = bad_a->GetHash();
+    bad_share.pubkey = leader_b.GetPubKey();
+    bad_share.vrf_proof = *proof_b;
+    bad_share.bls_pubkey = *bls_pub_b;
+    auto pop_b = BlsProvePossession(PosBlsSeedFromKey(leader_b));
+    auto sig_b = BlsSign(PosBlsSeedFromKey(leader_b), Span<const unsigned char>(bad_share.block_hash.begin(), 32));
+    BOOST_REQUIRE(pop_b.has_value() && sig_b.has_value());
+    bad_share.bls_pop = *pop_b;
+    bad_share.bls_share = *sig_b;
+    BOOST_CHECK(peer_blind_anchor.OnShare(bad_share) == PosGossipAction::Relay);
+    BOOST_CHECK(peer_saw_anchor.OnShare(bad_share) == PosGossipAction::Ignore);
+
+    // 4. Same-anchor invalid-then-equivocate: even when the anchor-standing judge
+    //    returns Unknown (blind parent daemon), BOTH peers unconditionally convict
+    //    two distinct blocks on the same (height, parent, anchor), drop bad_a,
+    //    and converge on good_b's schedule origin t1.
+    auto equiv_a = make_proposal(leader_a, *proof_a, (uint32_t)t0, 101, anchor_101, /*invalid_body=*/false, /*salt=*/7);
+    BOOST_REQUIRE(equiv_a->GetHash() != bad_a->GetHash());
+    SetAnchorStandingJudgeForTesting([](const auto& anchors) {
+        return std::vector<AnchorStanding>(anchors.size(), AnchorStanding::Unknown);
+    });
+    BOOST_CHECK(peer_saw_anchor.OnProposal(equiv_a) == PosGossipAction::Relay);
+    BOOST_CHECK(peer_saw_anchor.IsEquivocationExcludedForTesting(leader_a.GetPubKey()));
+    BOOST_CHECK(!peer_saw_anchor.IsInvalidBlockForTesting(bad_a->GetHash()));
+    BOOST_CHECK(peer_blind_anchor.OnProposal(equiv_a) == PosGossipAction::Relay);
+    BOOST_CHECK(peer_blind_anchor.IsEquivocationExcludedForTesting(leader_a.GetPubKey()));
+
+    const auto origin_after_saw = peer_saw_anchor.ScheduleOriginMsForTesting();
+    const auto origin_after_blind = peer_blind_anchor.ScheduleOriginMsForTesting();
+    BOOST_REQUIRE(origin_after_saw.has_value() && origin_after_blind.has_value());
+    BOOST_CHECK_EQUAL(*origin_after_saw, t1 * 1000);
+    BOOST_CHECK_EQUAL(*origin_after_saw, *origin_after_blind);
+
+    // 5. A collection holding ONLY an invalid block still exhausts on time and
+    //    restarts cleanly, clearing m_invalid_blocks and resetting m_round_height (#411).
+    PosProducer solo_invalid(*m_node.chainman, *m_node.mempool, Params(), nullptr, {});
+    SetMockTime(t0 + 1);
+    BOOST_REQUIRE(solo_invalid.OnProposal(bad_a) == PosGossipAction::Relay);
+    SetMockTime(t0 + 2);
+    DropAnchorCachesForTesting(-1);
+    CacheAnchorVerdictForTesting(101, anchor_101, AnchorCheckResult::OK);
+    solo_invalid.DriveRoundForTesting();
+    BOOST_CHECK(solo_invalid.IsInvalidBlockForTesting(bad_a->GetHash()));
+    BOOST_CHECK(solo_invalid.BackedForRoundForTesting(0) == nullptr);
+    const auto solo_origin = solo_invalid.ScheduleOriginMsForTesting();
+    const auto solo_exhaust = solo_invalid.RoundsExhaustedAtMsForTesting(next_height);
+    BOOST_REQUIRE(solo_origin.has_value() && solo_exhaust.has_value());
+    BOOST_CHECK_EQUAL(*solo_origin, t0 * 1000);
+
+    // Advance past exhaustion and drive again -> RestartCollection fires.
+    SetMockTime((*solo_exhaust / 1000) + 1);
+    solo_invalid.DriveRoundForTesting();
+    BOOST_CHECK_EQUAL(solo_invalid.RoundHeightForTesting(), 0);
+    BOOST_CHECK(!solo_invalid.IsInvalidBlockForTesting(bad_a->GetHash()));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
