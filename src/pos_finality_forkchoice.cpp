@@ -785,8 +785,8 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     if (!changed && !view.incomplete && active.Tip()) {
         for (const auto& [branches,added] : view.Settle(active,tip ? tip->first : -1,PosSigningSteadyMs())) {
             const auto row = std::make_pair(SETTLED,branches);
-            if (added) stores.db.Write(row,view.settled.at(branches),true);
-            else stores.db.Erase(row,true);
+            if (!(added ? stores.db.Write(row,view.settled.at(branches),true) : stores.db.Erase(row,true)))
+                throw dbwrapper_error("cannot store the settlement of a conflict");
             LogPrintf("PoS: conflict between final branches %s: %s preferred over %s\n",added ? "settled" : "reopened",
                 branches.winner.ToString(),branches.rival.ToString());
         }

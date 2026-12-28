@@ -2113,17 +2113,26 @@ other branch matches a checkpoint or has a final block 6 Bitcoin blocks or 1,440
 blocks past its first one. They do not settle by themselves and release no vote.
 
 A node learns the final proofs of a rival branch from its blocks, which carry the
-proofs of their ancestors. It downloads the certified blocks its peers announce
-on that branch even when the branch has less work than its own, and replays them
-from the common block on a scratch state that leaves the active chain untouched.
-Two groups that were cut off from each other therefore see the conflict once
-they connect again, with no operator involved. The replay runs in slices of
-about 100 ms and takes at most a quarter of the time, or half of it when a new
-block keeps interrupting it. A branch that starts with an escape block costs
-its author a single signature, so it is replayed only while the divergence is at
-most 1,440 blocks deep, and for a twentieth of the time. A conflict with a
-deeper branch of that kind is not reported. Neither is one with a branch that no
-peer of the node follows.
+proofs of their ancestors, and the last one from the peers on that branch: each
+node sends its own last final proof to every peer once a minute. From
+`pos_conflict_height` on, a node downloads the certified blocks its peers
+announce on a branch that leaves out its last final block, even when that branch
+has less work than its own, and replays them from the common block on a scratch state that leaves the active
+chain untouched. Each replayed block gives the committee that judges the next
+header, so no block is fetched before its certificate has been checked. Two
+groups that were cut off from each other therefore see the conflict once they
+connect again, with no operator involved.
+
+The replay runs in slices of about 100 ms, for at most a quarter of the time,
+and goes on from where it was when the active chain grows. An escape block costs
+its author a single signature. Escape blocks are therefore replayed after the
+blocks of a quorum and for a twentieth of the time, no more than 16 wait at once,
+and a branch that starts with one is followed only while the divergence is at
+most 1,440 blocks deep. A conflict with a deeper branch of that kind is not
+reported. Neither is one with a branch that no peer of the node follows, one
+whose replay does not fit in the coins cache (`-dbcache`), or one that parts
+below the pruned blocks: the node tries those again at intervals of up to one
+hour. It could not switch to such a branch by itself in any case.
 
 Every node then follows, in this order:
 

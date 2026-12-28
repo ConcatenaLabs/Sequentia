@@ -57,6 +57,29 @@ bool PosHeaderParentReady(const CBlockIndex& parent)
          parent.IsValid(BLOCK_VALID_TRANSACTIONS));
 }
 
+PosRoundCommitteeRecord PosNextCommittee(const CBlockIndex& tip)
+{
+    const auto& reg = StakeRegistry::GetInstance();
+    PosRoundCommitteeRecord c;
+    c.height = tip.nHeight+1;
+    c.parent = tip.GetBlockHash();
+    c.quorum = PosSlotQuorumAt(reg, c.height);
+    auto seats = PosPublicCommitteeSeats(reg, ComputePosSeed(PosScopeParent(&tip)->m_anchor_hash, c.height), c.height);
+    c.seats = seats.seats;
+    c.identities = seats.members;
+    for (const auto& id : c.identities) c.bls.push_back(reg.GetBls(id));
+    for (const auto& [id, w] : reg.Weights()) if (w) c.leader_weights.emplace(id, w);
+    c.has_leader_weights = true;
+    c.has_election_config_fingerprint = true;
+    c.election_config_fingerprint = PosElectionConfigFingerprint();
+    return c;
+}
+
+void PosShortenLocator(std::vector<uint256>& locator)
+{
+    if (locator.size() > 16) locator.erase(locator.begin()+4, locator.end()-12);
+}
+
 bool PosCheckFinalHeader(const CBlockHeader& header, const CBlockIndex& parent,
                          const std::optional<PosRoundCommitteeRecord>& committee, const uint256& genesis,
                          BlockValidationState& state)

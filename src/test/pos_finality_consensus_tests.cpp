@@ -4804,4 +4804,16 @@ BOOST_FIXTURE_TEST_CASE(escape_template_includes_and_filters_btcpay_early_claims
         BOOST_CHECK(TestEscapeBlockValidity(manager, *esc_sameblock, *parent, st_sb));
     }
 }
+BOOST_AUTO_TEST_CASE(short_locator_keeps_the_wide_steps)
+{
+    std::vector<uint256> locator;
+    for (int i = 0; i < 28; ++i) locator.emplace_back(uint8_t(i));
+    PosShortenLocator(locator);
+    BOOST_REQUIRE_EQUAL(locator.size(),16U);
+    BOOST_CHECK(locator[3] == uint256{uint8_t{3}} && locator[4] == uint256{uint8_t{16}} && locator.back() == uint256{uint8_t{27}});
+    const auto same = locator;
+    PosShortenLocator(locator);
+    BOOST_CHECK(locator == same);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

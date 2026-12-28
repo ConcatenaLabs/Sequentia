@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <typeinfo>
@@ -58,16 +59,12 @@ using node::fImporting;
 using node::fPruneMode;
 using node::fReindex;
 
-/** Retain the common genesis fallback when shortening a deep locator. */
 static CSerializedNetMsg HeaderRequest(const CNetMsgMaker& maker, const CChain& chain,
                                         const CBlockIndex* start, const uint256& stop = {})
 {
     auto locator = chain.GetLocator(start);
     if (g_con_pos && start && PosFinalityActiveAt(int64_t{start->nHeight} + 1)) {
-        if (locator.vHave.size() > 16) {
-            locator.vHave[15] = locator.vHave.back();
-            locator.vHave.resize(16);
-        }
+        PosShortenLocator(locator.vHave);
         return maker.Make(NetMsgType::GETPOSHDRS, locator, stop);
     }
     return maker.Make(NetMsgType::GETHEADERS, locator, stop);
@@ -797,6 +794,8 @@ struct CNodeState {
     // One deferred walk per peer. Never retain an unverified header.
     uint256 pos_body;
     const CBlockIndex* pos_parent{nullptr};
+    //! Headers this peer named on a rival branch, not judged yet.
+    std::deque<uint256> pos_next;
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted{false};
     //! When to potentially disconnect peer for stalling headers download
@@ -2676,6 +2675,10 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                 if (!parent) break;
                 node.pos_parent = parent;
                 node.pos_body = header.GetHash();
+                node.pos_next.clear();
+                if (m_chainman.ActiveChainstate().PosRivalBranch(*parent)) {
+                    for (const auto* next = &header; next <= &headers.back(); ++next) node.pos_next.push_back(next->GetHash());
+                }
                 UpdateBlockAvailability(pfrom.GetId(), parent->GetBlockHash());
                 // SendMessages fills the tracked download queue as slots open.
                 break;
@@ -2698,6 +2701,15 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
 
         assert(pindexLast);
         UpdateBlockAvailability(pfrom.GetId(), pindexLast->GetBlockHash());
+
+        if (g_con_pos && !(pindexLast->nStatus & BLOCK_HAVE_DATA) &&
+            m_chainman.ActiveChainstate().PosRivalBranch(*pindexLast)) {
+            // SendMessages fetches the body, although it has less work.
+            nodestate->pos_parent = pindexLast;
+            nodestate->pos_body.SetNull();
+            // The rest of its headers can be judged after its replay.
+            if (!nodestate->pos_next.empty() && nodestate->pos_next.front() == pindexLast->GetBlockHash()) return;
+        }
 
         // From here, pindexBestKnownBlock should be guaranteed to be non-null,
         // because it is set in UpdateBlockAvailability. Some nullptr checks
@@ -6342,17 +6354,27 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 UpdateBlockAvailability(pto->GetId(), state.pos_body);
                 m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), child, uint256()));
                 state.pos_parent = nullptr;
-            } else if (!(state.pos_parent->nStatus & BLOCK_HAVE_DATA)) {
+            } else if (m_chainman.ActiveChainstate().PosRivalBranch(*state.pos_parent)) {
                 // A rival branch with less work than the active chain is not
-                // downloaded otherwise. This header's certificate was checked.
+                // downloaded otherwise. Every body fetched here has a header
+                // whose certificate was checked: the next header can be judged
+                // only once this block has been replayed.
                 const auto* parent = state.pos_parent;
-                if (parent->pprev && PosHeaderParentReady(*parent->pprev) &&
-                    state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
-                    !IsBlockRequested(parent->GetBlockHash()) && BlockRequested(pto->GetId(), *parent)) {
+                if (PosRoundCommitteeOf(parent->GetBlockHash()) && PosHeaderParentReady(*parent)) {
+                    // Only the next header, if the peer has already named it.
+                    while (!state.pos_next.empty() && m_chainman.m_blockman.LookupBlockIndex(state.pos_next.front())) state.pos_next.pop_front();
+                    m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), parent,
+                        state.pos_next.empty() ? uint256() : state.pos_next.front()));
+                    state.pos_parent = nullptr;
+                } else if (!(parent->nStatus & BLOCK_HAVE_DATA) &&
+                           m_chainman.ActiveChainstate().PosRivalWanted(*parent) &&
+                           state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                           !IsBlockRequested(parent->GetBlockHash()) && BlockRequested(pto->GetId(), *parent)) {
                     vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), parent->GetBlockHash());
                 }
+            } else if (state.pos_body.IsNull()) {
+                state.pos_parent = nullptr;
             } else if (PosHeaderParentReady(*state.pos_parent) &&
-                       m_chainman.ActiveChainstate().PosBranchCertified(*state.pos_parent) &&
                        (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
                        state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
                        !IsBlockRequested(state.pos_body) &&

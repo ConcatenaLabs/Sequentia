@@ -32,6 +32,12 @@ public:
 };
 
 bool PosHeaderParentReady(const CBlockIndex& parent);
+/** The committee of the block after `tip`. The stake registry in use must hold
+ *  the state after `tip`. */
+PosRoundCommitteeRecord PosNextCommittee(const CBlockIndex& tip);
+/** Cut a locator to the 16 entries a GETPOSHDRS may carry. The first ones, the
+ *  widely spaced ones and genesis stay. */
+void PosShortenLocator(std::vector<uint256>& locator);
 inline bool PosUsePlainHeaders(int64_t height, bool unknown = true)
 {
     return g_con_pos && unknown && PosFinalityActiveAt(height);

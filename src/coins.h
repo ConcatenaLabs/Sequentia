@@ -312,6 +312,13 @@ public:
      */
     void Uncache(const COutPoint &outpoint);
 
+    /**
+     * Keep what this cache shows unchanged while `changes`, another cache on
+     * the same backend, is flushed to it. Call it just before that flush. This
+     * cache can then no longer be flushed itself.
+     */
+    void Preserve(const CCoinsViewCache& changes);
+
     //! Calculate the size of the cache (in number of transaction outputs)
     unsigned int GetCacheSize() const;
 

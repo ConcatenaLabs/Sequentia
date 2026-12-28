@@ -10002,6 +10002,9 @@ bool CChainState::DisconnectTip(BlockValidationState& state, DisconnectedBlockTr
 
     CBlockIndex *pindexDelete = m_chain.Tip();
     assert(pindexDelete);
+    // Blocks forgotten because they were on this chain can now be rivals.
+    m_rival_walk.reset();
+    m_rivals_loaded = false;
     // Read block from disk.
     std::shared_ptr<CBlock> pblock = std::make_shared<CBlock>();
     CBlock& block = *pblock;
@@ -10245,6 +10248,7 @@ bool CChainState::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew
         nTime3 = GetTimeMicros(); nTimeConnectTotal += nTime3 - nTime2;
         assert(nBlocksTotal > 0);
         LogPrint(BCLog::BENCH, "  - Connect total: %.2fms [%.2fs (%.2fms/blk)]\n", (nTime3 - nTime2) * MILLI, nTimeConnectTotal * MICRO, nTimeConnectTotal * MILLI / nBlocksTotal);
+        PreserveRivalWalk(view);
         bool flushed = view.Flush();
         assert(flushed);
     }
@@ -10596,6 +10600,9 @@ bool CChainState::PosFinalityGateRefuses(const CBlockIndex* pindex) const
     return true;
 }
 
+//! Finality store key of a block replayed on scratch state.
+static constexpr uint8_t REPLAYED{'r'};
+
 // A scratch view is resumable only against the exact active UTXO base.
 struct CChainState::FinalityWalk {
     CBlockIndex *tip, *base, *at;
@@ -10608,13 +10615,18 @@ struct CChainState::FinalityWalk {
     {
         stake.CopyStateFrom(StakeRegistry::GetInstance());
         supervision.CopyStateFrom(SupervisionRegistry::GetInstance());
+        coins.GetBestBlock(); // read it now, before the active chain moves on
     }
 };
+
+void CChainState::PreserveRivalWalk(const CCoinsViewCache& changes)
+{
+    if (m_rival_walk) m_rival_walk->coins.Preserve(changes);
+}
 
 void CChainState::ResetFinalityBranches()
 {
     m_finality_walk.reset();
-    m_rival_walk.reset();
     m_verified_branches.clear();
     if (m_chainman.m_pos_stores) PosInvalidateFork(*m_chainman.m_pos_stores);
 }
@@ -10623,18 +10635,22 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, 
 {
     AssertLockHeld(cs_main);
     if (!tip->IsValid(BLOCK_VALID_TRANSACTIONS)) return false;
-    if (m_chain.Contains(tip) || m_verified_branches.count(tip)) return true;
+    if (m_chain.Contains(tip) || (!rival && m_verified_branches.count(tip))) return true;
     auto* fork = m_chain.FindFork(tip);
     if (!fork || fork->nHeight < g_pos_finality_height-1) return false;
     if (fork == m_chain.Tip()) return tip->pprev == fork;
-    if (tip->IsValid(BLOCK_VALID_SCRIPTS)) return true;
+    if (!rival && tip->IsValid(BLOCK_VALID_SCRIPTS)) return true;
     auto& slot = rival ? *rival : m_finality_walk;
     auto walk = std::move(slot);
-    // A rival's walk goes on from the last block it replayed.
-    if (rival && walk && walk->base == m_chain.Tip() && walk->fork == fork &&
-        (m_chain.Contains(walk->at) || tip->GetAncestor(walk->at->nHeight) == walk->at)) walk->tip = tip;
     // A resumed walk gets one step even if preparation used the time slice.
     bool resume = walk && walk->tip == tip && walk->base == m_chain.Tip();
+    // A rival's walk goes on from the last block it replayed, also after the
+    // active chain has grown (PreserveRivalWalk).
+    if (rival) resume = walk && RivalWalkLeadsTo(*walk,*tip,*fork);
+    if (rival && resume) {
+        walk->tip = tip;
+        walk->fork = fork;
+    }
     if (!resume)
         walk = std::make_shared<FinalityWalk>(tip,m_chain.Tip(),fork,CoinsTip());
     struct Restore {
@@ -10676,7 +10692,9 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, 
         if (!p->IsValid(BLOCK_VALID_TRANSACTIONS) || !(p->nStatus & BLOCK_HAVE_DATA) ||
             !ReadBlockFromDisk(block,p,consensus) || !CheckPeginRipeness(block,GetValidFedpegScripts(p,consensus,false))) return false;
         if (p->trimmed()) p->untrim();
-        const bool ok = ConnectBlock(block,state,p,coins,nullptr,false,true,&undo);
+        // A block that fails leaves the walk at its parent.
+        CCoinsViewCache view(&coins);
+        const bool ok = ConnectBlock(block,state,p,view,nullptr,false,true,&undo) && view.Flush();
         UncacheBlockCoins(CoinsTip(),block);
         if (!ok) {
             auto* verified = walk->at;
@@ -10690,11 +10708,13 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, 
             } else if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
                 DiscardBlockData(p);
             } else {
+                if (rival) slot = std::move(walk);
                 return false;
             }
             // Invalidation clears the cache. The successfully replayed prefix
             // is still valid against this base and may now be a leaf.
             for (; verified != fork; verified = verified->pprev) m_verified_branches.insert(verified);
+            if (rival) slot = std::move(walk);
             return false;
         }
         PosApplyBlockStake(block,undo,h);
@@ -10702,84 +10722,174 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, 
         // Scratch undo is never a disk undo record.
         m_verified_branches.insert(p);
         walk->at = p;
+        // With this block's committee a header on top of it can be judged
+        // before its body is asked for.
+        if (g_con_pos && !PosRoundCommitteeOf(p->GetBlockHash())) {
+            const auto next = PosNextCommittee(*p);
+            if (!m_chainman.FinalityStores().PutCommittee(next)) return false;
+            PosRecordRoundCommittee(next);
+        }
+        if (g_con_pos) {
+            m_rivals.erase(p);
+            if (!m_chainman.FinalityStores().db.Write(std::make_pair(REPLAYED,p->GetBlockHash()),uint8_t{1})) return false;
+        }
     }
     if (rival) slot = std::move(walk);
     return true;
 }
 
-// A branch that starts with an escape block needs a single member's signature.
-// It is replayed only this many blocks back, and at a lower pace.
+// An escape block needs a single member's signature. A branch that starts with
+// one is replayed only this many blocks back.
 static constexpr int POS_RIVAL_ESCAPE_DEPTH{1440};
+// Escape blocks waiting for their replay before no more are asked for.
+static constexpr int POS_RIVAL_ESCAPES{16};
+// Escape blocks wait this long after a quorum's block has been replayed, so that
+// they do not make a branch still being downloaded start over.
+static constexpr int64_t POS_RIVAL_ESCAPE_WAIT_MS{10000};
+// The scratch state is freed after this long without a block to replay.
+static constexpr int64_t POS_RIVAL_IDLE_MS{60000};
+static constexpr int64_t POS_RIVAL_MAX_RETRY_MS{3600000};
 
-bool CChainState::PosBranchCertified(const CBlockIndex& block) const
+static bool PosEscapeForm(const CBlockIndex& block)
+{
+    if (block.trimmed()) return IsEscapeBlock(&block);
+    const auto cert = ParsePosRoundCertSolution(block.get_proof().solution,true);
+    return cert && cert->form == PosRoundCertForm::ESCAPE;
+}
+
+bool CChainState::PosRivalBranch(const CBlockIndex& block)
+{
+    AssertLockHeld(cs_main);
+    const auto* fork = m_chain.FindFork(&block);
+    if (!g_con_pos || !m_chainman.m_pos_stores || !fork || fork == &block || fork == m_chain.Tip() ||
+        !PosFinalityActiveAt(fork->nHeight+1) || !PosConflictRuleAt(fork->nHeight+1)) return false;
+    try {
+        const auto* last = PosCurrentFork(m_chainman,{},nullptr,true).HighestProof(m_chain);
+        return last && last->nHeight > fork->nHeight;
+    } catch (const std::runtime_error& e) {
+        LogPrint(BCLog::VALIDATION,"PoS: last final block unavailable: %s\n",e.what());
+        return false;
+    }
+}
+
+bool CChainState::PosReplayed(const CBlockIndex& block) const
+{
+    // A block connected once can still lack the committee after it, if the tip
+    // moved on at once.
+    return PosRoundCommitteeOf(block.GetBlockHash()) && (block.IsValid(BLOCK_VALID_SCRIPTS) ||
+        m_chainman.m_pos_stores->db.Exists(std::make_pair(REPLAYED,block.GetBlockHash())));
+}
+
+bool CChainState::RivalEscape(const CBlockIndex& block) const
+{
+    const auto it = m_rivals.find(const_cast<CBlockIndex*>(&block));
+    if (it != m_rivals.end()) return it->second.escape;
+    return block.nStatus & BLOCK_HAVE_DATA ? IsEscapeBlock(&block) : PosEscapeForm(block);
+}
+
+bool CChainState::RivalTooDeep(const CBlockIndex& block) const
 {
     const auto* fork = m_chain.FindFork(&block);
-    return !fork || fork == &block || fork == m_chain.Tip() || PosRoundCommitteeOf(block.pprev->GetBlockHash());
+    return m_chain.Height()-fork->nHeight > POS_RIVAL_ESCAPE_DEPTH && RivalEscape(*block.GetAncestor(fork->nHeight+1));
+}
+
+bool CChainState::PosRivalWanted(const CBlockIndex& block)
+{
+    if (!PosRivalBranch(block) || RivalTooDeep(block)) return false;
+    return !RivalEscape(block) || std::count_if(m_rivals.begin(),m_rivals.end(),[](const auto& r) {
+        return r.second.escape;
+    }) < POS_RIVAL_ESCAPES;
 }
 
 bool CChainState::PosRivalReplayDue(int64_t now_ms) const
 {
-    return (!m_rivals_loaded || !m_rivals.empty()) && now_ms >= std::max(m_rival_next,m_rival_retry);
+    return (!m_rivals_loaded || !m_rivals.empty() || m_rival_walk) && now_ms >= m_rival_check;
 }
 
-CBlockIndex* CChainState::NextRival()
+void CChainState::AddRival(CBlockIndex& block, bool escape)
+{
+    if (!m_chainman.m_pos_stores || PosReplayed(block)) return;
+    m_rivals.try_emplace(&block,Rival{m_rival_order++,escape});
+    m_rival_check = 0;
+}
+
+bool CChainState::RivalWalkLeadsTo(const FinalityWalk& walk, const CBlockIndex& block, const CBlockIndex& fork) const
+{
+    return m_chain.Contains(walk.base) && (m_chain.Contains(walk.at) ? walk.at->nHeight >= fork.nHeight :
+        block.GetAncestor(walk.at->nHeight) == walk.at);
+}
+
+CBlockIndex* CChainState::NextRival(int64_t now_ms)
 {
     if (!m_rivals_loaded) {
         m_rivals_loaded = true;
         for (const auto& [hash,p] : m_blockman.m_block_index) {
-            if (PosFinalityActiveAt(p->nHeight) && !m_chain.Contains(p) && p->HaveTxsDownloaded()) m_rivals.insert(p);
+            if (PosFinalityActiveAt(p->nHeight) && !m_chain.Contains(p) && p->HaveTxsDownloaded()) AddRival(*p,PosEscapeForm(*p));
         }
     }
     for (auto it = m_rivals.begin(); it != m_rivals.end();) {
-        auto* p = *it;
+        const auto* p = it->first;
         const bool drop = m_chain.Contains(p) || !p->IsValid(BLOCK_VALID_TRANSACTIONS) || !p->HaveTxsDownloaded() ||
-            m_chain.FindFork(p)->nHeight < g_pos_finality_height-1 || PosRoundCommitteeOf(p->pprev->GetBlockHash());
+            !PosConflictRuleAt(m_chain.FindFork(p)->nHeight+1) || (PosRivalBranch(*p) && RivalTooDeep(*p));
         it = drop ? m_rivals.erase(it) : std::next(it);
     }
-    std::set<const CBlockIndex*> parents;
-    for (auto* p : m_rivals) parents.insert(p->pprev);
-    CBlockIndex *first = nullptr, *next = nullptr;
-    for (auto* p : m_rivals) {
+    // Blocks of a quorum come before escape blocks, and the ones the walk leads
+    // to before those that need a new one. Otherwise the first to arrive.
+    using Rank = std::tuple<bool,bool,uint64_t>;
+    std::optional<Rank> best;
+    CBlockIndex* next = nullptr;
+    for (const auto& [p,rival] : m_rivals) {
         const auto* fork = m_chain.FindFork(p);
-        if (parents.count(p) || fork == m_chain.Tip()) continue;
-        if (IsEscapeBlock(p->GetAncestor(fork->nHeight+1)) && m_chain.Height()-fork->nHeight > POS_RIVAL_ESCAPE_DEPTH) continue;
-        if (m_rival_walk && m_rival_walk->base == m_chain.Tip() && m_rival_walk->tip == p) return p;
-        const auto before = [](const auto* a, const auto* b) { return !b || a->GetBlockHash() < b->GetBlockHash(); };
-        if (before(p,first)) first = p;
-        if (m_rival_last < p->GetBlockHash() && before(p,next)) next = p;
+        if (!PosRivalBranch(*p) || m_rivals.count(p->pprev) || now_ms < rival.retry ||
+            now_ms < (rival.escape ? m_rival_escape_next : m_rival_next)) continue;
+        const Rank rank{rival.escape,!m_rival_walk || !RivalWalkLeadsTo(*m_rival_walk,*p,*fork),rival.order};
+        if (best && !(rank < *best)) continue;
+        best = rank;
+        next = p;
     }
-    return next ? next : first;
+    return next;
 }
 
 bool CChainState::ReplayRivals()
 {
     AssertLockHeld(cs_main);
     const int64_t start = PosSigningSteadyMs();
-    if (!g_con_pos || !PosFinalityActiveAt(m_chain.Height()) || !m_chainman.m_pos_stores || !g_con_bitcoin_anchor ||
-        !g_validate_anchor || this != &m_chainman.ActiveChainstate() || IsInitialBlockDownload()) {
-        m_rival_retry = start+1000;
-        return false;
-    }
     if (!PosRivalReplayDue(start)) return false;
-    auto* p = NextRival();
+    m_rival_check = start+1000;
+    if (!g_con_pos || !PosFinalityActiveAt(m_chain.Height()) || !m_chainman.m_pos_stores || !g_con_bitcoin_anchor ||
+        !g_validate_anchor || this != &m_chainman.ActiveChainstate() || fImporting || fReindex) return false;
+    auto* p = NextRival(start);
     if (!p) {
-        m_rival_retry = start+1000;
+        if (start-m_rival_used >= POS_RIVAL_IDLE_MS) m_rival_walk.reset();
+        if (m_rival_next > start) m_rival_check = std::min(m_rival_check,m_rival_next);
         return false;
     }
-    const bool escape = IsEscapeBlock(p->GetAncestor(m_chain.FindFork(p)->nHeight+1));
-    const bool interrupted = m_rival_walk && m_rival_walk->base != m_chain.Tip() && m_rival_walk->at != m_rival_walk->tip;
-    if (interrupted) m_rival_hurry = !escape;
-    m_rival_last = p->GetBlockHash();
+    const bool escape = m_rivals.at(p).escape;
     const auto revision = m_chainman.m_pos_stores->final.revision;
     FinalityBudget budget;
     budget.remaining = 1000;
     const bool done = CheckFinalityBranch(p,budget,&m_rival_walk);
-    if (done) m_rival_hurry = false;
     const int64_t end = PosSigningSteadyMs();
-    // A quarter of the time at most, half of it if the walk could not finish
-    // between two blocks of the active chain.
-    m_rival_next = end+(end-start)*(escape ? 19 : m_rival_hurry ? 1 : 3);
-    if (!done && !m_rival_walk) m_rival_retry = end+1000;
+    m_rival_used = end;
+    // A quarter of the time at most, and a twentieth for escape blocks.
+    if (escape) {
+        m_rival_escape_next = end+(end-start)*19;
+    } else {
+        m_rival_next = end+(end-start)*3;
+        m_rival_escape_next = std::max(m_rival_escape_next,end+POS_RIVAL_ESCAPE_WAIT_MS);
+    }
+    m_rival_check = std::min(end+1000,escape ? m_rival_escape_next : m_rival_next);
+    const auto it = m_rivals.find(p);
+    const bool paused = m_rival_walk && m_rival_walk->tip == p && (budget.remaining <= 0 || !budget.Available());
+    if (!done && !paused && it != m_rivals.end() && p->IsValid(BLOCK_VALID_TRANSACTIONS) && p->HaveTxsDownloaded()) {
+        // It does not fit in the cache, needs a pruned block, or cannot be
+        // judged yet. The active chain could not switch to it either.
+        auto& rival = it->second;
+        rival.delay = std::clamp<int64_t>(rival.delay*2,1000,POS_RIVAL_MAX_RETRY_MS);
+        rival.retry = end+rival.delay;
+        LogPrint(BCLog::VALIDATION,"PoS: rival block %s cannot be replayed now, next try in %d s\n",
+                 p->GetBlockHash().ToString(),rival.delay/1000);
+    }
     return m_chainman.m_pos_stores->final.revision != revision;
 }
 
@@ -11877,8 +11987,11 @@ void CChainState::ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pi
                 setBlockIndexCandidates.insert(pindex);
             }
             if (g_con_pos && PosFinalityActiveAt(pindex->nHeight) && pindex->pprev != m_chain.Tip()) {
-                m_rivals.insert(pindex);
-                m_rival_retry = 0;
+                // Only the archives inside the block tell for certain that it
+                // is an escape block: its hash does not cover the certificate.
+                PosArchives archives;
+                if (fImporting || fReindex) m_rivals_loaded = false;
+                else AddRival(*pindex,pindex == pindexNew ? PosReadArchives(block,archives) && archives.escape : PosEscapeForm(*pindex));
             }
             std::pair<std::multimap<CBlockIndex*, CBlockIndex*>::iterator, std::multimap<CBlockIndex*, CBlockIndex*>::iterator> range = m_blockman.m_blocks_unlinked.equal_range(pindex);
             while (range.first != range.second) {
@@ -13570,7 +13683,9 @@ void CChainState::UnloadBlockIndex()
     nBlockSequenceId = 1;
     ResetFinalityBranches();
     m_rivals.clear();
+    m_rival_walk.reset();
     m_rivals_loaded = false;
+    m_rival_next = m_rival_escape_next = m_rival_check = m_rival_used = 0;
     m_pruned_floor = nullptr;
     if (m_chainman.m_pos_stores) {
         m_chainman.m_pos_stores->fork_cache.reset();
