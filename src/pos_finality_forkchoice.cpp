@@ -798,7 +798,9 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
             try {
                 stores.db.WriteBatch(batch,true);
             } catch (const dbwrapper_error&) {
-                view.settled = stored; // as on disk, so that it is tried again
+                // As on disk, and evaluated anew, so that it is tried again.
+                view.settled = stored;
+                cache.Invalidate();
                 throw;
             }
         }

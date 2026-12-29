@@ -2018,7 +2018,7 @@ BOOST_FIXTURE_TEST_CASE(conflict_settlement_survives_a_restart, TestChain100Setu
     PosSigningSetSteadyClockForTesting([&] { return now; });
     auto bitcoin = [&](int h) { now += 600000; SetMainchainValidatedTipForTesting(uint256{uint8_t(h)},h,uint256{uint8_t(h)}); };
     int made = 0;
-    auto block = [&](CBlockIndex* parent,int anchor) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    auto block = [&](CBlockIndex* parent,int anchor,bool final = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         CBlockHeader header;
         header.hashPrevBlock = parent->GetBlockHash();
         header.nTime = parent->nTime+1+made++;
@@ -2027,6 +2027,7 @@ BOOST_FIXTURE_TEST_CASE(conflict_settlement_survives_a_restart, TestChain100Setu
         b->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
         b->m_anchor_height = anchor;
         b->m_anchor_hash = uint256{uint8_t(anchor)};
+        if (!final) return b;
         PosFinalProof proof;
         proof.height = b->nHeight;
         proof.block = b->GetBlockHash();
@@ -2057,6 +2058,17 @@ BOOST_FIXTURE_TEST_CASE(conflict_settlement_survives_a_restart, TestChain100Setu
     BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
     BOOST_CHECK(!PosConflictReleases(manager,*rival,*tip));
     bitcoin(15);
+    {
+        // A settlement that cannot be stored does not count and is tried again.
+        // Pruning the candidates, which follows a change of tip, still ends.
+        store.db.m_writes_left_for_testing = 0;
+        for (int i = 0; i < 2; ++i) BOOST_CHECK_THROW(PosCurrentFork(manager),dbwrapper_error);
+        const bool pos = std::exchange(g_con_pos,true);
+        BOOST_CHECK_NO_THROW(manager.ActiveChainstate().PruneBlockIndexCandidates());
+        g_con_pos = pos;
+        BOOST_CHECK_THROW(PosConflictReleases(manager,*rival,*tip),dbwrapper_error);
+        store.db.m_writes_left_for_testing.reset();
+    }
     BOOST_CHECK(!PosCurrentFork(manager).Unresolved(*tip));
     BOOST_CHECK(!PosCurrentFork(manager).conflict_id.empty());
     BOOST_CHECK(PosConflictReleases(manager,*rival,*tip));
@@ -2064,9 +2076,18 @@ BOOST_FIXTURE_TEST_CASE(conflict_settlement_survives_a_restart, TestChain100Setu
     store.fork_cache.reset();
     BOOST_CHECK(!PosCurrentFork(manager).Unresolved(*tip));
     BOOST_CHECK(PosConflictReleases(manager,*rival,*tip));
-    // Following the rival does, on disk too.
-    active.SetTip(rival);
-    PosCurrentFork(manager);
+    // Following the rival does, on disk too. If that cannot be stored, an anchor
+    // left without an answer is asked for again.
+    auto* open = block(rival,16,false);
+    bitcoin(16);
+    active.SetTip(open);
+    auto standing = AnchorStanding::Unknown;
+    SetAnchorStandingJudgeForTesting([&](const auto& refs) { return std::vector<AnchorStanding>(refs.size(),standing); });
+    store.db.m_writes_left_for_testing = 0;
+    BOOST_CHECK_THROW(PosCurrentFork(manager),dbwrapper_error);
+    store.db.m_writes_left_for_testing.reset();
+    standing = AnchorStanding::Standing;
+    BOOST_CHECK(PosCurrentFork(manager).Path(*open).status == AnchorStanding::Standing);
     active.SetTip(tip);
     BOOST_CHECK(PosCurrentFork(manager).Unresolved(*tip));
     store.fork_cache.reset();
@@ -2788,6 +2809,41 @@ BOOST_FIXTURE_TEST_CASE(activated_signed_branch_replay, RegTestingSetup)
     state.m_coinstip_cache_size_bytes = room;
     replay(20);
     BOOST_CHECK(rivals.empty() && PosRoundCommitteeOf(large->GetBlockHash()));
+
+    // Whichever write of a replay fails, the block stays listed until its replay
+    // is recorded, and is replayed again later.
+    auto& db = manager.FinalityStores().db;
+    auto* unstored = submit(17,true,large);
+    const auto record = std::make_pair(uint8_t{'r'},unstored->GetBlockHash());
+    int writes = 0;
+    for (; !db.Exists(record) && writes < 100; ++writes) {
+        BOOST_REQUIRE(rivals.count(unstored));
+        db.m_writes_left_for_testing = writes;
+        now += 3600000;
+        BOOST_CHECK_NO_THROW(PosFinalityTestAccess::Replay(state));
+        db.m_writes_left_for_testing.reset();
+        BOOST_CHECK(rivals.count(unstored) || db.Exists(record));
+    }
+    BOOST_CHECK(writes > 3 && writes < 100);
+    BOOST_CHECK(rivals.empty() && PosRoundCommitteeOf(unstored->GetBlockHash()));
+    // The record is the last write. Only that one fails here.
+    const auto again = [&](int left) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        BOOST_REQUIRE(db.Erase(record));
+        PosFinalityTestAccess::Reload(state);
+        db.m_writes_left_for_testing = left;
+        now += 3600000;
+        do replay(1); while (rivals.count(unstored) && *db.m_writes_left_for_testing >= 0);
+        const int used = left-*db.m_writes_left_for_testing;
+        db.m_writes_left_for_testing.reset();
+        return used;
+    };
+    const int all = again(1000);
+    BOOST_CHECK(rivals.empty() && db.Exists(record));
+    again(all-1);
+    BOOST_CHECK(rivals.count(unstored) && !db.Exists(record));
+    now += 3600000;
+    replay(20);
+    BOOST_CHECK(rivals.empty() && db.Exists(record));
 
     // A block that was connected once, but whose committee was never recorded,
     // is replayed too: its children need the committee.

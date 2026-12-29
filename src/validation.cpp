@@ -10749,8 +10749,9 @@ bool CChainState::CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, 
             PosRecordRoundCommittee(next);
         }
         if (g_con_pos) {
+            // The block stays listed if this cannot be stored.
+            m_chainman.FinalityStores().db.Write(std::make_pair(REPLAYED,p->GetBlockHash()),uint8_t{1});
             m_rivals.erase(p);
-            if (!m_chainman.FinalityStores().db.Write(std::make_pair(REPLAYED,p->GetBlockHash()),uint8_t{1})) return false;
         }
     }
     if (rival) slot = std::move(walk);
@@ -10867,11 +10868,11 @@ bool CChainState::RivalWalkLeadsTo(const FinalityWalk* walk, const CBlockIndex& 
 CBlockIndex* CChainState::NextRival(int64_t now_ms)
 {
     if (!m_rivals_loaded) {
-        m_rivals_loaded = true;
         for (const auto& [hash,p] : m_blockman.m_block_index) {
-            if (PosFinalityActiveAt(p->nHeight) && !m_chain.Contains(p) && p->HaveTxsDownloaded()) AddRival(*p,PosEscapeForm(*p));
+            if (PosFinalityActiveAt(p->nHeight) && !m_chain.Contains(p) && p->HaveTxsDownloaded()) AddRival(*p,RivalEscape(*p));
         }
     }
+    m_rivals_loaded = true;
     const int last = LastFinalHeight();
     for (auto it = m_rivals.begin(); it != m_rivals.end();) {
         const auto* p = it->first;
@@ -10907,7 +10908,14 @@ bool CChainState::ReplayRivals()
     if (!g_con_pos || !PosFinalityActiveAt(m_chain.Height()) || !m_chainman.m_pos_stores || !g_con_bitcoin_anchor ||
         !g_validate_anchor || this != &m_chainman.ActiveChainstate() || fImporting || fReindex) return false;
     for (auto& walk : m_rival_walks) if (walk && start-walk->used >= POS_RIVAL_IDLE_MS) walk.reset();
-    auto* p = NextRival(start);
+    CBlockIndex* p;
+    try {
+        p = NextRival(start);
+    } catch (const dbwrapper_error& e) {
+        m_rival_check = start+1000;
+        LogPrintf("PoS: rival blocks unavailable: %s\n",e.what());
+        return false;
+    }
     if (!p) {
         for (const auto next : {m_rival_next,m_rival_escape_next}) if (next > start) m_rival_check = std::min(m_rival_check,next);
         return false;
@@ -10924,7 +10932,14 @@ bool CChainState::ReplayRivals()
     const auto revision = m_chainman.m_pos_stores->final.revision;
     FinalityBudget budget;
     budget.remaining = 1000;
-    const bool done = CheckFinalityBranch(p,budget,&walks[escape]);
+    bool done = false;
+    try {
+        done = CheckFinalityBranch(p,budget,&walks[escape]);
+    } catch (const dbwrapper_error& e) {
+        LogPrintf("PoS: replay of rival block %s failed: %s\n",p->GetBlockHash().ToString(),e.what());
+    } catch (const PosFinalityUnavailable& e) {
+        PosLogUnavailable(m_chainman,e);
+    }
     const int64_t end = PosSigningSteadyMs();
     if (walks[escape]) walks[escape]->used = end;
     LimitRivalWalks();
@@ -11243,7 +11258,15 @@ void CChainState::PruneBlockIndexCandidates() {
     // reorganization to a better block fails.
     const CBlockIndex* floor = nullptr;
     if (g_con_pos && PosFinalityActiveAt(m_chain.Height())) {
-        floor = PosCurrentFork(m_chainman).best;
+        // Without the last final block every candidate is kept. An error must
+        // not leave here: the tip has moved and nobody has been told yet.
+        try {
+            floor = PosCurrentFork(m_chainman).best;
+        } catch (const dbwrapper_error& e) {
+            LogPrintf("PoS: last final block unavailable: %s\n",e.what());
+        } catch (const PosFinalityUnavailable& e) {
+            PosLogUnavailable(m_chainman,e);
+        }
         if (floor && !m_chain.Contains(floor) && !m_verified_branches.count(floor) &&
             !floor->IsValid(BLOCK_VALID_SCRIPTS)) floor = nullptr;
         if (m_pruned_floor && (!floor || floor->GetAncestor(m_pruned_floor->nHeight) != m_pruned_floor)) {
