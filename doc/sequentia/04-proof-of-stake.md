@@ -2184,7 +2184,7 @@ reorganization can remove inherited finality. A block flagged by
 as the tip advances.
 
 Two rival branches can both hold final blocks on standing anchors. The rules
-below apply when they diverge at `pos_conflict_height` or above: 275,000 on the
+below apply when they diverge at `pos_conflict_height` or above: 275,400 on the
 testnet, the first block on a chain with no history, `-con_pos_conflict_height=N`
 on a custom chain. The height of the first block after the divergence decides,
 not the tip, so all upgraded nodes apply the same rule to the same two branches.

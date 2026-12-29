@@ -1397,10 +1397,10 @@ public:
         // pos_stake_auth_height and btc_payment_height. Bound to this chain's
         // genesis hash by the assertion above.
         consensus.pos_finality_height = 265500;
-        // Conflicts between final branches (params.h): about 48 hours of blocks
-        // from tip 272,090 at 2026-12-27T14:28Z, the time every node has to
+        // Conflicts between final branches (params.h): about 24 hours of blocks
+        // from tip 274,035 at 2026-12-29T01:10Z, the time every node has to
         // upgrade.
-        consensus.pos_conflict_height = 275000;
+        consensus.pos_conflict_height = 275400;
 
         // SEQUENTIA: ONE-TIME treasury UTXO recovery. Read this before touching it.
         //
