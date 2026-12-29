@@ -18,6 +18,7 @@
 #include <merkleblock.h>
 #include <netbase.h>
 #include <netmessagemaker.h>
+#include <pos_auto_checkpoint.h>
 #include <pos_cert_service.h>
 #include <pos_finality_consensus.h>
 #include <pos_finality_net.h>
@@ -48,6 +49,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <typeinfo>
@@ -58,16 +60,12 @@ using node::fImporting;
 using node::fPruneMode;
 using node::fReindex;
 
-/** Retain the common genesis fallback when shortening a deep locator. */
 static CSerializedNetMsg HeaderRequest(const CNetMsgMaker& maker, const CChain& chain,
                                         const CBlockIndex* start, const uint256& stop = {})
 {
     auto locator = chain.GetLocator(start);
     if (g_con_pos && start && PosFinalityActiveAt(int64_t{start->nHeight} + 1)) {
-        if (locator.vHave.size() > 16) {
-            locator.vHave[15] = locator.vHave.back();
-            locator.vHave.resize(16);
-        }
+        PosShortenLocator(locator.vHave);
         return maker.Make(NetMsgType::GETPOSHDRS, locator, stop);
     }
     return maker.Make(NetMsgType::GETHEADERS, locator, stop);
@@ -797,6 +795,8 @@ struct CNodeState {
     // One deferred walk per peer. Never retain an unverified header.
     uint256 pos_body;
     const CBlockIndex* pos_parent{nullptr};
+    //! Headers this peer named on a rival branch, not judged yet.
+    std::deque<uint256> pos_next;
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted{false};
     //! When to potentially disconnect peer for stalling headers download
@@ -2676,6 +2676,10 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
                 if (!parent) break;
                 node.pos_parent = parent;
                 node.pos_body = header.GetHash();
+                node.pos_next.clear();
+                if (m_chainman.ActiveChainstate().PosRivalBranch(*parent)) {
+                    for (const auto* next = &header; next <= &headers.back(); ++next) node.pos_next.push_back(next->GetHash());
+                }
                 UpdateBlockAvailability(pfrom.GetId(), parent->GetBlockHash());
                 // SendMessages fills the tracked download queue as slots open.
                 break;
@@ -2683,6 +2687,13 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
             return;
         }
         if (state.IsInvalid()) {
+            if (state.GetRejectReason() == "bad-fork-prior-to-pos-checkpoint" ||
+                state.GetRejectReason() == "bad-fork-prior-to-auto-checkpoint") {
+                // The headers do connect. A peer that goes on with a refused
+                // branch must not be dropped for announcing its new blocks.
+                LOCK(cs_main);
+                State(pfrom.GetId())->nUnconnectingHeaders = 0;
+            }
             MaybePunishNodeForBlock(pfrom.GetId(), state, via_compact_block, "invalid header received");
             return;
         }
@@ -2698,6 +2709,18 @@ void PeerManagerImpl::ProcessHeadersMessage(CNode& pfrom, const Peer& peer,
 
         assert(pindexLast);
         UpdateBlockAvailability(pfrom.GetId(), pindexLast->GetBlockHash());
+
+        if (g_con_pos && !(pindexLast->nStatus & BLOCK_HAVE_DATA) &&
+            m_chainman.ActiveChainstate().PosRivalBranch(*pindexLast)) {
+            // SendMessages fetches the body, although it has less work.
+            nodestate->pos_parent = pindexLast;
+            nodestate->pos_body.SetNull();
+            // The rest of its headers can be judged after its replay.
+            if (!nodestate->pos_next.empty() && nodestate->pos_next.front() == pindexLast->GetBlockHash()) return;
+            // It is not the header asked for: the peer may have left the branch
+            // it named before.
+            nodestate->pos_next.clear();
+        }
 
         // From here, pindexBestKnownBlock should be guaranteed to be non-null,
         // because it is set in UpdateBlockAvailability. Some nullptr checks
@@ -6336,12 +6359,51 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         std::vector<CInv> vGetData;
         if (state.pos_parent) {
             const auto* child = m_chainman.m_blockman.LookupBlockIndex(state.pos_body);
-            if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK))) {
+            if ((state.pos_parent->nStatus & BLOCK_FAILED_MASK) || (child && (child->nStatus & BLOCK_FAILED_MASK)) ||
+                // Without a body the parent is itself the block to judge.
+                (state.pos_body.IsNull() ? PosCheckpointRefuses(m_chainman, *state.pos_parent) :
+                    PosCheckpointRefuses(m_chainman, state.pos_body, *state.pos_parent))) {
                 state.pos_parent = nullptr;
+                state.pos_next.clear();
             } else if (child && PosHeaderParentReady(*child)) {
                 UpdateBlockAvailability(pto->GetId(), state.pos_body);
                 m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), child, uint256()));
                 state.pos_parent = nullptr;
+            } else if (m_chainman.ActiveChainstate().PosRivalBranch(*state.pos_parent)) {
+                // A rival branch with less work than the active chain is not
+                // downloaded otherwise. Every body fetched here has a header
+                // whose certificate was checked: the next header can be judged
+                // only once this block has been replayed.
+                const auto* parent = state.pos_parent;
+                if (PosRoundCommitteeOf(parent->GetBlockHash()) && PosHeaderParentReady(*parent)) {
+                    // Only the next header, if the peer has already named it.
+                    while (!state.pos_next.empty() && m_chainman.m_blockman.LookupBlockIndex(state.pos_next.front())) state.pos_next.pop_front();
+                    m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), parent,
+                        state.pos_next.empty() ? uint256() : state.pos_next.front()));
+                    state.pos_parent = nullptr;
+                } else if (!(parent->nStatus & BLOCK_HAVE_DATA) &&
+                           m_chainman.ActiveChainstate().PosRivalWanted(*parent) &&
+                           state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                           !IsBlockRequested(parent->GetBlockHash()) && BlockRequested(pto->GetId(), *parent)) {
+                    vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), parent->GetBlockHash());
+                }
+            } else if (!PosHeaderParentReady(*state.pos_parent) && !(state.pos_parent->nStatus & BLOCK_HAVE_DATA)) {
+                // The certificate of this header was checked, but the branch has
+                // less work so far than a stale tip of ours, so nothing else
+                // asks for the body. The next header cannot be judged without it.
+                const auto* parent = state.pos_parent;
+                if (!m_chainman.ActiveChainstate().PosKeepsFinal(*parent)) {
+                    if (state.pos_body.IsNull()) state.pos_parent = nullptr;
+                } else if (state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                           !IsBlockRequested(parent->GetBlockHash()) && BlockRequested(pto->GetId(), *parent)) {
+                    vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(*pto), parent->GetBlockHash());
+                }
+            } else if (state.pos_body.IsNull()) {
+                // No longer a rival branch, for example because the active chain
+                // has moved to it. Ask for the rest of its headers.
+                m_connman.PushMessage(pto, HeaderRequest(msgMaker, m_chainman.ActiveChain(), state.pos_parent, uint256()));
+                state.pos_parent = nullptr;
+                state.pos_next.clear();
             } else if (PosHeaderParentReady(*state.pos_parent) &&
                        (!child || !(child->nStatus & BLOCK_HAVE_DATA)) &&
                        state.vBlocksInFlight.size() < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&

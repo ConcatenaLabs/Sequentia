@@ -1397,6 +1397,10 @@ public:
         // pos_stake_auth_height and btc_payment_height. Bound to this chain's
         // genesis hash by the assertion above.
         consensus.pos_finality_height = 265500;
+        // Conflicts between final branches (params.h): about 24 hours of blocks
+        // from tip 274,035 at 2026-12-29T01:10Z, the time every node has to
+        // upgrade.
+        consensus.pos_conflict_height = 275400;
 
         // SEQUENTIA: ONE-TIME treasury UTXO recovery. Read this before touching it.
         //
@@ -1752,6 +1756,10 @@ public:
         if (!ParseInt32(args.GetArg("-con_pos_finality_height", "0"), &consensus.pos_finality_height) ||
             consensus.pos_finality_height < 0) {
             throw std::runtime_error("Invalid -con_pos_finality_height");
+        }
+        if (!ParseInt32(args.GetArg("-con_pos_conflict_height", "1"), &consensus.pos_conflict_height) ||
+            consensus.pos_conflict_height < 1) {
+            throw std::runtime_error("Invalid -con_pos_conflict_height");
         }
         strNetworkID =  CBaseChainParams::REGTEST;
         // The audit hardening is off here (pos_hardening_height 0); custom
@@ -3184,7 +3192,7 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
 {
     const bool locked = !PosRoundTestSignerAllowed(chain);
     for (const auto& [option, expected] : std::map<std::string,int>{
-        {"-posfinalitywait",15},{"-posrevotewait",30},{"-posexclusionheights",100},{"-posautocheckpointdepth",2016}}) {
+        {"-posfinalitywait",15},{"-posrevotewait",30},{"-possettlewait",600},{"-posexclusionheights",100},{"-posautocheckpointdepth",2016}}) {
         if (!args.IsArgSet(option)) continue;
         int32_t value;
         if (!ParseInt32(args.GetArg(option,""),&value) || value < 0 || (locked && value != expected))
@@ -3193,6 +3201,10 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
     if (args.IsArgSet("-con_pos_finality_height") &&
         (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::TESTNET)) {
         throw std::runtime_error("-con_pos_finality_height is only available on custom chains");
+    }
+    if (args.IsArgSet("-con_pos_conflict_height") &&
+        (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SEQUENTIA || chain == CBaseChainParams::TESTNET)) {
+        throw std::runtime_error("-con_pos_conflict_height is only available on custom chains");
     }
     // Reserved names for non-custom chains
     if (chain == CBaseChainParams::MAIN) {
@@ -3228,6 +3240,7 @@ void SelectParams(const std::string& network)
     // (pos.h), from the chain actually selected, so no earlier selection leaks.
     static_assert(POS_ROUND_CERTS_NEVER == std::numeric_limits<int>::max());
     g_pos_finality_height = globalChainParams->GetConsensus().pos_finality_height;
+    g_pos_conflict_height = globalChainParams->GetConsensus().pos_conflict_height;
     g_pos_round_certs_height = globalChainParams->GetConsensus().pos_round_certs_height;
     g_pos_round_certs_genesis = globalChainParams->GetConsensus().pos_round_certs_chain_genesis;
 

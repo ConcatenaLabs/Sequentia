@@ -342,6 +342,22 @@ void CCoinsViewCache::Uncache(const COutPoint& point)
     }
 }
 
+void CCoinsViewCache::Preserve(const CCoinsViewCache& changes)
+{
+    assert(base == changes.base);
+    GetBestBlock(); // read it before the backend moves on
+    for (const auto& [key, entry] : changes.cacheCoins) {
+        if (!(entry.flags & CCoinsCacheEntry::DIRTY)) continue;
+        if (key.first.IsNull()) FetchCoin(key.second);
+        else IsPeginSpent(key);
+        // An entry still missing stands for a coin the backend does not have
+        // yet. None of them may be erased once spent (FRESH): a later read
+        // would then find the backend's new state.
+        auto& kept = cacheCoins[key];
+        kept.flags = (kept.flags & ~CCoinsCacheEntry::FRESH) | CCoinsCacheEntry::DIRTY;
+    }
+}
+
 unsigned int CCoinsViewCache::GetCacheSize() const {
     return cacheCoins.size();
 }

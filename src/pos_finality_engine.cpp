@@ -135,6 +135,16 @@ bool PosEscapeReleases(const CBlockIndex& held, const CBlockIndex& target, const
     return false;
 }
 
+bool PosSettlementReleases(const CBlockIndex& held, const CBlockIndex& target)
+{
+    const auto* fork = LastCommonAncestor(&held,&target);
+    if (!fork || fork == &held || fork == &target || !PosConflictRuleAt(fork->nHeight+1)) return false;
+    const auto progress = [&](const CBlockIndex& b) {
+        return int64_t{b.m_anchor_height}-b.GetAncestor(fork->nHeight+1)->m_anchor_height;
+    };
+    return progress(target) >= POS_FINAL_HISTORY && progress(target) > progress(held);
+}
+
 std::optional<uint256> PosDecision::Winner() const
 {
     std::optional<uint256> best;
@@ -288,6 +298,7 @@ PosEvidenceResult PosFinalityEngine::Evidence(const PosLiveScope& s, const PosEv
             auto x = retained(a.block), y = retained(b.block);
             if (x->GetAncestor(y->nHeight) == y || y->GetAncestor(x->nHeight) == x ||
                 PosEscapeReleases(*x,*y,nullptr) || PosEscapeReleases(*y,*x,nullptr)) return PosEvidenceResult::Rejected;
+            if (PosSettlementReleases(*x,*y) || PosSettlementReleases(*y,*x)) return PosEvidenceResult::Released;
             if (!relate) return PosEvidenceResult::Deferred;
             const auto forward = relate(*x,*y), reverse = relate(*y,*x);
             for (auto verdict : {forward,reverse}) {
@@ -759,7 +770,7 @@ bool PosFinalityEngine::Polka(const PosLiveScope& s, const PosRevotePolka& p, Po
     return KeepPolka(s,p);
 }
 
-int g_pos_finality_wait{15}, g_pos_revote_wait{DEFAULT_POS_REVOTE_WAIT};
+int g_pos_finality_wait{15}, g_pos_revote_wait{DEFAULT_POS_REVOTE_WAIT}, g_pos_settle_wait{DEFAULT_POS_SETTLE_WAIT};
 
 std::optional<uint256> PosTransition::Choose()
 {
@@ -1299,7 +1310,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
             if (!view.anchors) return {};
             const auto verdict = view.anchors(*held,*b);
             if (verdict.first == PosFinalityJournal::Standing::UNDECIDED) return {};
-            if (!PosEscapeReleases(*held,*b,&active) && verdict != PosFinalityJournal::AnchorVerdict{
+            if (!PosEscapeReleases(*held,*b,&active) && !journal.Released(*held,*b) && verdict != PosFinalityJournal::AnchorVerdict{
                 PosFinalityJournal::Standing::REPLACED,PosAnchorRelation::INCOMPARABLE}) return {};
         }
     }
@@ -1317,7 +1328,7 @@ std::optional<PosBytes> PosFinalityEngine::Act(const PosLiveScope& s, PosFinalit
     if (row.lock) {
         const auto* held = retained(row.lock->block);
         if (!held) return {};
-        row.released = PosEscapeReleases(*held,*b,&active);
+        row.released = PosEscapeReleases(*held,*b,&active) || journal.Released(*held,*b);
         if (held != b && view.anchors) {
             auto verdict = view.anchors(*held,*b);
             if (verdict.first == PosFinalityJournal::Standing::UNDECIDED) return {};

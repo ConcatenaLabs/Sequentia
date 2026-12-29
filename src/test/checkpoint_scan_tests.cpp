@@ -20,10 +20,19 @@
 
 #include <anchor.h>
 #include <primitives/bitcoin/block.h>
+#include <chain.h>
+#include <chainparams.h>
+#include <consensus/validation.h>
+#include <pos.h>
 #include <streams.h>
 #include <util/strencodings.h>
+#include <validation.h>
+#include <validationinterface.h>
 
 #include <test/util/setup_common.h>
+
+#include <algorithm>
+#include <optional>
 
 #include <boost/test/unit_test.hpp>
 
@@ -198,6 +207,243 @@ BOOST_AUTO_TEST_CASE(things_that_are_not_checkpoints_are_left_alone)
     uint256 parent_hash;
     ScanRawBlockForCheckpoints(block, 800124, parent_hash);
     BOOST_CHECK_EQUAL(GetPosCheckpoints().size(), before);
+}
+
+namespace {
+//! A chain of 100 blocks, and commitments in parent blocks that are canonical.
+struct CommitmentSetup : TestChain100Setup {
+    CommitmentSetup() { ClearPosCheckpointsForTesting(); }
+    ~CommitmentSetup()
+    {
+        ClearPosCheckpointsForTesting();
+        DropAnchorCachesForTesting(-1);
+    }
+
+    //! One parent block holding a commitment to each of these.
+    void Commit(int btc_height, const std::vector<std::pair<uint256, int>>& blocks,
+                std::optional<AnchorCheckResult> verdict = AnchorCheckResult::OK, int fork = 0)
+    {
+        Sidechain::Bitcoin::CMutableTransaction mtx;
+        for (const auto& [hash, height] : blocks) {
+            mtx.vout.emplace_back(0, CScript() << OP_RETURN << BuildCheckpointPayload(hash, height));
+        }
+        Sidechain::Bitcoin::CBlock block;
+        block.vtx.push_back(Sidechain::Bitcoin::MakeTransactionRef(Sidechain::Bitcoin::CTransaction(mtx)));
+        const uint256 parent = ArithToUint256(arith_uint256(0x1000000 + btc_height) + (arith_uint256(fork) << 64));
+        if (verdict) CacheAnchorVerdictForTesting(btc_height, parent, *verdict);
+        ScanRawBlockForCheckpoints(block, btc_height, parent);
+    }
+
+    //! The header of a block of another branch, as it is after its checks.
+    CBlockIndex* Rival(int height)
+    {
+        LOCK(cs_main);
+        CBlockIndex* parent = m_node.chainman->ActiveChain()[height - 1];
+        CBlockHeader header = parent->GetBlockHeader();
+        header.hashPrevBlock = parent->GetBlockHash();
+        header.block_height = height;
+        header.hashMerkleRoot = uint256::ONE;
+        return m_node.chainman->m_blockman.AddToBlockIndex(header);
+    }
+
+    uint256 Active(int height) { return WITH_LOCK(cs_main, return m_node.chainman->ActiveChain()[height]->GetBlockHash()); }
+    void Judge(int btc_tip) { UpdatePosFinalityForTesting(*m_node.chainman, btc_tip); }
+
+    static std::set<uint256> Blocks(const std::vector<PosCheckpoint>& checkpoints)
+    {
+        std::set<uint256> out;
+        for (const auto& c : checkpoints) out.insert(c.seq_hash);
+        return out;
+    }
+};
+
+uint256 Invented(int n) { return ArithToUint256(~arith_uint256(n)); }
+using Set = std::set<uint256>;
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(an_invented_checkpoint_raises_no_alarm, CommitmentSetup)
+{
+    const int tip = 900000 + DEFAULT_POS_CHECKPOINT_DEPTH;
+    CBlockIndex* rival = Rival(50);
+    Commit(900000, {{Invented(1), 50}, {Invented(2), 101}, {Active(40), 40}, {Active(41), 60}});
+    // Not deep enough yet.
+    Judge(tip - 2);
+    BOOST_CHECK(GetPosCheckpointConflicts().empty() && GetPosCheckpointUnverified().empty());
+
+    // Unknown and at a height the chain has passed: shown, no alarm. One above
+    // the tip can still arrive. A known block at the wrong height says nothing.
+    Judge(tip);
+    BOOST_CHECK(GetPosCheckpointConflicts().empty());
+    BOOST_CHECK(Blocks(GetPosCheckpointUnverified()) == Set{Invented(1)});
+    int height;
+    uint256 hash;
+    BOOST_REQUIRE(GetPosFinalizedCheckpoint(height, hash));
+    BOOST_CHECK(height == 40 && hash == Active(40));
+
+    // A block of another branch whose header passed its checks: the alarm.
+    Commit(900001, {{rival->GetBlockHash(), 50}});
+    Judge(tip + 1);
+    BOOST_CHECK(Blocks(GetPosCheckpointConflicts()) == Set{rival->GetBlockHash()});
+    BOOST_CHECK(Blocks(GetPosCheckpointUnverified()) == Set{Invented(1)});
+
+    // Not once the block turns out invalid.
+    WITH_LOCK(cs_main, rival->nStatus |= BLOCK_FAILED_VALID);
+    Judge(tip + 1);
+    BOOST_CHECK(GetPosCheckpointConflicts().empty());
+    BOOST_CHECK((Blocks(GetPosCheckpointUnverified()) == Set{Invented(1), rival->GetBlockHash()}));
+    WITH_LOCK(cs_main, rival->nStatus &= ~BLOCK_FAILED_VALID);
+}
+
+BOOST_FIXTURE_TEST_CASE(invented_checkpoints_do_not_push_out_real_ones, CommitmentSetup)
+{
+    auto& manager = *m_node.chainman;
+    const int tip = 900000 + DEFAULT_POS_CHECKPOINT_DEPTH;
+    CBlockIndex* rival = Rival(50);
+    // The real ones are the oldest on the parent chain.
+    Commit(900000, {{Active(30), 30}, {Active(40), 40}, {rival->GetBlockHash(), 50}});
+    Judge(tip);
+    std::vector<std::pair<uint256, int>> spam;
+    for (int i = 0; i < 200; ++i) spam.emplace_back(Invented(i), 50);
+    Commit(900010, spam);
+    Commit(900011, {{Invented(1000), 50}});
+
+    TrimPosCheckpoints(manager, 1000, tip);
+    BOOST_CHECK_EQUAL(GetPosCheckpoints().size(), 204U);
+    // Of the unknown ones the oldest go first.
+    TrimPosCheckpoints(manager, 4, tip);
+    const Set real{Active(30), Active(40), rival->GetBlockHash()};
+    Set left = real;
+    left.insert(Invented(1000));
+    BOOST_CHECK(Blocks(GetPosCheckpoints()) == left);
+    TrimPosCheckpoints(manager, 3, tip);
+    BOOST_CHECK(Blocks(GetPosCheckpoints()) == real);
+
+    // True commitments to many other blocks do not push out the one that holds
+    // the finality point either, even those to higher blocks.
+    std::vector<std::pair<uint256, int>> honest;
+    for (int h = 1; h <= 100; ++h) {
+        if (h != 40) honest.emplace_back(Active(h), h);
+    }
+    Commit(900012, honest);
+    TrimPosCheckpoints(manager, 3, tip);
+    BOOST_CHECK((Blocks(GetPosCheckpoints()) == Set{Active(40), rival->GetBlockHash(), Active(100)}));
+    TrimPosCheckpoints(manager, 2, tip);
+    // Nor the one that names a real block of another branch.
+    BOOST_CHECK((Blocks(GetPosCheckpoints()) == Set{Active(40), rival->GetBlockHash()}));
+    TrimPosCheckpoints(manager, 1, tip);
+    BOOST_CHECK(Blocks(GetPosCheckpoints()) == Set{Active(40)});
+    Judge(tip);
+    int height;
+    uint256 hash;
+    BOOST_REQUIRE(GetPosFinalizedCheckpoint(height, hash));
+    BOOST_CHECK_EQUAL(height, 40);
+}
+
+BOOST_FIXTURE_TEST_CASE(commitments_that_do_not_count_do_not_push_out_the_finality_point, CommitmentSetup)
+{
+    auto& manager = *m_node.chainman;
+    const int tip = 900000 + DEFAULT_POS_CHECKPOINT_DEPTH;
+    const auto finality = [] {
+        int height = -1;
+        uint256 hash;
+        GetPosFinalizedCheckpoint(height, hash);
+        return height;
+    };
+    const auto held = [](int btc_height, const uint256& block) {
+        const auto all = GetPosCheckpoints();
+        return std::any_of(all.begin(), all.end(), [&](const auto& c) { return c.btc_height == btc_height && c.seq_hash == block; });
+    };
+    CBlockIndex* rival = Rival(50);
+    Commit(900000, {{Active(40), 40}, {rival->GetBlockHash(), 50}});
+    // Not deep enough, on higher blocks, and before the first judgement, as in
+    // the first scan after a start.
+    std::vector<std::pair<uint256, int>> higher;
+    for (int h = 41; h <= 100; ++h) higher.emplace_back(Active(h), h);
+    Commit(900100, higher);
+    // Deep enough, but no longer on the parent chain.
+    Commit(900000, higher, AnchorCheckResult::STALE, 1);
+    BOOST_CHECK_EQUAL(finality(), -1);
+    TrimPosCheckpoints(manager, 3, tip);
+    BOOST_CHECK((Blocks(GetPosCheckpoints()) == Set{Active(40), rival->GetBlockHash(), Active(100)}));
+    BOOST_CHECK(held(900100, Active(100)));
+    Judge(tip);
+    BOOST_CHECK_EQUAL(finality(), 40);
+
+    // More commitments to the same block: the one that holds the point stays,
+    // whatever the hashes of the parent blocks.
+    for (int i = 0; i < 20; ++i) Commit(900200 + i, {{Active(40), 40}}, AnchorCheckResult::OK, i % 2);
+    for (int i = 0; i < 20; ++i) Commit(899000 + i, {{Active(40), 40}}, AnchorCheckResult::STALE, i % 2);
+    TrimPosCheckpoints(manager, 1, tip);
+    BOOST_CHECK(held(900000, Active(40)));
+    Judge(tip);
+    BOOST_CHECK_EQUAL(finality(), 40);
+
+    // Nor does it go while its block counts as failed, which can be temporary.
+    CBlockIndex* final_block = WITH_LOCK(cs_main, return manager.ActiveChain()[40]);
+    WITH_LOCK(cs_main, final_block->nStatus |= BLOCK_FAILED_VALID);
+    Commit(900300, higher);
+    TrimPosCheckpoints(manager, 1, tip);
+    WITH_LOCK(cs_main, final_block->nStatus &= ~BLOCK_FAILED_VALID);
+    BOOST_CHECK(held(900000, Active(40)));
+
+    // No parent daemon answers here: without a verdict nothing is dropped.
+    Commit(900400, higher, std::nullopt);
+    const size_t before = GetPosCheckpoints().size();
+    TrimPosCheckpoints(manager, 1, tip);
+    BOOST_CHECK_EQUAL(GetPosCheckpoints().size(), before);
+}
+
+// The refusal punishes nobody, so it has to come before the costly checks: the
+// signature of the header and the whole body.
+BOOST_FIXTURE_TEST_CASE(a_branch_below_the_finality_point_is_refused_first, CommitmentSetup)
+{
+    auto& manager = *m_node.chainman;
+    const int tip = 900000 + DEFAULT_POS_CHECKPOINT_DEPTH;
+    const bool pos = g_con_pos;
+    g_con_pos = true;
+    Commit(900000, {{Active(40), 40}});
+    Judge(tip);
+
+    const auto child = [&](int parent) {
+        LOCK(cs_main);
+        CBlock block{manager.ActiveChain()[parent]->GetBlockHeader()};
+        block.hashPrevBlock = manager.ActiveChain()[parent]->GetBlockHash();
+        block.block_height = parent + 1;
+        block.nTime += 1;
+        block.proof.solution = CScript() << OP_FALSE;
+        return block;
+    };
+    const auto header = [&](int parent) {
+        BlockValidationState state;
+        BOOST_CHECK(!manager.ProcessNewBlockHeaders({child(parent)}, state, Params()));
+        return std::make_pair(state.GetResult(), state.GetRejectReason());
+    };
+    const auto refused = std::make_pair(BlockValidationResult::BLOCK_RECENT_CONSENSUS_CHANGE, std::string{"bad-fork-prior-to-pos-checkpoint"});
+    BOOST_CHECK(header(10) == refused);
+    BOOST_CHECK(header(39) == refused);
+    BOOST_CHECK(header(40) != refused);
+
+    struct Recorder final : CValidationInterface {
+        std::vector<std::pair<BlockValidationResult, std::string>> seen;
+        void BlockChecked(const CBlock&, const BlockValidationState& state) override { seen.emplace_back(state.GetResult(), state.GetRejectReason()); }
+    } recorder;
+    RegisterValidationInterface(&recorder);
+    {
+        PosP2PBlockSenderScope sender{7};
+        // An empty body does not pass CheckBlock.
+        for (int parent : {39, 40}) BOOST_CHECK(!manager.ProcessNewBlock(Params(), std::make_shared<const CBlock>(child(parent)), false, nullptr));
+    }
+    UnregisterValidationInterface(&recorder);
+    BOOST_REQUIRE_EQUAL(recorder.seen.size(), 2U);
+    BOOST_CHECK(recorder.seen[0] == refused);
+    BOOST_CHECK(recorder.seen[1] != refused);
+
+    // It ends with the finality point.
+    DropAnchorCachesForTesting(-1);
+    CacheAnchorVerdictForTesting(900000, ArithToUint256(arith_uint256(0x1000000 + 900000)), AnchorCheckResult::STALE);
+    Judge(tip);
+    BOOST_CHECK(header(39) != refused);
+    g_con_pos = pos;
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -92,9 +92,11 @@ EXPECTED_CIRCULAR_DEPENDENCIES=(
     "chain -> node/context -> net_processing -> pos_cert_service -> chain"
     "pos_finality_consensus -> pos_round_nominate -> pos_signing_record -> validation -> pos_finality_consensus"
     "block_proof -> chain -> node/context -> pos_producer -> pos_round_nominate -> block_proof"
-    "anchor -> chain -> node/context -> net_processing -> pos_finality_net -> pos_finality_forkchoice -> anchor"
-    "chain -> node/context -> net_processing -> pos_finality_net -> pos_finality_forkchoice -> pos_finality_engine -> chain"
-    "anchor -> chain -> node/context -> net_processing -> pos_finality_net -> pos_finality_forkchoice -> pos_finality_engine -> anchor"
+    "chain -> node/context -> net_processing -> pos_auto_checkpoint -> chain"
+    "anchor -> chain -> node/context -> net_processing -> pos_auto_checkpoint -> anchor"
+    "anchor -> chain -> node/context -> net_processing -> pos_auto_checkpoint -> pos_finality_forkchoice -> anchor"
+    "chain -> node/context -> net_processing -> pos_auto_checkpoint -> pos_finality_forkchoice -> pos_finality_engine -> chain"
+    "anchor -> chain -> node/context -> net_processing -> pos_auto_checkpoint -> pos_finality_forkchoice -> pos_finality_engine -> anchor"
 )
 
 EXIT_CODE=0

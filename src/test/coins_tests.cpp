@@ -879,4 +879,50 @@ BOOST_AUTO_TEST_CASE(ccoins_write)
                     CheckWriteCoins(parent_value, child_value, parent_value, parent_flags, child_flags, parent_flags);
 }
 
+BOOST_AUTO_TEST_CASE(ccoins_preserve)
+{
+    // A scratch cache keeps showing the old state while its backend moves on.
+    CCoinsViewTest root;
+    CCoinsViewCacheTest tip(&root);
+    const auto coin = [](int height) { return Coin(CTxOut(CAsset(),height,CScript() << OP_TRUE),height,false); };
+    std::vector<COutPoint> o;
+    for (int i = 0; i < 7; ++i) o.emplace_back(InsecureRand256(),i);
+    const std::pair<uint256,COutPoint> pegin{InsecureRand256(),{InsecureRand256(),0}};
+    for (int i : {0,1,2}) tip.AddCoin(o[i],coin(1),false);
+    tip.SetBestBlock(InsecureRand256());
+
+    CCoinsViewCacheTest scratch(&tip);
+    scratch.AccessCoin(o[1]);
+    scratch.SpendCoin(o[2]);
+    scratch.AddCoin(o[5],coin(2),false);
+    const auto best = tip.GetBestBlock();
+
+    CCoinsViewCacheTest block(&tip);
+    for (int i : {0,1,2}) block.SpendCoin(o[i]);
+    for (int i : {3,4,5,6}) block.AddCoin(o[i],coin(3),false);
+    block.SetPeginSpent(pegin,true);
+    block.SetBestBlock(InsecureRand256());
+    scratch.Preserve(block);
+    BOOST_CHECK(block.Flush());
+
+    BOOST_CHECK(scratch.HaveCoin(o[0]) && scratch.HaveCoin(o[1]) && !scratch.HaveCoin(o[2]));
+    BOOST_CHECK(!scratch.HaveCoin(o[3]) && !scratch.HaveCoin(o[4]));
+    BOOST_CHECK(scratch.AccessCoin(o[5]).nHeight == 2);
+    BOOST_CHECK(!scratch.IsPeginSpent(pegin) && tip.IsPeginSpent(pegin));
+    BOOST_CHECK(scratch.GetBestBlock() == best && tip.GetBestBlock() != best);
+    // The other branch creates and spends the same coins, also through a
+    // nested cache. The ones of the active chain must not show again.
+    scratch.SpendCoin(o[5]);
+    scratch.AddCoin(o[3],coin(2),false);
+    scratch.SpendCoin(o[3]);
+    CCoinsViewCacheTest nested(&scratch);
+    nested.AddCoin(o[4],coin(2),false);
+    BOOST_CHECK(nested.Flush() && scratch.HaveCoin(o[4]));
+    scratch.SpendCoin(o[4]);
+    scratch.SetPeginSpent(pegin,true);
+    scratch.SetPeginSpent(pegin,false);
+    for (int i : {3,4,5,6}) BOOST_CHECK(!scratch.HaveCoin(o[i]) && tip.HaveCoin(o[i]));
+    BOOST_CHECK(!scratch.IsPeginSpent(pegin));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -55,7 +55,7 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         self.configure(4)
 
     def args(self, i):
-        return super().args(i) + ["-posfinalitywait=5", "-posblockspacing=7"]
+        return super().args(i) + ["-posfinalitywait=5", "-possettlewait=75", "-posblockspacing=7"]
 
     def mesh(self):
         for i, j in ((1, 2), (2, 1), (3, 4), (4, 3)):
@@ -74,10 +74,12 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         return sorted((bytes.fromhex(pub) for _, pub in self.stakers),
                       key=lambda pub: hash256(ser_string(b"SEQSEAT") + draw + ser_string(pub)))
 
-    def competing_blocks(self):
+    def competing_blocks(self, *groups):
+        """Each group of two nodes extends block 1 with its own keys, all by default."""
         left, right = self.members[:2], self.members[2:]
         a, b = left[0], right[0]
         keys = [k for k, _ in self.stakers]
+        groups = groups or (keys, keys)
         a.createwallet(wallet_name="w", descriptors=True)
         addr = a.getnewaddress()
         genesis = a.getblock(a.getblockhash(0), 2)
@@ -100,10 +102,13 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         parent = a.getblockhash(1)
         assert_equal(b.submitblock(a.getblock(parent, 0)), None)
         self.wait_until(lambda: all(n.getbestblockhash() == parent for n in self.members))
-        a.sendrawtransaction(spend)
-        for first, second in (left, right):
-            assert first.startposproducer(keys[:3])["producing"]
-            assert second.startposproducer(keys[3:])["producing"]
+        # On both nodes, so that the group's block differs whoever makes it.
+        for node in left:
+            node.sendrawtransaction(spend)
+        for (first, second), group in zip((left, right), groups):
+            half = (len(group)+1)//2
+            assert first.startposproducer(group[:half])["producing"]
+            assert second.startposproducer(group[half:])["producing"]
         self.wait_walks()
         self.wait_until(lambda: all(n.getblockcount() == 2 for n in self.members), timeout=60)
         assert a.getblockhash(2) != b.getblockhash(2)
@@ -166,6 +171,27 @@ class ConflictRevote(FinalityNetwork, BitcoinTestFramework):
         acked = a.getblockheader(winner)
         assert acked["finalityconflict"] and acked["finalityconflict_acked"]
         assert not acked["unresolvedconflict"]
+
+        # The other left member acknowledged nothing. It settles the conflict
+        # by itself once its branch is ahead by its final history. Bitcoin
+        # blocks of the first minute do not count.
+        c = left[1]
+        self.wait_until(lambda: c.getblockheader(winner)["unresolvedconflict"])
+        seen = time.monotonic()
+        blocks = 0
+        while c.getblockheader(winner)["unresolvedconflict"]:
+            blocks += 1
+            assert blocks <= 20
+            height = self.parent.getblockcount()+1
+            self.advance(1)
+            self.wait_until(lambda: c.getblockheader(c.getblockhash(
+                c.getposfinality()["finalized_height"]))["anchorheight"] >= height, timeout=180)
+        assert blocks >= 3
+        assert time.monotonic()-seen > 70
+        state = c.getblockheader(winner)
+        assert state["finalityconflict"] and not state["finalityconflict_acked"]
+        assert_equal({p["hash"]: p["settled"] for p in state["conflictproofs"]}[rival], True)
+        assert_equal(c.getblockhash(2), winner)
 
         # Only final signatures cross from right to left. A separate
         # connection on the other member observes the synthesized X1(d).

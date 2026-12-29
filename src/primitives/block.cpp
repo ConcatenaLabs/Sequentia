@@ -19,6 +19,7 @@ bool g_con_bitcoin_anchor = false;
 // g_con_bitcoin_anchor above; pos.cpp keeps the extern declaration via pos.h.
 bool g_con_pos = false;
 int g_pos_finality_height = 0;
+int g_pos_conflict_height = 1;
 
 std::string CProof::ToString() const
 {

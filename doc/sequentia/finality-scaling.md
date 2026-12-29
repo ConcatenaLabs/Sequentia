@@ -53,13 +53,13 @@ rivals does not preserve all existing semantics:
 * Historical RPC reporting selects the deepest-anchor proof and then the
   lowest proof height. Removing that proof changes `proofheight` and may also
   change `anchordepth`, even when finality remains true.
-* A deep proof in epoch zero can disqualify a newly arriving epoch-one rival.
-  A later epoch-one proof on the original chain cannot replace that witness:
-  disqualification requires a strictly earlier epoch. The absence of a rival
-  today does not establish that the witness can never be needed.
-* `Deep()` is a rule for comparing proofs, not a rule rejecting old incoming
-  proofs or limiting Bitcoin reorganizations. Its thresholds do not by
-  themselves establish permission to erase historical evidence.
+* A branch prevails by a long final history only through a proof with one more
+  Bitcoin block on top. The highest proof often lacks it, so an older one is the
+  witness against a newly arriving rival. The absence of a rival today does not
+  establish that the witness can never be needed.
+* That threshold is a rule for comparing branches, not a rule rejecting old
+  incoming proofs or limiting Bitcoin reorganizations. It does not by itself
+  establish permission to erase historical evidence.
 
 `historical_proofs_are_not_redundant_across_epochs` records the first two
 counterexamples. The existing caller-selected `Prune` API remains available,

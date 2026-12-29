@@ -110,12 +110,16 @@ void Continuity(const Page& page,const Cursor& cursor,KeyFn key)
         throw std::ios_base::failure("mismatched first key");
 }
 
+//! How often each peer is sent the last final proof of the active chain.
+constexpr int64_t POS_PROOF_ANNOUNCE_MS{60000};
+
 struct Connection {
     Walk walk;
     // Retain request pacing across a change of the local chain tip.
     PosEvidenceSnapshotPacing evidence_requests, conf_requests{16}, target_requests{16}, sig_requests{16};
     CNetAddr ip;
     bool reserved{false};
+    int64_t next_proof{0};
     Server<PosEvSync> ev;
     // A targeted dependency request must not displace the open range.
     Server<PosConfSync> conf, target;
@@ -244,7 +248,12 @@ struct PosFinalityNetwork {
               return proposal && proposal->GetBlockHash() == h ? proposal : Retained(h);
           },[this](const auto& b){
               return PosCachedAnchor(manager,{b.m_anchor_height,b.m_anchor_hash}) == AnchorStanding::Stale;
-          }) {}
+          })
+    {
+        engine.Journal().SetRelease([this](const auto& held,const auto& candidate) {
+            return PosConflictReleases(manager,held,candidate);
+        });
+    }
 
     // A disconnected block can still bind a signer. Its failure flags
     // neither release the obligation nor authorize live message admission.
@@ -292,10 +301,7 @@ struct PosFinalityNetwork {
             GetPosHdrsMsg request;
             request.version = PROTOCOL_VERSION;
             request.locator = chain.GetLocator().vHave;
-            if (request.locator.size() > 16) {
-                request.locator[15] = request.locator.back();
-                request.locator.resize(16);
-            }
+            PosShortenLocator(request.locator);
             request.stop = block;
             out.direct.emplace_back(GETPOSHDRS,PosEncode(request));
             it = peer.headers.emplace(block,Connection::Pending{now+10000,{}}).first;
@@ -455,7 +461,7 @@ struct PosFinalityNetwork {
         }
         if (verify_only) return result;
         if (result != PosEvidenceResult::Accepted) {
-            if (sync && saved) return engine.Evidence(s,e,relate,pair,{},0,true,{true});
+            if (sync && saved && result == PosEvidenceResult::Rejected) return engine.Evidence(s,e,relate,pair,{},0,true,{true});
             return result;
         }
         peer.pairs.erase(e.Id());
@@ -811,19 +817,7 @@ struct PosFinalityNetwork {
                 throw dbwrapper_error("inconsistent tip committee");
             return;
         }
-        const auto& reg = StakeRegistry::GetInstance();
-        PosRoundCommitteeRecord c;
-        c.height = tip->nHeight+1;
-        c.parent = hash;
-        c.quorum = PosSlotQuorumAt(reg,c.height);
-        auto seats = PosPublicCommitteeSeats(reg,ComputePosSeed(PosScopeParent(tip)->m_anchor_hash,c.height),c.height);
-        c.seats = seats.seats;
-        c.identities = seats.members;
-        for (const auto& id : c.identities) c.bls.push_back(reg.GetBls(id));
-        for (const auto& [id,w] : reg.Weights()) if (w) c.leader_weights.emplace(id,w);
-        c.has_leader_weights = true;
-        c.has_election_config_fingerprint = true;
-        c.election_config_fingerprint = PosElectionConfigFingerprint();
+        const auto c = PosNextCommittee(*tip);
         if (!stores.PutCommittee(c)) throw dbwrapper_error("cannot persist tip committee");
         PosRecordRoundCommittee(c);
     }
@@ -957,7 +951,9 @@ struct PosFinalityNetwork {
             if (Waiting(peer,e,now,out)) return false;
             const auto result = Evidence(peer,e,ip,now,out,true);
             if (result == PosEvidenceResult::Deferred) return false;
-            if (result != PosEvidenceResult::Accepted) throw std::ios_base::failure("invalid evidence");
+            // A database written before such pairs were released may hold one.
+            if (result != PosEvidenceResult::Accepted && result != PosEvidenceResult::Released)
+                throw std::ios_base::failure("invalid evidence");
             w.evidence.pop_front();
         }
         while (!w.shares.empty()) {
@@ -1146,12 +1142,21 @@ struct PosFinalityNetwork {
             auto item = deferred.extract(next);
             try {
                 const auto& [record,source] = item.mapped();
-                if (Evidence(peer,record,source,now,out,false) == PosEvidenceResult::Rejected && record.type == 4) {
+                const auto result = Evidence(peer,record,source,now,out,false);
+                if (result == PosEvidenceResult::Released || (result == PosEvidenceResult::Rejected && record.type == 4)) {
                     Signature(PosDecode<PosFinalSig>(record.first),out,source,now);
                     Signature(PosDecode<PosFinalSig>(record.second),out,source,now);
                 }
             } catch (const dbwrapper_error&) { throw; }
               catch (const std::runtime_error&) { deferred.insert(std::move(item)); }
+        }
+        if (now >= peer.next_proof) {
+            // A block archives the proofs of its ancestors only. A peer on
+            // another branch learns the last one from this message.
+            peer.next_proof = now+POS_PROOF_ANNOUNCE_MS;
+            if (const auto* last = PosCurrentFork(manager,{},nullptr,true).HighestProof(chain)) {
+                if (const auto proof = stores.final.Get(last->GetBlockHash())) out.direct.emplace_back(POSFINPROOF,PosEncode(*proof));
+            }
         }
         if (node.IsInboundConn() || node.IsFeelerConn() || node.IsAddrFetchConn()) return;
         auto& w = peer.walk;
@@ -1441,6 +1446,7 @@ PosNetworkResult PosSyncFinality(ChainstateManager& manager,CConnman& conn,CNode
     Result result = Result::DROP;
     if (!g_pos_finality_height) return result;
     Output out;
+    bool replay = false;
     {
         LOCK(cs_main);
         if (!manager.m_pos_stores || !manager.m_pos_stores->network) return result;
@@ -1461,9 +1467,10 @@ PosNetworkResult PosSyncFinality(ChainstateManager& manager,CConnman& conn,CNode
             LogPrint(BCLog::NET,"PoS: sync interrupted: %s\n",e.what());
         }
         if (out.reconcile) PosInvalidateFork(net.stores);
+        replay = manager.ActiveChainstate().PosRivalReplayDue(PosSigningSteadyMs());
     }
     out.Send(conn,&node);
-    if (out.reconcile) {
+    if (out.reconcile || replay) {
         BlockValidationState state;
         if (!manager.ActiveChainstate().ActivateBestChain(state))
             LogPrintf("PoS: cannot reconcile evidence: %s\n",state.ToString());

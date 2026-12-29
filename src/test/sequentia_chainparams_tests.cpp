@@ -58,6 +58,7 @@ BOOST_AUTO_TEST_CASE(btc_payment_proof_activation_is_pinned)
     const auto testnet = CreateChainParams(empty, CBaseChainParams::TESTNET);
     const auto& consensus = testnet->GetConsensus();
     BOOST_CHECK_EQUAL(consensus.btc_payment_height, 265500);
+    BOOST_CHECK_EQUAL(consensus.pos_conflict_height, 275400);
     BOOST_CHECK(consensus.btc_payment_chain_genesis == consensus.hashGenesisBlock);
     BOOST_CHECK(!consensus.BtcPaymentActiveAt(265499));
     BOOST_CHECK(consensus.BtcPaymentActiveAt(265500));

@@ -15,6 +15,14 @@ inline bool PosFinalityActiveAt(int64_t height)
     return g_pos_finality_height > 0 && height >= g_pos_finality_height;
 }
 
+extern int g_pos_conflict_height;
+/** Whether two final branches whose first blocks after the divergence are at
+ *  this height follow Consensus::Params::pos_conflict_height. */
+inline bool PosConflictRuleAt(int64_t divergence)
+{
+    return divergence >= g_pos_conflict_height;
+}
+
 /** The maximum allowed size for a serialized block, in bytes (only for buffer size limits) */
 static const unsigned int MAX_BLOCK_SERIALIZED_SIZE = 4000000;
 /** The maximum allowed weight for a block, see BIP 141 (network rule) */

@@ -890,6 +890,7 @@ private:
     };
     std::map<CPubKey, Index> indexes;
     mutable Work work;
+    std::function<bool(const CBlockIndex&, const CBlockIndex&)> release;
     using Refuses = std::function<bool(const PosFinalityHeld&, const CBlockIndex&)>;
     template <typename Fn> void EachFinal(const CPubKey& id, Fn fn) const;
     template <typename Fn> void EachVote(const CPubKey& id, Fn fn) const;
@@ -905,6 +906,11 @@ public:
     using AnchorVerdict = std::pair<Standing, PosAnchorRelation>;
     using Incomparable = std::function<AnchorVerdict(const CBlockIndex&, const CBlockIndex&)>;
     using Sign = std::function<std::vector<unsigned char>()>;
+    /** Whether a settled conflict between final blocks releases the final
+     *  vote for the first block, for a signature on the second. */
+    using Release = std::function<bool(const CBlockIndex&, const CBlockIndex&)>;
+    void SetRelease(Release fn) { release = std::move(fn); }
+    bool Released(const CBlockIndex& held, const CBlockIndex& candidate) const { return release && release(held, candidate); }
     /** Every final vote of `id`, read from the record in full. */
     std::vector<PosFinalityEntry> Finals(const CPubKey& id) const;
     /** Every vote row of `id` at `height`, in the record's order. */

@@ -1525,10 +1525,32 @@ that commitment is buried `-poscheckpointdepth` deep, a node that has the block
 on its active chain treats it as finalized and rejects forks below it
 (`bad-fork-prior-to-pos-checkpoint`) - even longer, validly-signed branches.
 Checkpoints only lock in history a node has *already validated* and never replace
-it, so conflicting or bogus commitments are harmless; a node that passed a
-checkpointed height *without* the checkpointed block raises a `conflicts` alarm
-(`getcheckpointinfo`) rather than silently following a checkpoint it never
-validated. Tested in `feature_pos_checkpoints.py`.
+it, so conflicting or bogus commitments cannot change the chain. When a node has
+passed a checkpointed height *without* the checkpointed block, `getcheckpointinfo`
+lists the commitment in one of two places:
+
+- `conflicts`, with a warning in the log and in the wallet, if the node has the
+  header of that block and it is valid: another valid branch exists.
+- `unverified`, without a warning, if it has no valid header of that block.
+  Anyone can commit an invented hash for the price of a Bitcoin transaction. It
+  stays visible, because a node whose peers all follow the wrong branch would
+  not receive the header of the right one.
+
+A peer on another branch sends its headers in the ordinary sync. For that reason
+a node does not disconnect a peer for headers that fork below the finalized
+block, it only refuses them. The refusal comes before any signature is checked,
+so it costs the node very little. An unverified commitment becomes a conflict as
+soon as the header has passed its checks. A header of a branch that the automatic
+checkpoint refuses never enters the index, so a commitment to it stays
+`unverified`.
+
+A node keeps at most 100,000 commitments. Over that it first drops those to
+unknown blocks, then those that no longer count (off Bitcoin's best chain, or a
+later one for the same block), then those to blocks of its own chain from the
+lowest, and only then those to valid blocks of other branches. It never drops the
+one that holds the finality point, nor the one that sets it next. Nothing is
+dropped while the Bitcoin node does not answer. Tested in `checkpoint_scan_tests`,
+`feature_pos_checkpoints.py` and `feature_pos_checkpoint_rival.py`.
 
 **Configured static checkpoints.** `-poscheckpoint=height:hash` (repeatable)
 pins a height-to-hash mapping in configuration, known before any block is
@@ -2096,7 +2118,7 @@ for a block reach the same number of seats; on a bare quorum it waits for the
 step. Both are signing rules, not block validity: nodes that keep the full
 waits interoperate with nodes that do not. A certify voter observing quorum holds higher
 rounds for up to 29 seconds or until a valid certificate arrives. Public
-networks fix `-posfinalitywait=15`, `-posrevotewait=30` and
+networks fix `-posfinalitywait=15`, `-posrevotewait=30`, `-possettlewait=600` and
 `-posexclusionheights=100`. A private network uses the same exclusion
 window on every node for both archival validation and live carry-over.
 
@@ -2161,7 +2183,95 @@ reorganization can remove inherited finality. A block flagged by
 `recent_epoch_change` remains in its epoch's initial six Bitcoin heights
 as the tip advances.
 
-Inspect `conflictproofs` and reconcile the affected branches before calling
+Two rival branches can both hold final blocks on standing anchors. The rules
+below apply when they diverge at `pos_conflict_height` or above: 275,400 on the
+testnet, the first block on a chain with no history, `-con_pos_conflict_height=N`
+on a custom chain. The height of the first block after the divergence decides,
+not the tip, so all upgraded nodes apply the same rule to the same two branches.
+Every node must be upgraded before that height: an older one could follow
+another branch in a later conflict. Branches that diverge below it keep the
+earlier rule for good: the higher epoch, then the higher final block, unless the
+other branch matches a checkpoint or has a final block 6 Bitcoin blocks or 1,440
+blocks past its first one. They do not settle by themselves and release no vote.
+
+A node learns the final proofs of a rival branch from its blocks, which carry the
+proofs of their ancestors, and the last one from the peers on that branch: each
+node sends its own last final proof to every peer once a minute. From
+`pos_conflict_height` on, a node downloads the certified blocks its peers
+announce on a branch that leaves out its last final block, even when that branch
+has less work than its own, and replays them from the common block on a scratch state that leaves the active
+chain untouched. Each replayed block gives the committee that judges the next
+header, so no block is fetched before its certificate has been checked. Two
+groups that were cut off from each other therefore see the conflict once they
+connect again, with no operator involved.
+
+The replay runs in slices of about 100 ms, for at most a quarter of the time,
+and goes on from where it was when the active chain changes. An escape block
+costs its author a single signature. Escape blocks are therefore replayed after
+the blocks of a quorum, apart from them, and for a twentieth of the time. No
+more are asked for while 16 wait, and a branch that starts with one is followed
+only while the divergence is at most 1,440 blocks deep. A conflict with a deeper
+branch of that kind is not reported. Neither is one with a branch that no peer
+of the node follows, one whose replay does not fit in the coins cache
+(`-dbcache`), or one that parts below the pruned blocks: the node tries those
+again at intervals of up to one hour. It could not switch to such a branch by
+itself in any case. The replays together use at most as much memory as the coins
+cache, and their state is freed after ten minutes without a block.
+
+A branch that keeps the node's last final block needs no replay. The node
+downloads it as usual, also when its own tip is stale and the branch seems to
+have less work at first.
+
+A branch that the node's automatic checkpoint refuses is neither downloaded nor
+replayed. Its blocks count again if Bitcoin or the operator lowers the checkpoint.
+
+Every node then follows, in this order:
+
+1. the branch that matches a configured checkpoint;
+2. the branch with a long final history: a final block anchored at least two
+   Bitcoin blocks above the first block after the divergence, with one more
+   Bitcoin block on top of that anchor;
+3. between two such branches, the longer final history, in Bitcoin blocks from
+   the first block after the divergence to the last final one with one more
+   Bitcoin block on top. Between two branches without it, the higher finality
+   epoch, then the higher final block;
+4. the lower hash of the first block after the divergence.
+
+With more than two branches the lowest divergence is decided first, by all the
+final blocks each branch holds, then the next one inside the chosen branch. A
+conflict inside a branch therefore cannot make it lose to another branch. The
+choice depends only on the proofs, the anchors and the checkpoints, so nodes
+that hold the same ones agree.
+
+The conflict is settled when the final history of the preferred branch is longer
+than any a rival could still be hiding: from the last common block to the
+Bitcoin height at which this node began to follow the preferred branch or, if
+higher, to the rival's last known proof. A Bitcoin block found in the first
+minute after the node began to follow it raises that height, because other
+members may not have followed yet. This holds while honest members learn of a
+final block within that minute: a longer partition can still change the branch
+after settlement. However fast Bitcoin blocks come, a node also follows a branch
+for at least ten minutes before it settles a conflict in its favor. That takes about three Bitcoin blocks when both branches start
+from the same one. Settlement is a local observation and never changes the
+choice of the branch. It is stored, so a restart keeps it; a restart before it
+starts the count again, and so does a switch to another branch. A match with a
+checkpoint settles the conflict at once.
+
+A settled conflict clears `unresolvedconflict` on the preferred branch with no
+operator involved and marks the rival proofs `settled`; `finalityconflict`
+stays true. It also releases the final votes this node's members gave to the
+rival branch, for votes on the preferred one only: never for a branch that
+competes with it further up. Such a member holds final votes on two standing
+branches. A pair of final votes is therefore not evidence when one of the two
+blocks is at least two Bitcoin blocks past the first block after the
+divergence, and further than the other block is on its own branch. The two
+blocks alone decide this, so every node gives the same answer whatever proofs
+it holds. A member that signs both sides that far apart is not excluded, which
+costs no safety: a finality proof counts every signature in it, exclusions or
+not, so an exclusion never keeps a block from becoming final.
+
+To resume before that, inspect `conflictproofs` and reconcile the affected
+branches before calling
 `ackposfinalityconflict` with the exact `current_conflict_id`. This records
 consent for every client using the node. A different conflict set requires
 separate consent. The acknowledgement leaves `finalityconflict` visible

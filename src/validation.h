@@ -29,6 +29,7 @@
 #include <util/hasher.h>
 #include <util/translation.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -1059,7 +1060,11 @@ public:
     }
 
     //! Destructs all objects related to accessing the UTXO set.
-    void ResetCoinsViews() { m_coins_views.reset(); }
+    void ResetCoinsViews() EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        m_rival_walks = {};
+        m_coins_views.reset();
+    }
 
     //! The cache size of the on-disk coins view.
     size_t m_coinsdb_cache_size_bytes{0};
@@ -1259,6 +1264,7 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     struct FinalityWalk;
     struct FinalityBudget {
         int remaining{32};
+        bool paused{false}; //!< the walk stopped because the budget was used up
         std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::now()+std::chrono::milliseconds{100}};
         bool Available() const { return remaining > 0 && std::chrono::steady_clock::now() < deadline; }
     };
@@ -1266,7 +1272,57 @@ bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostW
     std::set<const CBlockIndex*> m_verified_branches;
     const CBlockIndex* m_pruned_floor{nullptr};
     void ResetFinalityBranches() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    bool CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! With `rival`, the walk is kept there instead, also once it reaches the
+    //! tip, so that the next block of the same branch continues it.
+    bool CheckFinalityBranch(CBlockIndex* tip, FinalityBudget& budget, std::shared_ptr<FinalityWalk>* rival = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+    /** Blocks of branches that leave out this node's last final block. Their
+     *  final proofs need the committees of the branch, known only once it has
+     *  been replayed. The replay works on scratch state, in slices, and yields
+     *  most of the time to everything else. A block leaves this list once
+     *  replayed, and the finality store remembers that. */
+    struct Rival {
+        uint64_t order;              //!< of arrival
+        bool escape;
+        int64_t retry{0}, delay{0};  //!< after a replay that could not judge it
+    };
+    std::map<CBlockIndex*,Rival> m_rivals;
+    uint64_t m_rival_order{0};
+    bool m_rivals_loaded{false};
+    //! One walk for the blocks of a quorum and one for escape blocks, so that
+    //! neither makes the other start over. Together they fit in the coins cache.
+    std::array<std::shared_ptr<FinalityWalk>,2> m_rival_walks;
+    //! When a quorum's block and an escape block may be replayed next, and when
+    //! to look for one again.
+    int64_t m_rival_next{0}, m_rival_escape_next{0}, m_rival_check{0};
+    //! Height of this node's last final block, -1 if there is none.
+    int LastFinalHeight() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RivalBranch(const CBlockIndex& block, int last_final) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool PosReplayed(const CBlockIndex& block) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    void AddRival(CBlockIndex& block, bool escape) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RivalEscape(const CBlockIndex& block) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RivalTooDeep(const CBlockIndex& block) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool RivalWalkLeadsTo(const FinalityWalk* walk, const CBlockIndex& block, const CBlockIndex& fork) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! Free the walk for escape blocks, then the other one, if they are too large.
+    void LimitRivalWalks() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! Keep the walks' views as they are while `changes` go to the active one.
+    void PreserveRivalWalks(const CCoinsViewCache& changes) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    CBlockIndex* NextRival(int64_t now_ms) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool ReplayRivals() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+public:
+    /** Look again at every stored rival branch: one dropped before may count now. */
+    void PosReloadRivals() EXCLUSIVE_LOCKS_REQUIRED(cs_main) { m_rivals_loaded = false; m_rival_check = 0; }
+    /** Whether a slice of the replay of rival branches is due. */
+    bool PosRivalReplayDue(int64_t now_ms) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Whether the block is on a branch that leaves out this node's last final
+     *  block and parts at a height where the conflict rule applies. Any other
+     *  branch is downloaded and followed as usual. */
+    bool PosRivalBranch(const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Whether the block's branch keeps this node's last final block, if any. */
+    bool PosKeepsFinal(const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Whether to ask a peer for the body of this block of a rival branch. */
+    bool PosRivalWanted(const CBlockIndex& block) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+private:
     CBlockIndex* FinalityCandidate() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 

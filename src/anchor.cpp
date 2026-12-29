@@ -31,6 +31,7 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -99,8 +100,11 @@ std::function<void(int)> g_mainchain_move_listener GUARDED_BY(g_anchor_mutex);
 //! qualify. Persisted (SavePosCheckpointState), so a restart keeps the floor.
 using PosCheckpointKey = std::tuple<uint256, uint32_t, uint256>;
 std::map<PosCheckpointKey, PosCheckpoint> g_pos_checkpoints GUARDED_BY(g_anchor_mutex);
+//! Commitments recorded or dropped since the file was last written.
+bool g_pos_checkpoints_unsaved GUARDED_BY(g_anchor_mutex) = false;
 //! Bound on the commitments held: each one costs its poster a parent-chain
-//! transaction, but nothing else stops the set from growing.
+//! transaction, but nothing else stops the set from growing. Applied after
+//! every parent block scanned (TrimPosCheckpoints).
 constexpr size_t POS_CHECKPOINTS_MAX = 100000;
 //! The current finality point (highest checkpointed-and-buried block on the
 //! active chain). Height -1 = none.
@@ -116,10 +120,12 @@ int g_checkpoint_scan_failures GUARDED_BY(g_anchor_mutex) = 0;
 int g_last_btc_tip_height GUARDED_BY(g_anchor_mutex) = -1;
 uint256 g_last_btc_tip_height_hash GUARDED_BY(g_anchor_mutex);
 //! Buried, parent-canonical checkpoints whose block is NOT on our active
-//! chain even though our chain has reached the claimed height — the signature
-//! of being on the losing side of a long-range fork (or of a bogus
-//! checkpoint; the node cannot tell alone, which is exactly why it must warn).
+//! chain even though our chain has reached the claimed height, and whose header
+//! this node has checked: another valid branch exists.
 std::vector<PosCheckpoint> g_pos_checkpoint_conflicts GUARDED_BY(g_anchor_mutex);
+//! The same, but for a block this node has no valid header of. Anyone can
+//! commit an invented hash, so this is no alarm, only something to show.
+std::vector<PosCheckpoint> g_pos_checkpoint_unverified GUARDED_BY(g_anchor_mutex);
 // Operator-configured static checkpoints (-poscheckpoint=height:hash) live in
 // the common layer (pos.cpp) so chainparams.cpp / sequentia-tx can link them.
 
@@ -609,6 +615,7 @@ void SavePosCheckpointState() EXCLUSIVE_LOCKS_REQUIRED(!g_anchor_mutex)
         entries.reserve(g_pos_checkpoints.size());
         for (const auto& e : g_pos_checkpoints) entries.push_back(e.second);
         cursor = g_last_checkpoint_scan_tip;
+        g_pos_checkpoints_unsaved = false;
     }
     const fs::path path = PosCheckpointFile();
     const fs::path tmp = fs::PathFromString(fs::PathToString(path) + ".new");
@@ -624,6 +631,9 @@ void SavePosCheckpointState() EXCLUSIVE_LOCKS_REQUIRED(!g_anchor_mutex)
         if (!RenameOver(tmp, path)) throw std::runtime_error("cannot rename");
     } catch (const std::exception& e) {
         LogPrintf("WARNING: could not save the PoS checkpoints to %s: %s\n", fs::PathToString(path), e.what());
+        // Tried again after the next parent block.
+        LOCK(g_anchor_mutex);
+        g_pos_checkpoints_unsaved = true;
     }
 }
 
@@ -640,7 +650,7 @@ void LoadPosCheckpointState() EXCLUSIVE_LOCKS_REQUIRED(!g_anchor_mutex)
         if (version != POS_CHECKPOINT_FILE_VERSION) throw std::runtime_error("unknown version");
         file >> cursor >> count;
         std::map<PosCheckpointKey, PosCheckpoint> loaded;
-        for (uint64_t i = 0; i < count && loaded.size() < POS_CHECKPOINTS_MAX; ++i) {
+        for (uint64_t i = 0; i < count; ++i) {
             PosCheckpoint c;
             file >> c.seq_hash >> c.seq_height >> c.btc_height >> c.btc_hash;
             loaded.emplace(PosCheckpointKey{c.seq_hash, c.seq_height, c.btc_hash}, c);
@@ -3063,6 +3073,12 @@ std::vector<PosCheckpoint> GetPosCheckpointConflicts()
     return g_pos_checkpoint_conflicts;
 }
 
+std::vector<PosCheckpoint> GetPosCheckpointUnverified()
+{
+    LOCK(g_anchor_mutex);
+    return g_pos_checkpoint_unverified;
+}
+
 // ClearConfiguredPosCheckpoints / AddConfiguredPosCheckpoint /
 // GetConfiguredPosCheckpoints now live in pos.cpp (common layer).
 
@@ -3129,17 +3145,11 @@ void RecordCheckpointIfPresent(const CScript& script, int btc_height, const uint
         LOCK(g_anchor_mutex);
         const PosCheckpointKey key{parsed->first, parsed->second, btc_hash};
         if (g_pos_checkpoints.count(key)) return;
-        if (g_pos_checkpoints.size() >= POS_CHECKPOINTS_MAX) {
-            // Make room by forgetting the oldest commitment on the parent chain.
-            auto oldest = std::min_element(g_pos_checkpoints.begin(), g_pos_checkpoints.end(),
-                                           [](const auto& a, const auto& b) { return a.second.btc_height < b.second.btc_height; });
-            g_pos_checkpoints.erase(oldest);
-        }
         g_pos_checkpoints.emplace(key, PosCheckpoint{parsed->first, parsed->second, btc_height, btc_hash});
+        g_pos_checkpoints_unsaved = true;
         LogPrintf("PoS: observed checkpoint for block %s (height %u) committed in parent block %s (height %d)\n",
                   parsed->first.ToString(), parsed->second, btc_hash.ToString(), btc_height);
     }
-    SavePosCheckpointState();
 }
 
 //! Record every tagged checkpoint OP_RETURN in one already-parsed parent block.
@@ -3164,6 +3174,97 @@ void ScanRawBlockForCheckpoints(const Sidechain::Bitcoin::CBlock& block, int btc
         for (const auto& out : tx->vout) RecordCheckpointIfPresent(out.scriptPubKey, btc_height, btc_hash);
     }
 }
+
+void TrimPosCheckpoints(ChainstateManager& chainman, size_t max_entries, int btc_tip_height)
+{
+    if (WITH_LOCK(g_anchor_mutex, return g_pos_checkpoints.size()) <= max_entries) return;
+    // Which commitments are on the parent chain's best chain, asked with no lock
+    // held. One question per parent block, and the answers are remembered.
+    using Commitment = std::pair<PosCheckpointKey, PosCheckpoint>;
+    const auto entries = WITH_LOCK(g_anchor_mutex, return std::vector<Commitment>(g_pos_checkpoints.begin(), g_pos_checkpoints.end()));
+    std::map<std::pair<int, uint256>, bool> standing;
+    for (const auto& [key, c] : entries) {
+        const auto [it, added] = standing.try_emplace({c.btc_height, c.btc_hash}, false);
+        if (!added) continue;
+        const AnchorCheckResult res = CheckMainchainAnchor((uint32_t)c.btc_height, c.btc_hash);
+        // Nothing is dropped on a guess. The set grows only while the parent
+        // daemon answers, and the next block scanned tries again.
+        if (res == AnchorCheckResult::NO_CONNECTION || ShutdownRequested()) return;
+        it->second = res == AnchorCheckResult::OK;
+    }
+    const int depth = (int)gArgs.GetIntArg("-poscheckpointdepth", DEFAULT_POS_CHECKPOINT_DEPTH);
+
+    LOCK2(cs_main, g_anchor_mutex);
+    // Of several commitments to the same block only the one buried first counts.
+    std::map<std::pair<uint256, uint32_t>, std::pair<int, PosCheckpointKey>> first;
+    for (const auto& [key, c] : entries) {
+        if (!standing.at({c.btc_height, c.btc_hash})) continue;
+        const auto [it, added] = first.try_emplace({c.seq_hash, c.seq_height}, c.btc_height, key);
+        if (!added && c.btc_height < it->second.first) it->second = {c.btc_height, key};
+    }
+    // Never dropped: the commitment that holds the finality point, and the one
+    // that sets it next. After a start none holds it until the scan has ended.
+    std::set<PosCheckpointKey> kept;
+    int floor = g_pos_finalized_height;
+    if (floor >= 0) {
+        const auto it = first.find({g_pos_finalized_hash, (uint32_t)floor});
+        if (it != first.end()) kept.insert(it->second.second);
+    }
+    const auto known = [&](const uint256& hash, uint32_t height) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        const CBlockIndex* block = chainman.m_blockman.LookupBlockIndex(hash);
+        return block && (uint32_t)block->nHeight == height ? block : nullptr;
+    };
+    int next_height = -1;
+    PosCheckpointKey next;
+    for (const auto& [block, commitment] : first) {
+        const auto& [btc_height, key] = commitment;
+        if (depth <= 0 || btc_tip_height - btc_height + 1 < depth || (int)block.second <= next_height) continue;
+        const CBlockIndex* index = known(block.first, block.second);
+        if (!index || !chainman.ActiveChain().Contains(index)) continue;
+        next_height = index->nHeight;
+        next = key;
+    }
+    if (next_height >= 0) kept.insert(next);
+    floor = std::max(floor, next_height);
+
+    // What is dropped first, by cost to its maker and by use to this node.
+    enum Tier {
+        UNKNOWN,   //!< a block this node knows nothing of, oldest commitment first
+        REDUNDANT, //!< off the parent chain, or not the first one for its block
+        FAILED,    //!< a block found invalid
+        BELOW,     //!< on the active chain, no higher than the finality point
+        ABOVE,     //!< on the active chain, can raise the finality point: lowest first
+        RIVAL,     //!< a valid block of another branch, the alarm: newest first
+        KEPT,
+    };
+    using Rank = std::tuple<int, int64_t, PosCheckpointKey>;
+    std::vector<Rank> ranks;
+    ranks.reserve(entries.size());
+    for (const auto& [key, c] : entries) {
+        const CBlockIndex* block = known(c.seq_hash, c.seq_height);
+        const auto it = first.find({c.seq_hash, c.seq_height});
+        if (kept.count(key)) {
+            ranks.emplace_back(KEPT, 0, key);
+        } else if (!block) {
+            ranks.emplace_back(UNKNOWN, c.btc_height, key);
+        } else if (it == first.end() || it->second.second != key) {
+            ranks.emplace_back(REDUNDANT, -int64_t{c.btc_height}, key);
+        } else if (block->nStatus & BLOCK_FAILED_MASK) {
+            ranks.emplace_back(FAILED, c.btc_height, key);
+        } else if (chainman.ActiveChain().Contains(block)) {
+            ranks.emplace_back(block->nHeight <= floor ? BELOW : ABOVE, block->nHeight, key);
+        } else {
+            ranks.emplace_back(RIVAL, -int64_t{c.btc_height}, key);
+        }
+    }
+    const size_t excess = ranks.size() - max_entries;
+    std::partial_sort(ranks.begin(), ranks.begin() + excess, ranks.end());
+    for (size_t i = 0; i < excess; ++i) g_pos_checkpoints.erase(std::get<2>(ranks[i]));
+    g_pos_checkpoints_unsaved = true;
+    LogPrintf("PoS: dropped %u parent-chain checkpoint commitments over the limit of %u\n",
+              (unsigned)excess, (unsigned)max_entries);
+}
+
 namespace {
 
 //! Does this parent daemon serve blocks THIS node can parse?
@@ -3296,7 +3397,7 @@ void UpdatePosFinality(ChainstateManager& chainman, int btc_tip_height)
     int best_height = -1;
     uint256 best_hash;
     bool finalized_indeterminate = false; // current floor's commitment unjudgeable now
-    std::vector<PosCheckpoint> conflicts;
+    std::vector<PosCheckpoint> conflicts, unverified;
     for (const PosCheckpoint& ckpt : candidates) {
         if (btc_tip_height - ckpt.btc_height + 1 < depth) continue; // not buried enough
         // The commitment must still be on the parent chain's best chain.
@@ -3318,12 +3419,16 @@ void UpdatePosFinality(ChainstateManager& chainman, int btc_tip_height)
         bool on_active_chain = false;
         bool chain_reached_height = false;
         bool known_elsewhere = false;
+        bool checked = false;
         {
             LOCK(cs_main);
             const CBlockIndex* pindex = chainman.m_blockman.LookupBlockIndex(ckpt.seq_hash);
             // A commitment naming a block we know, at a height it is not at, is
             // bogus by construction (a block's height is fixed by its hash).
             known_elsewhere = pindex != nullptr && (uint32_t)pindex->nHeight != ckpt.seq_height;
+            // A header enters the index only after its checks: from the finality
+            // height on, those include its committee's certificate.
+            checked = pindex != nullptr && !(pindex->nStatus & BLOCK_FAILED_MASK);
             on_active_chain = pindex != nullptr && (uint32_t)pindex->nHeight == ckpt.seq_height &&
                               chainman.ActiveChain().Contains(pindex);
             const CBlockIndex* tip = chainman.ActiveChain().Tip();
@@ -3335,27 +3440,34 @@ void UpdatePosFinality(ChainstateManager& chainman, int btc_tip_height)
                 best_hash = ckpt.seq_hash;
             }
         } else if (chain_reached_height && !known_elsewhere) {
-            // Fresh-sync / long-range alarm: a buried, parent-canonical
-            // checkpoint commits a block we do NOT have at a height our chain
-            // already passed. Either we are on the losing side of a
-            // long-range fork, or someone checkpointed a bogus block; the
-            // node cannot distinguish these alone, so it must surface it
-            // (getcheckpointinfo "conflicts") for operator attention.
-            conflicts.push_back(ckpt);
+            // A buried, parent-canonical checkpoint commits a block that our
+            // chain, already past its height, does not have. If the header is
+            // here and passed its checks, another valid branch exists and we
+            // may be on the losing side of a long-range fork: raise the alarm
+            // (getcheckpointinfo "conflicts"). If it is not, the hash may be
+            // invented, which costs one Bitcoin transaction: only show it
+            // ("unverified"). Do not hide it, since a node whose peers all
+            // follow the wrong branch never gets the header. There is no need
+            // to ask for the block: a peer on that branch sends its headers in
+            // the ordinary sync.
+            (checked ? conflicts : unverified).push_back(ckpt);
         }
     }
-    bool conflicts_changed;
+    std::vector<PosCheckpoint> new_conflicts, new_unverified;
     bool have_own_checkpoint;
+    uint256 left_floor; // the finality point this pass moved away from, if any
     {
         LOCK(g_anchor_mutex);
-        // Compare contents, not just cardinality: one conflict replaced by
-        // another must re-raise the operator alarm below.
-        conflicts_changed = conflicts.size() != g_pos_checkpoint_conflicts.size() ||
-            !std::equal(conflicts.begin(), conflicts.end(), g_pos_checkpoint_conflicts.begin(),
-                        [](const PosCheckpoint& a, const PosCheckpoint& b) {
-                            return a.seq_hash == b.seq_hash && a.seq_height == b.seq_height;
-                        });
-        g_pos_checkpoint_conflicts = conflicts;
+        // Both lists are in the order of g_pos_checkpoints.
+        const auto before = [](const PosCheckpoint& a, const PosCheckpoint& b) {
+            return std::tie(a.seq_hash, a.seq_height, a.btc_hash) < std::tie(b.seq_hash, b.seq_height, b.btc_hash);
+        };
+        std::set_difference(conflicts.begin(), conflicts.end(), g_pos_checkpoint_conflicts.begin(),
+                            g_pos_checkpoint_conflicts.end(), std::back_inserter(new_conflicts), before);
+        std::set_difference(unverified.begin(), unverified.end(), g_pos_checkpoint_unverified.begin(),
+                            g_pos_checkpoint_unverified.end(), std::back_inserter(new_unverified), before);
+        g_pos_checkpoint_conflicts = std::move(conflicts);
+        g_pos_checkpoint_unverified = std::move(unverified);
         // best_height/best_hash is the highest checkpoint that is STILL valid on
         // this pass: buried >= depth, its commitment still on Bitcoin's best
         // chain, and its block on our active chain. Track it exactly — the
@@ -3385,17 +3497,29 @@ void UpdatePosFinality(ChainstateManager& chainman, int btc_tip_height)
                 LogPrintf("PoS: checkpoint finality retreated to height %d (was %d) — a checkpoint's parent-chain commitment is no longer canonical (Bitcoin reorg)\n",
                           best_height, g_pos_finalized_height);
             }
+            left_floor = g_pos_finalized_hash;
             g_pos_finalized_height = best_height;
             g_pos_finalized_hash = best_hash;
         }
         have_own_checkpoint = best_height >= 0 || g_pos_finalized_height >= 0;
     }
     (void)have_own_checkpoint;
-    if (conflicts_changed && !conflicts.empty()) {
-        for (const PosCheckpoint& c : conflicts) {
-            LogPrintf("WARNING: PoS: parent-chain checkpoint commits block %s at height %u which is NOT on this node's active chain — this node may be on the losing side of a long-range fork. Investigate before trusting recent history.\n",
-                      c.seq_hash.ToString(), c.seq_height);
-        }
+    if (!left_floor.IsNull()) {
+        // Unless the finality point rose on the same branch, blocks refused
+        // until now can be replayed again.
+        LOCK(cs_main);
+        const CBlockIndex* before = chainman.m_blockman.LookupBlockIndex(left_floor);
+        const CBlockIndex* now = best_height < 0 ? nullptr : chainman.m_blockman.LookupBlockIndex(best_hash);
+        if (!before || !now || now->GetAncestor(before->nHeight) != before) chainman.ActiveChainstate().PosReloadRivals();
+    }
+    for (const PosCheckpoint& c : new_conflicts) {
+        LogPrintf("WARNING: PoS: parent-chain checkpoint commits block %s at height %u, a valid block which is NOT on this node's active chain — this node may be on the losing side of a long-range fork. Investigate before trusting recent history.\n",
+                  c.seq_hash.ToString(), c.seq_height);
+    }
+    // One line however many there are: they cost next to nothing to make.
+    if (!new_unverified.empty()) {
+        LogPrintf("PoS: %u more parent-chain checkpoint(s) name a block this node has not verified, such as %s at height %u; see getcheckpointinfo\n",
+                  (unsigned)new_unverified.size(), new_unverified[0].seq_hash.ToString(), new_unverified[0].seq_height);
     }
     // Automatic fresh-sync chain *selection* (reorganizing a longer
     // non-checkpointed active chain onto a checkpointed branch) is deferred:
@@ -3434,16 +3558,18 @@ enum class WindowScan {
 //! round trips: the window is a few megabytes of block data, and a node reading
 //! its parent over a slow link pays for the megabytes however they are asked
 //! for. Batching does not move that.)
-WindowScan ScanWindowSequential(const uint256& new_tip, int tip_height, int window,
+WindowScan ScanWindowSequential(ChainstateManager& chainman, const uint256& new_tip, int tip_height, int window,
                                 const uint256& last_scanned)
 {
     uint256 cursor = new_tip;
     for (int i = 0; i < window && !cursor.IsNull() && cursor != last_scanned; ++i) {
         if (ShutdownRequested()) return WindowScan::Interrupted;
         uint256 prev;
-        if (!ScanMainchainBlockForCheckpoints(cursor, tip_height - i, prev)) {
-            return WindowScan::Interrupted;
-        }
+        const bool scanned = ScanMainchainBlockForCheckpoints(cursor, tip_height - i, prev);
+        // Once per block, not per commitment: one block can hold thousands.
+        TrimPosCheckpoints(chainman, POS_CHECKPOINTS_MAX, tip_height);
+        if (WITH_LOCK(g_anchor_mutex, return g_pos_checkpoints_unsaved)) SavePosCheckpointState();
+        if (!scanned) return WindowScan::Interrupted;
         cursor = prev;
     }
     return WindowScan::Complete;
@@ -3499,7 +3625,7 @@ void ScanNewMainchainBlocks(ChainstateManager& chainman, const uint256& new_tip)
         return; // cannot place the window; retry after backoff
     }
 
-    const WindowScan outcome = ScanWindowSequential(new_tip, tip_height, window, last_scanned);
+    const WindowScan outcome = ScanWindowSequential(chainman, new_tip, tip_height, window, last_scanned);
 
     {
         LOCK(g_anchor_mutex);
@@ -3525,3 +3651,19 @@ void ScanNewMainchainBlocks(ChainstateManager& chainman, const uint256& new_tip)
 }
 
 } // namespace
+
+void UpdatePosFinalityForTesting(ChainstateManager& chainman, int btc_tip_height)
+{
+    UpdatePosFinality(chainman, btc_tip_height);
+}
+
+void ClearPosCheckpointsForTesting()
+{
+    LOCK(g_anchor_mutex);
+    g_pos_checkpoints.clear();
+    g_pos_checkpoint_conflicts.clear();
+    g_pos_checkpoint_unverified.clear();
+    g_pos_checkpoints_unsaved = false;
+    g_pos_finalized_height = -1;
+    g_pos_finalized_hash.SetNull();
+}

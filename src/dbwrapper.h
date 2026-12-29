@@ -16,6 +16,8 @@
 #include <leveldb/db.h>
 #include <leveldb/write_batch.h>
 
+#include <optional>
+
 static const size_t DBWRAPPER_PREALLOC_KEY_SIZE = 64;
 static const size_t DBWRAPPER_PREALLOC_VALUE_SIZE = 1024;
 
@@ -216,6 +218,9 @@ private:
     std::vector<unsigned char> CreateObfuscateKey() const;
 
 public:
+    //! After this many more writes each one fails, as on a broken disk.
+    std::optional<int> m_writes_left_for_testing;
+
     /**
      * @param[in] path        Location in the filesystem where leveldb data will be stored.
      * @param[in] nCacheSize  Configures various leveldb cache settings.

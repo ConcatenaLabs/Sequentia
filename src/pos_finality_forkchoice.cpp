@@ -31,15 +31,28 @@ bool Stronger(const CBlockIndex* a, const CBlockIndex* b)
     return a->GetAncestor(h)->GetBlockHash() < b->GetAncestor(h)->GetBlockHash();
 }
 
-bool Deep(const CBlockIndex& p, int h, const std::map<int,uint256>& checkpoints)
+bool Checkpointed(const CBlockIndex& p, int h, const std::map<int,uint256>& checkpoints)
 {
-    if (p.nHeight-h >= 1440 || int64_t{p.m_anchor_height}-p.GetAncestor(h)->m_anchor_height >= 6) return true;
     for (auto it = checkpoints.lower_bound(h); it != checkpoints.end() && it->first <= p.nHeight; ++it) {
         if (p.GetAncestor(it->first)->GetBlockHash() == it->second) return true;
     }
     return false;
 }
+
+// Bitcoin blocks between the first block of p's branch and p.
+int64_t Progress(const CBlockIndex& p, int h)
+{
+    return int64_t{p.m_anchor_height}-p.GetAncestor(h)->m_anchor_height;
+}
+
+// Below pos_conflict_height: a proof this far past the divergence prevails over
+// a rival proof of a higher epoch.
+bool Deep(const CBlockIndex& p, int h, const std::map<int,uint256>& checkpoints)
+{
+    return p.nHeight-h >= 1440 || Progress(p,h) >= 6 || Checkpointed(p,h,checkpoints);
+}
 constexpr uint8_t ACK{'a'};
+constexpr uint8_t SETTLED{'c'};
 }
 
 PosAnchorPath PosForkView::Path(const CBlockIndex& b)
@@ -64,6 +77,147 @@ PosAnchorPath PosForkView::Path(const CBlockIndex& b)
     return path;
 }
 
+const CBlockIndex* PosForkView::Strongest(std::vector<const CBlockIndex*> tips, const std::map<int,uint256>& checkpoints)
+{
+    struct Branch {
+        bool checkpoint{false};
+        int64_t history{-1};
+        uint32_t epoch{0};
+        int height{0};
+        std::vector<const CBlockIndex*> tips;
+    };
+    // From the lowest divergence up: choose one of the branches there by all
+    // the proofs it holds, then look for the next divergence inside it. A
+    // conflict inside a branch cannot make that branch lose to another one.
+    while (tips.size() > 1) {
+        const CBlockIndex* fork = tips.front();
+        for (auto t : tips) fork = LastCommonAncestor(fork,t);
+        const int h = fork->nHeight+1;
+        std::map<const CBlockIndex*,Branch> branches;
+        for (auto t : tips) branches[t->GetAncestor(h)].tips.push_back(t);
+        for (auto p : standing) {
+            if (p->nHeight < h || disqualified.count(p)) continue;
+            const auto it = branches.find(p->GetAncestor(h));
+            if (it == branches.end()) continue;
+            auto& b = it->second;
+            b.checkpoint |= Checkpointed(*p,h,checkpoints);
+            b.epoch = std::max<uint32_t>(b.epoch,p->finality_epoch);
+            b.height = std::max(b.height,p->nHeight);
+            const auto progress = Progress(*p,h);
+            if (progress > b.history && Path(*p).depth >= POS_FINAL_HISTORY_DEPTH) b.history = progress;
+        }
+        const auto preferred = [](const auto& x, const auto& y) {
+            const auto& [rx,a] = x;
+            const auto& [ry,b] = y;
+            if (a.checkpoint != b.checkpoint) return a.checkpoint;
+            const bool la = a.history >= POS_FINAL_HISTORY, lb = b.history >= POS_FINAL_HISTORY;
+            if (la != lb) return la;
+            if (la) {
+                if (a.history != b.history) return a.history > b.history;
+            } else {
+                if (a.epoch != b.epoch) return a.epoch > b.epoch;
+                if (a.height != b.height) return a.height > b.height;
+            }
+            return rx->GetBlockHash() < ry->GetBlockHash();
+        };
+        tips = std::min_element(branches.begin(),branches.end(),preferred)->second.tips;
+    }
+    return tips.empty() ? nullptr : tips.front();
+}
+
+void PosForkView::Contests(const std::map<int,uint256>& checkpoints)
+{
+    std::map<uint256,PosContest> found;
+    for (auto p : standing) {
+        if (!Rivals(best,p)) continue;
+        const int h = LastCommonAncestor(best,p)->nHeight+1;
+        if (!PosConflictRuleAt(h)) continue;
+        const auto *a = best->GetAncestor(h), *b = p->GetAncestor(h);
+        auto [it,inserted] = found.try_emplace(b->GetBlockHash());
+        auto& c = it->second;
+        if (inserted) {
+            c.branches = {a->GetBlockHash(),b->GetBlockHash()};
+            c.height = h;
+            c.checkpoint = Checkpointed(*best,h,checkpoints);
+            c.winner_start = a->m_anchor_height;
+            c.common = a->pprev->m_anchor_height;
+            for (auto q : standing) {
+                if (q->nHeight >= h && q->GetAncestor(h) == a && Path(*q).depth >= POS_FINAL_HISTORY_DEPTH)
+                    c.winner_final = std::max<int64_t>(c.winner_final,q->m_anchor_height);
+            }
+        }
+        c.checkpoint &= !Checkpointed(*p,h,checkpoints);
+        c.rival_final = std::max<int64_t>(c.rival_final,p->m_anchor_height);
+        if (c.checkpoint || c.winner_final-c.winner_start >= POS_FINAL_HISTORY) disqualified.insert(p);
+    }
+    for (auto& [root,c] : found) contests.push_back(std::move(c));
+}
+
+std::vector<std::pair<PosBranches,bool>> PosForkView::Settle(const CChain& active, int64_t bitcoin, int64_t now_ms)
+{
+    std::vector<std::pair<PosBranches,bool>> changes;
+    const auto follows = [&](const PosBranches& b, int h) { return active[h] && active[h]->GetBlockHash() == b.winner; };
+    // Only a switch to another branch undoes a settlement. A chain that has
+    // not reached the divergence yet, as during a reindex, says nothing.
+    for (auto it = settled.begin(); it != settled.end();) {
+        if (!active[it->second] || follows(it->first,it->second)) {
+            ++it;
+            continue;
+        }
+        changes.emplace_back(it->first,false);
+        it = settled.erase(it);
+    }
+    for (auto it = followed.begin(); it != followed.end();) {
+        const bool contested = unknown_paths || std::any_of(contests.begin(),contests.end(),[&](const auto& c) {
+            return !(c.branches < it->first) && !(it->first < c.branches);
+        });
+        if (!contested || !follows(it->first,it->second.height)) {
+            it = followed.erase(it);
+            continue;
+        }
+        // The first call after the grace period still raises the height: no
+        // call may have seen the Bitcoin blocks found during it. This holds
+        // too while an undecided anchor hides the contest.
+        auto& following = (it++)->second;
+        if (following.counting && bitcoin >= 0) {
+            following.since = std::max(following.since,bitcoin);
+            following.counting = now_ms-following.started < POS_SETTLE_GRACE_MS;
+        }
+    }
+    if (bitcoin < 0) return changes;
+    for (const auto& c : contests) {
+        if (!follows(c.branches,c.height) || settled.count(c.branches)) continue;
+        const auto& following = followed.try_emplace(c.branches,Following{c.height,bitcoin,now_ms}).first->second;
+        const auto elapsed = now_ms-following.started;
+        if (unknown_paths || (!c.checkpoint && elapsed < int64_t{1000}*g_pos_settle_wait)) continue;
+        // Honest members follow the preferred branch within the grace period
+        // and stop voting for any other, so no proof still withheld is
+        // anchored later. Counting from the last common block bounds a branch
+        // this node has not seen at all.
+        const auto hidden = std::max(following.since,c.rival_final)-c.common;
+        const auto history = c.winner_final < 0 ? -1 : c.winner_final-c.winner_start;
+        if (!c.checkpoint && (history < POS_FINAL_HISTORY || history <= hidden)) continue;
+        settled.emplace(c.branches,c.height);
+        changes.emplace_back(c.branches,true);
+    }
+    return changes;
+}
+
+bool PosForkView::Settled(const CBlockIndex& proof) const
+{
+    if (!best || !Rivals(best,&proof)) return false;
+    const int h = LastCommonAncestor(best,&proof)->nHeight+1;
+    return settled.count({best->GetAncestor(h)->GetBlockHash(),proof.GetAncestor(h)->GetBlockHash()});
+}
+
+bool PosForkView::Releases(const CBlockIndex& held, const CBlockIndex& candidate) const
+{
+    // Settled answers for held only when the conflict was settled at the
+    // block where held leaves the preferred branch. A conflict inside that
+    // branch may still be open, so the candidate must be on best's own line.
+    return Settled(held) && !Rivals(best,&candidate) && PosSettlementReleases(held,candidate);
+}
+
 void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::map<int,uint256>& checkpoints, const CChain* active)
 {
     paths.clear();
@@ -78,6 +232,7 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     rival_checks = 0;
     conflicting.clear();
     disqualified.clear();
+    contests.clear();
     conflict_id.clear();
     best = nullptr;
     // Epoch is monotone along the active chain. Merge its height order with
@@ -101,6 +256,10 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
     ordered.insert(ordered.end(),it,side.end());
     std::vector<const CBlockIndex*> off_chain;
     std::set<std::pair<int,std::string>> roots;
+    // The preferred proof by the rule below pos_conflict_height, and whether
+    // two proofs diverge there.
+    const CBlockIndex* earlier = nullptr;
+    bool earlier_conflict = false;
     for (auto q : ordered) {
         if (!PosFinalityActiveAt(q->nHeight) || !ChainAnchorsStand(*q)) continue;
         for (auto p : on_chain.count(q) ? off_chain : standing) {
@@ -111,12 +270,34 @@ void PosForkView::Evaluate(std::vector<const CBlockIndex*> proofs, const std::ma
                 conflicting.insert(branch);
                 roots.emplace(div,HexStr(branch->GetAncestor(div)->GetBlockHash()));
             }
+            if (PosConflictRuleAt(div)) continue;
+            earlier_conflict = true;
             if (!disqualified.count(p) && p->finality_epoch < q->finality_epoch && Deep(*p,div,checkpoints))
                 disqualified.insert(q);
         }
         if (!on_chain.count(q)) off_chain.push_back(q);
         standing.push_back(q);
-        if (!disqualified.count(q) && (!best || Stronger(q,best))) best = q;
+        if (!disqualified.count(q) && (!earlier || Stronger(q,earlier))) earlier = q;
+    }
+    if (off_chain.empty()) {
+        if (!standing.empty()) best = standing.back();
+    } else {
+        // The earlier rule chooses at every divergence below the height. The
+        // proofs left diverge only at or above it.
+        auto descending = standing;
+        if (earlier_conflict) {
+            descending.erase(std::remove_if(descending.begin(),descending.end(),[&](auto p) {
+                return disqualified.count(p) || (Rivals(earlier,p) && !PosConflictRuleAt(LastCommonAncestor(earlier,p)->nHeight+1));
+            }),descending.end());
+        }
+        // Only the last proof of each branch can win.
+        std::sort(descending.begin(),descending.end(),[](auto a,auto b){return a->nHeight > b->nHeight;});
+        std::vector<const CBlockIndex*> tips;
+        for (auto p : descending) {
+            if (std::none_of(tips.begin(),tips.end(),[&](auto t){return Descends(t,p);})) tips.push_back(p);
+        }
+        best = Strongest(tips,checkpoints);
+        Contests(checkpoints);
     }
     extendable = active && side.empty() && standing.size() == proofs.size();
     if (active) IndexFinality(*active);
@@ -239,7 +420,11 @@ bool PosForkView::Acknowledge(PosFinalityStores& stores, const std::string& id)
 bool PosForkView::Unresolved(const CBlockIndex& b) const
 {
     if (conflict_id.empty() || Acknowledged()) return false;
-    for (auto p : standing) if (!disqualified.count(p) && Rivals(&b,p)) return true;
+    for (auto p : standing) {
+        if (!Rivals(&b,p)) continue;
+        const bool rule = PosConflictRuleAt(LastCommonAncestor(&b,p)->nHeight+1);
+        if (rule ? !Settled(*p) : !disqualified.count(p)) return true;
+    }
     return false;
 }
 
@@ -359,7 +544,18 @@ void PosInvalidateForkBlock(PosFinalityStores& stores, const uint256& block)
 
 static PosForkCache& AnchorCache(PosFinalityStores& stores)
 {
-    if (!stores.fork_cache) stores.fork_cache = std::make_shared<PosForkCache>();
+    if (!stores.fork_cache) {
+        auto fresh = std::make_shared<PosForkCache>();
+        std::unique_ptr<CDBIterator> it(stores.db.NewIterator());
+        for (it->Seek(SETTLED); it->Valid(); it->Next()) {
+            std::pair<uint8_t,PosBranches> key;
+            int height;
+            if (!it->GetKey(key) || key.first != SETTLED) break;
+            if (!it->GetValue(height)) throw dbwrapper_error("damaged conflict settlement");
+            fresh->view.settled.emplace(key.second,height);
+        }
+        stores.fork_cache = std::move(fresh);
+    }
     auto& cache = *stores.fork_cache;
     uint64_t generation;
     auto tip = MainchainValidatedTip(&generation);
@@ -425,6 +621,12 @@ PosFinalityJournal::AnchorVerdict PosCachedRelation(ChainstateManager& manager,c
     if (it != cache.relations.end()) return {status,it->second};
     if (cache.requests.size() < 512) cache.requests.emplace(x,y);
     return {status,PosAnchorRelation::UNKNOWN};
+}
+
+bool PosConflictReleases(ChainstateManager& manager,const CBlockIndex& held,const CBlockIndex& candidate)
+{
+    auto& view = PosCurrentFork(manager,{},nullptr,true);
+    return !view.incomplete && !view.HasUnknownPaths() && view.Releases(held,candidate);
 }
 
 void PosRefreshAnchors(ChainstateManager& manager)
@@ -583,6 +785,30 @@ PosForkView& PosCurrentFork(ChainstateManager& manager, const std::vector<CBlock
     // Keep cached-only evaluations until a refreshed verdict invalidates them.
     // A synchronous evaluation can retry missing dependencies immediately.
     view.incomplete = cached_only && (changed || !missing.empty() || view.HasUnknownPaths());
+    if (!changed && !view.incomplete && active.Tip()) {
+        const auto stored = view.settled;
+        const auto changes = view.Settle(active,tip ? tip->first : -1,PosSigningSteadyMs());
+        if (!changes.empty()) {
+            CDBBatch batch(stores.db);
+            for (const auto& [branches,added] : changes) {
+                const auto row = std::make_pair(SETTLED,branches);
+                if (added) batch.Write(row,view.settled.at(branches));
+                else batch.Erase(row);
+            }
+            try {
+                stores.db.WriteBatch(batch,true);
+            } catch (const dbwrapper_error&) {
+                // As on disk, and evaluated anew, so that it is tried again.
+                view.settled = stored;
+                cache.Invalidate();
+                throw;
+            }
+        }
+        for (const auto& [branches,added] : changes) {
+            LogPrintf("PoS: conflict between final branches %s: %s preferred over %s\n",added ? "settled" : "reopened",
+                branches.winner.ToString(),branches.rival.ToString());
+        }
+    }
     if (changed) cache.Invalidate();
     else if (!cached_only && resolved != missing.size()) cache.evaluated.reset();
     return view;

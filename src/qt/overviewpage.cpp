@@ -904,16 +904,22 @@ void OverviewPage::updateSeqStatus()
                 const int fin = r.exists("finalized_height") ? r["finalized_height"].get_int() : -1;
                 const int depth = r.exists("depth") ? r["depth"].get_int() : 0;
                 const size_t nconf = (r.exists("conflicts") && r["conflicts"].isArray()) ? r["conflicts"].size() : 0;
+                const size_t nunverified = (r.exists("unverified") && r["unverified"].isArray()) ? r["unverified"].size() : 0;
                 if (nconf > 0) {
-                    // A genuine alarm: two checkpoints disagree on Bitcoin.
-                    m_finality_label->setText(tr("WARNING - CHECKPOINT CONFLICT: %1 conflicting checkpoint(s) on Bitcoin. "
+                    // A genuine alarm: a checkpoint on Bitcoin names a valid
+                    // block that is not on this node's chain.
+                    m_finality_label->setText(tr("WARNING - CHECKPOINT CONFLICT: %1 checkpoint(s) on Bitcoin name a valid block of another branch. "
                                                  "A long-range fork may be in progress; do not rely on finality.").arg((int)nconf));
                     m_finality_label->setStyleSheet("QLabel{padding:6px;border-radius:4px;background:rgba(255,90,90,0.12);color:#ff6b6b;font-weight:bold;}");
                     m_finality_label->setVisible(true);
-                } else if (fin >= 0) {
+                } else if (fin >= 0 || nunverified > 0) {
+                    QStringList lines;
                     // Something positive to report: a checkpoint is buried and final.
-                    m_finality_label->setText(tr("Finalized up to Sequentia height %1 - a checkpoint is written on Bitcoin, buried %2 blocks deep.").arg(fin).arg(depth));
-                    m_finality_label->setStyleSheet("color:#3ecf7a;");
+                    if (fin >= 0) lines << tr("Finalized up to Sequentia height %1 - a checkpoint is written on Bitcoin, buried %2 blocks deep.").arg(fin).arg(depth);
+                    // Anyone can write an invented one, so this is no alarm.
+                    if (nunverified > 0) lines << tr("%1 checkpoint(s) on Bitcoin name a block this node does not know. Anyone can write one.").arg((int)nunverified);
+                    m_finality_label->setText(lines.join("\n"));
+                    m_finality_label->setStyleSheet(fin >= 0 ? "color:#3ecf7a;" : "");
                     m_finality_label->setVisible(true);
                 } else {
                     // No checkpoint yet is the ordinary state of real-time anchoring,

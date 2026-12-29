@@ -16,6 +16,17 @@ using PosCommitteeLookup = std::function<std::optional<PosRoundCommitteeRecord>(
 PosExcluded PosCarryExcl(const CBlockIndex& parent, const PosRoundCommitteeRecord& committee,
                          const PosCommitteeLookup& lookup = PosRoundCommitteeOf);
 bool PosEscapeReleases(const CBlockIndex& held, const CBlockIndex& target, const CChain* active);
+/** The Bitcoin blocks of finalized progress after which a branch is compared
+ *  by the length of its final history, and the confirmations its proof needs:
+ *  one block on top, so that a one-block reorganization cannot undo it. */
+static constexpr int64_t POS_FINAL_HISTORY{2};
+static constexpr int POS_FINAL_HISTORY_DEPTH{2};
+/** Whether a settled conflict can release a final vote for held before one for
+ *  target: target is further along its branch, in Bitcoin blocks. A member
+ *  also needs the settlement itself (PosForkView::Releases). Evidence asks no
+ *  more than this, because the two blocks give every node the same answer,
+ *  whatever proofs it holds and whenever they arrived. */
+bool PosSettlementReleases(const CBlockIndex& held, const CBlockIndex& target);
 
 struct PosCandidate {
     int signatures{0};
@@ -44,6 +55,9 @@ struct PosLiveScope {
 };
 
 static constexpr int DEFAULT_POS_REVOTE_WAIT = 30;
+/** Seconds a node follows a branch before it settles a conflict in its favor,
+ *  however fast Bitcoin blocks come. */
+static constexpr int DEFAULT_POS_SETTLE_WAIT = 600;
 static constexpr int64_t POS_REVOTE_VOTER_HOLD_MS = 29000;
 /** Propagation and assembly slack added above the local anchor poll interval
  *  so consecutive eligible committee ranks wait strictly longer than the poll
@@ -59,7 +73,7 @@ int64_t PosEscapeStaggerStepMs();
 int64_t PosEscapeStaggerDelayMs(size_t rank, int64_t step_ms);
 static_assert(DEFAULT_POS_REVOTE_WAIT * 1000 > POS_REVOTE_VOTER_HOLD_MS);
 
-extern int g_pos_finality_wait, g_pos_revote_wait;
+extern int g_pos_finality_wait, g_pos_revote_wait, g_pos_settle_wait;
 using PosPredicate = std::function<bool(const CBlockIndex&)>;
 struct PosLock {
     uint256 block;
@@ -106,7 +120,9 @@ struct PosFinalityUnavailable : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-enum class PosEvidenceResult { Accepted, Deferred, Rejected };
+/** Released: a well-formed pair of final votes that a settled conflict can
+ *  account for. It excludes nobody, and is no fault of the peer that sent it. */
+enum class PosEvidenceResult { Accepted, Deferred, Rejected, Released };
 
 /** Serialized by cs_main. History supplies validated blocks and their ancestry.
  * Missing links, committees and P3 dependencies must be fetched before retrying. */
