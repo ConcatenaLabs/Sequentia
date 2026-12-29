@@ -32,7 +32,7 @@ Activations the testnet has been through, with the build that first shipped each
 | 101,810 | Simplicity budget x4 (`simplicity_budget4_height`) | 24.3.0 |
 | 102,150 | split payouts (`split_payout_height`) | 24.4.0 |
 | 265,500 | explicit finality (`pos_finality_height`), BLS stake authorization (`pos_stake_auth_height`), Bitcoin payment proofs (`btc_payment_height`) | 25.3.0 |
-| 275,400 | conflicts between final branches decided by the length of their final history (`pos_conflict_height`) | next release |
+| 275,400 | conflicts between final branches decided by the length of their final history (`pos_conflict_height`) | 25.3.2 |
 
 Every height except the Simplicity lock-in is a constant in `src/chainparams.cpp`, bound to
 the testnet genesis hash so a re-genesis drops it. Add a row when the next one lands.
