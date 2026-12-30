@@ -22,6 +22,7 @@
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
+#include <node/fee_drip.h>
 #include <policy/feerate.h>
 #include <pegins.h>
 #include <policy/policy.h>
@@ -137,6 +138,7 @@ BlockAssembler::Options::Options()
 {
     blockMinFeeRate = CFeeRate(DEFAULT_BLOCK_MIN_TX_FEE);
     nBlockMaxWeight = DEFAULT_BLOCK_MAX_WEIGHT;
+    drip_unpriced = DEFAULT_DRIP_UNPRICED_STAKER_FEES;
 }
 
 BlockAssembler::BlockAssembler(CChainState& chainstate, const CTxMemPool& mempool, const CChainParams& params, const Options& options)
@@ -145,6 +147,8 @@ BlockAssembler::BlockAssembler(CChainState& chainstate, const CTxMemPool& mempoo
       m_chainstate(chainstate)
 {
     blockMinFeeRate = options.blockMinFeeRate;
+    m_drip_unpriced = options.drip_unpriced;
+    m_alter_block_for_testing = options.alter_block_for_testing;
     // Limit weight to between 4K and (per-chain) MAX_BLOCK_WEIGHT-4K for sanity:
     const uint32_t chain_max_weight = params.GetConsensus().nMaxBlockWeight ? params.GetConsensus().nMaxBlockWeight : MAX_BLOCK_WEIGHT;
     nBlockMaxWeight = std::max<size_t>(4000, std::min<size_t>(chain_max_weight - 4000, options.nBlockMaxWeight));
@@ -162,6 +166,7 @@ static BlockAssembler::Options DefaultOptions()
     } else {
         options.blockMinFeeRate = CFeeRate{DEFAULT_BLOCK_MIN_TX_FEE};
     }
+    options.drip_unpriced = gArgs.GetBoolArg("-dripunpricedstakerfees", DEFAULT_DRIP_UNPRICED_STAKER_FEES);
     return options;
 }
 
@@ -190,6 +195,9 @@ void BlockAssembler::resetBlock()
     m_early.clear();
     m_early_added = 0;
     m_early_view.reset();
+    m_fee_drips_added = 0;
+    m_fee_drips_on = false;
+    m_fee_drip_replacements_tried = 0;
 }
 
 //! The state package selection reads, and the weight reserved for what is not
@@ -414,8 +422,10 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         if (SupervisionActive(nHeight)) {
             addSupervisionSubmissions();
         }
+        m_fee_drips_on = FeeDripsWanted();
         addPackageTxs(nPackagesSelected, nDescendantsUpdated, min_tx_age);
         addEarlyAbove(0, 0);
+        addFeeDrips();
     }
 
     int64_t nTime1 = GetTimeMicros();
@@ -517,6 +527,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     pblock->nNonce         = 0;
     pblocktemplate->vTxSigOpsCost[0] = WITNESS_SCALE_FACTOR * GetLegacySigOpCount(*pblock->vtx[0]);
 
+    if (m_alter_block_for_testing) m_alter_block_for_testing(*pblock);
     BlockValidationState state;
     if (!TestBlockValidity(state, chainparams, m_chainstate, *pblock, pindexPrev, false, false)) {
         // SEQUENTIA: a transaction the selection above should have refused got
@@ -526,7 +537,23 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         // On a PoS chain, produce a block without transactions instead, which
         // keeps the chain moving and the failure loud. (A PoW miner calling
         // this gets the error, as upstream, and decides for itself.)
-        // SEQUENTIA: first without the early claims it took, whatever the chain:
+        // SEQUENTIA: first without the staker fee drips it added itself.
+        if (m_fee_drips_added > 0 && !m_no_fee_drips) {
+            LogPrintf("CreateNewBlock: the template with %u staker fee drip(s) failed validation (%s); building it again without them\n",
+                      (unsigned)m_fee_drips_added, state.ToString());
+            m_no_fee_drips = true;
+            std::unique_ptr<CBlockTemplate> again;
+            try {
+                again = CreateNewBlock(scriptPubKeyIn, min_tx_age, proposed_entry, commit_scripts,
+                                       pos_proposer, pos_vrf_proof, pos_vrf_committee);
+            } catch (...) {
+                m_no_fee_drips = false;
+                throw;
+            }
+            m_no_fee_drips = false;
+            return again;
+        }
+        // SEQUENTIA: then without the early claims it took, whatever the chain:
         // a claim checked outside the mempool never costs the block the
         // mempool's transactions.
         if (m_early_added > 0 && !m_no_early) {
@@ -1065,6 +1092,15 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
             failedTx.insert(iter);
             continue;
         }
+        // SEQUENTIA: a relayed staker fee drip that could release more gives its
+        // place to this node's own drip of the same coins, if that one gets in.
+        if (sortedEntries.size() == 1 && TryReplaceFeeDrip(iter->GetTx(), iter->GetFee())) {
+            if (fUsingModified) {
+                mapModifiedTx.get<confidential_score>().erase(modit);
+            }
+            failedTx.insert(iter);
+            continue;
+        }
         *m_pos_records = std::move(records);
 
         // This transaction will make it in; reset the failed counter.
@@ -1315,6 +1351,143 @@ bool BlockAssembler::TryEarlyPackage(const EarlyPackage& pkg, size_t len)
     LogPrintf("CreateNewBlock: %s %s taken: %u transaction(s) at %.3f per vB, for anchor %u %s\n", what, txid.ToString(),
               (unsigned)len, (double)fee_value / (double)std::max<int64_t>(1, adjusted_vsize), m_anchor_height,
               m_anchor_hash.ToString());
+    return true;
+}
+
+bool BlockAssembler::FeeDripsWanted() const
+{
+    AssertLockHeld(cs_main);
+    // As for early claims, only for a template built from this node's own
+    // mempool: generateblock adds exactly the transactions given.
+    return g_fee_drip_tracker && !m_no_fee_drips && fIncludeWitness && &m_mempool == m_chainstate.GetMempool() &&
+           FeeDripActiveAfter(m_chainstate.m_chain.Tip(), chainparams);
+}
+
+std::vector<FeeDripCandidate> BlockAssembler::FeeDripCandidates(FeeDripTracker& tracker)
+{
+    AssertLockHeld(cs_main);
+    if (!tracker.Sync(m_chainstate)) {
+        LogPrintf("CreateNewBlock: cannot read the staker fee-drip coins; adding none\n");
+        return {};
+    }
+    // Every drip is held to the weight of a coinbase output of its own, though
+    // another fee in its asset may already have paid for it, so that what is
+    // worth including does not depend on what else is in the block.
+    const FeeDripPolicy policy{blockMinFeeRate, m_fee_output_weight + 8 * WITNESS_SCALE_FACTOR, m_drip_unpriced};
+    return tracker.Candidates(m_chainstate.m_chain.Tip()->GetBlockHash(), m_chainstate.CoinsTip(), nHeight, policy,
+        [this](const COutPoint& outpoint) { return m_block_spent.count(outpoint) || m_submission_spent.count(outpoint); });
+}
+
+bool BlockAssembler::TryReplaceFeeDrip(const CTransaction& relayed, CAmount fee)
+{
+    AssertLockHeld(cs_main);
+    // Each try runs scripts, so there is a limit; past it they go in as they are.
+    if (!m_fee_drips_on || relayed.vin.size() > FEE_DRIP_MAX_INPUTS || m_fee_drip_replacements_tried == FEE_DRIP_MAX_ATTEMPTS) return false;
+    const auto tracker = g_fee_drip_tracker;
+    if (!tracker) return false;
+    // The program wants every input at its own script and in one asset, and its
+    // relative lock wants them confirmed.
+    std::vector<FeeDripCoin> coins;
+    CAsset asset;
+    for (const CTxIn& in : relayed.vin) {
+        if (in.m_is_pegin) return false;
+        const Coin& coin = m_chainstate.CoinsTip().AccessCoin(in.prevout);
+        if (coin.IsSpent()) return false;
+        const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out, tracker->Script());
+        if (!amount) return false;
+        if (coins.empty()) asset = coin.out.nAsset.GetAsset();
+        if (coin.out.nAsset.GetAsset() != asset) return false;
+        coins.push_back({in.prevout, *amount, static_cast<int>(coin.nHeight), coin.IsCoinBase()});
+    }
+    const std::optional<FeeDripPlan> plan = PlanFeeDrip(coins, nHeight, tracker->Denom());
+    if (!plan || plan->Release() <= fee) return false;
+    ++m_fee_drip_replacements_tried;
+    if (!TryFeeDrip(MakeTransactionRef(BuildFeeDripTx(*plan, asset, tracker->Contract())), asset)) return false;
+    LogPrint(BCLog::MEMPOOL, "CreateNewBlock: passed over %s, which releases %d atom(s) of %s where this node's own staker fee drip releases %d\n",
+             relayed.GetHash().ToString(), fee, asset.GetHex(), plan->Release());
+    // Nothing that contains the relayed one may follow; what the plan left out may.
+    for (const FeeDripCoin& coin : plan->coins) m_submission_spent.insert(coin.outpoint);
+    return true;
+}
+
+void BlockAssembler::addFeeDrips()
+{
+    AssertLockHeld(cs_main);
+    if (!m_fee_drips_on) return;
+    const auto tracker = g_fee_drip_tracker;
+    if (!tracker) return;
+    // Without the coins the selection spent. No more than FEE_DRIP_MAX_ATTEMPTS
+    // come back, and only those tried become transactions. Replacements made
+    // during the selection do not count here: relaying small drips must not cost
+    // the other pots their place.
+    size_t added = 0;
+    for (const FeeDripCandidate& candidate : FeeDripCandidates(*tracker)) {
+        if (added == FEE_DRIP_MAX_POTS_PER_BLOCK) break;
+        if (TryFeeDrip(MakeTransactionRef(BuildFeeDripTx(candidate.plan, candidate.asset, tracker->Contract())), candidate.asset)) ++added;
+    }
+}
+
+bool BlockAssembler::TryFeeDrip(const CTransactionRef& tx, const CAsset& asset)
+{
+    AssertLockHeld(cs_main);
+    const Consensus::Params& consensus = chainparams.GetConsensus();
+    CBlockIndex* tip = m_chainstate.m_chain.Tip();
+    const auto skip = [&](const std::string& why) {
+        LogPrint(BCLog::MEMPOOL, "CreateNewBlock: staker fee drip of %s not added: %s\n", asset.GetHex(), why);
+        return false;
+    };
+    // What it costs the block, before any script runs. It carries one fee
+    // output, in `asset`, always the last.
+    const CAmount fee = tx->vout.back().nValue.GetAmount();
+    CAmountMap fees_after = feeMap;
+    fees_after[asset] += fee;
+    CAmountMap reward = fees_after;
+    reward[consensus.subsidy_asset] += GetBlockSubsidy(nHeight, consensus);
+    if (!TemplateFeesInRange(fees_after) || !TemplateFeesInRange(reward)) return skip("the block's fees would leave the valid range");
+    const uint64_t weight = GetTransactionWeight(*tx) + AdditionalFeeWeight(fees_after);
+    if (nBlockWeight + weight >= nBlockMaxWeight) return skip("no room left in the block");
+
+    TxValidationState state;
+    if (!CheckTransaction(*tx, state)) return skip(state.ToString());
+    CCoinsViewCache view(&m_chainstate.CoinsTip());
+    if (!view.HaveInputs(*tx)) return skip("a coin it spends is missing or spent");
+    const int64_t sigops = GetTransactionSigOpCost(*tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+    const int64_t fee_sigops = AdditionalFeeSigOps(fees_after);
+    if (nBlockSigOpsCost + sigops + fee_sigops >= MAX_BLOCK_SIGOPS_COST) return skip("too many signature operations");
+    if (!IsFinalTx(*tx, nHeight, m_lock_time_cutoff)) return skip("non-final");
+    if (!CheckSequenceLocks(tip, view, *tx, STANDARD_LOCKTIME_VERIFY_FLAGS)) return skip("non-BIP68-final");
+    CAmountMap fee_map;
+    std::set<std::pair<uint256, COutPoint>> pegins_spent;
+    if (!Consensus::CheckTxInputs(*tx, state, view, nHeight, fee_map, pegins_spent, nullptr, false,
+                                  /*fScriptChecks=*/true, GetValidFedpegScripts(tip, consensus, true))) {
+        return skip(state.ToString());
+    }
+    if (fee_map != CAmountMap{{asset, fee}}) return skip("unexpected fee");
+    if (SupervisionActive(nHeight) && !SupervisionRegistry::GetInstance().Empty() &&
+        SupervisionInvalidates(*tx, view, SupervisionRegistry::GetInstance())) {
+        return skip("caught by supervision");
+    }
+    PosRecordState records = *m_pos_records;
+    if (g_con_pos) {
+        std::vector<Coin> spent;
+        for (const CTxIn& in : tx->vin) spent.push_back(view.AccessCoin(in.prevout));
+        std::string reason, debug;
+        if (!PosCheckTxRecords(*tx, spent, nHeight, consensus, records, reason, debug)) return skip(reason + " " + debug);
+    }
+    if (!CheckTemplateTxScripts(*tx, view, tip, consensus, state)) return skip(state.ToString());
+
+    *m_pos_records = std::move(records);
+    pblocktemplate->block.vtx.push_back(tx);
+    pblocktemplate->vTxFees.push_back(fee);
+    pblocktemplate->vTxSigOpsCost.push_back(sigops);
+    nBlockWeight += weight;
+    nBlockSigOpsCost += sigops + fee_sigops;
+    ++nBlockTx;
+    ++m_fee_drips_added;
+    feeMap = std::move(fees_after);
+    for (const CTxIn& in : tx->vin) m_block_spent.insert(in.prevout);
+    LogPrint(BCLog::MEMPOOL, "CreateNewBlock: staker fee drip %s releases %d atom(s) of %s from %u coin(s)\n",
+             tx->GetHash().ToString(), fee, asset.GetHex(), (unsigned)tx->vin.size());
     return true;
 }
 
