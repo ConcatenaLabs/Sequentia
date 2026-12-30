@@ -185,9 +185,95 @@ BOOST_AUTO_TEST_CASE(amount_is_the_ceiling_of_a_1440th)
     BOOST_CHECK_EQUAL(FeeDripAmount(max - 734), 12810238940076077U + 1);
 }
 
+BOOST_AUTO_TEST_CASE(denominator_commitments)
+{
+    // Cover both output parities and both orders of the two leaves.
+    const struct {
+        uint64_t denom;
+        const char* script;
+        const char* control;
+        const char* witness;
+    } vectors[] = {
+        {1440, "5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c",
+         "bf50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0ecfec3a4024910953b0874c99dad2061a30b1dd1cf5393ad92815dd4ec989668",
+         "00000000000005a0"},
+        {720, "51206c766bd76595ca443495fce9c9a8105e82a2cf84fc314784b1b3c0bd2d170dd8",
+         "bf50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac095d680eb9564dbabaa4f01685661a2f01eeb321ab5fb7606f8c62c958f97f322",
+         "00000000000002d0"},
+        {1, "5120154578b34afa7f33a5cad1f352cfe597c7b04670340ff4b4cfdc5521fc5a1d03",
+         "be50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0d5b889c4f1a17473ccb935c512ee86ee4254089852202f83574f468bd1d9cee7",
+         "0000000000000001"},
+        {65535, "5120f04aefcbdc58da191d6c809507c75561e1252a0eb824cab3b4b2f26b8cf88caf",
+         "be50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac003f34245b6f41780ba069edd502a456221d7bcf1d0cbd18dfe6f32c3e194b06f",
+         "000000000000ffff"},
+        {3, "512051da79ff2ec9e915cfceb504fa3adf4b0e9079fa7ba965a3e0c09cf28b01b948",
+         "bf50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac00c5f063c3765fa421bdba9e2955992b72f94be54fdd192e89eb7510e6d4b257c",
+         "0000000000000003"},
+    };
+    for (const auto& test : vectors) {
+        const auto contract = node::DeriveFeeDrip(test.denom);
+        BOOST_CHECK_EQUAL(HexStr(contract.script_pubkey), test.script);
+        BOOST_CHECK_EQUAL(HexStr(contract.control_block), test.control);
+        BOOST_CHECK_EQUAL(HexStr(contract.witness), test.witness);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(denominator_limits)
+{
+    const auto at_par = [](CAmount amount) { return amount; };
+    for (const int denom : {720, 1, 65535}) {
+        BOOST_CHECK(node::FeeDripDenomValid(denom));
+        BOOST_CHECK_EQUAL(FeeDripAmount(denom, denom), 1U);
+        BOOST_CHECK_EQUAL(FeeDripAmount(denom + 1, denom), 2U);
+        const auto dust = Coins({denom}, 0);
+        BOOST_CHECK(!PlanFeeDrip(dust, denom - 1, denom));
+        const auto sweep = ChooseFeeDrip(dust, denom, CFeeRate{0}, 0, at_par, denom);
+        BOOST_REQUIRE(sweep && sweep->sweep);
+        BOOST_CHECK_EQUAL(sweep->Release(), denom);
+        const auto coins = Coins({denom + 1}, 0);
+        const auto plan = PlanFeeDrip(coins, 1, denom);
+        const auto chosen = ChooseFeeDrip(coins, 1, CFeeRate{0}, 0, at_par, denom);
+        BOOST_REQUIRE(plan && !plan->sweep);
+        BOOST_REQUIRE(chosen && !chosen->sweep);
+        BOOST_CHECK_EQUAL(plan->Release(), denom == 1 ? 1 : 2);
+        BOOST_CHECK_EQUAL(chosen->Release(), plan->Release());
+        BOOST_CHECK_EQUAL(chosen->drip_denom, denom);
+    }
+    for (const int denom : {0, 65536}) {
+        BOOST_CHECK(!node::FeeDripDenomValid(denom));
+        BOOST_CHECK_THROW(node::DeriveFeeDrip(denom), std::invalid_argument);
+        BOOST_CHECK_THROW(FeeDripAmount(1, denom), std::invalid_argument);
+        BOOST_CHECK_THROW(PlanFeeDrip({}, 1, denom), std::invalid_argument);
+        BOOST_CHECK_THROW(ChooseFeeDrip({}, 1, CFeeRate{0}, 0, at_par, denom), std::invalid_argument);
+        BOOST_CHECK_THROW(FeeDripTracker(Params(), denom), std::invalid_argument);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(tracker_selects_configured_denominator, FeeDripSetup)
+{
+    LOCK(::cs_main);
+    CChainState& chainstate = m_node.chainman->ActiveChainstate();
+    AddCoin(0, ASSET, 1'000'000);
+    for (const int denom : {720, 1, 65535}) {
+        FeeDripTracker tracker(Params(), denom);
+        chainstate.CoinsTip().AddCoin(Outpoint(denom), Coin(CTxOut(ASSET, denom + 1, tracker.Script()), 0, false), false);
+        BOOST_REQUIRE(tracker.Sync(chainstate));
+        BOOST_CHECK_EQUAL(tracker.TrackedCount(), 1U);
+        const auto found = Candidates(tracker, chainstate.m_chain.Tip()->GetBlockHash(), 1, chainstate.CoinsTip());
+        BOOST_REQUIRE_EQUAL(found.size(), 1U);
+        const auto& plan = found.front().plan;
+        BOOST_CHECK_EQUAL(plan.drip_denom, denom);
+        BOOST_CHECK_EQUAL(plan.Release(), denom == 1 ? 1 : 2);
+        const auto tx = BuildFeeDripTx(plan, ASSET);
+        BOOST_CHECK(tx.vout[0].scriptPubKey == tracker.Script());
+        TxValidationState state;
+        BOOST_CHECK(CheckTemplateTxScripts(CTransaction(tx), chainstate.CoinsTip(), chainstate.m_chain.Tip(), Params().GetConsensus(), state));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(transactions_carry_the_pinned_bytes)
 {
-    BOOST_CHECK_EQUAL(HexStr(FeeDripScript()), "51209d2823db10dc3773a010bcde61857bfd10c657714d6614c4070aafd9759f4659");
+    BOOST_CHECK_EQUAL(HexStr(FeeDripScript()), "5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c");
     BOOST_CHECK_EQUAL(FeeDripScript().size(), 34U);
     for (const bool sweep : {false, true}) {
         const std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins(sweep ? std::vector<CAmount>{7, 5} : std::vector<CAmount>{1000, 441}, 100), 112);
@@ -205,13 +291,13 @@ BOOST_AUTO_TEST_CASE(transactions_carry_the_pinned_bytes)
             BOOST_CHECK(tx.vin[i].scriptSig.empty());
             const auto& stack = tx.witness.vtxinwit[i].scriptWitness.stack;
             BOOST_REQUIRE_EQUAL(stack.size(), 4U);
-            BOOST_CHECK(stack[0].empty());
+            BOOST_CHECK_EQUAL(HexStr(stack[0]), "00000000000005a0");
             // templates/seqdex_fee_drip/fills.json, paths.drip and paths.sweep.
-            BOOST_CHECK_EQUAL(stack[1].size(), sweep ? 1458U : 1641U);
-            BOOST_CHECK_EQUAL(Sha256Hex(stack[1]), sweep ? "39eaa0a4d772fb44e03e37a2e174d414451f4403fabfc50f25e3ad26a4b5e0d9" :
-                                                           "8312faa5df405797521b3f4dcd4e006ec87b2f966adae09d6b3cfd2cc317532c");
-            BOOST_CHECK_EQUAL(HexStr(stack[2]), "2bf03ecf941c34189d816e8f1b3869834e7b0b8bd2bfc401854809efb7c49c45");
-            BOOST_CHECK_EQUAL(HexStr(stack[3]), "be50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0");
+            BOOST_CHECK_EQUAL(stack[1].size(), sweep ? 1554U : 1736U);
+            BOOST_CHECK_EQUAL(Sha256Hex(stack[1]), sweep ? "4410b284de4dcf09b82dbfa7e4ba45c8c99965fb79839a5df344cf64554e2932" :
+                                                           "f78d01f1951c0e1c17cff2860b292db7b4ad109c5e40d83c3200275b4a894faf");
+            BOOST_CHECK_EQUAL(HexStr(stack[2]), "1a176032f6cc58f8f1f99e6ff39f817d5b02599588c02fd9fb9520d2c20f5010");
+            BOOST_CHECK_EQUAL(HexStr(stack[3]), "bf50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0ecfec3a4024910953b0874c99dad2061a30b1dd1cf5393ad92815dd4ec989668");
         }
         BOOST_REQUIRE_EQUAL(tx.vout.size(), sweep ? 1U : 2U);
         BOOST_CHECK(tx.vout.back().IsFee());
@@ -402,7 +488,7 @@ BOOST_AUTO_TEST_CASE(young_dust_does_not_suppress_a_sweep)
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
     BOOST_CHECK_EQUAL(plan->Release(), 1440);
-    // The drip of all 1,441 atoms releases 2, far below the floor.
+    // The drip of all 1,441 atoms releases 2, well below the floor.
     for (const CFeeRate& floor : {CFeeRate{0}, rate}) {
         plan = ChooseFeeDrip(coins, 1440, floor, 0, at_par);
         BOOST_REQUIRE(plan);
@@ -553,13 +639,13 @@ BOOST_FIXTURE_TEST_CASE(tracker_follows_the_chain, FeeDripSetup)
 BOOST_FIXTURE_TEST_CASE(tracker_catches_up_or_rescans, FeeDripSetup)
 {
     CChainState& chainstate = m_node.chainman->ActiveChainstate();
-    FeeDripTracker near(Params()), far(Params());
+    FeeDripTracker within_limit(Params()), past_limit(Params());
     {
         LOCK(::cs_main);
         AddCoin(1, ::policyAsset, 1'000'000'000);
-        BOOST_REQUIRE(near.Sync(chainstate));
-        BOOST_REQUIRE(far.Sync(chainstate));
-        BOOST_CHECK_EQUAL(near.ScanCount(), 1U);
+        BOOST_REQUIRE(within_limit.Sync(chainstate));
+        BOOST_REQUIRE(past_limit.Sync(chainstate));
+        BOOST_CHECK_EQUAL(within_limit.ScanCount(), 1U);
     }
     // Every block drips, so every block moves the coin.
     const auto same_as_a_scan = [&](FeeDripTracker& tracker) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
@@ -578,16 +664,16 @@ BOOST_FIXTURE_TEST_CASE(tracker_catches_up_or_rescans, FeeDripSetup)
     for (int i = 0; i < 144; ++i) Mine();
     {
         LOCK(::cs_main);
-        BOOST_REQUIRE(near.Sync(chainstate));
-        BOOST_CHECK_EQUAL(near.ScanCount(), 1U);
-        same_as_a_scan(near);
+        BOOST_REQUIRE(within_limit.Sync(chainstate));
+        BOOST_CHECK_EQUAL(within_limit.ScanCount(), 1U);
+        same_as_a_scan(within_limit);
     }
     Mine();
     {
         LOCK(::cs_main);
-        BOOST_REQUIRE(far.Sync(chainstate)); // 145 behind
-        BOOST_CHECK_EQUAL(far.ScanCount(), 2U);
-        same_as_a_scan(far);
+        BOOST_REQUIRE(past_limit.Sync(chainstate)); // 145 behind
+        BOOST_CHECK_EQUAL(past_limit.ScanCount(), 2U);
+        same_as_a_scan(past_limit);
     }
     // And back, over blocks that are no longer in the chain.
     BlockValidationState state;
@@ -595,11 +681,11 @@ BOOST_FIXTURE_TEST_CASE(tracker_catches_up_or_rescans, FeeDripSetup)
     BOOST_REQUIRE(chainstate.InvalidateBlock(state, undone));
     LOCK(::cs_main);
     BOOST_REQUIRE_EQUAL(chainstate.m_chain.Height(), 142);
-    BOOST_REQUIRE(far.Sync(chainstate));
-    BOOST_CHECK_EQUAL(far.ScanCount(), 2U);
-    BOOST_CHECK_EQUAL(far.RestoredCount(), 1U); // what is left of the three
-    same_as_a_scan(far);
-    BOOST_CHECK_EQUAL(far.RestoredCount(), 0U);
+    BOOST_REQUIRE(past_limit.Sync(chainstate));
+    BOOST_CHECK_EQUAL(past_limit.ScanCount(), 2U);
+    BOOST_CHECK_EQUAL(past_limit.RestoredCount(), 1U); // what is left of the three
+    same_as_a_scan(past_limit);
+    BOOST_CHECK_EQUAL(past_limit.RestoredCount(), 0U);
 }
 
 BOOST_FIXTURE_TEST_CASE(tracker_is_bounded, FeeDripSetup)
@@ -608,7 +694,7 @@ BOOST_FIXTURE_TEST_CASE(tracker_is_bounded, FeeDripSetup)
     CChainState& chainstate = m_node.chainman->ActiveChainstate();
     const CBlockIndex& genesis = *chainstate.m_chain.Tip();
     SetRates({{ASSET, exchange_rate_scale}});
-    FeeDripTracker tracker(Params(), /*max_coins=*/10, /*max_per_asset=*/4);
+    FeeDripTracker tracker(Params(), node::DEFAULT_FEE_DRIP_DENOM, /*max_coins=*/10, /*max_per_asset=*/4);
     BOOST_REQUIRE(tracker.Sync(chainstate));
 
     // One asset's smallest coins go first.

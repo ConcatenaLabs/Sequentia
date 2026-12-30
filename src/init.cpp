@@ -646,6 +646,7 @@ void SetupServerArgs(ArgsManager& argsman)
     argsman.AddArg("-blockmaxweight=<n>", strprintf("Set maximum BIP141 block weight (default: %d)", DEFAULT_BLOCK_MAX_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockmintxfee=<amt>", strprintf("Set lowest fee rate (in %s/kvB) for transactions to be included in block creation. (default: %s)", CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-dripstakerfees", "SEQUENTIA: add to each block this node produces the releases the staker fee-drip script allows, collecting them as fees, where they are worth -blockmintxfee (default: 1 on Sequentia chains, 0 otherwise)", ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
+    argsman.AddArg("-feedripdenom=<n>", strprintf("Select the staker fee-drip script by its release denominator and sweep ceiling in atoms (%u to %u, default: %u)", node::MIN_FEE_DRIP_DENOM, node::MAX_FEE_DRIP_DENOM, node::DEFAULT_FEE_DRIP_DENOM), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-dripunpricedstakerfees", strprintf("SEQUENTIA: with -dripstakerfees, also collect the releases in assets this node has no exchange rate for. Anyone can issue such an asset, and these pay nothing this node values for the block space they take (default: %u)", node::DEFAULT_DRIP_UNPRICED_STAKER_FEES), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockversion=<n>", "Override block version to test forking scenarios", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
 
@@ -1037,6 +1038,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 {
     const CChainParams& chainparams = Params();
     // ********************************************************* Step 2: parameter interactions
+    const auto drip_denom = ToIntegral<uint64_t>(args.GetArg("-feedripdenom", std::to_string(node::DEFAULT_FEE_DRIP_DENOM)));
+    if (!drip_denom || !node::FeeDripDenomValid(*drip_denom)) {
+        return InitError(strprintf(_("-feedripdenom must be an integer between %u and %u"), node::MIN_FEE_DRIP_DENOM, node::MAX_FEE_DRIP_DENOM));
+    }
+
     // SelectParams() runs before InitSettings(), so re-verify test-only PoS
     // fault switches here once settings.json has been loaded into `args`.
     {
@@ -2382,7 +2388,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // no template is built without it.
     if (args.GetBoolArg("-dripstakerfees", node::DefaultDripStakerFees(chainparams)) &&
         chainparams.GetConsensus().vDeployments[Consensus::DEPLOYMENT_SIMPLICITY].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE) {
-        node::g_fee_drip_tracker = std::make_shared<node::FeeDripTracker>(chainparams);
+        node::g_fee_drip_tracker = std::make_shared<node::FeeDripTracker>(chainparams, args.GetIntArg("-feedripdenom", node::DEFAULT_FEE_DRIP_DENOM));
         RegisterSharedValidationInterface(node::g_fee_drip_tracker);
         LOCK(cs_main);
         CChainState& drip_chainstate = chainman.ActiveChainstate();

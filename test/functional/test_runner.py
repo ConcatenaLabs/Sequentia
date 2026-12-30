@@ -508,7 +508,7 @@ BASE_SCRIPTS = [
     'rpc_signrawtransaction_simplicity.py',
     'feature_block_script_failure_label.py',
     'mempool_simplicity_annex.py',
-    'feature_staker_fee_drip.py',
+    'feature_fee_drip.py',
     'feature_pos_staker_fee_drip.py',
     'mempool_max_standard_weight.py',
     'p2p_invalid_messages.py',

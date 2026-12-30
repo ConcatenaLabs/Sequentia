@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 class CBlock;
@@ -35,18 +36,21 @@ extern RecursiveMutex cs_main;
 /** SEQUENTIA: the staker fee drip (`seqdex/fee-drip` version 1), block assembly
  *  only.
  *
- *  One keyless Simplicity output script holds protocol fees in any explicit
- *  asset and lets anyone release at most ceil(S / 1440) of a balance S per
- *  block, as a fee, to whoever produces the block. Nobody signs a release, so
- *  the block assembler adds it itself. A node that does not produces blocks that
- *  are just as valid: nothing here is a consensus rule. */
+ *  Each denominator selects a keyless Simplicity script for all explicit
+ *  assets. Anyone can release up to ceil(S / denom) of a balance S per block
+ *  as a fee. The assembler can include releases without a signature.
+ *  Collecting these fees is optional block assembly policy. */
 namespace node {
 
-//! A pot of S atoms releases ceil(S / FEE_DRIP_DIVISOR) atoms per block.
-static constexpr uint64_t FEE_DRIP_DIVISOR{1440};
-//! A pot of at most this many atoms is swept whole, once every coin in it has
-//! waited as many blocks as the pot holds atoms.
-static constexpr uint64_t FEE_DRIP_DUST_FLOOR{1440};
+static constexpr uint64_t DEFAULT_FEE_DRIP_DENOM{1440};
+static constexpr uint64_t MIN_FEE_DRIP_DENOM{1};
+static constexpr uint64_t MAX_FEE_DRIP_DENOM{65535};
+
+constexpr bool FeeDripDenomValid(uint64_t denom)
+{
+    return MIN_FEE_DRIP_DENOM <= denom && denom <= MAX_FEE_DRIP_DENOM;
+}
+
 //! The most coins the program lets one transaction spend.
 static constexpr size_t FEE_DRIP_MAX_INPUTS{16};
 //! The most pots addFeeDrips() serves in one template, after the selection.
@@ -76,13 +80,20 @@ static constexpr size_t FEE_DRIP_MAX_RESTORED{4096};
 //! Whether to release the pots of assets without an exchange rate.
 static constexpr bool DEFAULT_DRIP_UNPRICED_STAKER_FEES{false};
 
-//! The script every fee-drip coin sits at, whatever its asset.
+struct FeeDripContract {
+    CScript script_pubkey;
+    std::vector<unsigned char> control_block;
+    std::vector<unsigned char> witness;
+};
+
+FeeDripContract DeriveFeeDrip(uint64_t denom);
 const CScript& FeeDripScript();
 
-//! ceil(total / FEE_DRIP_DIVISOR), for any 64-bit total.
-constexpr uint64_t FeeDripAmount(uint64_t total)
+//! Ceiling division without overflow, even for the largest 64-bit total.
+constexpr uint64_t FeeDripAmount(uint64_t total, uint64_t denom = DEFAULT_FEE_DRIP_DENOM)
 {
-    return total / FEE_DRIP_DIVISOR + (total % FEE_DRIP_DIVISOR != 0 ? 1 : 0);
+    if (!FeeDripDenomValid(denom)) throw std::invalid_argument("Invalid fee drip denominator");
+    return total / denom + (total % denom != 0);
 }
 
 struct FeeDripCoin {
@@ -94,7 +105,7 @@ struct FeeDripCoin {
 
 //! The amount of a coin the program can spend: at the fee-drip script, with its
 //! asset and a positive amount both explicit. Nothing otherwise.
-std::optional<CAmount> FeeDripCoinAmount(const CTxOut& out);
+std::optional<CAmount> FeeDripCoinAmount(const CTxOut& out, const CScript& script = FeeDripScript());
 
 struct FeeDripPlan {
     //! The largest first.
@@ -102,18 +113,25 @@ struct FeeDripPlan {
     uint64_t total{0};
     //! Release the whole pot (one output) rather than a drip (two).
     bool sweep{false};
+    uint64_t drip_denom{DEFAULT_FEE_DRIP_DENOM};
 
     //! What the plan pays as fee.
-    CAmount Release() const { return static_cast<CAmount>(sweep ? total : FeeDripAmount(total)); }
+    CAmount Release() const
+    {
+        if (sweep) return static_cast<CAmount>(total);
+        // Even at denominator 1 the drip path requires a positive remainder.
+        const uint64_t fee = FeeDripAmount(total, drip_denom);
+        return static_cast<CAmount>(fee == total && total > 0 ? total - 1 : fee);
+    }
 };
 
 //! What could be spent of one asset's coins in the block at `height`: a drip of
-//! the largest, if they hold more than FEE_DRIP_DUST_FLOOR, then the dust sweeps
+//! the largest, if they hold more than drip_denom, then the dust sweeps
 //! that release the most for their number of coins, the fewest coins first.
-std::vector<FeeDripPlan> FeeDripPlans(const std::vector<FeeDripCoin>& coins, int height);
+std::vector<FeeDripPlan> FeeDripPlans(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM);
 
 //! Of those, the one that releases the most, if any.
-std::optional<FeeDripPlan> PlanFeeDrip(const std::vector<FeeDripCoin>& coins, int height);
+std::optional<FeeDripPlan> PlanFeeDrip(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM);
 
 //! The weight of the transaction a plan with this many coins stands for.
 uint64_t FeeDripWeight(bool sweep, size_t inputs);
@@ -129,7 +147,7 @@ std::optional<CAmount> TrimFeeDrip(FeeDripPlan& plan, const CFeeRate& min_fee_ra
 //! Drip and sweep are held to it separately, each at its own weight, so that a
 //! young atom cannot turn a sweep into a drip that pays next to nothing.
 std::optional<FeeDripPlan> ChooseFeeDrip(const std::vector<FeeDripCoin>& coins, int height, const CFeeRate& min_fee_rate, uint64_t output_weight,
-                                         const std::function<CAmount(CAmount)>& value);
+                                         const std::function<CAmount(CAmount)>& value, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM);
 
 //! The transaction a plan stands for, witnesses included.
 CMutableTransaction BuildFeeDripTx(const FeeDripPlan& plan, const CAsset& asset);
@@ -230,7 +248,7 @@ private:
  *  template first brings the tracker to its own tip from the blocks on disk,
  *  normally none or one; a notification that no longer extends the tracked block
  *  is ignored. Sync() scans again (Rescan()) only as a recovery: without a tracked
- *  block, too far from the tip to catch up, or when catching up fails. A template
+ *  block, outside the catch-up limit, or when catching up fails. A template
  *  that meets one of these waits for the scan.
  *
  *  What it holds is bounded (FEE_DRIP_MAX_TRACKED). A coin left out for that
@@ -239,8 +257,13 @@ private:
 class FeeDripTracker final : public CValidationInterface
 {
 public:
-    explicit FeeDripTracker(const CChainParams& params, size_t max_coins = FEE_DRIP_MAX_TRACKED, size_t max_per_asset = FEE_DRIP_MAX_TRACKED_PER_ASSET)
-        : m_params(params), m_max_coins(max_coins), m_max_per_asset(max_per_asset), m_coins(max_coins, max_per_asset) {}
+    explicit FeeDripTracker(const CChainParams& params, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM,
+                            size_t max_coins = FEE_DRIP_MAX_TRACKED, size_t max_per_asset = FEE_DRIP_MAX_TRACKED_PER_ASSET)
+        : m_params(params), m_drip_denom(drip_denom), m_contract(DeriveFeeDrip(drip_denom)),
+          m_max_coins(max_coins), m_max_per_asset(max_per_asset), m_coins(max_coins, max_per_asset) {}
+
+    uint64_t Denom() const { return m_drip_denom; }
+    const CScript& Script() const { return m_contract.script_pubkey; }
 
     //! Bring the tracker to the active tip. False if the chain cannot be read.
     bool Sync(CChainState& chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, !m_mutex);
@@ -264,7 +287,7 @@ public:
     void Connect(const CBlock& block, const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void Disconnect(const CBlock& block, const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
-    //! For tests: coins held, restored coins held, and UTXO set scans so far.
+    //! For tests: coins held, restored coins held, and UTXO set scans.
     size_t TrackedCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) { return WITH_LOCK(m_mutex, return m_coins.Size()); }
     size_t RestoredCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) { return WITH_LOCK(m_mutex, return m_restored.size()); }
     unsigned int ScanCount() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) { return WITH_LOCK(m_mutex, return m_scans); }
@@ -277,6 +300,8 @@ private:
     bool Rescan(CChainState& chainstate) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, !m_mutex);
 
     const CChainParams& m_params;
+    const uint64_t m_drip_denom;
+    const FeeDripContract m_contract;
     const size_t m_max_coins;
     const size_t m_max_per_asset;
     mutable Mutex m_mutex;

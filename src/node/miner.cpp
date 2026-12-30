@@ -1392,13 +1392,13 @@ bool BlockAssembler::TryReplaceFeeDrip(const CTransaction& relayed, CAmount fee)
         if (in.m_is_pegin) return false;
         const Coin& coin = m_chainstate.CoinsTip().AccessCoin(in.prevout);
         if (coin.IsSpent()) return false;
-        const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out);
+        const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out, g_fee_drip_tracker->Script());
         if (!amount) return false;
         if (coins.empty()) asset = coin.out.nAsset.GetAsset();
         if (coin.out.nAsset.GetAsset() != asset) return false;
         coins.push_back({in.prevout, *amount, static_cast<int>(coin.nHeight), coin.IsCoinBase()});
     }
-    const std::optional<FeeDripPlan> plan = PlanFeeDrip(coins, nHeight);
+    const std::optional<FeeDripPlan> plan = PlanFeeDrip(coins, nHeight, g_fee_drip_tracker->Denom());
     if (!plan || plan->Release() <= fee) return false;
     ++m_fee_drip_replacements_tried;
     if (!TryFeeDrip(MakeTransactionRef(BuildFeeDripTx(*plan, asset)), asset)) return false;

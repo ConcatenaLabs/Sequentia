@@ -8,13 +8,17 @@
 #include <coins.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <crypto/common.h>
 #include <crypto/siphash.h>
 #include <deploymentstatus.h>
 #include <exchangerates.h>
+#include <hash.h>
 #include <node/blockstorage.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
+#include <pubkey.h>
+#include <script/interpreter.h>
 #include <util/strencodings.h>
 #include <util/system.h>
 #include <util/time.h>
@@ -29,93 +33,88 @@ namespace node {
 std::shared_ptr<FeeDripTracker> g_fee_drip_tracker;
 
 namespace {
-// `seqdex/fee-drip` version 1 (ConcatenaLabs/sequentia-contracts,
-// templates/seqdex_fee_drip): descriptor.json and fills.json, verbatim. The
-// program declares no witness, so each path prunes to one constant program.
-const char* const SCRIPT_PUBKEY_HEX{"51209d2823db10dc3773a010bcde61857bfd10c657714d6614c4070aafd9759f4659"};
-const char* const CMR_HEX{"2bf03ecf941c34189d816e8f1b3869834e7b0b8bd2bfc401854809efb7c49c45"};
-const char* const CONTROL_BLOCK_HEX{"be50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"};
+// Both pruned programs commit to the same Simplicity leaf.
+const char* const INTERNAL_KEY_HEX{"50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"};
+const char* const CMR_HEX{"1a176032f6cc58f8f1f99e6ff39f817d5b02599588c02fd9fb9520d2c20f5010"};
 
 //! Two outputs: the remainder back to the script, then the fee.
 const char* const DRIP_PROGRAM_HEX{
-    "e9a726c00011f0e2f0421228494d11035fea2c198193f1d9d5b16803f52fddebf8c0ea5d31a48eac349b4d9d2cbc1806"
-    "20696011f080e02b4a8494dba60d024aa5bc5a5b01af4bd2f03c52d0794764b6aa3dff74d67401d6003818559b740200"
-    "d3f0e0c0e1203701b7e141c35e810848a19d10ce721679ffdbe34cfe6be9cdcd3872421a13fbb72313429844b4efcd84"
-    "c5d060681881a491640f117108201880e20b10001071813640000000408f87180300ab4e0188200e2bf870506a6ce021"
-    "091420c0f1001801a08141a373837d4117120671d935311563277b133e5c2a486b72ed4ccb3ccde95b1c35bf8601804c"
-    "8f989969c0300401c8348a1070281ac2e1e03007153e1803938134a6c8000000041083054071681c97b2000000100690"
-    "b201c64072701b791e26ad380e20803943f0e060e5884e1c830c40a106078c40c0264838c390284181e3c0300991f789"
-    "88281bc0e14071790284fc3820210284d98000000000000000022c7fffc180546e2337121871f8f4e150b30b490620e4"
-    "902a16436841c920542c86de6dc61c838c38f81c2a1680b60dc3107248150b21b88d07248150b21b8a8db8c38fc2cc38"
-    "fc38e150b30b58dc6c6e3530e41c61c7c0e150b405b09a8021071c2c081420c11a5a0840a0f999a634108141b93271c7"
-    "1b93671c71c7dc281681b94a8141b94c71c81426c40000100bd0267e2538e38588599028373787e6f4e30e162039b640"
-    "a0dcd19871c71f9e530e38e1643f04f8711820dcde07a0480e82f0301b9c030e385880e82803a0c3e1c4a0de424506e8"
-    "3f0f4110140cc0741e01d077f0e1e0e1403203a1040e840070ee83103a0a40e82503a113e1c480e23212280f41af3ec0"
-    "8064073f5d03e0740c09cfe1ba0602e8160509d000903a0d04c80e81603a1604d27e8220403481c048141f8f7e1c4408"
-    "424508303d0a606006820506e80740a0dd00c1e8360284c4dd008720506e8030f41f0142627d86e81338c38e38e38e16"
-    "a01d100074441f95a71c709c14dd0327e81a1469720420506e7b0c4c020583368100744e9fa0a4c151fa0b0100de0707"
-    "1f98438e38dd0e271c70b169c0b0040b605c523f40e0201c72072080e4501c980b968033172e8069173020358b98e01b"
-    "43ccf01cd501cda01ce081ce381ce59028374191f9d2373c270a85880d48141f9ee38e393601008160cdb4108141ba11"
-    "ce2890300c80e06070d039f7039fe03a0180e81003a0780e82b09d0604e8332f4188ba0cc2e83601987103303a0ec274"
-    "2013a10cbd0822e8430ba1180661c40cc0e84b03a1642742f13a184bd0be2e8610ba1900661c40cc0e86909d0dcc5f8b"
-    "dd59a0d0ed8d3bb22cb0ef50f71e3a577040de5bfe99608095e7d53356765e86f1743885d0e80330e20660743d102837"
-    "43e05d1b00a131481d1ec6e7ec500746c81d21b3f4539871c6e8081469c0320401d22406fe89d132d380e40803a453f0"
-    "c41c148141ba36d2074830559b71042050d6fbde88156de9b1e0dfb29877294add09a3d482a1afbd0f72b003f16b5e70"
-    "b3a7e8a738e3f0a38fd15e71c2c02cc6e8cc393660000000000000b400817468b4e0d90204e8d4373779af2041b9bf14"
-    "698640840a0dcdf240e6f45407378074960dcdd8a00e6e81a80e08070c2050903a4226e8f938546e909fc36020dd1801"
-    "e92a81d24f03001d26df86806901d00e8141ba41a8141ba4181e91e0142626e9051c8141ba4121e9220142627d87e90c"
-    "9c71c2c4074a040e9449f890e3be1a41d23b212284181e93f81801a091640f4a7ba53a0806203a5382749640e92b8381"
-    "920748644e2403978074a904e2703a0145a0074038b88007404838a80e33038ec2e4080e80e0722c8141ba47c6e91f9c"
-    "2a0399503a5707e5b9c268d34640e82d09d0560740e8312050903a4786e9280a00e6800e96459000000000331f94e70a"
-    "8fd26438e38e16e0b31b95e0e941f2a00e86e13a50a6e939a0506e93907a544050989ba4e0720506e93787a554050989"
-    "f61fa52c71df0d40803a3185ac2d006a038181c2c0e1e40a0dcca1b96a70a80e97a01d2fc373767e6f4e1566dc810074"
-    "c0cdc6a7e373854074c040e9849f8d40e56a450074b1c5900e9648b700e9658b8380e966838781c8209c9403a5a22e48"
-    "80e9698393217290074b581cac039bf039e0079eb039ed09cfa01d2dd073f0173fa03a5c02e80401d2e21740780e9720"
-    "3a05c0e95381d2ad0ba59c03a5d22e96a80e9758ba5b803a5da0e97305d2ea01d2f0174c60074bc85d32d01d2f4174cc"
-    "c074bd85d33d01d2f8"};
+    "e9c0ba0509b300000000000000010420c1569c03204601166000000000001fffe0d61680198196ce838004dbaae00840"
+    "a1066ac4109b000047c38bc10848a19d10ce721679ffdbe34cfe6be9cdcd3872421a13fbb72313429844b4efcd84c5d0"
+    "60681881a42decdba0100711d800838180e02929a2206bfd458330327e3b3ab62d007ea5fbbd7f181d4ba63491d58693"
+    "69b3a5978300e04064038b7e101c356950929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
+    "070f0a80e04071a7c3830389006c038e3e141c50f408424508303c50060068245903c3f870201880e45588000838e89b"
+    "200000002047c38c018055a700c41007257e1c141a9b3808424508303c850300341028346e706fa822e240ce3b26a622"
+    "ac64ef6267cb85490d6e5da9996799bd2b6386b7f0c0300991f3132d38060080395a9141f9740806a0b8700c01c52f86"
+    "00e5290284d900000000821060a80e2d03981b2000000100690b201c640730c0dbc8e13569c0710401cc5a7e1c0c1027"
+    "332830c40a0dcba0f18814262838c39028373481e3b0284c4fb84c4140dc0708038b881427e1c101081426cc00000000"
+    "000000001163fffe0c02a373366e670c38fc7870a85985a483107248150b21b420e4902a16436f36e30e41c61c7c0e15"
+    "0b405b06e18839240a8590dc46839240a8590dc546dc61c7e1661c7e1c70a85985ac6e36371a98720e30e3e070a85a02"
+    "d84d4010838e16040a10608d2d0420507cccd31a0840a0dc9938e38dc9b38e38e3ee140b40dca540a0dca638e40a1362"
+    "00000805e81c3f129c71c2c42cc8141b9bb3f37871870b101cdaa0506e84630e38e3f3c861c71c2c87e09f0e230401d0"
+    "626e83530e385880e83403a15be1c4a0d8424506e8450f4218140cc0741a81d0c3f0e1e0e0e03203a0e80e866070be82"
+    "c03a0940e82103a1abe1c480e2021228373e61e8570281981cfbf40e01d02a273f26e8150ba04c14273fa903a0c44c80"
+    "e81303a1fc4d27e81f0403481c048141f8efe1c4408424508303d0ea06006820506e80340a0dd0f81e8330284c4dd002"
+    "720506e8a40f41d8142627d86e88938c38e38e38e16a01d11a074579f95671c709c14dd1747e8bb1469720420506e7a8"
+    "c4c02058336810074621fa328c151fa334100de07071f98238e38dd0dc71c70b169c0b0040b605c523f40d0201c72072"
+    "080e4501c980b96a033172ec069173040358b98f01b43cce01cd401cd901cdf81ce281ce49028374181f9d0373be70a8"
+    "5880d48141f9ec38e393601008160cdb4108141ba114e2890300c80e06070d039f5039fc03a0100e80e03a0700e82909"
+    "d05c4e8312f4178ba0c42e83401987103303a0e42741f13a104bd07e2e8410ba1100661c40cc0e84903a15c2742e13a1"
+    "7cbd0ba2e85f0ba1880661c40cc0e86709d0d8c5f8bdd59a0d0ed8d3bb22cb0ef50f71e3a577040de5bfe99608095e7d"
+    "53356765e86d1743785d0e40330e20660743c10283743d05d1aa0a131481d1e66e7e4500746b01d2423f4920c38e3740"
+    "30a00e92581d24a06ee89a131d380e40803a49ff0c41c108141ba35d2074820559b71042050c4d9036007ef6efd012f8"
+    "f5096994bf0c8e8b5574a1fe670198fb13dda573ba5e7e8a438e3f0938547e8ad38e3f49a8e38e38e385a02d837161f8"
+    "b451a706c81cde04e6e8dcdfe6bc8106e70c51a6190204e9309b9c1481ce00a80e6fc0e9411b9be1401cde83501c0c0e"
+    "0e40a12074844dd1ac70a8dd213f86c041ba3043d27a03a49e06003a52ff0d00d203a029028374831028374a143d23c0"
+    "284c4dd20a39028374ab43d2440284c4fb0fd29238e385880e94881d2b33f121c77c3483a476424508303d2a40300341"
+    "22c81e94df4a68100c4074b184e92c81d2580703240e90d09c4807300074b384e2703a0205a0074050b88007406038a8"
+    "0e33038ec2e4080e8110722c8141ba5c46e9719c2a03a5c6074b88fcb4384d1a68c81d06013a0b80e82006240a120748"
+    "f4dd2f41401cd201d2f2b2000000000663f29ce151fa48271c70b68590dcae074a0b94e0743809d2843749c5028374ba"
+    "83d2a10284c4dd26f39028374c483d2a90284c4fb0fd29538ef86a0401d2f916b0b401a80e06070b03879028374c14c3"
+    "72d4e1501d30403a64c6e9961c61e9c2acdb90200e9979fa62a7187a70a80e98a81d3373f1d01cb148a00e9660b201d2"
+    "ce170001d2d0170b01d2d2071201c8709c9803a5ac2e4a80e96c0393a172a0074b6c1cb0039c3039e0079f3039f509cf"
+    "e01d2e20740005d00a03a5ca2e80c01d2e71740b00e97483a0780e95601d2b20ba5a403a5dc2e96c80e9780ba5c003a5"
+    "e40e97505d2ef01d2f5174c70074bdc5d33001d2f9174cd8074bec5d33f01d2fd174d2c074bfc1d3630ba6d603a6042e"
+    "9b900e98203a6fc0"};
 
 //! One output: the whole pot as fee.
 const char* const SWEEP_PROGRAM_HEX{
-    "e976a6c00011f0e2f0421228494d11035fea2c198193f1d9d5b16803f52fddebf8c0ea5d31a48eac349b4d9d2cbc1806"
-    "20696011f080e02b4a8494dba60d024aa5bc5a5b01af4bd2f03c52d0794764b6aa3dff74d67401d6003818559b740200"
-    "d3f0e0c0e1203701b7e141c35e810848a19d10ce721679ffdbe34cfe6be9cdcd3872421a13fbb72313429844b4efcd84"
-    "c5d060681881a491640f117108201880e20b10001071813640000000408f87180300ab4e0188200e2bf870506a6ce021"
-    "091420c0f1001801a08141a373837d4117120671d935311563277b133e5c2a486b72ed4ccb3ccde95b1c35bf8601804c"
-    "8f989969c0300401c8348a1070281ac2e1e03007153e1803938134a6c8000000041083054071681c97b2000000100690"
-    "b201c64072701b791e26ad380e20803943f0e060e5884e1c830c40a106078c40c0264838c390284181e3c0300991f789"
-    "88281bc0e14071790284fc3820210284d98000000000000000022c7fffc180546e2337121871f8f4e150b30b490620e4"
-    "902a16436841c920542c86de6dc61c838c38f81c2a1680b60dc3107248150b21b88d07248150b21b8a8db8c38fc2cc38"
-    "fc38e150b30b58dc6c6e3530e41c61c7c0e150b405b09a8021071c2c081420c11a5a0840a0f999a634108141b93271c7"
-    "1b93671c71c7dc281681b94a8141b94c71c81426c40000100bd0267e2538e38588599028373787e6f4e30e162039b640"
-    "a0dcd19871c71f9e530e38e1643f04f8711820dcde07a0480e82f0301b9c030e385880e82803a0c3e1c4a0de424506e8"
-    "3f0f4110140cc0741e01d077f0e1e0e1403203a1040e840070ee83103a0a40e82503a113e1c480e23212280f41af3ec0"
-    "8064073f5d03e0740c09cfe1ba0602e8160509d000903a0d04c80e81603a1604d27e8220403481c048141f8f7e1c4408"
-    "424508303d0a606006820506e80740a0dd00c1e8360284c4dd008720506e8030f41f0142627d86e81338c38e38e38e16"
-    "a01d100074441f95a71c709c14dd0327e81a1469720420506e7b0c4c020583368100744e9fa0a4c151fa0b0100de0707"
-    "1f98438e38dd0e271c70b169c0b0040b605c523f40e0201c72072080e4501c980b968033172e8069173020358b98e01b"
-    "43ccf01cd501cda01ce081ce381ce59028374191f9d2373c270a85880d48141f9ee38e393601008160cdb4108141ba11"
-    "ce2890300c80e06070d039f7039fe03a0180e81003a0780e82b09d0604e8332f4188ba0cc2e83601987103303a0ec274"
-    "2013a10cbd0822e8430ba1180661c40cc0e84b03a1642742f13a184bd0be2e8610ba1900661c40cc0e86909d0dcc5f8b"
-    "dd59a0d0ed8d3bb22cb0ef50f71e3a577040de5bfe99608095e7d53356765e86f1743885d0e80330e20660743d102837"
-    "43e05d1b00a131481d1ec6e7ec500746c81d21b3f4539871c6e8081469c0320401d22406fe89d132d380e40803a453f0"
-    "c41c148141ba36d2074830559b710420507d0903a39c5406803a4767e8ac38e3f0f38fc5270a8590fd05a9b300000000"
-    "000005a0040b001c5007492ec8000000001981a3a128fd0642816040a0fbcdd1c028038d40e92c240dc6e8f138546e90"
-    "5fc36020dd1701e92681d24703001d265f86806901cffa0506e902a0506e90207a468050989ba404720506e90087a478"
-    "050989f61fa42271c70b101d27903a5027e2438ef8690748cc848a10607a4ee060068245903d296e94a8201880e94a09"
-    "d25103a49e0e06481d211138900e5a01d29c1389c0e7f45a0073fe2e2001d0020e2a038cc0e3b0b90203a0181c8b2050"
-    "6e91b1f93028cdb90200e95824500749b01a82e4e80e93783948172b40749c81cb609cc201d2751730403a4eed847103"
-    "22a6fb285acaf6c8c02d9d80c173301b3821bbc656540f5f7f563135f418073181399303a4f80e65c2e6700749fc5cd1"
-    "80e9408b9ae01d2830736c0749180e92605d26d01d2881749d0074a285d27b01d28c074a142e94480e9478ba56e03a52"
-    "22e96600e9498ba5a403a52a2e96e00e94b8"};
+    "e990ba0509b300000000000000010420c1569c03204601166000000000001fffe0d61680198196ce838004dbaae00840"
+    "a1066ac4109b000047c38bc10848a19d10ce721679ffdbe34cfe6be9cdcd3872421a13fbb72313429844b4efcd84c5d0"
+    "60681881a42decdba0100711d800838180e02929a2206bfd458330327e3b3ab62d007ea5fbbd7f181d4ba63491d58693"
+    "69b3a5978300e04064038b7e101c356950929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
+    "070f0a80e04071a7c3830389006c038e3e141c50f408424508303c50060068245903c3f870201880e45588000838e89b"
+    "200000002047c38c018055a700c41007257e1c141a9b3808424508303c850300341028346e706fa822e240ce3b26a622"
+    "ac64ef6267cb85490d6e5da9996799bd2b6386b7f0c0300991f3132d38060080395a9141f9740806a0b8700c01c52f86"
+    "00e5290284d900000000821060a80e2d03981b2000000100690b201c640730c0dbc8e13569c0710401cc5a7e1c0c1027"
+    "332830c40a0dcba0f18814262838c39028373481e3b0284c4fb84c4140dc0708038b881427e1c101081426cc00000000"
+    "000000001163fffe0c02a373366e670c38fc7870a85985a483107248150b21b420e4902a16436f36e30e41c61c7c0e15"
+    "0b405b06e18839240a8590dc46839240a8590dc546dc61c7e1661c7e1c70a85985ac6e36371a98720e30e3e070a85a02"
+    "d84d4010838e16040a10608d2d0420507cccd31a0840a0dc9938e38dc9b38e38e3ee140b40dca540a0dca638e40a1362"
+    "00000805e81c3f129c71c2c42cc8141b9bb3f37871870b101cdaa0506e84630e38e3f3c861c71c2c87e09f0e230401d0"
+    "626e83530e385880e83403a15be1c4a0d8424506e8450f4218140cc0741a81d0c3f0e1e0e0e03203a0e80e866070be82"
+    "c03a0940e82103a1abe1c480e2021228373e61e8570281981cfbf40e01d02a273f26e8150ba04c14273fa903a0c44c80"
+    "e81303a1fc4d27e81f0403481c048141f8efe1c4408424508303d0ea06006820506e80340a0dd0f81e8330284c4dd002"
+    "720506e8a40f41d8142627d86e88938c38e38e38e16a01d11a074579f95671c709c14dd1747e8bb1469720420506e7a8"
+    "c4c02058336810074621fa328c151fa334100de07071f98238e38dd0dc71c70b169c0b0040b605c523f40d0201c72072"
+    "080e4501c980b96a033172ec069173040358b98f01b43cce01cd401cd901cdf81ce281ce49028374181f9d0373be70a8"
+    "5880d48141f9ec38e393601008160cdb4108141ba114e2890300c80e06070d039f5039fc03a0100e80e03a0700e82909"
+    "d05c4e8312f4178ba0c42e83401987103303a0e42741f13a104bd07e2e8410ba1100661c40cc0e84903a15c2742e13a1"
+    "7cbd0ba2e85f0ba1880661c40cc0e86709d0d8c5f8bdd59a0d0ed8d3bb22cb0ef50f71e3a577040de5bfe99608095e7d"
+    "53356765e86d1743785d0e40330e20660743c10283743d05d1aa0a131481d1e66e7e4500746b01d2423f4920c38e3740"
+    "30a00e92581d24a06ee89a131d380e40803a49ff0c41c108141ba35d2074820559b710420507d0903a38c5406803a4c2"
+    "7e8a938e3f0e38547e2938fd26e38e38e38e1680b58dc607e93c9c2a03a4f20749e1364000000000805e84f37486ce15"
+    "0b120507e006e9448a00e94401d287481bcdd1a670a8dd210f86c041ba2f83d27703a49806003a529f0d00d203a01d02"
+    "8374825028374a083d2390284c4dd20739028374aa83d2410284c4fb0fd28f38e385880e94701d2b03f121c77c3483a4"
+    "70424508303d2a1030034122c81e94c74a5c100c4074b0c4e92b01d2550703240e90b89c48072f40e96589c4e074028b"
+    "400e807171000e809071501c66071d85c8101d01c0e459028374b7cfc981466dc810074b7d22803a4e40d4172740749d"
+    "41ca40b95e03a4f00e5b84e6340e93d8b98b01d27d6ddb6cb3b160a7cf69eab1685eb9ba9ca821e6aa8fa7254b32c41e"
+    "adb8dbafede0c0399509cce01d282073401734a03a50a2e6b0074a1c5cdb00e944839be03a4980749482e93900e9470b"
+    "a4f203a5202e94000e94903a514174a3c074a545d2bc01d297174b40074a645d2d601d29b174b7c074a745d2eb01d29f"
+    "074c0c2e98580e9510ba62403a5480e98f00"};
 
 //! Beyond this many blocks, reading the UTXO set again beats reading the blocks.
 constexpr int MAX_CATCH_UP_BLOCKS{144};
-
-const std::vector<unsigned char>& ControlBlock()
-{
-    static const std::vector<unsigned char> control_block = ParseHex(CONTROL_BLOCK_HEX);
-    return control_block;
-}
 
 bool LargerFirst(const FeeDripCoin& a, const FeeDripCoin& b)
 {
@@ -126,13 +125,13 @@ bool LargerFirst(const FeeDripCoin& a, const FeeDripCoin& b)
 //! have waited for their own amount, for each number of coins the subset worth
 //! the most whose total does not exceed the age of its youngest coin. One that
 //! releases no more than another with fewer coins is left out.
-std::vector<FeeDripPlan> PlanSweeps(const std::vector<FeeDripCoin>& ready, int height)
+std::vector<FeeDripPlan> PlanSweeps(const std::vector<FeeDripCoin>& ready, int height, uint64_t drip_denom)
 {
     std::vector<FeeDripPlan> plans;
     // Any subset that can be swept is made of coins that can be swept alone.
     std::vector<FeeDripCoin> coins;
     for (const FeeDripCoin& coin : ready) {
-        if (coin.amount <= static_cast<CAmount>(FEE_DRIP_DUST_FLOOR) && coin.amount <= int64_t{height} - coin.height) coins.push_back(coin);
+        if (coin.amount <= static_cast<CAmount>(drip_denom) && coin.amount <= int64_t{height} - coin.height) coins.push_back(coin);
     }
     if (coins.empty()) return plans;
     std::sort(coins.begin(), coins.end(), LargerFirst);
@@ -143,20 +142,23 @@ std::vector<FeeDripPlan> PlanSweeps(const std::vector<FeeDripCoin>& ready, int h
     std::sort(coins.begin(), coins.end(), [](const FeeDripCoin& a, const FeeDripCoin& b) {
         return std::tie(a.height, b.amount, a.outpoint) < std::tie(b.height, a.amount, b.outpoint);
     });
-    constexpr size_t SUMS{FEE_DRIP_DUST_FLOOR + 1};
+    // A large denominator need not allocate a full table for a small pot.
+    size_t max_sum = 0;
+    for (const auto& coin : coins) max_sum += coin.amount;
+    max_sum = std::min<size_t>(max_sum, drip_denom);
     constexpr uint8_t NONE{std::numeric_limits<uint8_t>::max()};
-    std::vector<std::vector<uint8_t>> fewest(coins.size() + 1, std::vector<uint8_t>(SUMS, NONE));
+    std::vector<std::vector<uint8_t>> fewest(coins.size() + 1, std::vector<uint8_t>(max_sum + 1, NONE));
     fewest[0][0] = 0;
     // By number of coins: the largest total, and how many coins that is among.
     std::vector<std::pair<size_t, size_t>> best(coins.size() + 1, {0, 0});
     for (size_t i = 1; i <= coins.size(); ++i) {
         const size_t amount = coins[i - 1].amount;
         fewest[i] = fewest[i - 1];
-        for (size_t sum = amount; sum < SUMS; ++sum) {
+        for (size_t sum = amount; sum <= max_sum; ++sum) {
             const uint8_t without = fewest[i - 1][sum - amount];
             if (without != NONE && without + 1 < fewest[i][sum]) fewest[i][sum] = without + 1;
         }
-        const size_t limit = std::min<size_t>(int64_t{height} - coins[i - 1].height, FEE_DRIP_DUST_FLOOR);
+        const size_t limit = std::min<size_t>(int64_t{height} - coins[i - 1].height, max_sum);
         for (size_t sum = 1; sum <= limit; ++sum) {
             if (fewest[i][sum] != NONE && sum > best[fewest[i][sum]].first) best[fewest[i][sum]] = {sum, i};
         }
@@ -166,6 +168,7 @@ std::vector<FeeDripPlan> PlanSweeps(const std::vector<FeeDripCoin>& ready, int h
         if (total <= most) continue;
         most = total;
         FeeDripPlan plan;
+        plan.drip_denom = drip_denom;
         plan.sweep = true;
         plan.total = total;
         for (size_t i = among, sum = total; sum > 0; --i) {
@@ -189,25 +192,51 @@ bool WorthTracking(const CAsset& asset)
 }
 } // namespace
 
-const CScript& FeeDripScript()
+FeeDripContract DeriveFeeDrip(uint64_t denom)
 {
-    static const CScript script = [] {
-        const std::vector<unsigned char> bytes = ParseHex(SCRIPT_PUBKEY_HEX);
-        return CScript(bytes.begin(), bytes.end());
-    }();
-    return script;
+    if (!FeeDripDenomValid(denom)) throw std::invalid_argument("Invalid fee drip denominator");
+    static const XOnlyPubKey internal_key{ParseHex(INTERNAL_KEY_HEX)};
+    static const auto cmr = ParseHex(CMR_HEX);
+    static const uint256 program_leaf = ComputeTapleafHash(TAPROOT_LEAF_TAPSIMPLICITY, CScript(cmr.begin(), cmr.end()));
+
+    FeeDripContract contract;
+    contract.witness.resize(8);
+    WriteBE64(contract.witness.data(), denom);
+    auto hasher = TaggedHash("TapData");
+    hasher.write(MakeByteSpan(contract.witness));
+    const uint256 data_leaf = hasher.GetSHA256();
+
+    auto& control = contract.control_block;
+    control.push_back(TAPROOT_LEAF_TAPSIMPLICITY);
+    control.insert(control.end(), internal_key.begin(), internal_key.end());
+    control.insert(control.end(), data_leaf.begin(), data_leaf.end());
+    // The verifier sorts the two hashes in byte order before hashing the branch.
+    const uint256 root = ComputeTaprootMerkleRoot(control, program_leaf);
+    const auto tweaked = internal_key.CreateTapTweak(&root);
+    if (!tweaked) throw std::runtime_error("Invalid fee drip Taproot tweak");
+    const auto& [key, parity] = *tweaked;
+    control[0] |= parity;
+    contract.script_pubkey << OP_1 << std::vector<unsigned char>(key.begin(), key.end());
+    return contract;
 }
 
-std::optional<CAmount> FeeDripCoinAmount(const CTxOut& out)
+const CScript& FeeDripScript()
 {
-    if (out.scriptPubKey != FeeDripScript() || !out.nAsset.IsExplicit() || !out.nValue.IsExplicit()) return std::nullopt;
+    static const auto contract = DeriveFeeDrip(DEFAULT_FEE_DRIP_DENOM);
+    return contract.script_pubkey;
+}
+
+std::optional<CAmount> FeeDripCoinAmount(const CTxOut& out, const CScript& script)
+{
+    if (out.scriptPubKey != script || !out.nAsset.IsExplicit() || !out.nValue.IsExplicit()) return std::nullopt;
     const CAmount amount = out.nValue.GetAmount();
     if (amount <= 0 || !MoneyRange(amount)) return std::nullopt;
     return amount;
 }
 
-std::vector<FeeDripPlan> FeeDripPlans(const std::vector<FeeDripCoin>& coins, int height)
+std::vector<FeeDripPlan> FeeDripPlans(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom)
 {
+    if (!FeeDripDenomValid(drip_denom)) throw std::invalid_argument("Invalid fee drip denominator");
     std::vector<FeeDripCoin> ready;
     for (const FeeDripCoin& coin : coins) {
         if (coin.amount <= 0 || !MoneyRange(coin.amount)) continue;
@@ -221,21 +250,22 @@ std::vector<FeeDripPlan> FeeDripPlans(const std::vector<FeeDripCoin>& coins, int
     // The largest coins, leaving out any that would take the sum past MAX_MONEY.
     std::sort(ready.begin(), ready.end(), LargerFirst);
     FeeDripPlan plan;
+    plan.drip_denom = drip_denom;
     for (const FeeDripCoin& coin : ready) {
         if (plan.coins.size() == FEE_DRIP_MAX_INPUTS) break;
         if (plan.total + coin.amount > static_cast<uint64_t>(MAX_MONEY)) continue;
         plan.total += coin.amount;
         plan.coins.push_back(coin);
     }
-    std::vector<FeeDripPlan> plans = PlanSweeps(ready, height);
-    if (plan.total > FEE_DRIP_DUST_FLOOR) plans.insert(plans.begin(), std::move(plan));
+    std::vector<FeeDripPlan> plans = PlanSweeps(ready, height, drip_denom);
+    if (plan.total > drip_denom) plans.insert(plans.begin(), std::move(plan));
     return plans;
 }
 
-std::optional<FeeDripPlan> PlanFeeDrip(const std::vector<FeeDripCoin>& coins, int height)
+std::optional<FeeDripPlan> PlanFeeDrip(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom)
 {
     std::optional<FeeDripPlan> best;
-    for (FeeDripPlan& plan : FeeDripPlans(coins, height)) {
+    for (FeeDripPlan& plan : FeeDripPlans(coins, height, drip_denom)) {
         if (!best || plan.Release() > best->Release()) best = std::move(plan);
     }
     return best;
@@ -260,12 +290,13 @@ std::optional<CAmount> TrimFeeDrip(FeeDripPlan& plan, const CFeeRate& min_fee_ra
     // The largest coins come first, so what is worth keeping is a prefix.
     FeeDripPlan prefix, best;
     prefix.sweep = plan.sweep;
+    prefix.drip_denom = plan.drip_denom;
     CAmount best_net = -1;
     for (const FeeDripCoin& coin : plan.coins) {
         prefix.coins.push_back(coin);
         prefix.total += coin.amount;
         // A total this small is swept, not dripped.
-        if (!prefix.sweep && prefix.total <= FEE_DRIP_DUST_FLOOR) continue;
+        if (!prefix.sweep && prefix.total <= plan.drip_denom) continue;
         const uint64_t weight = FeeDripWeight(prefix.sweep, prefix.coins.size()) + output_weight;
         const CAmount net = value(prefix.Release()) - min_fee_rate.GetFee(GetVirtualTransactionSize(weight, 0, 0));
         if (net >= 0 && net >= best_net) {
@@ -279,11 +310,11 @@ std::optional<CAmount> TrimFeeDrip(FeeDripPlan& plan, const CFeeRate& min_fee_ra
 }
 
 std::optional<FeeDripPlan> ChooseFeeDrip(const std::vector<FeeDripCoin>& coins, int height, const CFeeRate& min_fee_rate, uint64_t output_weight,
-                                         const std::function<CAmount(CAmount)>& value)
+                                         const std::function<CAmount(CAmount)>& value, uint64_t drip_denom)
 {
     std::optional<FeeDripPlan> best;
     CAmount best_net = -1;
-    for (FeeDripPlan& plan : FeeDripPlans(coins, height)) {
+    for (FeeDripPlan& plan : FeeDripPlans(coins, height, drip_denom)) {
         const std::optional<CAmount> net = TrimFeeDrip(plan, min_fee_rate, output_weight, value);
         if (!net || *net <= best_net) continue;
         best_net = *net;
@@ -298,6 +329,7 @@ CMutableTransaction BuildFeeDripTx(const FeeDripPlan& plan, const CAsset& asset)
     static const std::vector<unsigned char> sweep_program = ParseHex(SWEEP_PROGRAM_HEX);
     static const std::vector<unsigned char> cmr = ParseHex(CMR_HEX);
 
+    const auto contract = DeriveFeeDrip(plan.drip_denom);
     CMutableTransaction tx;
     tx.nVersion = 2;
     tx.nLockTime = 0;
@@ -307,12 +339,12 @@ CMutableTransaction BuildFeeDripTx(const FeeDripPlan& plan, const CAsset& asset)
         tx.vin.emplace_back(coin.outpoint, CScript(), sequence);
     }
     const CAmount fee = plan.Release();
-    if (!plan.sweep) tx.vout.emplace_back(asset, static_cast<CAmount>(plan.total) - fee, FeeDripScript());
+    if (!plan.sweep) tx.vout.emplace_back(asset, static_cast<CAmount>(plan.total) - fee, contract.script_pubkey);
     tx.vout.emplace_back(asset, fee, CScript());
 
     tx.witness.vtxinwit.resize(tx.vin.size());
     for (CTxInWitness& witness : tx.witness.vtxinwit) {
-        witness.scriptWitness.stack = {{}, plan.sweep ? sweep_program : drip_program, cmr, ControlBlock()};
+        witness.scriptWitness.stack = {contract.witness, plan.sweep ? sweep_program : drip_program, cmr, contract.control_block};
     }
     return tx;
 }
@@ -450,7 +482,7 @@ void FeeDripTracker::Connect(const CBlock& block, const CBlockIndex& index)
             }
         }
         for (uint32_t n = 0; n < tx.vout.size(); ++n) {
-            if (const std::optional<CAmount> amount = FeeDripCoinAmount(tx.vout[n])) {
+            if (const std::optional<CAmount> amount = FeeDripCoinAmount(tx.vout[n], Script())) {
                 m_coins.Add(tx.vout[n].nAsset.GetAsset(), {COutPoint(tx.GetHash(), n), *amount, index.nHeight, coinbase});
             }
         }
@@ -472,7 +504,7 @@ void FeeDripTracker::Disconnect(const CBlock& block, const CBlockIndex& index)
         for (size_t i = 0; i < tx.vin.size() && i < tx.witness.vtxinwit.size(); ++i) {
             // The program takes no annex, so its control block is always last.
             const auto& stack = tx.witness.vtxinwit[i].scriptWitness.stack;
-            if (tx.vin[i].m_is_pegin || stack.empty() || stack.back() != ControlBlock()) continue;
+            if (tx.vin[i].m_is_pegin || stack.empty() || stack.back() != m_contract.control_block) continue;
             if (m_restored.size() >= FEE_DRIP_MAX_RESTORED && !m_restored.count(tx.vin[i].prevout)) {
                 // Forget everything rather than some of it; Sync() then scans.
                 m_coins = FeeDripCoins(m_max_coins, m_max_per_asset);
@@ -537,7 +569,7 @@ bool FeeDripTracker::Rescan(CChainState& chainstate)
         COutPoint outpoint;
         Coin coin;
         if (!cursor->GetKey(outpoint) || !cursor->GetValue(coin)) return error("%s: unable to read the UTXO set", __func__);
-        if (const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out)) {
+        if (const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out, Script())) {
             found.Add(coin.out.nAsset.GetAsset(), {outpoint, *amount, static_cast<int>(coin.nHeight), coin.IsCoinBase()});
         }
     }
@@ -570,7 +602,7 @@ std::vector<FeeDripCandidate> FeeDripTracker::Candidates(const uint256& tip, con
     for (const COutPoint& outpoint : m_restored) {
         Coin coin;
         if (!coins.GetCoin(outpoint, coin) || coin.IsSpent()) continue;
-        if (const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out)) {
+        if (const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out, Script())) {
             m_coins.Add(coin.out.nAsset.GetAsset(), {outpoint, *amount, static_cast<int>(coin.nHeight), coin.IsCoinBase()});
         }
     }
@@ -581,14 +613,14 @@ std::vector<FeeDripCandidate> FeeDripTracker::Candidates(const uint256& tip, con
                std::make_tuple(a.asset == ::policyAsset, a.value, turn(b.asset), b.asset);
     };
     // As many as there are rates, however many pots there are. Only the best
-    // FEE_DRIP_MAX_ATTEMPTS plans so far are kept, in order.
+    // FEE_DRIP_MAX_ATTEMPTS plans are kept, in order.
     for (const auto& [listed, rate] : rates) {
         if (rate <= 0) continue; // listed as refused
         const CAsset& asset = listed;
         const auto value = [&](CAmount amount) {
             return g_con_any_asset_fees ? exchange.ConvertAmountToValue(amount, asset).GetValue() : amount;
         };
-        std::optional<FeeDripPlan> plan = ChooseFeeDrip(m_coins.Select(asset, height, spent), height, policy.min_fee_rate, policy.output_weight, value);
+        std::optional<FeeDripPlan> plan = ChooseFeeDrip(m_coins.Select(asset, height, spent), height, policy.min_fee_rate, policy.output_weight, value, m_drip_denom);
         if (!plan) continue;
         const CAmount worth = value(plan->Release());
         FeeDripCandidate candidate{asset, std::move(*plan), worth};
@@ -619,7 +651,7 @@ std::vector<FeeDripCandidate> FeeDripTracker::Candidates(const uint256& tip, con
     for (const auto& next : unpriced) {
         if (candidates.size() == FEE_DRIP_MAX_ATTEMPTS) break;
         const CAsset& asset = next.second;
-        if (std::optional<FeeDripPlan> plan = PlanFeeDrip(m_coins.Select(asset, height, spent), height)) {
+        if (std::optional<FeeDripPlan> plan = PlanFeeDrip(m_coins.Select(asset, height, spent), height, m_drip_denom)) {
             candidates.push_back({asset, std::move(*plan), 0});
         }
     }

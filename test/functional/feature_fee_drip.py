@@ -35,45 +35,47 @@ from test_framework.messages import (
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import BITCOIN_ASSET, assert_equal, assert_raises_rpc_error
 
-DRIP_SPK = "51209d2823db10dc3773a010bcde61857bfd10c657714d6614c4070aafd9759f4659"
-DRIP_CMR = bytes.fromhex("2bf03ecf941c34189d816e8f1b3869834e7b0b8bd2bfc401854809efb7c49c45")
-DRIP_CONTROL = bytes.fromhex("be50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0")
+DRIP_SPK = "5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c"
+DRIP_CMR = bytes.fromhex("1a176032f6cc58f8f1f99e6ff39f817d5b02599588c02fd9fb9520d2c20f5010")
+DRIP_CONTROL = bytes.fromhex("bf50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0ecfec3a4024910953b0874c99dad2061a30b1dd1cf5393ad92815dd4ec989668")
 DRIP_PROGRAM = bytes.fromhex(
-    "e9a726c00011f0e2f0421228494d11035fea2c198193f1d9d5b16803f52fddebf8c0ea5d31a48eac349b4d9d2cbc1806"
-    "20696011f080e02b4a8494dba60d024aa5bc5a5b01af4bd2f03c52d0794764b6aa3dff74d67401d6003818559b740200"
-    "d3f0e0c0e1203701b7e141c35e810848a19d10ce721679ffdbe34cfe6be9cdcd3872421a13fbb72313429844b4efcd84"
-    "c5d060681881a491640f117108201880e20b10001071813640000000408f87180300ab4e0188200e2bf870506a6ce021"
-    "091420c0f1001801a08141a373837d4117120671d935311563277b133e5c2a486b72ed4ccb3ccde95b1c35bf8601804c"
-    "8f989969c0300401c8348a1070281ac2e1e03007153e1803938134a6c8000000041083054071681c97b2000000100690"
-    "b201c64072701b791e26ad380e20803943f0e060e5884e1c830c40a106078c40c0264838c390284181e3c0300991f789"
-    "88281bc0e14071790284fc3820210284d98000000000000000022c7fffc180546e2337121871f8f4e150b30b490620e4"
-    "902a16436841c920542c86de6dc61c838c38f81c2a1680b60dc3107248150b21b88d07248150b21b8a8db8c38fc2cc38"
-    "fc38e150b30b58dc6c6e3530e41c61c7c0e150b405b09a8021071c2c081420c11a5a0840a0f999a634108141b93271c7"
-    "1b93671c71c7dc281681b94a8141b94c71c81426c40000100bd0267e2538e38588599028373787e6f4e30e162039b640"
-    "a0dcd19871c71f9e530e38e1643f04f8711820dcde07a0480e82f0301b9c030e385880e82803a0c3e1c4a0de424506e8"
-    "3f0f4110140cc0741e01d077f0e1e0e1403203a1040e840070ee83103a0a40e82503a113e1c480e23212280f41af3ec0"
-    "8064073f5d03e0740c09cfe1ba0602e8160509d000903a0d04c80e81603a1604d27e8220403481c048141f8f7e1c4408"
-    "424508303d0a606006820506e80740a0dd00c1e8360284c4dd008720506e8030f41f0142627d86e81338c38e38e38e16"
-    "a01d100074441f95a71c709c14dd0327e81a1469720420506e7b0c4c020583368100744e9fa0a4c151fa0b0100de0707"
-    "1f98438e38dd0e271c70b169c0b0040b605c523f40e0201c72072080e4501c980b968033172e8069173020358b98e01b"
-    "43ccf01cd501cda01ce081ce381ce59028374191f9d2373c270a85880d48141f9ee38e393601008160cdb4108141ba11"
-    "ce2890300c80e06070d039f7039fe03a0180e81003a0780e82b09d0604e8332f4188ba0cc2e83601987103303a0ec274"
-    "2013a10cbd0822e8430ba1180661c40cc0e84b03a1642742f13a184bd0be2e8610ba1900661c40cc0e86909d0dcc5f8b"
-    "dd59a0d0ed8d3bb22cb0ef50f71e3a577040de5bfe99608095e7d53356765e86f1743885d0e80330e20660743d102837"
-    "43e05d1b00a131481d1ec6e7ec500746c81d21b3f4539871c6e8081469c0320401d22406fe89d132d380e40803a453f0"
-    "c41c148141ba36d2074830559b71042050d6fbde88156de9b1e0dfb29877294add09a3d482a1afbd0f72b003f16b5e70"
-    "b3a7e8a738e3f0a38fd15e71c2c02cc6e8cc393660000000000000b400817468b4e0d90204e8d4373779af2041b9bf14"
-    "698640840a0dcdf240e6f45407378074960dcdd8a00e6e81a80e08070c2050903a4226e8f938546e909fc36020dd1801"
-    "e92a81d24f03001d26df86806901d00e8141ba41a8141ba4181e91e0142626e9051c8141ba4121e9220142627d87e90c"
-    "9c71c2c4074a040e9449f890e3be1a41d23b212284181e93f81801a091640f4a7ba53a0806203a5382749640e92b8381"
-    "920748644e2403978074a904e2703a0145a0074038b88007404838a80e33038ec2e4080e80e0722c8141ba47c6e91f9c"
-    "2a0399503a5707e5b9c268d34640e82d09d0560740e8312050903a4786e9280a00e6800e96459000000000331f94e70a"
-    "8fd26438e38e16e0b31b95e0e941f2a00e86e13a50a6e939a0506e93907a544050989ba4e0720506e93787a554050989"
-    "f61fa52c71df0d40803a3185ac2d006a038181c2c0e1e40a0dcca1b96a70a80e97a01d2fc373767e6f4e1566dc810074"
-    "c0cdc6a7e373854074c040e9849f8d40e56a450074b1c5900e9648b700e9658b8380e966838781c8209c9403a5a22e48"
-    "80e9698393217290074b581cac039bf039e0079eb039ed09cfa01d2dd073f0173fa03a5c02e80401d2e21740780e9720"
-    "3a05c0e95381d2ad0ba59c03a5d22e96a80e9758ba5b803a5da0e97305d2ea01d2f0174c60074bc85d32d01d2f4174cc"
-    "c074bd85d33d01d2f8"
+    "e9c0ba0509b300000000000000010420c1569c03204601166000000000001fffe0d61680198196ce838004dbaae00840"
+    "a1066ac4109b000047c38bc10848a19d10ce721679ffdbe34cfe6be9cdcd3872421a13fbb72313429844b4efcd84c5d0"
+    "60681881a42decdba0100711d800838180e02929a2206bfd458330327e3b3ab62d007ea5fbbd7f181d4ba63491d58693"
+    "69b3a5978300e04064038b7e101c356950929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
+    "070f0a80e04071a7c3830389006c038e3e141c50f408424508303c50060068245903c3f870201880e45588000838e89b"
+    "200000002047c38c018055a700c41007257e1c141a9b3808424508303c850300341028346e706fa822e240ce3b26a622"
+    "ac64ef6267cb85490d6e5da9996799bd2b6386b7f0c0300991f3132d38060080395a9141f9740806a0b8700c01c52f86"
+    "00e5290284d900000000821060a80e2d03981b2000000100690b201c640730c0dbc8e13569c0710401cc5a7e1c0c1027"
+    "332830c40a0dcba0f18814262838c39028373481e3b0284c4fb84c4140dc0708038b881427e1c101081426cc00000000"
+    "000000001163fffe0c02a373366e670c38fc7870a85985a483107248150b21b420e4902a16436f36e30e41c61c7c0e15"
+    "0b405b06e18839240a8590dc46839240a8590dc546dc61c7e1661c7e1c70a85985ac6e36371a98720e30e3e070a85a02"
+    "d84d4010838e16040a10608d2d0420507cccd31a0840a0dc9938e38dc9b38e38e3ee140b40dca540a0dca638e40a1362"
+    "00000805e81c3f129c71c2c42cc8141b9bb3f37871870b101cdaa0506e84630e38e3f3c861c71c2c87e09f0e230401d0"
+    "626e83530e385880e83403a15be1c4a0d8424506e8450f4218140cc0741a81d0c3f0e1e0e0e03203a0e80e866070be82"
+    "c03a0940e82103a1abe1c480e2021228373e61e8570281981cfbf40e01d02a273f26e8150ba04c14273fa903a0c44c80"
+    "e81303a1fc4d27e81f0403481c048141f8efe1c4408424508303d0ea06006820506e80340a0dd0f81e8330284c4dd002"
+    "720506e8a40f41d8142627d86e88938c38e38e38e16a01d11a074579f95671c709c14dd1747e8bb1469720420506e7a8"
+    "c4c02058336810074621fa328c151fa334100de07071f98238e38dd0dc71c70b169c0b0040b605c523f40d0201c72072"
+    "080e4501c980b96a033172ec069173040358b98f01b43cce01cd401cd901cdf81ce281ce49028374181f9d0373be70a8"
+    "5880d48141f9ec38e393601008160cdb4108141ba114e2890300c80e06070d039f5039fc03a0100e80e03a0700e82909"
+    "d05c4e8312f4178ba0c42e83401987103303a0e42741f13a104bd07e2e8410ba1100661c40cc0e84903a15c2742e13a1"
+    "7cbd0ba2e85f0ba1880661c40cc0e86709d0d8c5f8bdd59a0d0ed8d3bb22cb0ef50f71e3a577040de5bfe99608095e7d"
+    "53356765e86d1743785d0e40330e20660743c10283743d05d1aa0a131481d1e66e7e4500746b01d2423f4920c38e3740"
+    "30a00e92581d24a06ee89a131d380e40803a49ff0c41c108141ba35d2074820559b71042050c4d9036007ef6efd012f8"
+    "f5096994bf0c8e8b5574a1fe670198fb13dda573ba5e7e8a438e3f0938547e8ad38e3f49a8e38e38e385a02d837161f8"
+    "b451a706c81cde04e6e8dcdfe6bc8106e70c51a6190204e9309b9c1481ce00a80e6fc0e9411b9be1401cde83501c0c0e"
+    "0e40a12074844dd1ac70a8dd213f86c041ba3043d27a03a49e06003a52ff0d00d203a029028374831028374a143d23c0"
+    "284c4dd20a39028374ab43d2440284c4fb0fd29238e385880e94881d2b33f121c77c3483a476424508303d2a40300341"
+    "22c81e94df4a68100c4074b184e92c81d2580703240e90d09c4807300074b384e2703a0205a0074050b88007406038a8"
+    "0e33038ec2e4080e8110722c8141ba5c46e9719c2a03a5c6074b88fcb4384d1a68c81d06013a0b80e82006240a120748"
+    "f4dd2f41401cd201d2f2b2000000000663f29ce151fa48271c70b68590dcae074a0b94e0743809d2843749c5028374ba"
+    "83d2a10284c4dd26f39028374c483d2a90284c4fb0fd29538ef86a0401d2f916b0b401a80e06070b03879028374c14c3"
+    "72d4e1501d30403a64c6e9961c61e9c2acdb90200e9979fa62a7187a70a80e98a81d3373f1d01cb148a00e9660b201d2"
+    "ce170001d2d0170b01d2d2071201c8709c9803a5ac2e4a80e96c0393a172a0074b6c1cb0039c3039e0079f3039f509cf"
+    "e01d2e20740005d00a03a5ca2e80c01d2e71740b00e97483a0780e95601d2b20ba5a403a5dc2e96c80e9780ba5c003a5"
+    "e40e97505d2ef01d2f5174c70074bdc5d33001d2f9174cd8074bec5d33f01d2fd174d2c074bfc1d3630ba6d603a6042e"
+    "9b900e98203a6fc0"
 )
 
 
@@ -171,7 +173,7 @@ class StakerFeeDripTest(BitcoinTestFramework):
             CTxOut(nValue=CTxOutValue(fee), scriptPubKey=b"", nAsset=asset_out),
         ]
         tx.wit.vtxinwit = [CTxInWitness()]
-        tx.wit.vtxinwit[0].scriptWitness.stack = [b"", DRIP_PROGRAM, DRIP_CMR, DRIP_CONTROL]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [(1440).to_bytes(8, "big"), DRIP_PROGRAM, DRIP_CMR, DRIP_CONTROL]
         tx.wit.vtxoutwit = [CTxOutWitness() for _ in tx.vout]
         tx.rehash()
         return tx
@@ -201,6 +203,7 @@ class StakerFeeDripTest(BitcoinTestFramework):
         self.follows_a_reorganization_and_a_restart()
         self.only_what_is_worth_it()
         self.off_when_told()
+        self.configured_denominator()
         self.a_coin_left_out_of_a_replacement_still_drips()
 
     def drips_from_the_next_block(self):
@@ -271,7 +274,7 @@ class StakerFeeDripTest(BitcoinTestFramework):
         for txid, n in coins[:3]:
             relayed = self.drip_tx(txid, n, amount)
             assert_equal(node.sendrawtransaction(relayed.serialize().hex()), relayed.hash)
-            assert_equal(node.decoderawtransaction(relayed.serialize().hex())["weight"], 2416)
+            assert_equal(node.decoderawtransaction(relayed.serialize().hex())["weight"], 2551)
             assert_equal([tx["txid"] for tx in self.drips(self.mine())], [relayed.hash])
             assert_equal(node.getrawmempool(), [])
         self.log.info("If it releases too little, the node's own drip of that coin takes its place")
@@ -395,6 +398,44 @@ class StakerFeeDripTest(BitcoinTestFramework):
         self.address = self.nodes[0].getnewaddress()
         assert_equal(len(self.mine()["tx"]), 1)
         assert_equal(self.nodes[0].getblocktemplate({"rules": ["segwit"]})["transactions"], [])
+
+    def configured_denominator(self):
+        self.log.info("Reject invalid fee drip denominators at startup")
+        self.stop_node(0)
+        node = self.nodes[0]
+        for invalid in ("0", "65536", "-1", "720.5", "720x"):
+            node.assert_start_raises_init_error(
+                self.common + [f"-feedripdenom={invalid}"],
+                "Error: -feedripdenom must be an integer between 1 and 65535",
+            )
+
+        self.log.info("At denominator 720, drip 721 atoms, sweep aged dust and ignore the default pot")
+        self.start_node(0, self.extra_args[0] + ["-feedripdenom=720", "-blockmintxfee=0"])
+        self.connect_nodes(0, 1)
+        default_pot = self.pot(BITCOIN_ASSET)
+        script = "51206c766bd76595ca443495fce9c9a8105e82a2cf84fc314784b1b3c0bd2d170dd8"
+        control = "bf50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac095d680eb9564dbabaa4f01685661a2f01eeb321ab5fb7606f8c62c958f97f322"
+        address = program_to_witness(1, bytes.fromhex(script)[2:])
+        for asset, amount in ((BITCOIN_ASSET, 721), (self.dust, 2)):
+            node.sendtoaddress(address=address, amount=Decimal(amount) / COIN, assetlabel=asset,
+                               fee_asset_label=BITCOIN_ASSET)
+        self.mine()
+        block = self.mine()
+        [_, drip] = block["tx"]
+        [back, fee] = drip["vout"]
+        assert_equal((atoms(back["value"]), back["scriptPubKey"]["hex"]), (719, script))
+        assert_equal((atoms(fee["value"]), fee["scriptPubKey"]["type"]), (2, "fee"))
+        assert_equal(self.collected(block, BITCOIN_ASSET), 2)
+        block = self.mine()
+        [_, sweep] = block["tx"]
+        [fee] = sweep["vout"]
+        assert_equal((fee["asset"], atoms(fee["value"]), sweep["vin"][0]["sequence"]), (self.dust, 2, 2))
+        assert_equal(self.collected(block, self.dust), 2)
+        for tx in (drip, sweep):
+            [vin] = tx["vin"]
+            witness, _, cmr, proof = vin["txinwitness"]
+            assert_equal((witness, cmr, proof), ("00000000000002d0", DRIP_CMR.hex(), control))
+        assert_equal(self.pot(BITCOIN_ASSET), default_pot)
 
     def a_coin_left_out_of_a_replacement_still_drips(self):
         self.log.info("A relayed drip of ripe dust and a larger coin gives way to a sweep of one and a drip of the other")

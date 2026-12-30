@@ -4,7 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """A Proof-of-Stake leader collects the staker fee drip where its fees must go.
 
-feature_staker_fee_drip covers the drips themselves. Here the block is made by
+feature_fee_drip covers the drips themselves. Here the block is made by
 an elected leader whose payout policy is "split", so consensus requires every
 value-carrying coinbase output to pay the pool's pot (bad-coinbase-not-leader).
 What a drip releases, in the policy asset and in an issued one that nobody
@@ -21,7 +21,7 @@ from test_framework.script import CScript
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import BITCOIN_ASSET, assert_equal
 
-DRIP_SPK = "51209d2823db10dc3773a010bcde61857bfd10c657714d6614c4070aafd9759f4659"
+DRIP_SPK = "5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c"
 NOTICE = 10
 
 
