@@ -218,6 +218,7 @@ BITCOIN_CORE_H = \
   node/coin.h \
   node/coinstats.h \
   node/context.h \
+  node/fee_drip.h \
   node/miner.h \
   node/pos_control.h \
   node/minisketchwrapper.h \
@@ -433,6 +434,7 @@ libbitcoin_node_a_SOURCES = \
   node/coin.cpp \
   node/coinstats.cpp \
   node/context.cpp \
+  node/fee_drip.cpp \
   node/interfaces.cpp \
   node/pos_control.cpp \
   node/miner.cpp \

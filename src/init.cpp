@@ -50,6 +50,7 @@
 #include <node/caches.h>
 #include <node/chainstate.h>
 #include <node/context.h>
+#include <node/fee_drip.h>
 #include <node/miner.h>
 #include <node/ui_interface.h>
 #include <policy/feerate.h>
@@ -318,6 +319,11 @@ void Shutdown(NodeContext& node)
     // After there are no more peers/RPC left to give us new data which may generate
     // CValidationInterface callbacks, flush them...
     GetMainSignals().FlushBackgroundCallbacks();
+
+    if (node::g_fee_drip_tracker) {
+        UnregisterSharedValidationInterface(node::g_fee_drip_tracker);
+        node::g_fee_drip_tracker.reset();
+    }
 
     // Stop and delete all indexes only after flushing background callbacks.
     if (g_txindex) {
@@ -639,6 +645,8 @@ void SetupServerArgs(ArgsManager& argsman)
 
     argsman.AddArg("-blockmaxweight=<n>", strprintf("Set maximum BIP141 block weight (default: %d)", DEFAULT_BLOCK_MAX_WEIGHT), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockmintxfee=<amt>", strprintf("Set lowest fee rate (in %s/kvB) for transactions to be included in block creation. (default: %s)", CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
+    argsman.AddArg("-dripstakerfees", "SEQUENTIA: add to each block this node produces the releases the staker fee-drip script allows, collecting them as fees, where they are worth -blockmintxfee (default: 1 on Sequentia chains, 0 otherwise)", ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
+    argsman.AddArg("-dripunpricedstakerfees", strprintf("SEQUENTIA: with -dripstakerfees, also collect the releases in assets this node has no exchange rate for. Anyone can issue such an asset, and these pay nothing this node values for the block space they take (default: %u)", node::DEFAULT_DRIP_UNPRICED_STAKER_FEES), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockversion=<n>", "Override block version to test forking scenarios", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
 
     argsman.AddArg("-rest", strprintf("Accept public REST requests (default: %u)", DEFAULT_REST_ENABLE), ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
@@ -2365,6 +2373,22 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         if (!chainparams.GetConsensus().first_extension_space.empty() &&
                 CreatePAKListFromExtensionSpace(chainparams.GetConsensus().first_extension_space).IsReject()) {
             return InitError(Untranslated("PAK is being enforced but initial extension space has invalid entries."));
+        }
+    }
+
+    // SEQUENTIA: follow the staker fee-drip coins, for the blocks this node
+    // assembles (node/fee_drip.h). Registered before the scan, so that no block
+    // falls between the two, and before RPC opens or the producer starts, so that
+    // no template is built without it.
+    if (args.GetBoolArg("-dripstakerfees", node::DefaultDripStakerFees(chainparams)) &&
+        chainparams.GetConsensus().vDeployments[Consensus::DEPLOYMENT_SIMPLICITY].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE) {
+        node::g_fee_drip_tracker = std::make_shared<node::FeeDripTracker>(chainparams);
+        RegisterSharedValidationInterface(node::g_fee_drip_tracker);
+        LOCK(cs_main);
+        CChainState& drip_chainstate = chainman.ActiveChainstate();
+        // Without a tip yet (a reindex), the first template scans instead.
+        if (drip_chainstate.m_chain.Tip() && !node::g_fee_drip_tracker->Sync(drip_chainstate)) {
+            return InitError(_("Failed to read the staker fee-drip coins from the UTXO set"));
         }
     }
 

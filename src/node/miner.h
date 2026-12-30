@@ -10,6 +10,7 @@
 #include <pubkey.h>
 #include <txmempool.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -29,6 +30,8 @@ class CScript;
 namespace Consensus { struct Params; };
 
 namespace node {
+struct FeeDripCandidate;
+
 static const bool DEFAULT_PRINTPRIORITY = false;
 
 /** Weight BlockAssembler holds back for the coinbase before it selects anything.
@@ -220,6 +223,19 @@ private:
     bool m_no_early{false};
     //! Every coin the block's transactions spend so far.
     std::set<COutPoint> m_block_spent;
+    //! SEQUENTIA: staker fee drips this template added (node/fee_drip.h).
+    size_t m_fee_drips_added{0};
+    //! Build the template without staker fee drips: the first fallback when a
+    //! template that took some fails TestBlockValidity.
+    bool m_no_fee_drips{false};
+    //! Whether this template takes drips of this node's own: set by
+    //! CreateNewBlock, never for SelectForOffer.
+    bool m_fee_drips_on{false};
+    //! Relayed drips this node tried to replace with a larger one of its own.
+    size_t m_fee_drip_replacements_tried{0};
+    //! Release the pots of assets without an exchange rate too.
+    bool m_drip_unpriced;
+    std::function<void(CBlock&)> m_alter_block_for_testing;
 
     // Chain context for the block
     int nHeight;
@@ -234,6 +250,9 @@ public:
         Options();
         size_t nBlockMaxWeight;
         CFeeRate blockMinFeeRate;
+        bool drip_unpriced;
+        //! For unit tests: applied to each block just before it is validated.
+        std::function<void(CBlock&)> alter_block_for_testing;
     };
 
     explicit BlockAssembler(CChainState& chainstate, const CTxMemPool& mempool, const CChainParams& params);
@@ -293,6 +312,23 @@ private:
     /** SEQUENTIA: check an early package for this block and add it; false, and
      *  nothing added, when any of its transactions fails. */
     bool TryEarlyPackage(const EarlyPackage& p, size_t len) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** SEQUENTIA: the staker fee drips worth trying now, the best first. */
+    std::vector<FeeDripCandidate> FeeDripCandidates() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** SEQUENTIA: whether this template may take drips of this node's own. */
+    bool FeeDripsWanted() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** SEQUENTIA: when `relayed` is a staker fee drip about to enter the block
+     *  that releases less than its own coins allow, add this node's drip of
+     *  those coins in its place. It weighs no more. False, and nothing added,
+     *  when there is nothing to gain or the replacement is refused: the caller
+     *  then takes the relayed one, so a drip is never lost to one that did not
+     *  get in. */
+    bool TryReplaceFeeDrip(const CTransaction& relayed, CAmount fee) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** SEQUENTIA: release what the staker fee-drip script still allows this
+     *  block, at most one transaction per asset, in the room the selection left
+     *  and from the coins it did not spend (node/fee_drip.h). A pot that fails
+     *  any check is left out, and the next one gets its place. */
+    void addFeeDrips() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    bool TryFeeDrip(const CTransactionRef& tx, const CAsset& asset) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     // helper functions for addPackageTxs()
     /** Remove confirmed (inBlock) entries from given set */
