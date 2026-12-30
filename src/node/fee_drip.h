@@ -37,8 +37,11 @@ extern RecursiveMutex cs_main;
  *  only.
  *
  *  Each denominator selects a keyless Simplicity script for all explicit
- *  assets. Anyone can release up to ceil(S / denom) of a balance S per block
- *  as a fee. The assembler can include releases without a signature.
+ *  assets. Anyone can release up to min(ceil(S / denom), S - 1) of a balance S
+ *  per block as a fee: the two-output drip path always returns at least one
+ *  atom to the script. A balance of at most `denom` atoms can be released whole,
+ *  by the one-output sweep path, once each of its coins is S blocks old.
+ *  The assembler can include releases without a signature.
  *  Collecting these fees is optional block assembly policy. */
 namespace node {
 
@@ -81,16 +84,18 @@ static constexpr size_t FEE_DRIP_MAX_RESTORED{4096};
 static constexpr bool DEFAULT_DRIP_UNPRICED_STAKER_FEES{false};
 
 struct FeeDripContract {
+    uint64_t denom{0};
     CScript script_pubkey;
     std::vector<unsigned char> control_block;
     std::vector<unsigned char> witness;
 };
 
 FeeDripContract DeriveFeeDrip(uint64_t denom);
-const CScript& FeeDripScript();
 
-//! Ceiling division without overflow, even for the largest 64-bit total.
-constexpr uint64_t FeeDripAmount(uint64_t total, uint64_t denom = DEFAULT_FEE_DRIP_DENOM)
+//! ceil(total / denom), without overflow even for the largest 64-bit total. The
+//! two-output drip path pays min(ceil(S / denom), S - 1): see
+//! FeeDripPlan::Release().
+constexpr uint64_t FeeDripAmount(uint64_t total, uint64_t denom)
 {
     if (!FeeDripDenomValid(denom)) throw std::invalid_argument("Invalid fee drip denominator");
     return total / denom + (total % denom != 0);
@@ -103,9 +108,9 @@ struct FeeDripCoin {
     bool coinbase{false};
 };
 
-//! The amount of a coin the program can spend: at the fee-drip script, with its
+//! The amount of a coin the program can spend: at the fee-drip `script`, with its
 //! asset and a positive amount both explicit. Nothing otherwise.
-std::optional<CAmount> FeeDripCoinAmount(const CTxOut& out, const CScript& script = FeeDripScript());
+std::optional<CAmount> FeeDripCoinAmount(const CTxOut& out, const CScript& script);
 
 struct FeeDripPlan {
     //! The largest first.
@@ -113,9 +118,11 @@ struct FeeDripPlan {
     uint64_t total{0};
     //! Release the whole pot (one output) rather than a drip (two).
     bool sweep{false};
-    uint64_t drip_denom{DEFAULT_FEE_DRIP_DENOM};
+    //! Must be set: at 0 a plan can be neither priced as a drip nor built.
+    uint64_t drip_denom{0};
 
-    //! What the plan pays as fee.
+    //! What the plan pays as fee: all of S when swept, min(ceil(S / denom), S - 1)
+    //! when dripped.
     CAmount Release() const
     {
         if (sweep) return static_cast<CAmount>(total);
@@ -128,10 +135,10 @@ struct FeeDripPlan {
 //! What could be spent of one asset's coins in the block at `height`: a drip of
 //! the largest, if they hold more than drip_denom, then the dust sweeps
 //! that release the most for their number of coins, the fewest coins first.
-std::vector<FeeDripPlan> FeeDripPlans(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM);
+std::vector<FeeDripPlan> FeeDripPlans(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom);
 
 //! Of those, the one that releases the most, if any.
-std::optional<FeeDripPlan> PlanFeeDrip(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM);
+std::optional<FeeDripPlan> PlanFeeDrip(const std::vector<FeeDripCoin>& coins, int height, uint64_t drip_denom);
 
 //! The weight of the transaction a plan with this many coins stands for.
 uint64_t FeeDripWeight(bool sweep, size_t inputs);
@@ -147,10 +154,11 @@ std::optional<CAmount> TrimFeeDrip(FeeDripPlan& plan, const CFeeRate& min_fee_ra
 //! Drip and sweep are held to it separately, each at its own weight, so that a
 //! young atom cannot turn a sweep into a drip that pays next to nothing.
 std::optional<FeeDripPlan> ChooseFeeDrip(const std::vector<FeeDripCoin>& coins, int height, const CFeeRate& min_fee_rate, uint64_t output_weight,
-                                         const std::function<CAmount(CAmount)>& value, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM);
+                                         const std::function<CAmount(CAmount)>& value, uint64_t drip_denom);
 
-//! The transaction a plan stands for, witnesses included.
-CMutableTransaction BuildFeeDripTx(const FeeDripPlan& plan, const CAsset& asset);
+//! The transaction a plan stands for, witnesses included. `contract` is the one
+//! of the plan's denominator; any other throws std::invalid_argument.
+CMutableTransaction BuildFeeDripTx(const FeeDripPlan& plan, const CAsset& asset, const FeeDripContract& contract);
 
 //! Whether -dripstakerfees is on when not given: on Sequentia chains.
 bool DefaultDripStakerFees(const CChainParams& params);
@@ -257,12 +265,16 @@ private:
 class FeeDripTracker final : public CValidationInterface
 {
 public:
-    explicit FeeDripTracker(const CChainParams& params, uint64_t drip_denom = DEFAULT_FEE_DRIP_DENOM,
-                            size_t max_coins = FEE_DRIP_MAX_TRACKED, size_t max_per_asset = FEE_DRIP_MAX_TRACKED_PER_ASSET)
+    FeeDripTracker(const CChainParams& params, uint64_t drip_denom)
+        : FeeDripTracker(params, drip_denom, FEE_DRIP_MAX_TRACKED, FEE_DRIP_MAX_TRACKED_PER_ASSET) {}
+    //! With other limits. No argument has a default, so that a limit is never
+    //! taken for the denominator.
+    FeeDripTracker(const CChainParams& params, uint64_t drip_denom, size_t max_coins, size_t max_per_asset)
         : m_params(params), m_drip_denom(drip_denom), m_contract(DeriveFeeDrip(drip_denom)),
           m_max_coins(max_coins), m_max_per_asset(max_per_asset), m_coins(max_coins, max_per_asset) {}
 
     uint64_t Denom() const { return m_drip_denom; }
+    const FeeDripContract& Contract() const { return m_contract; }
     const CScript& Script() const { return m_contract.script_pubkey; }
 
     //! Bring the tracker to the active tip. False if the chain cannot be read.
@@ -315,7 +327,9 @@ private:
     unsigned int m_scans GUARDED_BY(m_mutex){0};
 };
 
-//! Set while -dripstakerfees is on; null adds nothing to any template.
+//! Set while -dripstakerfees is on; null adds nothing to any template. Init and
+//! shutdown change it under cs_main; block assembly, which holds cs_main, copies it
+//! once per use.
 extern std::shared_ptr<FeeDripTracker> g_fee_drip_tracker;
 
 } // namespace node

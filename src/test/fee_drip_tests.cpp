@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <type_traits>
 #include <vector>
 
 using node::BlockAssembler;
@@ -46,8 +47,8 @@ using node::FeeDripCandidate;
 using node::FeeDripCoin;
 using node::FeeDripCoinAmount;
 using node::FeeDripCoins;
+using node::FeeDripContract;
 using node::FeeDripPlan;
-using node::FeeDripScript;
 using node::FeeDripTracker;
 using node::FeeDripWeight;
 using node::g_fee_drip_tracker;
@@ -55,6 +56,17 @@ using node::PlanFeeDrip;
 using node::TrimFeeDrip;
 
 namespace {
+//! The denominator of every test that does not name another.
+constexpr uint64_t DENOM{node::DEFAULT_FEE_DRIP_DENOM};
+
+const FeeDripContract& Contract()
+{
+    static const FeeDripContract contract = node::DeriveFeeDrip(DENOM);
+    return contract;
+}
+
+const CScript& FeeDripScript() { return Contract().script_pubkey; }
+
 const CAsset ASSET{uint256S("0a")};
 const CAsset ASSET_B{uint256S("0b")};
 const CAsset ASSET_C{uint256S("0c")};
@@ -94,7 +106,7 @@ struct FeeDripSetup : public TestingSetup {
         ::policyAsset = Params().GetConsensus().subsidy_asset;
         g_con_any_asset_fees = true;
         SetRates({});
-        g_fee_drip_tracker = std::make_shared<FeeDripTracker>(Params());
+        g_fee_drip_tracker = std::make_shared<FeeDripTracker>(Params(), DENOM);
     }
     ~FeeDripSetup()
     {
@@ -169,20 +181,20 @@ BOOST_FIXTURE_TEST_SUITE(fee_drip_tests, ElementsSetup)
 
 BOOST_AUTO_TEST_CASE(amount_is_the_ceiling_of_a_1440th)
 {
-    BOOST_CHECK_EQUAL(FeeDripAmount(0), 0U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(1), 1U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(1439), 1U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(1440), 1U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(1441), 2U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(2880), 2U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(2881), 3U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(1'000'000), 695U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(0, DENOM), 0U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(1, DENOM), 1U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(1439, DENOM), 1U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(1440, DENOM), 1U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(1441, DENOM), 2U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(2880, DENOM), 2U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(2881, DENOM), 3U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(1'000'000, DENOM), 695U);
     // No overflow at the top of the range: 2^64 - 1 = 1440 * q + 735.
     const uint64_t max = std::numeric_limits<uint64_t>::max();
     BOOST_CHECK_EQUAL(max % 1440, 735U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(max), 12810238940076077U + 1);
-    BOOST_CHECK_EQUAL(FeeDripAmount(max - 735), 12810238940076077U);
-    BOOST_CHECK_EQUAL(FeeDripAmount(max - 734), 12810238940076077U + 1);
+    BOOST_CHECK_EQUAL(FeeDripAmount(max, DENOM), 12810238940076077U + 1);
+    BOOST_CHECK_EQUAL(FeeDripAmount(max - 735, DENOM), 12810238940076077U);
+    BOOST_CHECK_EQUAL(FeeDripAmount(max - 734, DENOM), 12810238940076077U + 1);
 }
 
 BOOST_AUTO_TEST_CASE(denominator_commitments)
@@ -249,6 +261,26 @@ BOOST_AUTO_TEST_CASE(denominator_limits)
     }
 }
 
+// The denominator is always named, and never mistaken for a limit.
+BOOST_AUTO_TEST_CASE(denominator_is_explicit)
+{
+    static_assert(!std::is_constructible_v<FeeDripTracker, const CChainParams&>);
+    static_assert(!std::is_constructible_v<FeeDripTracker, const CChainParams&, int, int>);
+    static_assert(std::is_constructible_v<FeeDripTracker, const CChainParams&, int, int, int>);
+
+    FeeDripPlan plan;
+    plan.coins = Coins({5000}, 0);
+    plan.total = 5000;
+    BOOST_CHECK_THROW(plan.Release(), std::invalid_argument);
+    BOOST_CHECK_THROW(BuildFeeDripTx(plan, ASSET, Contract()), std::invalid_argument);
+    BOOST_CHECK_THROW(BuildFeeDripTx(plan, ASSET, FeeDripContract{}), std::invalid_argument);
+    // A plan is only built with the contract of its own denominator.
+    plan.drip_denom = 720;
+    BOOST_CHECK_THROW(BuildFeeDripTx(plan, ASSET, Contract()), std::invalid_argument);
+    const FeeDripContract contract = node::DeriveFeeDrip(720);
+    BOOST_CHECK(BuildFeeDripTx(plan, ASSET, contract).vout[0].scriptPubKey == contract.script_pubkey);
+}
+
 BOOST_FIXTURE_TEST_CASE(tracker_selects_configured_denominator, FeeDripSetup)
 {
     LOCK(::cs_main);
@@ -264,7 +296,7 @@ BOOST_FIXTURE_TEST_CASE(tracker_selects_configured_denominator, FeeDripSetup)
         const auto& plan = found.front().plan;
         BOOST_CHECK_EQUAL(plan.drip_denom, denom);
         BOOST_CHECK_EQUAL(plan.Release(), denom == 1 ? 1 : 2);
-        const auto tx = BuildFeeDripTx(plan, ASSET);
+        const auto tx = BuildFeeDripTx(plan, ASSET, tracker.Contract());
         BOOST_CHECK(tx.vout[0].scriptPubKey == tracker.Script());
         TxValidationState state;
         BOOST_CHECK(CheckTemplateTxScripts(CTransaction(tx), chainstate.CoinsTip(), chainstate.m_chain.Tip(), Params().GetConsensus(), state));
@@ -276,10 +308,10 @@ BOOST_AUTO_TEST_CASE(transactions_carry_the_pinned_bytes)
     BOOST_CHECK_EQUAL(HexStr(FeeDripScript()), "5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c");
     BOOST_CHECK_EQUAL(FeeDripScript().size(), 34U);
     for (const bool sweep : {false, true}) {
-        const std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins(sweep ? std::vector<CAmount>{7, 5} : std::vector<CAmount>{1000, 441}, 100), 112);
+        const std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins(sweep ? std::vector<CAmount>{7, 5} : std::vector<CAmount>{1000, 441}, 100), 112, DENOM);
         BOOST_REQUIRE(plan);
         BOOST_CHECK_EQUAL(plan->sweep, sweep);
-        const CMutableTransaction tx = BuildFeeDripTx(*plan, ASSET);
+        const CMutableTransaction tx = BuildFeeDripTx(*plan, ASSET, Contract());
         TxValidationState state;
         BOOST_CHECK(CheckTransaction(CTransaction(tx), state));
         BOOST_CHECK_EQUAL(tx.nVersion, 2);
@@ -311,26 +343,26 @@ BOOST_AUTO_TEST_CASE(transactions_carry_the_pinned_bytes)
 
 BOOST_AUTO_TEST_CASE(drip_or_sweep)
 {
-    BOOST_CHECK(!PlanFeeDrip({}, 100));
+    BOOST_CHECK(!PlanFeeDrip({}, 100, DENOM));
     // The block that creates a coin cannot spend it; the next one can.
-    BOOST_CHECK(!PlanFeeDrip(Coins({5000}, 100), 100));
-    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins({5000}, 100), 101);
+    BOOST_CHECK(!PlanFeeDrip(Coins({5000}, 100), 100, DENOM));
+    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins({5000}, 100), 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(!plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 5000U);
 
     // 1,441 atoms drip after one block; 1,440 wait 1,440 blocks to be swept.
-    plan = PlanFeeDrip(Coins({1441}, 100), 101);
+    plan = PlanFeeDrip(Coins({1441}, 100), 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(!plan->sweep);
-    BOOST_CHECK(!PlanFeeDrip(Coins({1440}, 100), 1539));
-    plan = PlanFeeDrip(Coins({1440}, 100), 1540);
+    BOOST_CHECK(!PlanFeeDrip(Coins({1440}, 100), 1539, DENOM));
+    plan = PlanFeeDrip(Coins({1440}, 100), 1540, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 1440U);
 
     // Coins too small alone drip together.
-    plan = PlanFeeDrip(Coins({721, 720}, 100), 101);
+    plan = PlanFeeDrip(Coins({721, 720}, 100), 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(!plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 1441U);
@@ -338,35 +370,35 @@ BOOST_AUTO_TEST_CASE(drip_or_sweep)
 
 BOOST_AUTO_TEST_CASE(sweep_waits_for_its_youngest_coin)
 {
-    BOOST_CHECK(!PlanFeeDrip(Coins({10}, 100), 109));
-    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins({10}, 100), 110);
+    BOOST_CHECK(!PlanFeeDrip(Coins({10}, 100), 109, DENOM));
+    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins({10}, 100), 110, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 10U);
 
     // Two coins of 10 need 20 blocks between them, but one alone needs 10.
-    plan = PlanFeeDrip(Coins({10, 10}, 100), 119);
+    plan = PlanFeeDrip(Coins({10, 10}, 100), 119, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->total, 10U);
-    plan = PlanFeeDrip(Coins({10, 10}, 100), 120);
+    plan = PlanFeeDrip(Coins({10, 10}, 100), 120, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->total, 20U);
 
     // A young coin does not hold back an old one, nor join it early.
     std::vector<FeeDripCoin> coins = Coins({10, 3}, 100);
     coins[1].height = 108;
-    plan = PlanFeeDrip(coins, 110);
+    plan = PlanFeeDrip(coins, 110, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_REQUIRE_EQUAL(plan->coins.size(), 1U);
     BOOST_CHECK(plan->coins[0].outpoint == coins[0].outpoint);
-    plan = PlanFeeDrip(coins, 121);
+    plan = PlanFeeDrip(coins, 121, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->total, 13U);
 
     // Sixteen young coins do not hide an older, smaller one.
     coins = Coins(std::vector<CAmount>(16, 50), 100);
     coins.push_back({Outpoint(99), 2, 90, false});
-    plan = PlanFeeDrip(coins, 101);
+    plan = PlanFeeDrip(coins, 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 2U);
@@ -375,7 +407,7 @@ BOOST_AUTO_TEST_CASE(sweep_waits_for_its_youngest_coin)
     coins = Coins({400, 300, 200, 100, 50, 25, 12, 6, 3, 1}, 0);
     for (size_t i = 0; i < coins.size(); ++i) coins[i].height = 37 * i;
     for (int height = 1; height < 1500; ++height) {
-        plan = PlanFeeDrip(coins, height);
+        plan = PlanFeeDrip(coins, height, DENOM);
         if (!plan) continue;
         BOOST_CHECK(plan->sweep);
         uint64_t total = 0;
@@ -390,7 +422,7 @@ BOOST_AUTO_TEST_CASE(sweep_waits_for_its_youngest_coin)
 BOOST_AUTO_TEST_CASE(sweep_takes_the_best_subset)
 {
     // The largest first would take 6 and stop.
-    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins({6, 5, 5}, 100), 110);
+    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins({6, 5, 5}, 100), 110, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 10U);
@@ -398,7 +430,7 @@ BOOST_AUTO_TEST_CASE(sweep_takes_the_best_subset)
     BOOST_CHECK_EQUAL(plan->coins[0].amount, 5);
     BOOST_CHECK_EQUAL(plan->coins[1].amount, 5);
     // As much from fewer coins.
-    plan = PlanFeeDrip(Coins({5, 5, 10}, 100), 110);
+    plan = PlanFeeDrip(Coins({5, 5, 10}, 100), 110, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->total, 10U);
     BOOST_CHECK_EQUAL(plan->coins.size(), 1U);
@@ -420,7 +452,7 @@ BOOST_AUTO_TEST_CASE(sweep_takes_the_best_subset)
             }
             if (total <= age) best = std::max(best, total);
         }
-        plan = PlanFeeDrip(coins, 1001);
+        plan = PlanFeeDrip(coins, 1001, DENOM);
         BOOST_CHECK_EQUAL(plan ? plan->total : 0, best);
         if (!plan) continue;
         uint64_t total = 0;
@@ -435,16 +467,86 @@ BOOST_AUTO_TEST_CASE(sweep_takes_the_best_subset)
     }
 }
 
+// At the largest denominator the best subset is still found, among as many coins
+// as one transaction may spend, and in bounded time.
+BOOST_AUTO_TEST_CASE(sweep_at_the_largest_denominator)
+{
+    constexpr uint64_t MAX_DENOM{node::MAX_FEE_DRIP_DENOM};
+    constexpr int HEIGHT{100'000};
+    // Every sum up to the denominator: 1 + 2 + 4 + ... + 32,768.
+    std::vector<CAmount> amounts;
+    for (size_t i = 0; i < FEE_DRIP_MAX_INPUTS; ++i) amounts.push_back(CAmount{1} << i);
+    for (const int age : {1, 2, 40'000, 65'534, 65'535, 99'999}) {
+        const auto plan = PlanFeeDrip(Coins(amounts, HEIGHT - age), HEIGHT, MAX_DENOM);
+        BOOST_REQUIRE(plan);
+        BOOST_CHECK(plan->sweep);
+        BOOST_CHECK_EQUAL(plan->total, std::min<uint64_t>(age, MAX_DENOM));
+    }
+    // Coins that add up to sixteen times the denominator, and more of them than
+    // are looked at.
+    auto plan = ChooseFeeDrip(Coins(std::vector<CAmount>(64, MAX_DENOM), 0), HEIGHT, CFeeRate{0}, 0, [](CAmount amount) { return amount; }, MAX_DENOM);
+    BOOST_REQUIRE(plan && plan->sweep);
+    BOOST_CHECK_EQUAL(plan->total, MAX_DENOM);
+    BOOST_CHECK_EQUAL(plan->coins.size(), 1U);
+
+    // Against every subset: the most, from the fewest coins.
+    int64_t elapsed = 0;
+    for (int round = 0; round < 50; ++round) {
+        std::vector<FeeDripCoin> coins = Coins(std::vector<CAmount>(round ? 1 + InsecureRandRange(11) : FEE_DRIP_MAX_INPUTS), 0);
+        for (FeeDripCoin& coin : coins) {
+            coin.amount = 1 + InsecureRandRange(round % 2 ? 20'000 : MAX_DENOM);
+            coin.height = HEIGHT - 1 - InsecureRandRange(80'000);
+        }
+        uint64_t best = 0;
+        size_t fewest = 0;
+        for (uint32_t mask = 1; mask < (1U << coins.size()); ++mask) {
+            uint64_t total = 0, limit = MAX_DENOM;
+            size_t count = 0;
+            for (size_t i = 0; i < coins.size(); ++i) {
+                if (!(mask >> i & 1)) continue;
+                ++count;
+                total += coins[i].amount;
+                limit = std::min<uint64_t>(limit, HEIGHT - coins[i].height);
+            }
+            if (total > limit || total < best || (total == best && count >= fewest)) continue;
+            best = total;
+            fewest = count;
+        }
+        const int64_t start = GetTimeMillis();
+        // The sweeps only: a drip of the same coins may release more or less.
+        std::optional<FeeDripPlan> sweep;
+        for (const FeeDripPlan& found : node::FeeDripPlans(coins, HEIGHT, MAX_DENOM)) {
+            if (found.sweep && (!sweep || found.total > sweep->total)) sweep = found;
+        }
+        elapsed += GetTimeMillis() - start;
+        BOOST_CHECK_EQUAL(sweep ? sweep->total : 0, best);
+        BOOST_CHECK_EQUAL(sweep ? sweep->coins.size() : 0, fewest);
+        if (!sweep) continue;
+        uint64_t total = 0;
+        std::set<COutPoint> used;
+        for (const FeeDripCoin& coin : sweep->coins) {
+            total += coin.amount;
+            used.insert(coin.outpoint);
+            BOOST_CHECK(sweep->total <= static_cast<uint64_t>(HEIGHT - coin.height));
+        }
+        BOOST_CHECK_EQUAL(total, sweep->total);
+        BOOST_CHECK_EQUAL(used.size(), sweep->coins.size());
+    }
+    BOOST_TEST_MESSAGE("50 sweeps at the largest denominator: " << elapsed << "ms");
+    BOOST_CHECK(elapsed < 5000);
+}
+
 BOOST_AUTO_TEST_CASE(trims_what_does_not_pay_for_itself)
 {
     // The weight is known without building the transaction.
     for (const bool sweep : {false, true}) {
         for (size_t n = 1; n <= FEE_DRIP_MAX_INPUTS; ++n) {
             FeeDripPlan plan;
+            plan.drip_denom = DENOM;
             plan.sweep = sweep;
             plan.coins = Coins(std::vector<CAmount>(n, sweep ? 1 : MAX_MONEY / 16), 100);
             for (const FeeDripCoin& coin : plan.coins) plan.total += coin.amount;
-            BOOST_CHECK_EQUAL(FeeDripWeight(sweep, n), (uint64_t)GetTransactionWeight(CTransaction(BuildFeeDripTx(plan, ASSET))));
+            BOOST_CHECK_EQUAL(FeeDripWeight(sweep, n), (uint64_t)GetTransactionWeight(CTransaction(BuildFeeDripTx(plan, ASSET, Contract()))));
         }
     }
 
@@ -454,7 +556,7 @@ BOOST_AUTO_TEST_CASE(trims_what_does_not_pay_for_itself)
     // make the whole drip too dear.
     std::vector<CAmount> amounts{200'000};
     amounts.resize(FEE_DRIP_MAX_INPUTS, 1);
-    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins(amounts, 100), 101);
+    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins(amounts, 100), 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->coins.size(), FEE_DRIP_MAX_INPUTS);
     BOOST_CHECK(plan->Release() < rate.GetFee((FeeDripWeight(false, FEE_DRIP_MAX_INPUTS) + 3) / 4));
@@ -464,14 +566,14 @@ BOOST_AUTO_TEST_CASE(trims_what_does_not_pay_for_itself)
 
     // Exactly at the floor, and one atom below; the coinbase output counts.
     const CAmount floor = rate.GetFee((FeeDripWeight(false, 1) + 400 + 3) / 4);
-    plan = PlanFeeDrip(Coins({floor * 1440}, 100), 101);
+    plan = PlanFeeDrip(Coins({floor * 1440}, 100), 101, DENOM);
     BOOST_CHECK(TrimFeeDrip(*plan, rate, 400, at_par));
     BOOST_CHECK(!TrimFeeDrip(*plan, rate, 800, at_par));
-    plan = PlanFeeDrip(Coins({(floor - 1) * 1440}, 100), 101);
+    plan = PlanFeeDrip(Coins({(floor - 1) * 1440}, 100), 101, DENOM);
     BOOST_CHECK(!TrimFeeDrip(*plan, rate, 400, at_par));
 
     // Coins too small to drip but together stay together, and free keeps all.
-    plan = PlanFeeDrip(Coins({721, 720, 1}, 100), 101);
+    plan = PlanFeeDrip(Coins({721, 720, 1}, 100), 101, DENOM);
     BOOST_CHECK(TrimFeeDrip(*plan, CFeeRate{0}, 0, at_par));
     BOOST_CHECK_EQUAL(plan->coins.size(), 3U);
 }
@@ -484,13 +586,13 @@ BOOST_AUTO_TEST_CASE(young_dust_does_not_suppress_a_sweep)
     const CFeeRate rate{100};
     std::vector<FeeDripCoin> coins = Coins({1440, 1}, 0);
     coins[1].height = 1439;
-    std::optional<FeeDripPlan> plan = PlanFeeDrip(coins, 1440);
+    std::optional<FeeDripPlan> plan = PlanFeeDrip(coins, 1440, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
     BOOST_CHECK_EQUAL(plan->Release(), 1440);
     // The drip of all 1,441 atoms releases 2, well below the floor.
     for (const CFeeRate& floor : {CFeeRate{0}, rate}) {
-        plan = ChooseFeeDrip(coins, 1440, floor, 0, at_par);
+        plan = ChooseFeeDrip(coins, 1440, floor, 0, at_par, DENOM);
         BOOST_REQUIRE(plan);
         BOOST_CHECK(plan->sweep);
         BOOST_CHECK_EQUAL(plan->total, 1440U);
@@ -499,17 +601,17 @@ BOOST_AUTO_TEST_CASE(young_dust_does_not_suppress_a_sweep)
     }
     // One block earlier the 1,440 atoms are not ready: a free drip, or nothing.
     coins[1].height = 1438;
-    plan = ChooseFeeDrip(coins, 1439, CFeeRate{0}, 0, at_par);
+    plan = ChooseFeeDrip(coins, 1439, CFeeRate{0}, 0, at_par, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(!plan->sweep);
     BOOST_CHECK_EQUAL(plan->Release(), 2);
-    BOOST_CHECK(!ChooseFeeDrip(coins, 1439, rate, 0, at_par));
+    BOOST_CHECK(!ChooseFeeDrip(coins, 1439, rate, 0, at_par, DENOM));
 
     // Beside a coin that drips, whichever is worth more.
-    plan = ChooseFeeDrip(Coins({1440 * 1000, 1440}, 0), 1440, rate, 0, at_par);
+    plan = ChooseFeeDrip(Coins({1440 * 1000, 1440}, 0), 1440, rate, 0, at_par, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
-    plan = ChooseFeeDrip(Coins({1440 * 2000, 1440}, 0), 1440, rate, 0, at_par);
+    plan = ChooseFeeDrip(Coins({1440 * 2000, 1440}, 0), 1440, rate, 0, at_par, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(!plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 1440U * 2000);
@@ -520,10 +622,10 @@ BOOST_AUTO_TEST_CASE(young_dust_does_not_suppress_a_sweep)
     const CAmount one = dear.GetFee((FeeDripWeight(true, 1) + 3) / 4);
     BOOST_REQUIRE(one > 51 && one <= 99);
     coins = Coins({99, 51, 49}, 0);
-    plan = PlanFeeDrip(coins, 100);
+    plan = PlanFeeDrip(coins, 100, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->total, 100U);
-    plan = ChooseFeeDrip(coins, 100, dear, 0, at_par);
+    plan = ChooseFeeDrip(coins, 100, dear, 0, at_par, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK(plan->sweep);
     BOOST_CHECK_EQUAL(plan->total, 99U);
@@ -534,45 +636,45 @@ BOOST_AUTO_TEST_CASE(limits)
     // The sixteen largest coins.
     std::vector<CAmount> amounts;
     for (int i = 1; i <= 20; ++i) amounts.push_back(1000 * i);
-    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins(amounts, 100), 101);
+    std::optional<FeeDripPlan> plan = PlanFeeDrip(Coins(amounts, 100), 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->coins.size(), FEE_DRIP_MAX_INPUTS);
     BOOST_CHECK_EQUAL(plan->total, 200000U); // 5,000 to 20,000
 
     // Never more than MAX_MONEY in total; a smaller coin that fits still joins.
-    plan = PlanFeeDrip(Coins({MAX_MONEY, MAX_MONEY, 5}, 100), 101);
+    plan = PlanFeeDrip(Coins({MAX_MONEY, MAX_MONEY, 5}, 100), 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->total, static_cast<uint64_t>(MAX_MONEY));
-    plan = PlanFeeDrip(Coins({MAX_MONEY - 5, 6, 5}, 100), 101);
+    plan = PlanFeeDrip(Coins({MAX_MONEY - 5, 6, 5}, 100), 101, DENOM);
     BOOST_REQUIRE(plan);
     BOOST_CHECK_EQUAL(plan->coins.size(), 2U);
     BOOST_CHECK_EQUAL(plan->total, static_cast<uint64_t>(MAX_MONEY));
     TxValidationState state;
-    BOOST_CHECK(CheckTransaction(CTransaction(BuildFeeDripTx(*plan, ASSET)), state));
+    BOOST_CHECK(CheckTransaction(CTransaction(BuildFeeDripTx(*plan, ASSET, Contract())), state));
 
     // Amounts no output can hold are passed over.
-    BOOST_CHECK(!PlanFeeDrip(Coins({0, -1, MAX_MONEY + 1}, 100), 5000));
+    BOOST_CHECK(!PlanFeeDrip(Coins({0, -1, MAX_MONEY + 1}, 100), 5000, DENOM));
 
     // A coinbase output waits for its maturity.
     std::vector<FeeDripCoin> coins = Coins({5000}, 100);
     coins[0].coinbase = true;
     const int maturity = CoinbaseMaturityAt(200);
-    BOOST_CHECK(!PlanFeeDrip(coins, 100 + maturity - 1));
-    BOOST_CHECK(PlanFeeDrip(coins, 100 + maturity));
+    BOOST_CHECK(!PlanFeeDrip(coins, 100 + maturity - 1, DENOM));
+    BOOST_CHECK(PlanFeeDrip(coins, 100 + maturity, DENOM));
 }
 
 BOOST_AUTO_TEST_CASE(only_explicit_coins_at_the_script)
 {
-    BOOST_CHECK(FeeDripCoinAmount(CTxOut(ASSET, 5, FeeDripScript())) == std::optional<CAmount>{5});
-    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, 5, CScript() << OP_TRUE)));
-    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, 0, FeeDripScript())));
-    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, MAX_MONEY + 1, FeeDripScript())));
+    BOOST_CHECK(FeeDripCoinAmount(CTxOut(ASSET, 5, FeeDripScript()), FeeDripScript()) == std::optional<CAmount>{5});
+    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, 5, CScript() << OP_TRUE), FeeDripScript()));
+    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, 0, FeeDripScript()), FeeDripScript()));
+    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, MAX_MONEY + 1, FeeDripScript()), FeeDripScript()));
     CConfidentialValue blinded_value;
     blinded_value.vchCommitment.assign(33, 0x08);
     CConfidentialAsset blinded_asset;
     blinded_asset.vchCommitment.assign(33, 0x0a);
-    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, blinded_value, FeeDripScript())));
-    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(blinded_asset, 5, FeeDripScript())));
+    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(ASSET, blinded_value, FeeDripScript()), FeeDripScript()));
+    BOOST_CHECK(!FeeDripCoinAmount(CTxOut(blinded_asset, 5, FeeDripScript()), FeeDripScript()));
 }
 
 // The tracker follows blocks that extend its own and ignores any other, and a
@@ -593,7 +695,7 @@ BOOST_FIXTURE_TEST_CASE(tracker_follows_the_chain, FeeDripSetup)
     create.vout.emplace_back(ASSET, 5000, FeeDripScript());
     create.vout.emplace_back(ASSET, 7, CScript() << OP_TRUE);
     const COutPoint created(create.GetHash(), 0);
-    CMutableTransaction spend = BuildFeeDripTx(*PlanFeeDrip({{created, 5000, 1, false}}, 2), ASSET);
+    CMutableTransaction spend = BuildFeeDripTx(*PlanFeeDrip({{created, 5000, 1, false}}, 2, DENOM), ASSET, Contract());
     spend.vin.emplace_back(Outpoint(2)); // no fee-drip coin: nothing to restore
     spend.witness.vtxinwit.emplace_back();
     const COutPoint rolled(spend.GetHash(), 0);
@@ -639,7 +741,7 @@ BOOST_FIXTURE_TEST_CASE(tracker_follows_the_chain, FeeDripSetup)
 BOOST_FIXTURE_TEST_CASE(tracker_catches_up_or_rescans, FeeDripSetup)
 {
     CChainState& chainstate = m_node.chainman->ActiveChainstate();
-    FeeDripTracker within_limit(Params()), past_limit(Params());
+    FeeDripTracker within_limit(Params(), DENOM), past_limit(Params(), DENOM);
     {
         LOCK(::cs_main);
         AddCoin(1, ::policyAsset, 1'000'000'000);
@@ -650,7 +752,7 @@ BOOST_FIXTURE_TEST_CASE(tracker_catches_up_or_rescans, FeeDripSetup)
     // Every block drips, so every block moves the coin.
     const auto same_as_a_scan = [&](FeeDripTracker& tracker) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
         const CBlockIndex& tip = *chainstate.m_chain.Tip();
-        FeeDripTracker fresh(Params());
+        FeeDripTracker fresh(Params(), DENOM);
         BOOST_REQUIRE(fresh.Sync(chainstate));
         const auto a = Candidates(tracker, tip.GetBlockHash(), tip.nHeight + 1, chainstate.CoinsTip());
         const auto b = Candidates(fresh, tip.GetBlockHash(), tip.nHeight + 1, chainstate.CoinsTip());
@@ -694,7 +796,7 @@ BOOST_FIXTURE_TEST_CASE(tracker_is_bounded, FeeDripSetup)
     CChainState& chainstate = m_node.chainman->ActiveChainstate();
     const CBlockIndex& genesis = *chainstate.m_chain.Tip();
     SetRates({{ASSET, exchange_rate_scale}});
-    FeeDripTracker tracker(Params(), node::DEFAULT_FEE_DRIP_DENOM, /*max_coins=*/10, /*max_per_asset=*/4);
+    FeeDripTracker tracker(Params(), DENOM, /*max_coins=*/10, /*max_per_asset=*/4);
     BOOST_REQUIRE(tracker.Sync(chainstate));
 
     // One asset's smallest coins go first.
@@ -716,7 +818,7 @@ BOOST_FIXTURE_TEST_CASE(tracker_is_bounded, FeeDripSetup)
 
     // A node that never asks does not collect restored coins without end: past
     // the limit it forgets the lot, and the next template scans.
-    const std::vector<unsigned char> control_block = BuildFeeDripTx(found[0].plan, ASSET).witness.vtxinwit[0].scriptWitness.stack.back();
+    const std::vector<unsigned char> control_block = BuildFeeDripTx(found[0].plan, ASSET, Contract()).witness.vtxinwit[0].scriptWitness.stack.back();
     const auto spends = [&](size_t n) {
         CMutableTransaction spend;
         for (size_t i = 0; i < n; ++i) spend.vin.emplace_back(Outpoint(1000 + i));
@@ -841,7 +943,7 @@ BOOST_FIXTURE_TEST_CASE(many_priced_pots_keep_the_best, FeeDripSetup)
     }
     AddCoin(POTS, ::policyAsset, 1);
     SetRates(rates);
-    FeeDripTracker tracker(Params());
+    FeeDripTracker tracker(Params(), DENOM);
     BOOST_REQUIRE(tracker.Sync(chainstate));
     BOOST_CHECK_EQUAL(tracker.TrackedCount(), POTS + 1);
     const std::vector<FeeDripCandidate> found = Candidates(tracker, chainstate.m_chain.Tip()->GetBlockHash(), 1, chainstate.CoinsTip());
@@ -884,7 +986,7 @@ BOOST_FIXTURE_TEST_CASE(equal_pots_take_turns, FeeDripSetup)
         std::map<CAsset, CAmount> rates;
         for (uint32_t i = 0; priced && i < POTS; ++i) rates.emplace(NumberedAsset(i), exchange_rate_scale);
         SetRates(rates);
-        FeeDripTracker tracker(Params());
+        FeeDripTracker tracker(Params(), DENOM);
         BOOST_REQUIRE(tracker.Sync(chainstate));
         std::vector<std::unique_ptr<FakeBlock>> blocks;
         std::set<CAsset> served, first;
@@ -950,8 +1052,8 @@ BOOST_FIXTURE_TEST_CASE(template_drips_every_asset_once, FeeDripSetup)
     BOOST_REQUIRE_EQUAL(block.vtx.size(), 4U);
     BOOST_CHECK_EQUAL(block.vtx[1]->vin.size(), FEE_DRIP_MAX_INPUTS); // the policy asset first
     const CAmount policy_total = 16 * 100'000 + (4 + 19) * 16 / 2;
-    BOOST_CHECK_EQUAL(block.vtx[1]->vout[0].nValue.GetAmount(), policy_total - (CAmount)FeeDripAmount(policy_total));
-    BOOST_CHECK_EQUAL(Claimed(block, ::policyAsset), (CAmount)FeeDripAmount(policy_total));
+    BOOST_CHECK_EQUAL(block.vtx[1]->vout[0].nValue.GetAmount(), policy_total - (CAmount)FeeDripAmount(policy_total, DENOM));
+    BOOST_CHECK_EQUAL(Claimed(block, ::policyAsset), (CAmount)FeeDripAmount(policy_total, DENOM));
     BOOST_CHECK_EQUAL(Claimed(block, ASSET), 695);
     BOOST_CHECK_EQUAL(Claimed(block, ASSET_B), 1);
     BOOST_CHECK_EQUAL(Claimed(block, ASSET_C), 0);
@@ -1058,6 +1160,42 @@ BOOST_FIXTURE_TEST_CASE(template_falls_back_to_no_drips, FeeDripSetup)
     BOOST_CHECK_EQUAL(Template()->block.vtx.size(), 2U);
 }
 
+// A relayed drip that releases too little gives way to the node's own, at the
+// tracker's denominator; without a tracker it is mined as it is.
+BOOST_FIXTURE_TEST_CASE(template_replaces_a_low_drip_only_with_a_tracker, FeeDripSetup)
+{
+    LOCK2(::cs_main, m_node.mempool->cs);
+    CChainState& chainstate = m_node.chainman->ActiveChainstate();
+    constexpr uint64_t OTHER_DENOM{720};
+    const FeeDripContract contract = node::DeriveFeeDrip(OTHER_DENOM);
+    chainstate.CoinsTip().AddCoin(Outpoint(1), Coin(CTxOut(::policyAsset, 1'000'000, contract.script_pubkey), 0, false), false);
+    const auto plan = PlanFeeDrip({{Outpoint(1), 1'000'000, 0, false}}, 1, OTHER_DENOM);
+    BOOST_REQUIRE(plan);
+    CMutableTransaction low = BuildFeeDripTx(*plan, ::policyAsset, contract);
+    low.vout[0].nValue = 1'000'000 - 1'000;
+    low.vout[1].nValue = 1'000;
+    m_node.mempool->addUnchecked(TestMemPoolEntryHelper().Fee(1'000).FromTx(low));
+    m_options.blockMinFeeRate = CFeeRate{0};
+
+    g_fee_drip_tracker = std::make_shared<FeeDripTracker>(Params(), OTHER_DENOM);
+    std::unique_ptr<CBlockTemplate> tmpl = Template();
+    BOOST_REQUIRE_EQUAL(tmpl->block.vtx.size(), 2U);
+    BOOST_CHECK(tmpl->block.vtx[1]->GetHash() == BuildFeeDripTx(*plan, ::policyAsset, contract).GetHash());
+    BOOST_CHECK_EQUAL(Claimed(tmpl->block, ::policyAsset), 1'389); // ceil(1,000,000 / 720)
+
+    // Of another denominator, the coin is not one of the tracker's.
+    g_fee_drip_tracker = std::make_shared<FeeDripTracker>(Params(), DENOM);
+    tmpl = Template();
+    BOOST_REQUIRE_EQUAL(tmpl->block.vtx.size(), 2U);
+    BOOST_CHECK(tmpl->block.vtx[1]->GetHash() == low.GetHash());
+
+    g_fee_drip_tracker.reset();
+    tmpl = Template();
+    BOOST_REQUIRE_EQUAL(tmpl->block.vtx.size(), 2U);
+    BOOST_CHECK(tmpl->block.vtx[1]->GetHash() == low.GetHash());
+    BOOST_CHECK_EQUAL(Claimed(tmpl->block, ::policyAsset), 1'000);
+}
+
 // The verdict on a hand-built spend is the script's alone: a drip one atom too
 // large, or a sweep one block too early, is refused.
 BOOST_FIXTURE_TEST_CASE(program_refuses_more, FeeDripSetup)
@@ -1070,17 +1208,17 @@ BOOST_FIXTURE_TEST_CASE(program_refuses_more, FeeDripSetup)
         TxValidationState state;
         return CheckTemplateTxScripts(CTransaction(tx), chainstate.CoinsTip(), chainstate.m_chain.Tip(), Params().GetConsensus(), state);
     };
-    const std::optional<FeeDripPlan> drip = PlanFeeDrip({{Outpoint(1), 1'000'000, 0, false}}, 1);
+    const std::optional<FeeDripPlan> drip = PlanFeeDrip({{Outpoint(1), 1'000'000, 0, false}}, 1, DENOM);
     BOOST_REQUIRE(drip);
-    CMutableTransaction tx = BuildFeeDripTx(*drip, ASSET);
+    CMutableTransaction tx = BuildFeeDripTx(*drip, ASSET, Contract());
     BOOST_CHECK(accepts(tx));
     tx.vout[0].nValue = tx.vout[0].nValue.GetAmount() - 1;
     tx.vout[1].nValue = tx.vout[1].nValue.GetAmount() + 1;
     BOOST_CHECK(!accepts(tx));
 
-    const std::optional<FeeDripPlan> sweep = PlanFeeDrip({{Outpoint(2), 10, 0, false}}, 10);
+    const std::optional<FeeDripPlan> sweep = PlanFeeDrip({{Outpoint(2), 10, 0, false}}, 10, DENOM);
     BOOST_REQUIRE(sweep);
-    tx = BuildFeeDripTx(*sweep, ASSET);
+    tx = BuildFeeDripTx(*sweep, ASSET, Contract());
     BOOST_CHECK(accepts(tx));
     tx.vin[0].nSequence = 9;
     BOOST_CHECK(!accepts(tx));

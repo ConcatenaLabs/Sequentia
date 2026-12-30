@@ -96,6 +96,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef WIN32
@@ -320,9 +321,9 @@ void Shutdown(NodeContext& node)
     // CValidationInterface callbacks, flush them...
     GetMainSignals().FlushBackgroundCallbacks();
 
-    if (node::g_fee_drip_tracker) {
-        UnregisterSharedValidationInterface(node::g_fee_drip_tracker);
-        node::g_fee_drip_tracker.reset();
+    // Taken away under cs_main, which block assembly holds while it uses it.
+    if (const auto tracker = WITH_LOCK(cs_main, return std::exchange(node::g_fee_drip_tracker, nullptr))) {
+        UnregisterSharedValidationInterface(tracker);
     }
 
     // Stop and delete all indexes only after flushing background callbacks.
@@ -972,6 +973,8 @@ int nUserMaxConnections;
 int nFD;
 ServiceFlags nLocalServices = ServiceFlags(NODE_NETWORK | NODE_NETWORK_LIMITED | NODE_WITNESS);
 int64_t peer_connect_timeout;
+//! -feedripdenom, once validated.
+uint64_t fee_drip_denom{node::DEFAULT_FEE_DRIP_DENOM};
 std::set<BlockFilterType> g_enabled_filter_types;
 
 } // namespace
@@ -1042,6 +1045,7 @@ bool AppInitParameterInteraction(const ArgsManager& args)
     if (!drip_denom || !node::FeeDripDenomValid(*drip_denom)) {
         return InitError(strprintf(_("-feedripdenom must be an integer between %u and %u"), node::MIN_FEE_DRIP_DENOM, node::MAX_FEE_DRIP_DENOM));
     }
+    fee_drip_denom = *drip_denom;
 
     // SelectParams() runs before InitSettings(), so re-verify test-only PoS
     // fault switches here once settings.json has been loaded into `args`.
@@ -2388,12 +2392,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // no template is built without it.
     if (args.GetBoolArg("-dripstakerfees", node::DefaultDripStakerFees(chainparams)) &&
         chainparams.GetConsensus().vDeployments[Consensus::DEPLOYMENT_SIMPLICITY].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE) {
-        node::g_fee_drip_tracker = std::make_shared<node::FeeDripTracker>(chainparams, args.GetIntArg("-feedripdenom", node::DEFAULT_FEE_DRIP_DENOM));
-        RegisterSharedValidationInterface(node::g_fee_drip_tracker);
+        const auto tracker = std::make_shared<node::FeeDripTracker>(chainparams, fee_drip_denom);
+        RegisterSharedValidationInterface(tracker);
         LOCK(cs_main);
+        node::g_fee_drip_tracker = tracker;
         CChainState& drip_chainstate = chainman.ActiveChainstate();
         // Without a tip yet (a reindex), the first template scans instead.
-        if (drip_chainstate.m_chain.Tip() && !node::g_fee_drip_tracker->Sync(drip_chainstate)) {
+        if (drip_chainstate.m_chain.Tip() && !tracker->Sync(drip_chainstate)) {
             return InitError(_("Failed to read the staker fee-drip coins from the UTXO set"));
         }
     }

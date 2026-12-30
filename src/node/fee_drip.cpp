@@ -138,43 +138,51 @@ std::vector<FeeDripPlan> PlanSweeps(const std::vector<FeeDripCoin>& ready, int h
     if (coins.size() > FEE_DRIP_MAX_INPUTS) coins.resize(FEE_DRIP_MAX_INPUTS);
 
     // Oldest first, so that the last coin added is the youngest and sets the
-    // limit. fewest[i][s]: the fewest of the first i coins that add up to s.
+    // limit, which only falls from one coin to the next.
     std::sort(coins.begin(), coins.end(), [](const FeeDripCoin& a, const FeeDripCoin& b) {
         return std::tie(a.height, b.amount, a.outpoint) < std::tie(b.height, a.amount, b.outpoint);
     });
-    // A large denominator need not allocate a full table for a small pot.
-    size_t max_sum = 0;
-    for (const auto& coin : coins) max_sum += coin.amount;
-    max_sum = std::min<size_t>(max_sum, drip_denom);
-    constexpr uint8_t NONE{std::numeric_limits<uint8_t>::max()};
-    std::vector<std::vector<uint8_t>> fewest(coins.size() + 1, std::vector<uint8_t>(max_sum + 1, NONE));
-    fewest[0][0] = 0;
-    // By number of coins: the largest total, and how many coins that is among.
-    std::vector<std::pair<size_t, size_t>> best(coins.size() + 1, {0, 0});
-    for (size_t i = 1; i <= coins.size(); ++i) {
-        const size_t amount = coins[i - 1].amount;
-        fewest[i] = fewest[i - 1];
-        for (size_t sum = amount; sum <= max_sum; ++sum) {
-            const uint8_t without = fewest[i - 1][sum - amount];
-            if (without != NONE && without + 1 < fewest[i][sum]) fewest[i][sum] = without + 1;
-        }
-        const size_t limit = std::min<size_t>(int64_t{height} - coins[i - 1].height, max_sum);
-        for (size_t sum = 1; sum <= limit; ++sum) {
-            if (fewest[i][sum] != NONE && sum > best[fewest[i][sum]].first) best[fewest[i][sum]] = {sum, i};
+    // No sum past the denominator, the age of the oldest coin or all the coins
+    // together is of use: at most MAX_FEE_DRIP_DENOM + 1 entries of four bytes.
+    const uint64_t ceiling = std::min<uint64_t>(drip_denom, int64_t{height} - coins.front().height);
+    uint64_t max_sum = 0;
+    for (const FeeDripCoin& coin : coins) max_sum = std::min<uint64_t>(max_sum + coin.amount, ceiling);
+
+    //! The fewest of the coins already seen that add up to a sum; none if there
+    //! are no such coins.
+    struct Subset {
+        uint16_t members{0}; //!< bit i: coins[i]
+        uint8_t count{0};
+    };
+    static_assert(FEE_DRIP_MAX_INPUTS <= std::numeric_limits<uint16_t>::digits);
+    std::vector<Subset> fewest(max_sum + 1);
+    // By number of coins: the largest total, and the coins it is made of.
+    std::vector<std::pair<uint64_t, uint16_t>> best(coins.size() + 1, {0, 0});
+    for (size_t i = 0; i < coins.size(); ++i) {
+        const uint64_t amount = coins[i].amount;
+        const uint64_t limit = std::min<uint64_t>(int64_t{height} - coins[i].height, max_sum);
+        // Downwards, so that fewest[sum - amount] is still without this coin.
+        for (uint64_t sum = limit; sum >= amount; --sum) {
+            const Subset& without = fewest[sum - amount];
+            if (sum != amount && without.count == 0) continue;
+            const uint8_t count = without.count + 1;
+            Subset& subset = fewest[sum];
+            if (subset.count != 0 && subset.count <= count) continue;
+            subset.members = without.members | (1U << i);
+            subset.count = count;
+            if (sum > best[count].first) best[count] = {sum, subset.members};
         }
     }
-    size_t most = 0;
-    for (const auto& [total, among] : best) {
+    uint64_t most = 0;
+    for (const auto& [total, members] : best) {
         if (total <= most) continue;
         most = total;
         FeeDripPlan plan;
         plan.drip_denom = drip_denom;
         plan.sweep = true;
         plan.total = total;
-        for (size_t i = among, sum = total; sum > 0; --i) {
-            if (fewest[i][sum] == fewest[i - 1][sum]) continue;
-            plan.coins.push_back(coins[i - 1]);
-            sum -= coins[i - 1].amount;
+        for (size_t i = 0; i < coins.size(); ++i) {
+            if (members >> i & 1) plan.coins.push_back(coins[i]);
         }
         std::sort(plan.coins.begin(), plan.coins.end(), LargerFirst);
         plans.push_back(std::move(plan));
@@ -200,6 +208,7 @@ FeeDripContract DeriveFeeDrip(uint64_t denom)
     static const uint256 program_leaf = ComputeTapleafHash(TAPROOT_LEAF_TAPSIMPLICITY, CScript(cmr.begin(), cmr.end()));
 
     FeeDripContract contract;
+    contract.denom = denom;
     contract.witness.resize(8);
     WriteBE64(contract.witness.data(), denom);
     auto hasher = TaggedHash("TapData");
@@ -218,12 +227,6 @@ FeeDripContract DeriveFeeDrip(uint64_t denom)
     control[0] |= parity;
     contract.script_pubkey << OP_1 << std::vector<unsigned char>(key.begin(), key.end());
     return contract;
-}
-
-const CScript& FeeDripScript()
-{
-    static const auto contract = DeriveFeeDrip(DEFAULT_FEE_DRIP_DENOM);
-    return contract.script_pubkey;
 }
 
 std::optional<CAmount> FeeDripCoinAmount(const CTxOut& out, const CScript& script)
@@ -273,12 +276,14 @@ std::optional<FeeDripPlan> PlanFeeDrip(const std::vector<FeeDripCoin>& coins, in
 
 uint64_t FeeDripWeight(bool sweep, size_t inputs)
 {
-    // Every input weighs the same, and so does every amount.
+    // Every input weighs the same, and so does every amount and denominator.
     static const auto measure = [](bool sweep, size_t inputs) -> uint64_t {
+        const FeeDripContract contract = DeriveFeeDrip(DEFAULT_FEE_DRIP_DENOM);
         FeeDripPlan plan;
+        plan.drip_denom = contract.denom;
         plan.sweep = sweep;
         plan.coins.resize(inputs);
-        return GetTransactionWeight(CTransaction(BuildFeeDripTx(plan, CAsset(uint256::ONE))));
+        return GetTransactionWeight(CTransaction(BuildFeeDripTx(plan, CAsset(uint256::ONE), contract)));
     };
     static const uint64_t drip_one = measure(false, 1), drip_input = measure(false, 2) - drip_one;
     static const uint64_t sweep_one = measure(true, 1), sweep_input = measure(true, 2) - sweep_one;
@@ -323,13 +328,15 @@ std::optional<FeeDripPlan> ChooseFeeDrip(const std::vector<FeeDripCoin>& coins, 
     return best;
 }
 
-CMutableTransaction BuildFeeDripTx(const FeeDripPlan& plan, const CAsset& asset)
+CMutableTransaction BuildFeeDripTx(const FeeDripPlan& plan, const CAsset& asset, const FeeDripContract& contract)
 {
+    if (!FeeDripDenomValid(plan.drip_denom) || plan.drip_denom != contract.denom) {
+        throw std::invalid_argument("Fee drip plan and contract do not match");
+    }
     static const std::vector<unsigned char> drip_program = ParseHex(DRIP_PROGRAM_HEX);
     static const std::vector<unsigned char> sweep_program = ParseHex(SWEEP_PROGRAM_HEX);
     static const std::vector<unsigned char> cmr = ParseHex(CMR_HEX);
 
-    const auto contract = DeriveFeeDrip(plan.drip_denom);
     CMutableTransaction tx;
     tx.nVersion = 2;
     tx.nLockTime = 0;

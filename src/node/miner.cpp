@@ -1363,11 +1363,10 @@ bool BlockAssembler::FeeDripsWanted() const
            FeeDripActiveAfter(m_chainstate.m_chain.Tip(), chainparams);
 }
 
-std::vector<FeeDripCandidate> BlockAssembler::FeeDripCandidates()
+std::vector<FeeDripCandidate> BlockAssembler::FeeDripCandidates(FeeDripTracker& tracker)
 {
     AssertLockHeld(cs_main);
-    if (!m_fee_drips_on) return {};
-    if (!g_fee_drip_tracker->Sync(m_chainstate)) {
+    if (!tracker.Sync(m_chainstate)) {
         LogPrintf("CreateNewBlock: cannot read the staker fee-drip coins; adding none\n");
         return {};
     }
@@ -1375,7 +1374,7 @@ std::vector<FeeDripCandidate> BlockAssembler::FeeDripCandidates()
     // another fee in its asset may already have paid for it, so that what is
     // worth including does not depend on what else is in the block.
     const FeeDripPolicy policy{blockMinFeeRate, m_fee_output_weight + 8 * WITNESS_SCALE_FACTOR, m_drip_unpriced};
-    return g_fee_drip_tracker->Candidates(m_chainstate.m_chain.Tip()->GetBlockHash(), m_chainstate.CoinsTip(), nHeight, policy,
+    return tracker.Candidates(m_chainstate.m_chain.Tip()->GetBlockHash(), m_chainstate.CoinsTip(), nHeight, policy,
         [this](const COutPoint& outpoint) { return m_block_spent.count(outpoint) || m_submission_spent.count(outpoint); });
 }
 
@@ -1384,6 +1383,8 @@ bool BlockAssembler::TryReplaceFeeDrip(const CTransaction& relayed, CAmount fee)
     AssertLockHeld(cs_main);
     // Each try runs scripts, so there is a limit; past it they go in as they are.
     if (!m_fee_drips_on || relayed.vin.size() > FEE_DRIP_MAX_INPUTS || m_fee_drip_replacements_tried == FEE_DRIP_MAX_ATTEMPTS) return false;
+    const auto tracker = g_fee_drip_tracker;
+    if (!tracker) return false;
     // The program wants every input at its own script and in one asset, and its
     // relative lock wants them confirmed.
     std::vector<FeeDripCoin> coins;
@@ -1392,16 +1393,16 @@ bool BlockAssembler::TryReplaceFeeDrip(const CTransaction& relayed, CAmount fee)
         if (in.m_is_pegin) return false;
         const Coin& coin = m_chainstate.CoinsTip().AccessCoin(in.prevout);
         if (coin.IsSpent()) return false;
-        const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out, g_fee_drip_tracker->Script());
+        const std::optional<CAmount> amount = FeeDripCoinAmount(coin.out, tracker->Script());
         if (!amount) return false;
         if (coins.empty()) asset = coin.out.nAsset.GetAsset();
         if (coin.out.nAsset.GetAsset() != asset) return false;
         coins.push_back({in.prevout, *amount, static_cast<int>(coin.nHeight), coin.IsCoinBase()});
     }
-    const std::optional<FeeDripPlan> plan = PlanFeeDrip(coins, nHeight, g_fee_drip_tracker->Denom());
+    const std::optional<FeeDripPlan> plan = PlanFeeDrip(coins, nHeight, tracker->Denom());
     if (!plan || plan->Release() <= fee) return false;
     ++m_fee_drip_replacements_tried;
-    if (!TryFeeDrip(MakeTransactionRef(BuildFeeDripTx(*plan, asset)), asset)) return false;
+    if (!TryFeeDrip(MakeTransactionRef(BuildFeeDripTx(*plan, asset, tracker->Contract())), asset)) return false;
     LogPrint(BCLog::MEMPOOL, "CreateNewBlock: passed over %s, which releases %d atom(s) of %s where this node's own staker fee drip releases %d\n",
              relayed.GetHash().ToString(), fee, asset.GetHex(), plan->Release());
     // Nothing that contains the relayed one may follow; what the plan left out may.
@@ -1411,14 +1412,18 @@ bool BlockAssembler::TryReplaceFeeDrip(const CTransaction& relayed, CAmount fee)
 
 void BlockAssembler::addFeeDrips()
 {
+    AssertLockHeld(cs_main);
+    if (!m_fee_drips_on) return;
+    const auto tracker = g_fee_drip_tracker;
+    if (!tracker) return;
     // Without the coins the selection spent. No more than FEE_DRIP_MAX_ATTEMPTS
     // come back, and only those tried become transactions. Replacements made
     // during the selection do not count here: relaying small drips must not cost
     // the other pots their place.
     size_t added = 0;
-    for (const FeeDripCandidate& candidate : FeeDripCandidates()) {
+    for (const FeeDripCandidate& candidate : FeeDripCandidates(*tracker)) {
         if (added == FEE_DRIP_MAX_POTS_PER_BLOCK) break;
-        if (TryFeeDrip(MakeTransactionRef(BuildFeeDripTx(candidate.plan, candidate.asset)), candidate.asset)) ++added;
+        if (TryFeeDrip(MakeTransactionRef(BuildFeeDripTx(candidate.plan, candidate.asset, tracker->Contract())), candidate.asset)) ++added;
     }
 }
 

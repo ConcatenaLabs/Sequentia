@@ -30,6 +30,7 @@ class CScript;
 namespace Consensus { struct Params; };
 
 namespace node {
+class FeeDripTracker;
 struct FeeDripCandidate;
 
 static const bool DEFAULT_PRINTPRIORITY = false;
@@ -313,7 +314,7 @@ private:
      *  nothing added, when any of its transactions fails. */
     bool TryEarlyPackage(const EarlyPackage& p, size_t len) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** SEQUENTIA: the staker fee drips worth trying now, the best first. */
-    std::vector<FeeDripCandidate> FeeDripCandidates() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    std::vector<FeeDripCandidate> FeeDripCandidates(FeeDripTracker& tracker) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** SEQUENTIA: whether this template may take drips of this node's own. */
     bool FeeDripsWanted() const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** SEQUENTIA: when `relayed` is a staker fee drip about to enter the block
