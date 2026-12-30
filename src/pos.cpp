@@ -740,6 +740,24 @@ bool PosClockAgreesWithPeers(const std::optional<int64_t>& peer_offset)
     return peer_offset && *peer_offset >= -POS_CLOCK_AGREEMENT_SECONDS && *peer_offset <= POS_CLOCK_AGREEMENT_SECONDS;
 }
 
+bool PosOutboundClockTrusted(const std::optional<int64_t>& peer_offset,
+                             const std::vector<int64_t>& outbound_offsets,
+                             size_t required_outbound)
+{
+    if (peer_offset) return PosClockAgreesWithPeers(peer_offset);
+    if (outbound_offsets.empty() || outbound_offsets.size() < required_outbound) return false;
+
+    std::vector<int64_t> samples{outbound_offsets};
+    samples.push_back(0); // our own clock
+    std::sort(samples.begin(), samples.end());
+    const size_t mid = samples.size() / 2;
+    if (samples.size() % 2 == 1) return PosClockAgreesWithPeers(samples[mid]);
+    // (lo + hi) / 2 rounded toward zero, as CMedianFilter does, but without
+    // overflow. Zero is among the samples, so lo and hi never differ in sign.
+    const int64_t lo = samples[mid - 1], hi = samples[mid];
+    return PosClockAgreesWithPeers(lo / 2 + hi / 2 + (lo % 2 + hi % 2) / 2);
+}
+
 bool PosProposalTooFarAhead(int64_t stamp, int64_t consensus_min, int64_t now, bool clock_trusted)
 {
     if (!clock_trusted) return false;

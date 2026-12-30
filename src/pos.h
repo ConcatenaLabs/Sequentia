@@ -1216,6 +1216,15 @@ static constexpr int64_t POS_PARENT_AHEAD_SLACK_SECONDS = 5;
 /** Whether the local clock agrees with the peers' (`peer_offset`, the median of
  *  their clocks minus ours, nullopt while too few have reported). */
 bool PosClockAgreesWithPeers(const std::optional<int64_t>& peer_offset);
+/** Whether the clock is trusted for the RPC `chain_operational` report only;
+ *  consensus and gossip policy use PosClockAgreesWithPeers. With a `peer_offset`
+ *  that alone decides. Without one (peers sharing an address count once there,
+ *  so a node behind few distinct addresses may never have it), the median of our
+ *  own clock (0) and `outbound_offsets`, the connected outbound peers' offsets,
+ *  must be as close, with at least `required_outbound` (and one) reporting. */
+bool PosOutboundClockTrusted(const std::optional<int64_t>& peer_offset,
+                             const std::vector<int64_t>& outbound_offsets,
+                             size_t required_outbound);
 /** Whether a proposal stamped `stamp`, which consensus allows from
  *  `consensus_min`, is too far in the future to back at local time `now`. Never
  *  true with an untrusted clock. */

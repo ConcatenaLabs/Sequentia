@@ -4206,6 +4206,53 @@ BOOST_AUTO_TEST_CASE(pos_clock_policy)
     BOOST_CHECK_EQUAL(PosRoundOriginMs(now + 149, recv_ms), recv_ms + 5000);
 }
 
+// The clock check behind the RPC chain_operational field.
+BOOST_AUTO_TEST_CASE(pos_outbound_clock_trusted)
+{
+    using Offsets = std::vector<int64_t>;
+    constexpr int64_t min_i64 = std::numeric_limits<int64_t>::min();
+    constexpr int64_t max_i64 = std::numeric_limits<int64_t>::max();
+
+    // A peer median decides alone, whatever the outbound peers say.
+    for (const Offsets& outbound : {Offsets{}, Offsets{0, 0, 0, 0}, Offsets{7200, 7200, 7200, 7200}}) {
+        for (const int64_t good : {0, 60, -60}) BOOST_CHECK(PosOutboundClockTrusted(good, outbound, 4));
+        for (const int64_t bad : {61, -61, -7200}) BOOST_CHECK(!PosOutboundClockTrusted(bad, outbound, 4));
+    }
+
+    // Without one, enough outbound peers that agree with us suffice, even if
+    // they share an address.
+    for (const size_t required : {2, 4}) {
+        BOOST_CHECK(PosOutboundClockTrusted(std::nullopt, {-1, 0, 0, 0, 0}, required));
+        BOOST_CHECK(PosOutboundClockTrusted(std::nullopt, {0, 0, 0, 0}, required));
+    }
+    // Skewed peers do not.
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {120, 125}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {120, 120, 120, 120}, 4));
+    // Nor do too few, and there must always be one.
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {0}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {0, 0, 0}, 4));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {}, 1));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {}, 0));
+
+    // The bound is inclusive, on both sides.
+    BOOST_CHECK(PosOutboundClockTrusted(std::nullopt, {-60, -60}, 2));
+    BOOST_CHECK(PosOutboundClockTrusted(std::nullopt, {60, 60}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {-61, -61}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {61, 61}, 2));
+    // An even number of samples averages the middle two, rounding toward zero.
+    BOOST_CHECK(PosOutboundClockTrusted(std::nullopt, {-60, -61, -61}, 2));
+    BOOST_CHECK(PosOutboundClockTrusted(std::nullopt, {60, 61, 61}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {-61, -61, -61}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {61, 61, 61}, 2));
+
+    // Extreme offsets do not overflow.
+    BOOST_CHECK(PosOutboundClockTrusted(std::nullopt, {min_i64, max_i64}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {min_i64}, 1));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {max_i64}, 1));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {min_i64, min_i64, min_i64}, 2));
+    BOOST_CHECK(!PosOutboundClockTrusted(std::nullopt, {max_i64, max_i64, max_i64}, 2));
+}
+
 // A delegation record spent and re-created with the same content in one block,
 // however it is encoded, and a record created and spent in one block: the
 // running registry must equal a rebuild from the UTXO set, and reverting the
