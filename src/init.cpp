@@ -1041,7 +1041,7 @@ bool AppInitParameterInteraction(const ArgsManager& args)
 {
     const CChainParams& chainparams = Params();
     // ********************************************************* Step 2: parameter interactions
-    const auto drip_denom = ToIntegral<uint64_t>(args.GetArg("-feedripdenom", std::to_string(node::DEFAULT_FEE_DRIP_DENOM)));
+    const auto drip_denom = ToIntegral<uint64_t>(args.GetArg("-feedripdenom", ToString(node::DEFAULT_FEE_DRIP_DENOM)));
     if (!drip_denom || !node::FeeDripDenomValid(*drip_denom)) {
         return InitError(strprintf(_("-feedripdenom must be an integer between %u and %u"), node::MIN_FEE_DRIP_DENOM, node::MAX_FEE_DRIP_DENOM));
     }
