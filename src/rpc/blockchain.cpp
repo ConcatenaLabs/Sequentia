@@ -1063,7 +1063,19 @@ static UniValue WithFinality(const JSONRPCRequest& request, UniValue result, con
     const auto outbound = node.connman ? node.connman->GetNodeCount(ConnectionDirection::Out) : 0;
     const auto configured = gArgs.GetArgs("-connect").size()+gArgs.GetArgs("-addnode").size();
     const auto required = PosMinOutboundPeers(Params().NetworkIDString(), configured);
-    const bool trusted = PosClockAgreesWithPeers(GetPeerClockOffset());
+    const auto peer_offset = GetPeerClockOffset();
+    std::vector<int64_t> outbound_offsets;
+    if (!peer_offset && node.connman) {
+        std::vector<CNodeStats> vstats;
+        node.connman->GetNodeStats(vstats);
+        for (const CNodeStats& stats : vstats) {
+            // Only lasting outbound connections that have sent their version, and so their time.
+            if (stats.fInbound || stats.nVersion == 0 || stats.m_conn_type == ConnectionType::FEELER ||
+                stats.m_conn_type == ConnectionType::ADDR_FETCH) continue;
+            outbound_offsets.push_back(stats.nTimeOffset);
+        }
+    }
+    const bool trusted = PosOutboundClockTrusted(peer_offset, outbound_offsets, required);
     auto& manager = EnsureAnyChainman(request.context);
     LOCK(cs_main);
     auto& active = manager.ActiveChain();
