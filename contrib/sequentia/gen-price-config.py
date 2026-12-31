@@ -6,7 +6,9 @@
 network's price server, pricing from the local market-data API, with the asset
 universe discovered from the Asset Registry. It writes to no node: the nodes
 connect to it and read the list it publishes (--publish-file, served at
-/feewhitelist), so the config holds no node's login.
+/feewhitelist), so the config holds no node's login. No sequentia.conf or
+.cookie is required. Even when --example points to an older config, the
+generator drops its node_rpc and node_rpcs entries.
 
 Two things this script deliberately does NOT do.
 
