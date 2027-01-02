@@ -134,6 +134,10 @@ public:
     const ChainTxData& TxData() const { return chainTxData; }
     // ELEMENTS extra fields:
     const uint256& ParentGenesisBlockHash() const { return parentGenesisBlockHash; }
+    //! SEQUENTIA: parent-chain descriptor for parent-anchored networks, or
+    //! std::nullopt on standalone unparented networks (main, signet, regtest,
+    //! liquidtestnet).
+    const std::optional<ParentChainDescriptor>& ParentChain() const { return m_parent_chain; }
     const uint256& HashGenesisBlock() const { return consensus.hashGenesisBlock; }
     //! SEQUENTIA: whether wallets hand out blinded (confidential) addresses by
     //! default. Liquid/Elements chains do (confidential transactions are
@@ -190,7 +194,26 @@ protected:
     MapAssumeutxo m_assumeutxo_data;
     ChainTxData chainTxData;
     // ELEMENTS extra fields:
+    std::optional<ParentChainDescriptor> m_parent_chain;
     uint256 parentGenesisBlockHash;
+    void SetParentChainMetadata(const ParentChainDescriptor& desc)
+    {
+        m_parent_chain = desc;
+        consensus.parent_chain_magic = desc.magic;
+        consensus.parent_chain_p2p_port = desc.p2p_port;
+        consensus.parent_chain_pow_limit_bits = desc.pow_limit_bits;
+        consensus.parent_chain_allow_min_difficulty_blocks = desc.allow_min_difficulty_blocks;
+        consensus.parent_chain_bip54_height = desc.bip54_height;
+    }
+    void ClearParentChainMetadata()
+    {
+        m_parent_chain.reset();
+        consensus.parent_chain_magic = 0;
+        consensus.parent_chain_p2p_port = 0;
+        consensus.parent_chain_pow_limit_bits = 0;
+        consensus.parent_chain_allow_min_difficulty_blocks = false;
+        consensus.parent_chain_bip54_height = 0;
+    }
     std::string parent_bech32_hrp;
     std::string parent_blech32_hrp;
     bool enforce_pak;
@@ -208,6 +231,15 @@ protected:
  * switch is set.
  */
 bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, std::string& error);
+
+/**
+ * Re-validate `-parentchain` once `InitSettings` has loaded `settings.json`
+ * into `args` after `SelectParams`. Refuses malformed values, network
+ * conflicts (such as `{"parentchain":"testnet5"}` on `-chain=test`), and
+ * `settings.json`-only `-parentchain` overrides that were not active when
+ * `SelectParams` built `chainparams`.
+ */
+bool CheckParentChainParameters(const ArgsManager& args, const CChainParams& chainparams, std::string& error);
 
 /**
  * Creates and returns a std::unique_ptr<CChainParams> of the chosen chain.

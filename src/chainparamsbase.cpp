@@ -6,6 +6,7 @@
 #include <chainparamsbase.h>
 
 #include <tinyformat.h>
+#include <univalue.h>
 #include <util/system.h>
 
 #include <assert.h>
@@ -82,6 +83,7 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
     argsman.AddArg("-con_seed_fee_whitelist", "SEQUENTIA: whether an unconfigured node starts with a fee whitelist that already accepts the policy asset. 0 = what the Sequentia mainnet and testnet do: the whitelist starts empty, and the node sends and relays nothing until it is written (by hand, with exchangerates.json or setfeeexchangerates, or by connecting it to a price server); an exchangerates.json holding only the old seed is left in place and not loaded. Custom chains only. (default: 1)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-con_default_blinded_addresses", "SEQUENTIA: whether wallets give blinded (confidential) addresses by default on this chain. 1 = historical Liquid/Elements behavior (CT opt-out); 0 = Sequentia behavior (CT opt-in; the default address format matches Bitcoin's). Custom chains only. (default: 1)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-con_maxblockweight=<n>", "SEQUENTIA: per-chain maximum block weight in BIP141 weight units; 0 uses the global maximum. The Sequentia chains use 400000 (a tenth of Bitcoin's, for 60-second blocks, so a saturated chain grows at Bitcoin's rate; whitepaper §3.10). Custom chains only. (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-parentchain=<chain>", "SEQUENTIA: select the Bitcoin parent-chain anchor network profile (<chain>: main, testnet4, testnet5, signet, regtest). Opt-in on custom test chains; public networks pin their parent chain. testnet5 selects BIP 95 parameters (magic 0x46495645, P2P port 18353, RPC port 18352, powLimit 0x1a0fffff, no 20-minute min-difficulty exception, BIP 54 active from height 1, placeholder-guarded parent genesis hash).", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-con_has_parent_chain", "Whether or not there is a parent chain.", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-parentgenesisblockhash", "The genesis blockhash of the parent chain.", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-con_parentpowlimit", "The proof-of-work limit value for the parent chain.", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
@@ -100,6 +102,173 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
     argsman.AddArg("-acceptunlimitedissuances", "Allow unblinded issuance amounts to exceed 21 million units", ArgsManager::ALLOW_ANY, OptionsCategory::ELEMENTS);
     // END ELEMENTS
     //
+}
+
+const ParentChainDescriptor& GetParentChainDescriptor(ParentChainNetwork net)
+{
+    static const ParentChainDescriptor kMain{
+        ParentChainNetwork::MAIN,
+        "main",
+        "",
+        0xf9beb4d9U,
+        {{0xf9, 0xbe, 0xb4, 0xd9}},
+        8333,
+        8332,
+        0x1d00ffffU,
+        "00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        /*allow_min_difficulty_blocks=*/false,
+        /*no_retargeting=*/false,
+        /*bip54_height=*/0,
+        "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f",
+        /*genesis_finalized=*/true,
+        "bc",
+        0,
+        5,
+    };
+    static const ParentChainDescriptor kTestnet4{
+        ParentChainNetwork::TESTNET4,
+        "testnet4",
+        "testnet4",
+        0x1c163f28U,
+        {{0x1c, 0x16, 0x3f, 0x28}},
+        48333,
+        48332,
+        0x1d00ffffU,
+        "00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        /*allow_min_difficulty_blocks=*/true,
+        /*no_retargeting=*/false,
+        /*bip54_height=*/0,
+        "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043",
+        /*genesis_finalized=*/true,
+        "tb",
+        111,
+        196,
+    };
+    // BIP 95 Bitcoin Testnet 5: magic 0x46495645 ("FIVE"), P2P port 18353,
+    // RPC port 18352, compact powLimit 0x1a0fffff (minimum difficulty ~1,000,000),
+    // no 20-minute difficulty-1 exception, and BIP 54 active from height 1.
+    // BIP 95 v1.0.0 publishes genesis hash
+    // 00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497; it
+    // remains unpinned here (placeholder-guarded) until finalized for the
+    // Sequentia Testnet re-genesis cutover.
+    static const ParentChainDescriptor kTestnet5{
+        ParentChainNetwork::TESTNET5,
+        "testnet5",
+        "testnet5",
+        0x46495645U,
+        {{0x46, 0x49, 0x56, 0x45}},
+        18353,
+        18352,
+        0x1a0fffffU,
+        "0000000000000fffff0000000000000000000000000000000000000000000000",
+        /*allow_min_difficulty_blocks=*/false,
+        /*no_retargeting=*/false,
+        /*bip54_height=*/1,
+        "",
+        /*genesis_finalized=*/false,
+        "tb",
+        111,
+        196,
+    };
+    static const ParentChainDescriptor kSignet{
+        ParentChainNetwork::SIGNET,
+        "signet",
+        "signet",
+        0x0a03cf40U,
+        {{0x0a, 0x03, 0xcf, 0x40}},
+        38333,
+        38332,
+        0x1e0377aeU,
+        "00000377ae000000000000000000000000000000000000000000000000000000",
+        /*allow_min_difficulty_blocks=*/false,
+        /*no_retargeting=*/false,
+        /*bip54_height=*/0,
+        "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6",
+        /*genesis_finalized=*/true,
+        "tb",
+        111,
+        196,
+    };
+    static const ParentChainDescriptor kRegtest{
+        ParentChainNetwork::REGTEST,
+        "regtest",
+        "regtest",
+        0xfabfb5daU,
+        {{0xfa, 0xbf, 0xb5, 0xda}},
+        18444,
+        18443,
+        0x207fffffU,
+        "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        /*allow_min_difficulty_blocks=*/true,
+        /*no_retargeting=*/true,
+        /*bip54_height=*/0,
+        "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+        /*genesis_finalized=*/true,
+        "bcrt",
+        111,
+        196,
+    };
+    switch (net) {
+    case ParentChainNetwork::MAIN: return kMain;
+    case ParentChainNetwork::TESTNET4: return kTestnet4;
+    case ParentChainNetwork::TESTNET5: return kTestnet5;
+    case ParentChainNetwork::SIGNET: return kSignet;
+    case ParentChainNetwork::REGTEST: return kRegtest;
+    }
+    return kRegtest;
+}
+
+std::optional<ParentChainNetwork> ParseParentChainNetwork(const std::string& name)
+{
+    if (name == "main") return ParentChainNetwork::MAIN;
+    if (name == "testnet4") return ParentChainNetwork::TESTNET4;
+    if (name == "testnet5") return ParentChainNetwork::TESTNET5;
+    if (name == "signet") return ParentChainNetwork::SIGNET;
+    if (name == "regtest") return ParentChainNetwork::REGTEST;
+    return std::nullopt;
+}
+
+std::optional<ParentChainDescriptor> GetConfiguredParentChain(const ArgsManager& args)
+{
+    const util::SettingsValue setting = args.GetSetting("-parentchain");
+    if (setting.isNull()) return std::nullopt;
+    if (setting.isFalse()) {
+        throw std::runtime_error("-parentchain cannot be negated; expected one of main, testnet4, testnet5, signet, regtest");
+    }
+    if (!setting.isStr()) {
+        throw std::runtime_error(strprintf("Invalid -parentchain '%s': expected one of main, testnet4, testnet5, signet, regtest", setting.write()));
+    }
+    const std::string& val = setting.get_str();
+    const auto parsed = ParseParentChainNetwork(val);
+    if (!parsed) {
+        throw std::runtime_error(strprintf("Invalid -parentchain '%s': expected one of main, testnet4, testnet5, signet, regtest", val));
+    }
+    return GetParentChainDescriptor(*parsed);
+}
+
+void ValidateParentChainForNetwork(const std::string& chain, const ParentChainDescriptor& parent)
+{
+    if (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SIGNET ||
+        chain == CBaseChainParams::REGTEST || chain == CBaseChainParams::LIQUIDTESTNET) {
+        throw std::runtime_error(strprintf("-parentchain is only available on parent-anchored or custom chains, not %s", chain));
+    }
+    if (chain == CBaseChainParams::SEQUENTIA && parent.network != ParentChainNetwork::MAIN) {
+        throw std::runtime_error(strprintf(
+            "-parentchain=%s conflicts with the Sequentia network, which anchors to Bitcoin main; "
+            "remove -parentchain or use a custom chain to experiment",
+            parent.name));
+    }
+    if (chain == CBaseChainParams::TESTNET && parent.network != TESTNET_PARENT_CHAIN) {
+        const ParentChainDescriptor& expected = GetParentChainDescriptor(TESTNET_PARENT_CHAIN);
+        throw std::runtime_error(strprintf(
+            "-parentchain=%s conflicts with the running Sequentia testnet (chain=test), whose genesis and "
+            "history are anchored to Bitcoin %s; use a custom chain (for example -chain=seqtestnet5 "
+            "-parentchain=testnet5) until the testnet re-genesis cutover.",
+            parent.name, expected.name));
+    }
+    if (chain == CBaseChainParams::LIQUID1 && parent.network != ParentChainNetwork::MAIN) {
+        throw std::runtime_error(strprintf("-parentchain=%s conflicts with liquidv1, which anchors to Bitcoin main", parent.name));
+    }
 }
 
 static std::unique_ptr<CBaseChainParams> globalChainBaseParams;
@@ -138,8 +307,24 @@ std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const std::string& chain
     return std::make_unique<CBaseChainParams>(chain, 7040, 18332, 37040);
 }
 
+std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ArgsManager& args, const std::string& chain)
+{
+    auto base = CreateBaseChainParams(chain);
+    if (const auto parent = GetConfiguredParentChain(args)) {
+        ValidateParentChainForNetwork(chain, *parent);
+        return std::make_unique<CBaseChainParams>(base->DataDir(), base->RPCPort(), parent->rpc_port, base->OnionServiceTargetPort());
+    }
+    return base;
+}
+
 void SelectBaseParams(const std::string& chain)
 {
-    globalChainBaseParams = CreateBaseChainParams(chain);
+    const std::string prev_network = gArgs.GetConfigNetwork();
     gArgs.SelectConfigNetwork(chain);
+    try {
+        globalChainBaseParams = CreateBaseChainParams(gArgs, chain);
+    } catch (...) {
+        gArgs.SelectConfigNetwork(prev_network);
+        throw;
+    }
 }

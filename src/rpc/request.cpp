@@ -5,6 +5,7 @@
 
 #include <rpc/request.h>
 
+#include <chainparamsbase.h>
 #include <fs.h>
 
 #include <random.h>
@@ -135,17 +136,27 @@ bool GetAuthCookie(std::string *cookie_out)
 /** Default name for mainchain auth cookie file */
 static const std::string MAINCHAIN_COOKIEAUTH_FILE = "regtest/.cookie";
 /** Get name mainchain RPC authentication cookie file */
-static fs::path GetMainchainAuthCookieFile()
+fs::path GetMainchainAuthCookieFile(const ArgsManager& args)
 {
     std::string cookie_file = MAINCHAIN_COOKIEAUTH_FILE;
     // Bitcoin mainnet exception
-    if (gArgs.GetChainName() == "liquidv1") {
+    if (args.GetChainName() == "liquidv1") {
         cookie_file = ".cookie";
     }
-    fs::path cookie_path = fs::PathFromString(gArgs.GetArg("-mainchainrpccookiefile", cookie_file));
+    if (const auto parent = GetConfiguredParentChain(args)) {
+        cookie_file = parent->datadir_subdir.empty()
+            ? ".cookie"
+            : (parent->datadir_subdir + "/.cookie");
+    }
+    fs::path cookie_path = fs::PathFromString(args.GetArg("-mainchainrpccookiefile", cookie_file));
     if (cookie_path.is_absolute())
         return cookie_path;
     return fsbridge::AbsPathJoin(GetMainchainDefaultDataDir(), cookie_path);
+}
+
+fs::path GetMainchainAuthCookieFile()
+{
+    return GetMainchainAuthCookieFile(gArgs);
 }
 
 bool GetMainchainAuthCookie(std::string *cookie_out)
