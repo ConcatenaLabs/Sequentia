@@ -5,11 +5,52 @@
 #ifndef BITCOIN_CHAINPARAMSBASE_H
 #define BITCOIN_CHAINPARAMSBASE_H
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 class ArgsManager;
+
+/**
+ * SEQUENTIA: known Bitcoin parent-chain anchor networks.
+ */
+enum class ParentChainNetwork {
+    MAIN,
+    TESTNET4,
+    TESTNET5,
+    SIGNET,
+    REGTEST,
+};
+
+/**
+ * SEQUENTIA: parent-chain network constants shared across base and consensus
+ * parameter construction, RPC port selection, and cookie resolution.
+ */
+struct ParentChainDescriptor {
+    ParentChainNetwork network{ParentChainNetwork::REGTEST};
+    std::string name;
+    std::string datadir_subdir;
+    uint32_t magic{0};
+    std::array<uint8_t, 4> message_start{{0, 0, 0, 0}};
+    uint16_t p2p_port{0};
+    uint16_t rpc_port{0};
+    uint32_t pow_limit_bits{0};
+    std::string pow_limit_hex;
+    bool allow_min_difficulty_blocks{false};
+    bool no_retargeting{false};
+    int bip54_height{0};
+    std::string genesis_hash_hex;
+    bool genesis_finalized{false};
+    std::string bech32_hrp;
+    uint8_t pubkey_prefix{0};
+    uint8_t script_prefix{0};
+};
+
+const ParentChainDescriptor& GetParentChainDescriptor(ParentChainNetwork net);
+std::optional<ParentChainNetwork> ParseParentChainNetwork(const std::string& name);
+std::optional<ParentChainDescriptor> GetConfiguredParentChain(const ArgsManager& args);
 
 /**
  * CBaseChainParams defines the base parameters (shared between bitcoin-cli and bitcoind)
@@ -54,6 +95,7 @@ private:
  * @throws a std::runtime_error if the chain is not supported.
  */
 std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const std::string& chain);
+std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ArgsManager& args, const std::string& chain);
 
 /**
  *Set the arguments for chainparams

@@ -134,6 +134,7 @@ public:
     const ChainTxData& TxData() const { return chainTxData; }
     // ELEMENTS extra fields:
     const uint256& ParentGenesisBlockHash() const { return parentGenesisBlockHash; }
+    const ParentChainDescriptor& ParentChain() const { return m_parent_chain; }
     const uint256& HashGenesisBlock() const { return consensus.hashGenesisBlock; }
     //! SEQUENTIA: whether wallets hand out blinded (confidential) addresses by
     //! default. Liquid/Elements chains do (confidential transactions are
@@ -190,7 +191,17 @@ protected:
     MapAssumeutxo m_assumeutxo_data;
     ChainTxData chainTxData;
     // ELEMENTS extra fields:
+    ParentChainDescriptor m_parent_chain{GetParentChainDescriptor(ParentChainNetwork::REGTEST)};
     uint256 parentGenesisBlockHash;
+    void SetParentChainMetadata(const ParentChainDescriptor& desc)
+    {
+        m_parent_chain = desc;
+        consensus.parent_chain_magic = desc.magic;
+        consensus.parent_chain_p2p_port = desc.p2p_port;
+        consensus.parent_chain_pow_limit_bits = desc.pow_limit_bits;
+        consensus.parent_chain_allow_min_difficulty_blocks = desc.allow_min_difficulty_blocks;
+        consensus.parent_chain_bip54_height = desc.bip54_height;
+    }
     std::string parent_bech32_hrp;
     std::string parent_blech32_hrp;
     bool enforce_pak;

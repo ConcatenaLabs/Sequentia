@@ -5,6 +5,7 @@
 
 #include <rpc/request.h>
 
+#include <chainparamsbase.h>
 #include <fs.h>
 
 #include <random.h>
@@ -141,6 +142,11 @@ static fs::path GetMainchainAuthCookieFile()
     // Bitcoin mainnet exception
     if (gArgs.GetChainName() == "liquidv1") {
         cookie_file = ".cookie";
+    }
+    if (const auto parent = GetConfiguredParentChain(gArgs)) {
+        cookie_file = parent->datadir_subdir.empty()
+            ? ".cookie"
+            : (parent->datadir_subdir + "/.cookie");
     }
     fs::path cookie_path = fs::PathFromString(gArgs.GetArg("-mainchainrpccookiefile", cookie_file));
     if (cookie_path.is_absolute())

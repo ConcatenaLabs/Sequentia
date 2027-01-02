@@ -2,14 +2,19 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <arith_uint256.h>
 #include <chainparams.h>
+#include <pegins.h>
 #include <pos.h>
 #include <chainparamsbase.h>
 #include <consensus/params.h>
+#include <rpc/request.h>
 #include <util/strencodings.h>
 #include <util/string.h>
 #include <util/system.h>
 #include <validation.h>
+
+#include <fstream>
 
 #include <test/util/setup_common.h>
 
@@ -525,6 +530,270 @@ BOOST_AUTO_TEST_CASE(liquidv1_is_not_mockable)
     const auto params = CreateChainParams(args, CBaseChainParams::LIQUID1);
     BOOST_CHECK(!params->IsTestChain());
     BOOST_CHECK(!params->IsMockableChain());
+}
+
+//! Default parent-chain parameters across every existing network must remain
+//! 100% unchanged when -parentchain is omitted.
+BOOST_AUTO_TEST_CASE(parent_chain_defaults_unchanged_across_existing_networks)
+{
+    const std::string prev_chain = Params().NetworkIDString();
+    struct RestoreChain {
+        std::string chain;
+        ~RestoreChain() { SelectParams(chain); }
+    } restore{prev_chain};
+
+    ArgsManager empty;
+
+    // Base RPC port defaults remain untouched when -parentchain is not set.
+    for (const std::string& chain : {CBaseChainParams::MAIN, CBaseChainParams::SEQUENTIA, CBaseChainParams::TESTNET,
+                                     CBaseChainParams::SIGNET, CBaseChainParams::REGTEST, CBaseChainParams::LIQUID1,
+                                     CBaseChainParams::LIQUID1TEST, CBaseChainParams::LIQUIDTESTNET,
+                                     std::string("elementsregtest")}) {
+        const auto legacy_base = CreateBaseChainParams(chain);
+        const auto args_base = CreateBaseChainParams(empty, chain);
+        BOOST_CHECK_EQUAL(args_base->MainchainRPCPort(), legacy_base->MainchainRPCPort());
+        BOOST_CHECK_EQUAL(args_base->RPCPort(), legacy_base->RPCPort());
+        BOOST_CHECK_EQUAL(args_base->DataDir(), legacy_base->DataDir());
+    }
+
+    // Sequentia public testnet (Testnet 4 anchor profile, pinned genesis and policy asset).
+    {
+        const auto testnet = CreateChainParams(empty, CBaseChainParams::TESTNET);
+        const auto& c = testnet->GetConsensus();
+        const auto& p = testnet->ParentChain();
+        BOOST_CHECK_EQUAL(testnet->HashGenesisBlock().GetHex(),
+                          "ddd11d54c87a2bd94400fd31ce05d8e1110bb4b78e7103f738342086fc4ea92e");
+        BOOST_CHECK_EQUAL(c.subsidy_asset.GetHex(),
+                          "c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40");
+        BOOST_CHECK(!c.has_parent_chain);
+        BOOST_CHECK(testnet->ParentGenesisBlockHash().IsNull());
+        BOOST_CHECK(c.parentChainPowLimit.IsNull());
+        BOOST_CHECK(p.network == ParentChainNetwork::TESTNET4);
+        BOOST_CHECK_EQUAL(p.name, "testnet4");
+        BOOST_CHECK_EQUAL(p.magic, 0x1c163f28U);
+        BOOST_CHECK_EQUAL(p.p2p_port, 48333);
+        BOOST_CHECK_EQUAL(p.rpc_port, 48332);
+        BOOST_CHECK_EQUAL(p.pow_limit_bits, 0x1d00ffffU);
+        BOOST_CHECK(p.allow_min_difficulty_blocks);
+        BOOST_CHECK_EQUAL(p.bip54_height, 0);
+        BOOST_CHECK(p.genesis_finalized);
+        BOOST_CHECK_EQUAL(p.genesis_hash_hex,
+                          "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043");
+    }
+
+    // Sequentia mainnet (Bitcoin main anchor profile, pinned genesis).
+    {
+        const auto seq = CreateChainParams(empty, CBaseChainParams::SEQUENTIA);
+        const auto& c = seq->GetConsensus();
+        const auto& p = seq->ParentChain();
+        BOOST_CHECK_EQUAL(seq->HashGenesisBlock().GetHex(),
+                          "35770fd00f7a4ce6cc550b3682ca9cd5b07e2cff4f0478ac0ecaf29de5638660");
+        BOOST_CHECK(!c.has_parent_chain);
+        BOOST_CHECK(seq->ParentGenesisBlockHash().IsNull());
+        BOOST_CHECK(c.parentChainPowLimit.IsNull());
+        BOOST_CHECK(p.network == ParentChainNetwork::MAIN);
+        BOOST_CHECK_EQUAL(p.name, "main");
+        BOOST_CHECK_EQUAL(p.magic, 0xf9beb4d9U);
+        BOOST_CHECK_EQUAL(p.p2p_port, 8333);
+        BOOST_CHECK_EQUAL(p.rpc_port, 8332);
+        BOOST_CHECK(!p.allow_min_difficulty_blocks);
+    }
+
+    // Bitcoin main, signet, regtest, liquidv1, and elementsregtest defaults stay intact.
+    {
+        const auto main_params = CreateChainParams(empty, CBaseChainParams::MAIN);
+        BOOST_CHECK_EQUAL(main_params->HashGenesisBlock().GetHex(),
+                          "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
+        const auto signet_params = CreateChainParams(empty, CBaseChainParams::SIGNET);
+        BOOST_CHECK_EQUAL(signet_params->HashGenesisBlock().GetHex(),
+                          "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6");
+        const auto regtest_params = CreateChainParams(empty, CBaseChainParams::REGTEST);
+        BOOST_CHECK_EQUAL(regtest_params->HashGenesisBlock().GetHex(),
+                          "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+        const auto liquid_params = CreateChainParams(empty, CBaseChainParams::LIQUID1);
+        BOOST_CHECK_EQUAL(liquid_params->ParentGenesisBlockHash().GetHex(),
+                          "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
+        BOOST_CHECK_EQUAL(liquid_params->GetConsensus().parentChainPowLimit.GetHex(),
+                          "0000000000000000ffffffffffffffffffffffffffffffffffffffffffffffff");
+        const auto custom_params = CreateChainParams(empty, "elementsregtest");
+        BOOST_CHECK_EQUAL(custom_params->ParentGenesisBlockHash().GetHex(),
+                          "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+        BOOST_CHECK_EQUAL(custom_params->GetConsensus().parentChainPowLimit.GetHex(),
+                          "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    }
+}
+
+//! BIP 95 Bitcoin Testnet 5 parent-chain parameters are selectable via opt-in
+//! -parentchain=testnet5 and enforce magic 0x46495645, P2P port 18353, RPC port
+//! 18352, compact powLimit 0x1a0fffff, no 20-minute difficulty-1 exception, and
+//! BIP 54 active from height 1.
+BOOST_AUTO_TEST_CASE(bip95_testnet5_parent_chain_opt_in_parameters)
+{
+    const std::string prev_chain = Params().NetworkIDString();
+    struct RestoreChain {
+        std::string chain;
+        ~RestoreChain() { SelectParams(chain); }
+    } restore{prev_chain};
+
+    const ParentChainDescriptor& desc = GetParentChainDescriptor(ParentChainNetwork::TESTNET5);
+    BOOST_CHECK(desc.network == ParentChainNetwork::TESTNET5);
+    BOOST_CHECK_EQUAL(desc.name, "testnet5");
+    BOOST_CHECK_EQUAL(desc.datadir_subdir, "testnet5");
+    BOOST_CHECK_EQUAL(desc.magic, 0x46495645U);
+    BOOST_CHECK_EQUAL(desc.message_start[0], 0x46U); // 'F'
+    BOOST_CHECK_EQUAL(desc.message_start[1], 0x49U); // 'I'
+    BOOST_CHECK_EQUAL(desc.message_start[2], 0x56U); // 'V'
+    BOOST_CHECK_EQUAL(desc.message_start[3], 0x45U); // 'E'
+    BOOST_CHECK_EQUAL(desc.p2p_port, 18353);
+    BOOST_CHECK_EQUAL(desc.rpc_port, 18352);
+    BOOST_CHECK_EQUAL(desc.pow_limit_bits, 0x1a0fffffU);
+    BOOST_CHECK(!desc.allow_min_difficulty_blocks);
+    BOOST_CHECK(!desc.no_retargeting);
+    BOOST_CHECK_EQUAL(desc.bip54_height, 1);
+    BOOST_CHECK(!desc.genesis_finalized);
+    BOOST_CHECK(desc.genesis_hash_hex.empty());
+
+    // Compact 0x1a0fffff expands to 12 leading hex zeros followed by 0fffff
+    // (minimum difficulty ~1,048,561), strictly tighter than Testnet 4's 0x1d00ffff.
+    arith_uint256 compact_target;
+    bool neg = false, over = false;
+    compact_target.SetCompact(0x1a0fffffU, &neg, &over);
+    BOOST_CHECK(!neg);
+    BOOST_CHECK(!over);
+    BOOST_CHECK_EQUAL(ArithToUint256(compact_target).GetHex(), desc.pow_limit_hex);
+    BOOST_CHECK_EQUAL(desc.pow_limit_hex,
+                      "0000000000000fffff0000000000000000000000000000000000000000000000");
+
+    // Pure header-anchoring mode (-con_has_parent_chain=0, matching Sequentia PoS).
+    ArgsManager args;
+    SetupChainParamsBaseOptions(args);
+    std::string err;
+    const std::vector<const char*> argv{
+        "sequentiad",
+        "-parentchain=testnet5",
+        "-con_has_parent_chain=0",
+    };
+    BOOST_REQUIRE_MESSAGE(args.ParseParameters(argv.size(), argv.data(), err), err);
+    args.ForceSetArg("-con_bitcoin_anchor", "1");
+
+    const auto base = CreateBaseChainParams(args, "seqtestnet5");
+    BOOST_CHECK_EQUAL(base->MainchainRPCPort(), 18352);
+
+    const auto params = CreateChainParams(args, "seqtestnet5");
+    const auto& c = params->GetConsensus();
+    BOOST_CHECK(params->ParentChain().network == ParentChainNetwork::TESTNET5);
+    BOOST_CHECK_EQUAL(c.parent_chain_magic, 0x46495645U);
+    BOOST_CHECK_EQUAL(c.parent_chain_p2p_port, 18353);
+    BOOST_CHECK_EQUAL(c.parent_chain_pow_limit_bits, 0x1a0fffffU);
+    BOOST_CHECK(!c.parent_chain_allow_min_difficulty_blocks);
+    BOOST_CHECK_EQUAL(c.parent_chain_bip54_height, 1);
+    BOOST_CHECK_EQUAL(c.parentChainPowLimit.GetHex(), desc.pow_limit_hex);
+    BOOST_CHECK(params->ParentGenesisBlockHash().IsNull());
+    BOOST_CHECK_EQUAL(params->ParentBech32HRP(), "tb");
+    BOOST_CHECK_EQUAL(params->Base58Prefix(CChainParams::PARENT_PUBKEY_ADDRESS)[0], 111U);
+    BOOST_CHECK_EQUAL(params->Base58Prefix(CChainParams::PARENT_SCRIPT_ADDRESS)[0], 196U);
+
+    // CheckParentProofOfWork enforces the 0x1a0fffff target ceiling and rejects
+    // difficulty-1 (0x1d00ffff) headers.
+    const uint256 valid_hash = ArithToUint256(compact_target);
+    const uint256 excessive_hash = ArithToUint256(compact_target + 1);
+    BOOST_CHECK(CheckParentProofOfWork(valid_hash, 0x1a0fffffU, c));
+    BOOST_CHECK(!CheckParentProofOfWork(excessive_hash, 0x1a0fffffU, c));
+    BOOST_CHECK(!CheckParentProofOfWork(uint256{}, 0x1d00ffffU, c));
+}
+
+//! The testnet5 parent genesis hash is placeholder-guarded until finalized, and
+//! fixed public networks refuse conflicting -parentchain overrides.
+BOOST_AUTO_TEST_CASE(testnet5_parent_genesis_placeholder_and_network_guards)
+{
+    const std::string prev_chain = Params().NetworkIDString();
+    struct RestoreChain {
+        std::string chain;
+        ~RestoreChain() { SelectParams(chain); }
+    } restore{prev_chain};
+
+    // With -con_has_parent_chain=1 (default on custom chains), omitting
+    // -parentgenesisblockhash on testnet5 is refused rather than fabricating a
+    // genesis hash or falling back to regtest's genesis.
+    BOOST_CHECK_EXCEPTION(
+        ParamsWith("seqtestnet5", {"-parentchain=testnet5"}),
+        std::runtime_error,
+        HasReason("-parentchain=testnet5 has no finalized parent genesis hash pinned yet"));
+    BOOST_CHECK_EXCEPTION(
+        ParamsWith("liquidv1test", {"-parentchain=testnet5"}),
+        std::runtime_error,
+        HasReason("-parentchain=testnet5 has no finalized parent genesis hash pinned yet"));
+
+    // Explicit valid 64-hex -parentgenesisblockhash succeeds when -con_has_parent_chain=1.
+    const std::string explicit_genesis =
+        "000000000000011122223333444455556666777788889999aaaabbbbccccdddd";
+    const auto with_explicit = ParamsWith("seqtestnet5", {
+        "-parentchain=testnet5",
+        "-con_has_parent_chain=1",
+        "-parentgenesisblockhash=" + explicit_genesis,
+    });
+    BOOST_CHECK_EQUAL(with_explicit->ParentGenesisBlockHash().GetHex(), explicit_genesis);
+    BOOST_CHECK_EQUAL(with_explicit->GetConsensus().parentChainPowLimit.GetHex(),
+                      "0000000000000fffff0000000000000000000000000000000000000000000000");
+
+    // Malformed or zero -parentgenesisblockhash is refused.
+    for (const std::string bad_gen : {
+             std::string(""),
+             std::string("not-a-hex-hash"),
+             std::string(64, '0'),
+         }) {
+        BOOST_CHECK_THROW(
+            ParamsWith("seqtestnet5", {
+                "-parentchain=testnet5",
+                "-con_has_parent_chain=1",
+                "-parentgenesisblockhash=" + bad_gen,
+            }),
+            std::runtime_error);
+    }
+
+    // Non-zero -parentgenesisblockhash with -con_has_parent_chain=0 is refused.
+    BOOST_CHECK_EXCEPTION(
+        ParamsWith("seqtestnet5", {
+            "-parentchain=testnet5",
+            "-con_has_parent_chain=0",
+            "-parentgenesisblockhash=" + explicit_genesis,
+        }),
+        std::runtime_error,
+        HasReason("-parentgenesisblockhash cannot be non-zero when -con_has_parent_chain=0"));
+
+    // Running public networks accept their own matching parent chain and refuse
+    // conflicting overrides so an operator cannot fork off in silence.
+    BOOST_CHECK_NO_THROW(ParamsWith(CBaseChainParams::TESTNET, {"-parentchain=testnet4"}));
+    BOOST_CHECK_EXCEPTION(
+        ParamsWith(CBaseChainParams::TESTNET, {"-parentchain=testnet5"}),
+        std::runtime_error,
+        HasReason("-parentchain=testnet5 conflicts with the running Sequentia testnet"));
+    BOOST_CHECK_NO_THROW(ParamsWith(CBaseChainParams::SEQUENTIA, {"-parentchain=main"}));
+    BOOST_CHECK_EXCEPTION(
+        ParamsWith(CBaseChainParams::SEQUENTIA, {"-parentchain=testnet5"}),
+        std::runtime_error,
+        HasReason("-parentchain=testnet5 conflicts with the Sequentia network"));
+    BOOST_CHECK_NO_THROW(ParamsWith(CBaseChainParams::LIQUID1, {"-parentchain=main"}));
+    BOOST_CHECK_THROW(ParamsWith(CBaseChainParams::LIQUID1, {"-parentchain=testnet5"}), std::runtime_error);
+
+    for (const std::string& non_anchored : {CBaseChainParams::MAIN, CBaseChainParams::SIGNET,
+                                            CBaseChainParams::REGTEST, CBaseChainParams::LIQUIDTESTNET}) {
+        BOOST_CHECK_THROW(ParamsWith(non_anchored, {"-parentchain=testnet5"}), std::runtime_error);
+    }
+
+    // Unknown or negated -parentchain values are rejected.
+    BOOST_CHECK_EXCEPTION(
+        ParamsWith("seqtestnet5", {"-parentchain=testnet99", "-con_has_parent_chain=0"}),
+        std::runtime_error,
+        HasReason("Invalid -parentchain 'testnet99'"));
+    {
+        ArgsManager neg_args;
+        SetupChainParamsBaseOptions(neg_args);
+        const std::vector<const char*> neg_argv{"sequentiad", "-noparentchain"};
+        std::string neg_err;
+        BOOST_CHECK(!neg_args.ParseParameters(neg_argv.size(), neg_argv.data(), neg_err));
+        BOOST_CHECK(neg_err.find("-parentchain") != std::string::npos);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

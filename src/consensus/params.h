@@ -593,6 +593,13 @@ struct Params {
     bool connect_genesis_outputs;
     bool has_parent_chain;
     uint256 parentChainPowLimit;
+    //! SEQUENTIA: parent-chain network parameters recorded from the selected
+    //! ParentChainDescriptor (BIP 94 testnet4, BIP 95 testnet5, main, signet, regtest).
+    uint32_t parent_chain_magic{0};
+    uint16_t parent_chain_p2p_port{0};
+    uint32_t parent_chain_pow_limit_bits{0};
+    bool parent_chain_allow_min_difficulty_blocks{false};
+    int parent_chain_bip54_height{0};
     uint32_t pegin_min_depth;
     CScript parent_chain_signblockscript;
     bool ParentChainHasPow() const { return parent_chain_signblockscript == CScript();}
