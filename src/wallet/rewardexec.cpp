@@ -27,6 +27,7 @@
 #include <wallet/wallet.h>
 
 #include <fstream>
+#include <limits>
 
 namespace wallet {
 
@@ -204,6 +205,7 @@ struct FillOutcome {
     bool ok{false};
     std::string txid;
     CAmount received{0};
+    CAmount paid{0};
     std::string error;
 };
 
@@ -214,10 +216,12 @@ struct FillOutcome {
  *  and the remainder index 1, since the leaf derives both from its own input
  *  index -- and the wallet funds the maker's credit and the network fee.
  */
-FillOutcome ExecuteCovenantFill(CWallet& wallet, const SeqobOffer& offer, CAmount filled)
+FillOutcome ExecuteCovenantFill(CWallet& wallet, const SeqobOffer& offer, CAmount filled,
+                                CAmount max_credit, std::set<COutPoint>& spent_wallet_coins)
 {
     FillOutcome out;
     if (!offer.covenant) { out.error = "offer is not covenant-backed"; return out; }
+    if (max_credit <= 0) { out.error = "invalid credit cap"; return out; }
     const SeqobCovenant& cov = *offer.covenant;
 
     const auto scripts = BuildSeqobFillScripts(cov);
@@ -245,6 +249,10 @@ FillOutcome ExecuteCovenantFill(CWallet& wallet, const SeqobOffer& offer, CAmoun
 
     const auto plan = PlanSeqobFill(cov, locked, filled);
     if (!plan) { out.error = "that size is not a fill this covenant accepts"; return out; }
+    if (plan->credit > max_credit) {
+        out.error = "covenant credit exceeds planned spend budget";
+        return out;
+    }
 
     // The transaction is assembled by hand rather than handed to the funder.
     //
@@ -296,7 +304,8 @@ FillOutcome ExecuteCovenantFill(CWallet& wallet, const SeqobOffer& offer, CAmoun
         std::vector<COutput> keep;
         for (const COutput& c : found) {
             if (!c.fSpendable) continue;
-            if (c.tx->GetHash() == cov_out.hash && (uint32_t)c.i == cov_out.n) continue;
+            const COutPoint op(c.tx->GetHash(), (uint32_t)c.i);
+            if (op == cov_out || spent_wallet_coins.count(op)) continue;
             if (!(c.tx->GetOutputAsset(wallet, c.i) == want)) continue;
             // EXPLICIT coins only. A covenant fill is an explicit construction
             // throughout -- the leaf inspects values and assets directly -- so a
@@ -475,9 +484,14 @@ FillOutcome ExecuteCovenantFill(CWallet& wallet, const SeqobOffer& offer, CAmoun
         return out;
     }
 
+    for (size_t i = 1; i < tx->vin.size(); ++i) {
+        spent_wallet_coins.insert(tx->vin[i].prevout);
+    }
+
     out.ok = true;
     out.txid = tx->GetHash().GetHex();
     out.received = plan->filled;
+    out.paid = plan->credit;
     return out;
 }
 
@@ -505,6 +519,7 @@ RewardPassReport RunRewardConversionPass(CWallet& wallet, bool dry_run)
 
     const std::set<COutPoint> already = RewardConvertedOutpoints(wallet);
     const std::vector<RewardBatch> batches = RewardBatches(coins, settings, already);
+    std::set<COutPoint> spent_wallet_coins;
     report.ran = true;
 
     for (const RewardBatch& batch : batches) {
@@ -533,21 +548,59 @@ RewardPassReport RunRewardConversionPass(CWallet& wallet, bool dry_run)
                 for (const SeqobOffer& o : bids) {
                     const CAmount take = RewardSliceForWholeHtlc(o.want_amount, batch.value);
                     if (take <= 0) continue;
-                    const CAmount pays = (CAmount)(((__int128)o.offer_amount * take) / o.want_amount);
-                    if (pays <= 0) continue;
-                    btc_offer = o;
-                    btc_slice = take;
+                    const __int128 pays128 = ((__int128)o.offer_amount * take) / o.want_amount;
+                    if (pays128 <= 0 || pays128 > std::numeric_limits<CAmount>::max()) continue;
                     // The reference is what the whole batch would fetch at this
                     // (best) price; `receives` is what this offer can actually
                     // take, so a partial shows up as slippage rather than as a
                     // silently smaller sale.
-                    const CAmount reference = (CAmount)(((__int128)o.offer_amount * batch.value) / o.want_amount);
-                    row.quote = RewardQuote{pays, reference};
+                    const __int128 ref128 = ((__int128)o.offer_amount * batch.value) / o.want_amount;
+                    if (ref128 > std::numeric_limits<CAmount>::max()) continue;
+                    btc_offer = o;
+                    btc_slice = take;
+                    row.quote = RewardQuote{(CAmount)pays128, (CAmount)ref128};
                     break;
                 }
             } else {
                 const CAsset want = *settings.target;
-                const auto book = SeqobFetchBook(batch.asset, want);
+                const auto raw_book = SeqobFetchBook(batch.asset, want);
+                // Filter out offers whose covenant scriptPubKey does not match an explicit
+                // coin in the chainstate/mempool view (e.g., pre-upgrade legacy leaves or
+                // spent UTXOs), deduplicate by covenant outpoint, and bind offer_amount and
+                // want_amount directly to the on-chain locked amount and committed rate so
+                // untrusted relay metadata cannot bypass slippage/budget checks or stall fills.
+                std::map<COutPoint, Coin> book_coins;
+                for (const SeqobOffer& o : raw_book) {
+                    if (o.covenant) book_coins.emplace(COutPoint(o.covenant->txid, o.covenant->vout), Coin());
+                }
+                if (!book_coins.empty()) wallet.chain().findCoins(book_coins);
+                std::set<COutPoint> seen_covenants;
+                std::vector<SeqobOffer> book;
+                book.reserve(raw_book.size());
+                for (const SeqobOffer& o : raw_book) {
+                    if (!o.covenant) continue;
+                    const SeqobCovenant& cov = *o.covenant;
+                    if (!(cov.asset_a == want) || !(cov.asset_b == batch.asset)) continue;
+                    const COutPoint outpoint(cov.txid, cov.vout);
+                    if (seen_covenants.count(outpoint)) continue;
+                    const auto it = book_coins.find(outpoint);
+                    if (it == book_coins.end() || it->second.IsSpent()) continue;
+                    const CTxOut& out = it->second.out;
+                    if (!out.nValue.IsExplicit() || !out.nAsset.IsExplicit()) continue;
+                    if (out.nAsset.GetAsset() != cov.asset_a) continue;
+                    const CAmount locked = out.nValue.GetAmount();
+                    const auto full_plan = PlanSeqobFill(cov, locked, locked);
+                    if (!full_plan) continue;
+                    const auto scripts = BuildSeqobFillScripts(cov);
+                    if (!scripts || out.scriptPubKey != scripts->spk) continue;
+                    seen_covenants.insert(outpoint);
+                    SeqobOffer verified = o;
+                    verified.offer_asset = cov.asset_a;
+                    verified.want_asset = cov.asset_b;
+                    verified.offer_amount = locked;
+                    verified.want_amount = full_plan->credit;
+                    book.push_back(std::move(verified));
+                }
                 if (!book.empty()) row.quote = RewardQuote{0, 1};
                 walk = SeqobWalkBook(book, batch.asset, want, batch.value);
                 if (walk) row.quote = RewardQuote{walk->receives, walk->reference};
@@ -597,6 +650,7 @@ RewardPassReport RunRewardConversionPass(CWallet& wallet, bool dry_run)
             StoreRewardConversions(wallet, log);
 
             CAmount got = 0;
+            CAmount actual_sold = 0;
             bool committed = false;
             std::string last_error;
             if (btc_offer) {
@@ -616,9 +670,10 @@ RewardPassReport RunRewardConversionPass(CWallet& wallet, bool dry_run)
                 LogPrintf("[rewards] filling %d of %d %s across %d offer(s)\n",
                           walk->sells, batch.value, batch.asset.GetHex(), (int)walk->legs.size());
                 for (const SeqobWalkLeg& leg : walk->legs) {
-                    const FillOutcome r = ExecuteCovenantFill(wallet, leg.offer, leg.receive);
+                    const FillOutcome r = ExecuteCovenantFill(wallet, leg.offer, leg.receive, leg.pay, spent_wallet_coins);
                     if (r.ok) {
                         got += r.received;
+                        actual_sold += r.paid;
                         row.txid = r.txid;
                         row.executed = true;
                     } else {
@@ -638,6 +693,25 @@ RewardPassReport RunRewardConversionPass(CWallet& wallet, bool dry_run)
                     it->state = "done";
                     it->received = got;
                     it->txid = row.txid;
+                    // If only a subset of planned covenant legs succeeded, retire
+                    // only the reward inputs covering what was actually sold.
+                    if (!btc_offer && actual_sold > 0 && actual_sold < it->value) {
+                        std::vector<COutPoint> covered;
+                        CAmount acc = 0;
+                        for (const COutPoint& o : it->inputs) {
+                            if (acc >= actual_sold) break;
+                            for (const RewardCoin& c : coins) {
+                                if (!(c.outpoint == o)) continue;
+                                acc += c.amount;
+                                covered.push_back(o);
+                                break;
+                            }
+                        }
+                        if (!covered.empty()) {
+                            it->inputs = std::move(covered);
+                            it->value = acc;
+                        }
+                    }
                 } else if (committed) {
                     // The asset WAS committed even though the swap did not
                     // finish: it is either about to settle or refundable by

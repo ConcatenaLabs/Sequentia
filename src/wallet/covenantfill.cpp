@@ -50,6 +50,10 @@ CScript BuildSeqobFillLeaf(const CAsset& asset_a, const CAsset& asset_b,
     const std::vector<unsigned char> a = AssetRawBytes(asset_a);
     const std::vector<unsigned char> b = AssetRawBytes(asset_b);
 
+    // Reject any asset issuance or reissuance attached to this covenant input.
+    s << OP_PUSHCURRENTINPUTINDEX << OP_INSPECTINPUTISSUANCE;
+    s << OP_0 << OP_EQUALVERIFY;
+
     // locked = this covenant input's own value (must be explicit).
     s << OP_PUSHCURRENTINPUTINDEX << OP_INSPECTINPUTVALUE;
     s << OP_1 << OP_EQUALVERIFY;
@@ -126,6 +130,7 @@ std::optional<SeqobFillScripts> BuildSeqobFillScripts(const SeqobCovenant& cov)
 {
     if (cov.internal_key.size() != 32 || cov.maker_prog.size() != 32) return std::nullopt;
     if (cov.rate_num <= 0 || cov.rate_den <= 0 || cov.min_lot <= 0) return std::nullopt;
+    if (cov.merkle_path.size() > TAPROOT_CONTROL_MAX_NODE_COUNT) return std::nullopt;
     for (const auto& h : cov.merkle_path) if (h.size() != 32) return std::nullopt;
 
     SeqobFillScripts out;

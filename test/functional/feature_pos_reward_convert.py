@@ -52,6 +52,7 @@ COIN = 100_000_000
 # rather than imported so this file states exactly which bytes it means.
 OP_INSPECTINPUTVALUE = 0xc9
 OP_INSPECTINPUTSCRIPTPUBKEY = 0xca
+OP_INSPECTINPUTISSUANCE = 0xcc
 OP_PUSHCURRENTINPUTINDEX = 0xcd
 OP_INSPECTOUTPUTASSET = 0xce
 OP_INSPECTOUTPUTVALUE = 0xcf
@@ -85,6 +86,7 @@ def make_key():
 def fill_leaf(asset_a_internal, asset_b_internal, rate_num, rate_den, min_lot, maker_prog):
     """The permissionless FILL tapscript, byte for byte as the node builds it."""
     s = b''
+    s += bytes([OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTISSUANCE, 0x00, OP_EQUALVERIFY])
     s += bytes([OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTVALUE])
     s += bytes([OP_1, OP_EQUALVERIFY])
 
