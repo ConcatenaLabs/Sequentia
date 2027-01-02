@@ -241,6 +241,7 @@ protected:
      * Select the network in use
      */
     void SelectConfigNetwork(const std::string& network);
+    std::string GetConfigNetwork() const;
 
     [[nodiscard]] bool ParseParameters(int argc, const char* const argv[], std::string& error);
     [[nodiscard]] bool ReadConfigFiles(std::string& error, bool ignore_invalid_keys = false);

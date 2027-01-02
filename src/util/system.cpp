@@ -291,6 +291,12 @@ void ArgsManager::SelectConfigNetwork(const std::string& network)
     m_network = network;
 }
 
+std::string ArgsManager::GetConfigNetwork() const
+{
+    LOCK(cs_args);
+    return m_network;
+}
+
 bool ArgsManager::ParseParameters(int argc, const char* const argv[], std::string& error)
 {
     LOCK(cs_args);

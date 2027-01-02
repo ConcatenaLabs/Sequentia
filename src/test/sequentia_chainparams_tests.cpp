@@ -14,8 +14,6 @@
 #include <util/system.h>
 #include <validation.h>
 
-#include <fstream>
-
 #include <test/util/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
@@ -544,14 +542,23 @@ BOOST_AUTO_TEST_CASE(parent_chain_defaults_unchanged_across_existing_networks)
 
     ArgsManager empty;
 
-    // Base RPC port defaults remain untouched when -parentchain is not set.
-    for (const std::string& chain : {CBaseChainParams::MAIN, CBaseChainParams::SEQUENTIA, CBaseChainParams::TESTNET,
-                                     CBaseChainParams::SIGNET, CBaseChainParams::REGTEST, CBaseChainParams::LIQUID1,
-                                     CBaseChainParams::LIQUID1TEST, CBaseChainParams::LIQUIDTESTNET,
-                                     std::string("elementsregtest")}) {
+    // Base RPC port defaults remain untouched against their literal ports when -parentchain is not set.
+    const std::vector<std::pair<std::string, int>> expected_mainchain_ports{
+        {CBaseChainParams::MAIN, 18332},
+        {CBaseChainParams::SEQUENTIA, 18332},
+        {CBaseChainParams::TESTNET, 18332},
+        {CBaseChainParams::SIGNET, 18332},
+        {CBaseChainParams::REGTEST, 18332},
+        {CBaseChainParams::LIQUID1, 8332},
+        {CBaseChainParams::LIQUID1TEST, 18332},
+        {CBaseChainParams::LIQUIDTESTNET, 18331},
+        {"elementsregtest", 18332},
+    };
+    for (const auto& [chain, expected_port] : expected_mainchain_ports) {
         const auto legacy_base = CreateBaseChainParams(chain);
         const auto args_base = CreateBaseChainParams(empty, chain);
-        BOOST_CHECK_EQUAL(args_base->MainchainRPCPort(), legacy_base->MainchainRPCPort());
+        BOOST_CHECK_EQUAL(legacy_base->MainchainRPCPort(), expected_port);
+        BOOST_CHECK_EQUAL(args_base->MainchainRPCPort(), expected_port);
         BOOST_CHECK_EQUAL(args_base->RPCPort(), legacy_base->RPCPort());
         BOOST_CHECK_EQUAL(args_base->DataDir(), legacy_base->DataDir());
     }
@@ -560,7 +567,8 @@ BOOST_AUTO_TEST_CASE(parent_chain_defaults_unchanged_across_existing_networks)
     {
         const auto testnet = CreateChainParams(empty, CBaseChainParams::TESTNET);
         const auto& c = testnet->GetConsensus();
-        const auto& p = testnet->ParentChain();
+        BOOST_REQUIRE(testnet->ParentChain().has_value());
+        const auto& p = *testnet->ParentChain();
         BOOST_CHECK_EQUAL(testnet->HashGenesisBlock().GetHex(),
                           "ddd11d54c87a2bd94400fd31ce05d8e1110bb4b78e7103f738342086fc4ea92e");
         BOOST_CHECK_EQUAL(c.subsidy_asset.GetHex(),
@@ -585,7 +593,8 @@ BOOST_AUTO_TEST_CASE(parent_chain_defaults_unchanged_across_existing_networks)
     {
         const auto seq = CreateChainParams(empty, CBaseChainParams::SEQUENTIA);
         const auto& c = seq->GetConsensus();
-        const auto& p = seq->ParentChain();
+        BOOST_REQUIRE(seq->ParentChain().has_value());
+        const auto& p = *seq->ParentChain();
         BOOST_CHECK_EQUAL(seq->HashGenesisBlock().GetHex(),
                           "35770fd00f7a4ce6cc550b3682ca9cd5b07e2cff4f0478ac0ecaf29de5638660");
         BOOST_CHECK(!c.has_parent_chain);
@@ -599,23 +608,32 @@ BOOST_AUTO_TEST_CASE(parent_chain_defaults_unchanged_across_existing_networks)
         BOOST_CHECK(!p.allow_min_difficulty_blocks);
     }
 
-    // Bitcoin main, signet, regtest, liquidv1, and elementsregtest defaults stay intact.
+    // Bitcoin main, signet, regtest, liquidtestnet (unparented), liquidv1, and elementsregtest defaults stay intact.
     {
         const auto main_params = CreateChainParams(empty, CBaseChainParams::MAIN);
+        BOOST_CHECK(!main_params->ParentChain().has_value());
         BOOST_CHECK_EQUAL(main_params->HashGenesisBlock().GetHex(),
                           "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
         const auto signet_params = CreateChainParams(empty, CBaseChainParams::SIGNET);
+        BOOST_CHECK(!signet_params->ParentChain().has_value());
         BOOST_CHECK_EQUAL(signet_params->HashGenesisBlock().GetHex(),
                           "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6");
         const auto regtest_params = CreateChainParams(empty, CBaseChainParams::REGTEST);
+        BOOST_CHECK(!regtest_params->ParentChain().has_value());
         BOOST_CHECK_EQUAL(regtest_params->HashGenesisBlock().GetHex(),
                           "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+        const auto liquidtestnet_params = CreateChainParams(empty, CBaseChainParams::LIQUIDTESTNET);
+        BOOST_CHECK(!liquidtestnet_params->ParentChain().has_value());
         const auto liquid_params = CreateChainParams(empty, CBaseChainParams::LIQUID1);
+        BOOST_REQUIRE(liquid_params->ParentChain().has_value());
+        BOOST_CHECK(liquid_params->ParentChain()->network == ParentChainNetwork::MAIN);
         BOOST_CHECK_EQUAL(liquid_params->ParentGenesisBlockHash().GetHex(),
                           "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f");
         BOOST_CHECK_EQUAL(liquid_params->GetConsensus().parentChainPowLimit.GetHex(),
                           "0000000000000000ffffffffffffffffffffffffffffffffffffffffffffffff");
         const auto custom_params = CreateChainParams(empty, "elementsregtest");
+        BOOST_REQUIRE(custom_params->ParentChain().has_value());
+        BOOST_CHECK(custom_params->ParentChain()->network == ParentChainNetwork::REGTEST);
         BOOST_CHECK_EQUAL(custom_params->ParentGenesisBlockHash().GetHex(),
                           "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
         BOOST_CHECK_EQUAL(custom_params->GetConsensus().parentChainPowLimit.GetHex(),
@@ -679,9 +697,17 @@ BOOST_AUTO_TEST_CASE(bip95_testnet5_parent_chain_opt_in_parameters)
     const auto base = CreateBaseChainParams(args, "seqtestnet5");
     BOOST_CHECK_EQUAL(base->MainchainRPCPort(), 18352);
 
+    // Mainchain RPC cookie path resolves to testnet5/.cookie when -parentchain=testnet5,
+    // while keeping regtest/.cookie by default when -parentchain is unset.
+    BOOST_CHECK_EQUAL(GetMainchainAuthCookieFile(args),
+                      fsbridge::AbsPathJoin(GetMainchainDefaultDataDir(), "testnet5/.cookie"));
+    BOOST_CHECK_EQUAL(GetMainchainAuthCookieFile(ArgsManager{}),
+                      fsbridge::AbsPathJoin(GetMainchainDefaultDataDir(), "regtest/.cookie"));
+
     const auto params = CreateChainParams(args, "seqtestnet5");
     const auto& c = params->GetConsensus();
-    BOOST_CHECK(params->ParentChain().network == ParentChainNetwork::TESTNET5);
+    BOOST_REQUIRE(params->ParentChain().has_value());
+    BOOST_CHECK(params->ParentChain()->network == ParentChainNetwork::TESTNET5);
     BOOST_CHECK_EQUAL(c.parent_chain_magic, 0x46495645U);
     BOOST_CHECK_EQUAL(c.parent_chain_p2p_port, 18353);
     BOOST_CHECK_EQUAL(c.parent_chain_pow_limit_bits, 0x1a0fffffU);
@@ -751,7 +777,8 @@ BOOST_AUTO_TEST_CASE(testnet5_parent_genesis_placeholder_and_network_guards)
             std::runtime_error);
     }
 
-    // Non-zero -parentgenesisblockhash with -con_has_parent_chain=0 is refused.
+    // Non-zero or malformed -parentgenesisblockhash with -con_has_parent_chain=0 is refused,
+    // while intentional empty / zero values succeed.
     BOOST_CHECK_EXCEPTION(
         ParamsWith("seqtestnet5", {
             "-parentchain=testnet5",
@@ -760,9 +787,56 @@ BOOST_AUTO_TEST_CASE(testnet5_parent_genesis_placeholder_and_network_guards)
         }),
         std::runtime_error,
         HasReason("-parentgenesisblockhash cannot be non-zero when -con_has_parent_chain=0"));
+    BOOST_CHECK_EXCEPTION(
+        ParamsWith("seqtestnet5", {
+            "-parentchain=testnet5",
+            "-con_has_parent_chain=0",
+            "-parentgenesisblockhash=not-a-hex-hash",
+        }),
+        std::runtime_error,
+        HasReason("Invalid -parentgenesisblockhash"));
+    BOOST_CHECK_NO_THROW(ParamsWith("seqtestnet5", {
+        "-parentchain=testnet5",
+        "-con_has_parent_chain=0",
+        "-parentgenesisblockhash=" + std::string(64, '0'),
+    }));
+
+    // Explicit -con_parentpowlimit on a named parent profile rejects malformed or
+    // all-zero targets when -con_has_parent_chain=1 and keeps parent_chain_pow_limit_bits
+    // consistent when overridden with a valid target.
+    for (const std::string bad_pow : {std::string("not-hex"), std::string("1234"), std::string(64, '0')}) {
+        BOOST_CHECK_THROW(
+            ParamsWith("seqtestnet5", {
+                "-parentchain=testnet5",
+                "-con_has_parent_chain=1",
+                "-parentgenesisblockhash=" + explicit_genesis,
+                "-con_parentpowlimit=" + bad_pow,
+            }),
+            std::runtime_error);
+    }
+    const auto overridden_pow = ParamsWith("seqtestnet5", {
+        "-parentchain=testnet5",
+        "-con_has_parent_chain=1",
+        "-parentgenesisblockhash=" + explicit_genesis,
+        "-con_parentpowlimit=00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    });
+    BOOST_CHECK_EQUAL(overridden_pow->GetConsensus().parent_chain_pow_limit_bits, 0x1d00ffffU);
 
     // Running public networks accept their own matching parent chain and refuse
-    // conflicting overrides so an operator cannot fork off in silence.
+    // conflicting overrides in both CreateBaseChainParams and CreateChainParams.
+    {
+        ArgsManager t5_args;
+        SetupChainParamsBaseOptions(t5_args);
+        const std::vector<const char*> t5_argv{"sequentiad", "-parentchain=testnet5"};
+        std::string t5_err;
+        BOOST_REQUIRE_MESSAGE(t5_args.ParseParameters(t5_argv.size(), t5_argv.data(), t5_err), t5_err);
+        for (const std::string& rejected : {CBaseChainParams::TESTNET, CBaseChainParams::SEQUENTIA,
+                                            CBaseChainParams::LIQUID1, CBaseChainParams::MAIN,
+                                            CBaseChainParams::SIGNET, CBaseChainParams::REGTEST,
+                                            CBaseChainParams::LIQUIDTESTNET}) {
+            BOOST_CHECK_THROW(CreateBaseChainParams(t5_args, rejected), std::runtime_error);
+        }
+    }
     BOOST_CHECK_NO_THROW(ParamsWith(CBaseChainParams::TESTNET, {"-parentchain=testnet4"}));
     BOOST_CHECK_EXCEPTION(
         ParamsWith(CBaseChainParams::TESTNET, {"-parentchain=testnet5"}),
@@ -779,6 +853,47 @@ BOOST_AUTO_TEST_CASE(testnet5_parent_genesis_placeholder_and_network_guards)
     for (const std::string& non_anchored : {CBaseChainParams::MAIN, CBaseChainParams::SIGNET,
                                             CBaseChainParams::REGTEST, CBaseChainParams::LIQUIDTESTNET}) {
         BOOST_CHECK_THROW(ParamsWith(non_anchored, {"-parentchain=testnet5"}), std::runtime_error);
+    }
+
+    // SelectBaseParams restores gArgs's previous config network if CreateBaseChainParams throws.
+    {
+        SelectParams(CBaseChainParams::REGTEST);
+        BOOST_CHECK_EQUAL(gArgs.GetConfigNetwork(), CBaseChainParams::REGTEST);
+        struct RestoreParentArg {
+            ~RestoreParentArg()
+            {
+                const char* argv[] = {"dummy"};
+                std::string err;
+                (void)gArgs.ParseParameters(1, argv, err);
+            }
+        } guard;
+        const char* argv_t5[] = {"dummy", "-parentchain=testnet5"};
+        std::string parse_err;
+        BOOST_REQUIRE_MESSAGE(gArgs.ParseParameters(2, argv_t5, parse_err), parse_err);
+        BOOST_CHECK_THROW(SelectBaseParams(CBaseChainParams::TESTNET), std::runtime_error);
+        BOOST_CHECK_EQUAL(gArgs.GetConfigNetwork(), CBaseChainParams::REGTEST);
+    }
+
+    // Post-InitSettings check (CheckParentChainParameters, called from AppInitParameterInteraction)
+    // refuses settings.json-loaded parentchain="testnet5" on -chain=test while allowing testnet4.
+    {
+        ArgsManager empty_cli;
+        const auto test_params = CreateChainParams(empty_cli, CBaseChainParams::TESTNET);
+        std::string check_err;
+        BOOST_CHECK(CheckParentChainParameters(empty_cli, *test_params, check_err));
+
+        ArgsManager settings_t4;
+        settings_t4.ForceSetArg("-parentchain", "testnet4");
+        BOOST_CHECK(CheckParentChainParameters(settings_t4, *test_params, check_err));
+
+        ArgsManager settings_t5;
+        settings_t5.ForceSetArg("-parentchain", "testnet5");
+        BOOST_CHECK(!CheckParentChainParameters(settings_t5, *test_params, check_err));
+        BOOST_CHECK(check_err.find("-parentchain=testnet5 conflicts with the running Sequentia testnet") != std::string::npos);
+
+        const auto custom_default = CreateChainParams(empty_cli, "seqtestnet5");
+        BOOST_CHECK(!CheckParentChainParameters(settings_t5, *custom_default, check_err));
+        BOOST_CHECK(check_err.find("settings.json") != std::string::npos);
     }
 
     // Unknown or negated -parentchain values are rejected.

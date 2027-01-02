@@ -9,7 +9,10 @@
 #include <any>
 #include <string>
 
+#include <fs.h>
 #include <univalue.h>
+
+class ArgsManager;
 
 UniValue JSONRPCRequestObj(const std::string& strMethod, const UniValue& params, const UniValue& id);
 UniValue JSONRPCReplyObj(const UniValue& result, const UniValue& error, const UniValue& id);
@@ -41,6 +44,9 @@ public:
 };
 
 // ELEMENTS:
+/** Resolve the mainchain RPC authentication cookie path. */
+fs::path GetMainchainAuthCookieFile(const ArgsManager& args);
+fs::path GetMainchainAuthCookieFile();
 /** Needs to know cookiedir path info -cli doesn't require */
 bool GetMainchainAuthCookie(std::string *cookie_out);
 

@@ -286,6 +286,7 @@ BOOST_AUTO_TEST_CASE(difficulty_burst_height_advance_vs_mtp_gap_boundaries)
 
     constexpr int64_t kBaseMtp = 1760000000;
     const uint256 base_anchor = MakeTagHash(1, 100);
+    std::mutex mtp_mutex;
     std::map<uint256, int64_t> mtp_by_hash;
     mtp_by_hash[base_anchor] = kBaseMtp;
 
@@ -310,13 +311,18 @@ BOOST_AUTO_TEST_CASE(difficulty_burst_height_advance_vs_mtp_gap_boundaries)
     MockParentRpcServer mock_rpc([&](const std::string& method, const UniValue& params) -> UniValue {
         if (method == "getblockheader" && params.isArray() && !params.empty() && params[0].isStr()) {
             const uint256 h = uint256S(params[0].get_str());
-            auto it = mtp_by_hash.find(h);
-            if (it == mtp_by_hash.end()) {
-                return RpcErr(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+            int64_t mtp = 0;
+            {
+                std::lock_guard<std::mutex> lock(mtp_mutex);
+                auto it = mtp_by_hash.find(h);
+                if (it == mtp_by_hash.end()) {
+                    return RpcErr(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+                }
+                mtp = it->second;
             }
             UniValue hdr(UniValue::VOBJ);
             hdr.pushKV("hash", h.GetHex());
-            hdr.pushKV("mediantime", it->second);
+            hdr.pushKV("mediantime", mtp);
             hdr.pushKV("confirmations", 1);
             return RpcOk(hdr);
         }
@@ -360,7 +366,10 @@ BOOST_AUTO_TEST_CASE(difficulty_burst_height_advance_vs_mtp_gap_boundaries)
     BOOST_CHECK(PosEscapingStallAllowed(100, 115));
     BOOST_CHECK(CheckEscapingStallMtpGap(base_anchor, anchor_unknown, 50) ==
                 EscapeStallTimeVerdict::UNKNOWN);
-    mtp_by_hash[anchor_unknown] = kBaseMtp + 720;
+    {
+        std::lock_guard<std::mutex> lock(mtp_mutex);
+        mtp_by_hash[anchor_unknown] = kBaseMtp + 720;
+    }
     BOOST_CHECK(CheckEscapingStallMtpGap(base_anchor, anchor_unknown, 50) ==
                 EscapeStallTimeVerdict::ALLOWED);
 }
@@ -550,6 +559,7 @@ BOOST_FIXTURE_TEST_CASE(deep_6_to_20_block_parent_reorg_checkpoint_retreat_and_r
     // Trimming checkpoints while branch 3 is canonical drops stale commitments
     // before touching the active floor holder at height 85.
     TrimPosCheckpoints(chainman, /*max_entries=*/2, /*btc_tip_height=*/1031);
+    UpdatePosFinalityForTesting(chainman, /*btc_tip_height=*/1031);
     {
         int fin_h = -1;
         uint256 fin_hash;

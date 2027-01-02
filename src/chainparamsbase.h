@@ -48,9 +48,13 @@ struct ParentChainDescriptor {
     uint8_t script_prefix{0};
 };
 
+/** SEQUENTIA: pinned Bitcoin parent-chain anchor network for -chain=test. */
+inline constexpr ParentChainNetwork TESTNET_PARENT_CHAIN = ParentChainNetwork::TESTNET4;
+
 const ParentChainDescriptor& GetParentChainDescriptor(ParentChainNetwork net);
 std::optional<ParentChainNetwork> ParseParentChainNetwork(const std::string& name);
 std::optional<ParentChainDescriptor> GetConfiguredParentChain(const ArgsManager& args);
+void ValidateParentChainForNetwork(const std::string& chain, const ParentChainDescriptor& parent);
 
 /**
  * CBaseChainParams defines the base parameters (shared between bitcoin-cli and bitcoind)

@@ -6,6 +6,7 @@
 #include <chainparamsbase.h>
 
 #include <tinyformat.h>
+#include <univalue.h>
 #include <util/system.h>
 
 #include <assert.h>
@@ -146,8 +147,10 @@ const ParentChainDescriptor& GetParentChainDescriptor(ParentChainNetwork net)
     // BIP 95 Bitcoin Testnet 5: magic 0x46495645 ("FIVE"), P2P port 18353,
     // RPC port 18352, compact powLimit 0x1a0fffff (minimum difficulty ~1,000,000),
     // no 20-minute difficulty-1 exception, and BIP 54 active from height 1.
-    // The parent genesis hash remains unpinned (placeholder-guarded) until
-    // finalized for the Sequentia Testnet re-genesis cutover.
+    // BIP 95 v1.0.0 publishes genesis hash
+    // 00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497; it
+    // remains unpinned here (placeholder-guarded) until finalized for the
+    // Sequentia Testnet re-genesis cutover.
     static const ParentChainDescriptor kTestnet5{
         ParentChainNetwork::TESTNET5,
         "testnet5",
@@ -227,16 +230,45 @@ std::optional<ParentChainNetwork> ParseParentChainNetwork(const std::string& nam
 
 std::optional<ParentChainDescriptor> GetConfiguredParentChain(const ArgsManager& args)
 {
-    if (!args.IsArgSet("-parentchain")) return std::nullopt;
-    if (args.IsArgNegated("-parentchain")) {
+    const util::SettingsValue setting = args.GetSetting("-parentchain");
+    if (setting.isNull()) return std::nullopt;
+    if (setting.isFalse()) {
         throw std::runtime_error("-parentchain cannot be negated; expected one of main, testnet4, testnet5, signet, regtest");
     }
-    const std::string val = args.GetArg("-parentchain", "");
+    if (!setting.isStr()) {
+        throw std::runtime_error(strprintf("Invalid -parentchain '%s': expected one of main, testnet4, testnet5, signet, regtest", setting.write()));
+    }
+    const std::string& val = setting.get_str();
     const auto parsed = ParseParentChainNetwork(val);
     if (!parsed) {
         throw std::runtime_error(strprintf("Invalid -parentchain '%s': expected one of main, testnet4, testnet5, signet, regtest", val));
     }
     return GetParentChainDescriptor(*parsed);
+}
+
+void ValidateParentChainForNetwork(const std::string& chain, const ParentChainDescriptor& parent)
+{
+    if (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SIGNET ||
+        chain == CBaseChainParams::REGTEST || chain == CBaseChainParams::LIQUIDTESTNET) {
+        throw std::runtime_error(strprintf("-parentchain is only available on parent-anchored or custom chains, not %s", chain));
+    }
+    if (chain == CBaseChainParams::SEQUENTIA && parent.network != ParentChainNetwork::MAIN) {
+        throw std::runtime_error(strprintf(
+            "-parentchain=%s conflicts with the Sequentia network, which anchors to Bitcoin main; "
+            "remove -parentchain or use a custom chain to experiment",
+            parent.name));
+    }
+    if (chain == CBaseChainParams::TESTNET && parent.network != TESTNET_PARENT_CHAIN) {
+        const ParentChainDescriptor& expected = GetParentChainDescriptor(TESTNET_PARENT_CHAIN);
+        throw std::runtime_error(strprintf(
+            "-parentchain=%s conflicts with the running Sequentia testnet (chain=test), whose genesis and "
+            "history are anchored to Bitcoin %s; use a custom chain (for example -chain=seqtestnet5 "
+            "-parentchain=testnet5) until the testnet re-genesis cutover.",
+            parent.name, expected.name));
+    }
+    if (chain == CBaseChainParams::LIQUID1 && parent.network != ParentChainNetwork::MAIN) {
+        throw std::runtime_error(strprintf("-parentchain=%s conflicts with liquidv1, which anchors to Bitcoin main", parent.name));
+    }
 }
 
 static std::unique_ptr<CBaseChainParams> globalChainBaseParams;
@@ -279,6 +311,7 @@ std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ArgsManager& args,
 {
     auto base = CreateBaseChainParams(chain);
     if (const auto parent = GetConfiguredParentChain(args)) {
+        ValidateParentChainForNetwork(chain, *parent);
         return std::make_unique<CBaseChainParams>(base->DataDir(), base->RPCPort(), parent->rpc_port, base->OnionServiceTargetPort());
     }
     return base;
@@ -286,6 +319,12 @@ std::unique_ptr<CBaseChainParams> CreateBaseChainParams(const ArgsManager& args,
 
 void SelectBaseParams(const std::string& chain)
 {
+    const std::string prev_network = gArgs.GetConfigNetwork();
     gArgs.SelectConfigNetwork(chain);
-    globalChainBaseParams = CreateBaseChainParams(gArgs, chain);
+    try {
+        globalChainBaseParams = CreateBaseChainParams(gArgs, chain);
+    } catch (...) {
+        gArgs.SelectConfigNetwork(prev_network);
+        throw;
+    }
 }

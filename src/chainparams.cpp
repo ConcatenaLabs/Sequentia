@@ -5,6 +5,7 @@
 
 #include <chainparams.h>
 
+#include <arith_uint256.h>
 #include <chainparamsseeds.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
@@ -38,8 +39,11 @@ static CScript StrHexToScriptWithDefault(std::string strScript, const CScript de
     return returnScript;
 }
 
-static uint256 ParseExplicitParentGenesisHash(const std::string& raw)
+static uint256 ParseParentGenesisHashArg(const std::string& raw, bool allow_zero)
 {
+    if (allow_zero && (raw.empty() || raw == "0" || raw == "0x0" || raw == "0X0")) {
+        return uint256();
+    }
     std::string hex = raw;
     if (hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) {
         hex = hex.substr(2);
@@ -48,8 +52,24 @@ static uint256 ParseExplicitParentGenesisHash(const std::string& raw)
         throw std::runtime_error(strprintf("Invalid -parentgenesisblockhash '%s': expected a 64-character hex block hash", raw));
     }
     const uint256 parsed = uint256S(hex);
-    if (parsed.IsNull()) {
+    if (!allow_zero && parsed.IsNull()) {
         throw std::runtime_error("-parentgenesisblockhash must be non-zero when -con_has_parent_chain=1");
+    }
+    return parsed;
+}
+
+static uint256 ParseExplicitParentPowLimit(const std::string& raw, bool has_parent_chain)
+{
+    std::string hex = raw;
+    if (hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) {
+        hex = hex.substr(2);
+    }
+    if (hex.size() != 64 || !IsHex(hex)) {
+        throw std::runtime_error(strprintf("Invalid -con_parentpowlimit '%s': expected a 64-character hex target", raw));
+    }
+    const uint256 parsed = uint256S(hex);
+    if (has_parent_chain && parsed.IsNull()) {
+        throw std::runtime_error("-con_parentpowlimit must be non-zero when -con_has_parent_chain=1");
     }
     return parsed;
 }
@@ -628,12 +648,7 @@ public:
         }
         SetParentChainMetadata(GetParentChainDescriptor(ParentChainNetwork::MAIN));
         if (const auto configured_parent = GetConfiguredParentChain(args)) {
-            if (configured_parent->network != ParentChainNetwork::MAIN) {
-                throw std::runtime_error(strprintf(
-                    "-parentchain=%s conflicts with the Sequentia network, which anchors to Bitcoin main; "
-                    "remove -parentchain or use a custom chain to experiment",
-                    configured_parent->name));
-            }
+            ValidateParentChainForNetwork(strNetworkID, *configured_parent);
         }
         {
             std::string fault_error;
@@ -1205,16 +1220,9 @@ public:
         if (g_pos_public_committee && !g_pos_bls) {
             throw std::runtime_error("-pospubliccommittee requires -posbls");
         }
-        constexpr ParentChainNetwork TESTNET_PARENT_CHAIN = ParentChainNetwork::TESTNET4;
         SetParentChainMetadata(GetParentChainDescriptor(TESTNET_PARENT_CHAIN));
         if (const auto configured_parent = GetConfiguredParentChain(args)) {
-            if (configured_parent->network != TESTNET_PARENT_CHAIN) {
-                throw std::runtime_error(strprintf(
-                    "-parentchain=%s conflicts with the running Sequentia testnet (chain=test), whose genesis and "
-                    "history are anchored to Bitcoin %s; use a custom chain (for example -chain=seqtestnet5 "
-                    "-parentchain=testnet5) until the testnet re-genesis cutover.",
-                    configured_parent->name, m_parent_chain.name));
-            }
+            ValidateParentChainForNetwork(strNetworkID, *configured_parent);
         }
         {
             const int max_committee = g_pos_public_committee ? MAX_POS_PUBLIC_COMMITTEE_SIZE :
@@ -2468,13 +2476,17 @@ protected:
 
         if (configured_parent) {
             if (!consensus.has_parent_chain) {
-                if (args.IsArgSet("-parentgenesisblockhash") &&
-                    uint256S(args.GetArg("-parentgenesisblockhash", "")) != uint256()) {
-                    throw std::runtime_error("-parentgenesisblockhash cannot be non-zero when -con_has_parent_chain=0");
+                if (args.IsArgSet("-parentgenesisblockhash")) {
+                    const uint256 explicit_gen = ParseParentGenesisHashArg(
+                        args.GetArg("-parentgenesisblockhash", ""), /*allow_zero=*/true);
+                    if (!explicit_gen.IsNull()) {
+                        throw std::runtime_error("-parentgenesisblockhash cannot be non-zero when -con_has_parent_chain=0");
+                    }
                 }
                 parentGenesisBlockHash = uint256();
             } else if (args.IsArgSet("-parentgenesisblockhash")) {
-                parentGenesisBlockHash = ParseExplicitParentGenesisHash(args.GetArg("-parentgenesisblockhash", ""));
+                parentGenesisBlockHash = ParseParentGenesisHashArg(
+                    args.GetArg("-parentgenesisblockhash", ""), /*allow_zero=*/false);
             } else if (configured_parent->genesis_finalized) {
                 parentGenesisBlockHash = uint256S(configured_parent->genesis_hash_hex);
             } else {
@@ -2486,7 +2498,15 @@ protected:
             }
             const bool parent_genesis_is_null = parentGenesisBlockHash == uint256();
             assert(consensus.has_parent_chain != parent_genesis_is_null);
-            consensus.parentChainPowLimit = uint256S(args.GetArg("-con_parentpowlimit", configured_parent->pow_limit_hex));
+            if (args.IsArgSet("-con_parentpowlimit")) {
+                consensus.parentChainPowLimit = ParseExplicitParentPowLimit(
+                    args.GetArg("-con_parentpowlimit", ""), consensus.has_parent_chain);
+                consensus.parent_chain_pow_limit_bits = consensus.parentChainPowLimit.IsNull()
+                    ? 0
+                    : UintToArith256(consensus.parentChainPowLimit).GetCompact();
+            } else {
+                consensus.parentChainPowLimit = uint256S(configured_parent->pow_limit_hex);
+            }
         } else {
             // bitcoin regtest is the parent chain by default
             parentGenesisBlockHash = uint256S(args.GetArg("-parentgenesisblockhash", parentGenesisBlockHash.GetHex()));
@@ -2494,6 +2514,9 @@ protected:
             const bool parent_genesis_is_null = parentGenesisBlockHash == uint256();
             assert(consensus.has_parent_chain != parent_genesis_is_null);
             consensus.parentChainPowLimit = uint256S(args.GetArg("-con_parentpowlimit", "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"));
+            if (!consensus.has_parent_chain && !g_con_bitcoin_anchor) {
+                ClearParentChainMetadata();
+            }
         }
         consensus.parent_chain_signblockscript = StrHexToScriptWithDefault(args.GetArg("-con_parent_chain_signblockscript", ""), CScript());
         consensus.pegin_min_depth = args.GetIntArg("-peginconfirmationdepth", DEFAULT_PEGIN_CONFIRMATION_DEPTH);
@@ -3162,13 +3185,17 @@ public:
 
         if (configured_parent) {
             if (!consensus.has_parent_chain) {
-                if (args.IsArgSet("-parentgenesisblockhash") &&
-                    uint256S(args.GetArg("-parentgenesisblockhash", "")) != uint256()) {
-                    throw std::runtime_error("-parentgenesisblockhash cannot be non-zero when -con_has_parent_chain=0");
+                if (args.IsArgSet("-parentgenesisblockhash")) {
+                    const uint256 explicit_gen = ParseParentGenesisHashArg(
+                        args.GetArg("-parentgenesisblockhash", ""), /*allow_zero=*/true);
+                    if (!explicit_gen.IsNull()) {
+                        throw std::runtime_error("-parentgenesisblockhash cannot be non-zero when -con_has_parent_chain=0");
+                    }
                 }
                 parentGenesisBlockHash = uint256();
             } else if (args.IsArgSet("-parentgenesisblockhash")) {
-                parentGenesisBlockHash = ParseExplicitParentGenesisHash(args.GetArg("-parentgenesisblockhash", ""));
+                parentGenesisBlockHash = ParseParentGenesisHashArg(
+                    args.GetArg("-parentgenesisblockhash", ""), /*allow_zero=*/false);
             } else if (configured_parent->genesis_finalized) {
                 parentGenesisBlockHash = uint256S(configured_parent->genesis_hash_hex);
             } else {
@@ -3180,9 +3207,15 @@ public:
             }
             const bool parent_genesis_is_null = parentGenesisBlockHash == uint256();
             assert(consensus.has_parent_chain != parent_genesis_is_null);
-            consensus.parentChainPowLimit = args.IsArgSet("-con_parentpowlimit")
-                ? uint256S(args.GetArg("-con_parentpowlimit", ""))
-                : uint256S(configured_parent->pow_limit_hex);
+            if (args.IsArgSet("-con_parentpowlimit")) {
+                consensus.parentChainPowLimit = ParseExplicitParentPowLimit(
+                    args.GetArg("-con_parentpowlimit", ""), consensus.has_parent_chain);
+                consensus.parent_chain_pow_limit_bits = consensus.parentChainPowLimit.IsNull()
+                    ? 0
+                    : UintToArith256(consensus.parentChainPowLimit).GetCompact();
+            } else {
+                consensus.parentChainPowLimit = uint256S(configured_parent->pow_limit_hex);
+            }
         } else {
             if (args.IsArgSet("-parentgenesisblockhash")) {
                 parentGenesisBlockHash = uint256S(args.GetArg("-parentgenesisblockhash", ""));
@@ -3192,6 +3225,9 @@ public:
             assert(consensus.has_parent_chain != parent_genesis_is_null);
             if (args.IsArgSet("-con_parentpowlimit")) {
                 consensus.parentChainPowLimit = uint256S(args.GetArg("-con_parentpowlimit", ""));
+            }
+            if (!consensus.has_parent_chain && !g_con_bitcoin_anchor) {
+                ClearParentChainMetadata();
             }
         }
 
@@ -3284,6 +3320,27 @@ bool CheckPosFaultSwitches(const ArgsManager& args, const std::string& chain, st
     return true;
 }
 
+bool CheckParentChainParameters(const ArgsManager& args, const CChainParams& chainparams, std::string& error)
+{
+    try {
+        const auto configured_parent = GetConfiguredParentChain(args);
+        if (!configured_parent) return true;
+        ValidateParentChainForNetwork(chainparams.NetworkIDString(), *configured_parent);
+        const auto& active_parent = chainparams.ParentChain();
+        if (!active_parent || active_parent->network != configured_parent->network) {
+            error = strprintf(
+                "-parentchain=%s in settings.json does not match the active chain parameters; "
+                "pass -parentchain on the command line or in the configuration file instead",
+                configured_parent->name);
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
 std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, const std::string& chain)
 {
     const bool locked = !PosRoundTestSignerAllowed(chain);
@@ -3303,13 +3360,7 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
         throw std::runtime_error("-con_pos_conflict_height is only available on custom chains");
     }
     if (const auto configured_parent = GetConfiguredParentChain(args)) {
-        if (chain == CBaseChainParams::MAIN || chain == CBaseChainParams::SIGNET ||
-            chain == CBaseChainParams::REGTEST || chain == CBaseChainParams::LIQUIDTESTNET) {
-            throw std::runtime_error(strprintf("-parentchain is only available on parent-anchored or custom chains, not %s", chain));
-        }
-        if (chain == CBaseChainParams::LIQUID1 && configured_parent->network != ParentChainNetwork::MAIN) {
-            throw std::runtime_error(strprintf("-parentchain=%s conflicts with liquidv1, which anchors to Bitcoin main", configured_parent->name));
-        }
+        ValidateParentChainForNetwork(chain, *configured_parent);
     }
     // Reserved names for non-custom chains
     if (chain == CBaseChainParams::MAIN) {

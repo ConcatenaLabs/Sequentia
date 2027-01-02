@@ -235,10 +235,12 @@ class PosParentReorgStormChaosTest(BitcoinTestFramework):
         # Fund parent wallets and level the 11-block MTP window at a single
         # timestamp so base_mtp == tip_time at the start of Phase 1.
         self.mine_parent_blocks(parent_a, self.addr0, 101, step_seconds=1)
+        self.wait_until(lambda: parent_b.getbestblockhash() == parent_a.getbestblockhash(), timeout=30)
         self.mine_parent_blocks(parent_b, self.addr1, 101, step_seconds=1)
+        self.wait_until(lambda: parent_a.getbestblockhash() == parent_b.getbestblockhash(), timeout=30)
         flat_t0 = self.parent_clock + 10
         self.mine_parent_at_exact_times(parent_a, self.addr0, [flat_t0] * PARENT_WARMUP)
-        self.wait_until(lambda: parent_b.getblockcount() == parent_a.getblockcount(), timeout=30)
+        self.wait_until(lambda: parent_b.getbestblockhash() == parent_a.getbestblockhash(), timeout=30)
 
         # =====================================================================
         # Phase 1: Rapid multi-block minimum-difficulty burst advancing parent
@@ -311,7 +313,7 @@ class PosParentReorgStormChaosTest(BitcoinTestFramework):
         assert_equal(b3["height"], 3)
         assert_equal(b3["countersignatures"], COMMITTEE_SIZE)
         self.wait_seq_convergence(3, b3["hash"])
-        self.wait_until(lambda: parent_b.getblockcount() == parent_a.getblockcount(), timeout=30)
+        self.wait_until(lambda: parent_b.getbestblockhash() == parent_a.getbestblockhash(), timeout=30)
         self.parent_clock = parent_a.getblockheader(parent_a.getbestblockhash())["time"]
 
         # =====================================================================
